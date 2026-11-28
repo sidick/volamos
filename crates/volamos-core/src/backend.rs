@@ -324,6 +324,10 @@ pub struct M68kCpu {
     /// `CycleBatchResult`, so the two are always counted over the same
     /// span of execution and their ratio is meaningful.
     instructions: u64,
+    /// `--timeout`/`--max-instructions` (issue #453), when either is set:
+    /// see [`Cpu::set_run_limits`]. `None` keeps the batch loop exactly
+    /// as it was.
+    limits: Option<crate::cpu::RunLimits>,
 }
 
 impl M68kCpu {
@@ -519,9 +523,53 @@ impl M68kCpu {
             clock_hz: None,
             cycles: 0,
             instructions: 0,
+            limits: None,
+        }
+    }
+
+    /// How many instructions the next batch may run under
+    /// [`Self::limits`]: `want`, cut down to what is left of the budget
+    /// and to [`LIMIT_CHECK_BATCH`] so the stop flag is looked at often;
+    /// or the limit that has been reached.
+    fn limited_batch(&self, want: u32) -> Result<u32, crate::cpu::LimitKind> {
+        use std::sync::atomic::Ordering;
+        let Some(limits) = &self.limits else {
+            return Ok(want);
+        };
+        if limits
+            .stop
+            .as_ref()
+            .is_some_and(|s| s.load(Ordering::Relaxed))
+        {
+            return Err(crate::cpu::LimitKind::Stopped);
+        }
+        let mut batch = want.min(LIMIT_CHECK_BATCH);
+        if let Some(max) = limits.max_instructions {
+            let left = max.saturating_sub(limits.used.load(Ordering::Relaxed));
+            if left == 0 {
+                return Err(crate::cpu::LimitKind::Instructions);
+            }
+            batch = batch.min(u32::try_from(left).unwrap_or(u32::MAX));
+        }
+        Ok(batch)
+    }
+
+    /// Counts `n` retired instructions against [`Self::limits`].
+    fn spend(&self, n: u32) {
+        if let Some(limits) = &self.limits {
+            limits
+                .used
+                .fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
+
+/// The longest batch [`Cpu::run`] runs while [`M68kCpu::limits`] is set,
+/// so a raised stop flag is seen within about this many instructions --
+/// a few milliseconds even interpreted -- without the check costing
+/// anything a JIT-compiled loop would notice. Without limits a batch is
+/// unbounded, as before.
+const LIMIT_CHECK_BATCH: u32 = 1 << 20;
 
 /// How many bytes of guest address space `cpu_type` can actually reach
 /// (issue #98): `0x100_0000` (16 MiB) for the models with a 24-bit
@@ -782,7 +830,17 @@ impl M68kCpu {
             if !AddressSpace::is_mapped(mem, pc, 2) {
                 return StopReason::PcOutOfBounds { pc };
             }
-            let result = self.core.run_for_cycles(mem, CYCLE_BUDGET);
+            // With limits, a batch is at most as many *cycles* as there
+            // are instructions left: every instruction takes at least
+            // one cycle, so the budget is never overshot, and it ends
+            // exactly where the interpreter's would.
+            let budget = match self.limited_batch(u32::MAX) {
+                Ok(n) if self.limits.is_some() => n as i32,
+                Ok(_) => CYCLE_BUDGET,
+                Err(kind) => return StopReason::LimitReached(kind),
+            };
+            let result = self.core.run_for_cycles(mem, budget);
+            self.spend(result.instructions);
             // `cycles` is documented as "actual CPU cycles consumed" for
             // a positive budget, so this is never negative in practice;
             // `max(0)` is just cheap insurance against ever underflowing
@@ -945,6 +1003,10 @@ impl Cpu for M68kCpu {
             if !AddressSpace::is_mapped(mem, pc, 2) {
                 return StopReason::PcOutOfBounds { pc };
             }
+            let max_instructions = match self.limited_batch(max_instructions) {
+                Ok(n) => n,
+                Err(kind) => return StopReason::LimitReached(kind),
+            };
             // See `Cpu::step`'s matching comment -- same "publish before
             // executing" reasoning applies per batch here.
             if let Some(shadow) = mem.shadow_mut() {
@@ -958,6 +1020,7 @@ impl Cpu for M68kCpu {
             let op = self.sanitize_before_instruction(mem, pc);
             let result = self.core.run_batch(mem, max_instructions, &[]);
             self.sanitize_after_instruction(mem, op);
+            self.spend(result.instructions);
             match result.exit {
                 BatchExit::BudgetExhausted => continue,
                 BatchExit::Stopped => return StopReason::Halted,
@@ -1186,6 +1249,10 @@ impl Cpu for M68kCpu {
 
     fn emulated_instructions(&self) -> u64 {
         self.instructions
+    }
+
+    fn set_run_limits(&mut self, limits: crate::cpu::RunLimits) {
+        self.limits = limits.active().then_some(limits);
     }
 
     fn clock_hz(&self) -> Option<f64> {
@@ -2069,6 +2136,64 @@ mod tests {
             (3, 2),
             "the trait method reports the same counts"
         );
+    }
+
+    /// Runs a `MOVEQ #1,D1; ADDQ.L #1,D0; BRA.S *-2` loop (D0 counts the
+    /// ADDQs) with `limits`, through the interpreter, the JIT, or the
+    /// `--clock-mhz` cycle path, and returns why it stopped and D0.
+    fn run_limited_loop(mode: &str, limits: crate::cpu::RunLimits) -> (StopReason, u32) {
+        let (mut cpu, mut mem) = new_cpu_with_memory(TEST_MEM_SIZE);
+        match mode {
+            "jit" => cpu.set_jit(true),
+            "cycles" => cpu.set_clock_mhz(Some(7.09)),
+            _ => {}
+        }
+        let start = cpu.pc();
+        load_words(&mut mem, start, &[0x7201, 0x5280, 0x60FC]);
+        cpu.set_run_limits(limits);
+        let reason = cpu.run(&mut mem);
+        (reason, cpu.data_register(DataRegister(0)))
+    }
+
+    #[test]
+    fn an_instruction_budget_stops_a_call_free_loop_at_the_same_instruction_every_way() {
+        for mode in ["interpreter", "jit", "cycles"] {
+            let limits = crate::cpu::RunLimits {
+                max_instructions: Some(3_000_001),
+                ..Default::default()
+            };
+            let used = limits.used.clone();
+            let (reason, d0) = run_limited_loop(mode, limits);
+            assert_eq!(
+                reason,
+                StopReason::LimitReached(crate::cpu::LimitKind::Instructions),
+                "{mode}"
+            );
+            // MOVEQ, then 1,500,000 ADDQ/BRA pairs.
+            assert_eq!(
+                used.load(std::sync::atomic::Ordering::Relaxed),
+                3_000_001,
+                "{mode}"
+            );
+            assert_eq!(d0, 1_500_000, "{mode}");
+        }
+    }
+
+    #[test]
+    fn a_raised_stop_flag_stops_a_call_free_loop() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        for mode in ["interpreter", "jit", "cycles"] {
+            let limits = crate::cpu::RunLimits {
+                stop: Some(stop.clone()),
+                ..Default::default()
+            };
+            let (reason, _) = run_limited_loop(mode, limits);
+            assert_eq!(
+                reason,
+                StopReason::LimitReached(crate::cpu::LimitKind::Stopped),
+                "{mode}"
+            );
+        }
     }
 
     #[test]
