@@ -139,12 +139,11 @@ pub(crate) fn volume_node(
     };
     // The volume's own spelling (`-V Work:...` is "Work"), whatever case
     // the caller had it in: the DoPkt path only has the uppercased key.
-    let configured = dos.vfs.as_ref().and_then(|vfs| {
-        vfs.volumes()
-            .iter()
-            .find(|(vol, _)| vol.eq_ignore_ascii_case(name))
-            .map(|(vol, _)| vol.clone())
-    });
+    let configured = dos
+        .vfs
+        .as_ref()
+        .and_then(|vfs| vfs.find_volume(name))
+        .map(|(vol, _)| vol.clone());
     let name_bytes = configured.as_deref().unwrap_or(name).as_bytes();
     let Ok(name_addr) = heap.alloc(&mut *mem, name_bytes.len() as u32 + 2) else {
         let _ = heap.free(node);

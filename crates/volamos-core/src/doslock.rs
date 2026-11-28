@@ -764,7 +764,7 @@ impl DosState {
             .clone();
         // A hard link to a read-only file would be a writable name for it
         // (issue #455): nothing on the host can tell the two apart later.
-        vfs.check_writable(&dest_host_path)
+        vfs.check_movable(&dest_host_path)
             .map_err(|e| map_vfs_error(&e))?;
         std::fs::hard_link(&dest_host_path, &resolved.host_path).map_err(|e| map_io_error(&e))
     }

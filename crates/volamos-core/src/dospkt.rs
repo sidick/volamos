@@ -283,9 +283,12 @@ fn host_space(_path: &std::path::Path) -> Option<(u64, u64)> {
 /// Fills the `struct InfoData` at `addr`. `host_dir` is a directory on
 /// the volume being asked about, used for the capacity fields; `None`,
 /// or a host that can't answer, gives the fixed fallback. The disk state
-/// is `ID_WRITE_PROTECTED` when the volume itself is read-only -- its
-/// root, not just `host_dir`, so a read-only assign inside a writable
-/// volume doesn't make `C:Info` call the whole volume "Read Only".
+/// is `ID_WRITE_PROTECTED` when `host_dir` is read-only, so `Info` on a
+/// lock answers for where that lock is -- a program checking before it
+/// writes gets the right answer inside a read-only assign. A packet to
+/// a volume's own port, which real `C:Info`'s table sends, asks about
+/// the volume's root, so a read-only assign inside a writable volume
+/// doesn't make the whole volume "Read Only" there.
 ///
 /// `id_VolumeNode` points at the volume's `DosList` node
 /// ([`crate::dosdevlist::volume_node`]): real `C:Info` takes the
@@ -306,12 +309,7 @@ fn fill_info_data(
         let path = vfs.amiga_path_for_host_dir(dir)?;
         Some(path.split_once(':')?.0.to_string())
     });
-    let root = volume
-        .as_deref()
-        .and_then(|name| volume_host_dir(dos, name));
-    let read_only = root
-        .as_deref()
-        .or(host_dir)
+    let read_only = host_dir
         .zip(dos.vfs.as_ref())
         .is_some_and(|(dir, vfs)| vfs.is_read_only(dir));
     let node = volume.map_or(0, |name| {
@@ -342,9 +340,7 @@ fn fill_info_data(
 fn volume_host_dir(dos: &crate::dosfile::DosState, name: &str) -> Option<std::path::PathBuf> {
     dos.vfs
         .as_ref()?
-        .volumes()
-        .iter()
-        .find(|(vol, _)| vol.eq_ignore_ascii_case(name))
+        .find_volume(name)
         .map(|(_, root)| root.clone())
 }
 
@@ -1181,7 +1177,7 @@ mod tests {
     }
 
     #[test]
-    fn a_read_only_assign_inside_a_writable_volume_leaves_it_validated() {
+    fn info_answers_for_where_the_lock_is_inside_a_read_only_assign() {
         let tmp = TempDir::new("ro-assign-info");
         std::fs::create_dir(tmp.path.join("Libs")).unwrap();
         let vfs = Vfs::new(VfsConfig {
@@ -1197,8 +1193,16 @@ mod tests {
         let mut mem = FlatMemory::new(0x8000);
         let libs = tmp.path.join("Libs");
         fill_info_data(&mut dos, &mut heap, &mut mem, 0x6000, Some(&libs), None);
-        assert_eq!(mem.read_u32(0x6000 + ID_DISKSTATE_OFFSET), ID_VALIDATED);
+        assert_eq!(
+            mem.read_u32(0x6000 + ID_DISKSTATE_OFFSET),
+            ID_WRITE_PROTECTED
+        );
         assert_ne!(mem.read_u32(0x6000 + ID_VOLUMENODE_OFFSET), 0);
+        // The volume as a whole -- C:Info's table -- is writable.
+        let root = tmp.path.clone();
+        let sys = Some("SYS".to_string());
+        fill_info_data(&mut dos, &mut heap, &mut mem, 0x6000, Some(&root), sys);
+        assert_eq!(mem.read_u32(0x6000 + ID_DISKSTATE_OFFSET), ID_VALIDATED);
     }
 
     #[test]

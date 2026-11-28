@@ -282,7 +282,7 @@ fn open_host_file_for_mode(
 ) -> Result<File, i32> {
     let read_only = vfs.is_read_only(host_path);
     if read_only {
-        if access_mode == MODE_NEWFILE || !host_path.exists() {
+        if access_mode == MODE_NEWFILE || (access_mode == MODE_READWRITE && !host_path.exists()) {
             return Err(ERROR_DISK_WRITE_PROTECTED);
         }
         if host_path.is_dir() {

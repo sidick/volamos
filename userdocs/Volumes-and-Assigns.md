@@ -191,7 +191,8 @@ examine anything. Every call that would change something fails with
 `ERROR_DISK_WRITE_PROTECTED` (214), "Disk write protected", as on a
 write-protected floppy:
 
-- creating, deleting or renaming files, directories and links;
+- creating, deleting or renaming files, directories and links, and
+  hard-linking to a read-only file from elsewhere;
 - opening a file with `MODE_NEWFILE` (an existing file is not
   truncated), or with `MODE_READWRITE` when it doesn't exist yet;
 - writing to, or changing the size of, an existing file, which opens
@@ -202,7 +203,10 @@ write-protected floppy:
 - global variables (`SetVar` with `GVF_GLOBAL_ONLY`) when `ENV:` is on
   it, and icons written with `PutDiskObject`.
 
-`Info`, and real `C:Info`, report the volume as "Read Only".
+`Info`, and real `C:Info`, report the volume as "Read Only". For a
+read-only assign inside a writable volume, `Info` on a lock there
+reports write-protected, while `C:Info`'s table, which asks about the
+whole volume, still shows it "Read/Write".
 
 `NAME` can be any volume or assign, given with or without its colon,
 including the standard defaults: `--read-only SYS` protects the default

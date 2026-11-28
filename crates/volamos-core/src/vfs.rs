@@ -513,18 +513,19 @@ impl Vfs {
     /// change a read-only volume: it is inside one, or it *contains* one
     /// (renaming a writable parent of a read-only directory would move
     /// that directory out from under its protection). For `Rename`'s
-    /// source; `Err` is [`VfsError::ReadOnly`].
+    /// source and a hard link's target, where only the entry itself is
+    /// affected, so a link isn't followed -- unlike
+    /// [`Self::check_writable`], which also protects a link's target
+    /// from writes through it. `Err` is [`VfsError::ReadOnly`].
     pub fn check_movable(&self, host_path: &Path) -> Result<(), VfsError> {
-        self.check_writable(host_path)?;
         if self.read_only_roots.is_empty() {
             return Ok(());
         }
         let entry = canonical_entry(host_path);
-        if self
-            .read_only_roots
-            .iter()
-            .any(|root| self.read_only_root(root).starts_with(&entry))
-        {
+        if self.read_only_roots.iter().any(|root| {
+            let root = self.read_only_root(root);
+            entry.starts_with(root.as_ref()) || root.starts_with(&entry)
+        }) {
             return Err(VfsError::ReadOnly {
                 host_path: host_path.to_path_buf(),
             });
@@ -532,11 +533,25 @@ impl Vfs {
         Ok(())
     }
 
+    /// The configured volume named `name` (case-insensitively), with its
+    /// own spelling and host root.
+    pub fn find_volume(&self, name: &str) -> Option<&(String, PathBuf)> {
+        self.config
+            .volumes
+            .iter()
+            .find(|(vol, _)| vol.eq_ignore_ascii_case(name))
+    }
+
     /// A read-only root's canonical host path, cached once it exists.
     /// The root as configured keeps the assign's own spelling, so on a
     /// case-sensitive host it is first matched to the directory's real
     /// name, as path resolution would (`LIBS: -> SYS:libs` finding
-    /// `SYS/Libs`). Until it exists the configured path is used as it is.
+    /// `SYS/Libs`). Until it exists it is canonicalized as far as it
+    /// does ([`canonical_entry`]), so it still compares like for like
+    /// with the canonical paths it is checked against (macOS's `/var` is
+    /// `/private/var`). That costs a directory listing per missing
+    /// component on each check -- only for a root that doesn't exist yet,
+    /// and only on a host where the exact spelling is missing.
     fn read_only_root<'a>(
         &self,
         (root, canonical): &'a (PathBuf, std::sync::OnceLock<PathBuf>),
@@ -546,7 +561,7 @@ impl Vfs {
         }
         match on_disk_case(root).and_then(|p| fs::canonicalize(p).ok()) {
             Some(canon) => std::borrow::Cow::Borrowed(canonical.get_or_init(|| canon)),
-            None => std::borrow::Cow::Borrowed(root),
+            None => std::borrow::Cow::Owned(canonical_entry(root)),
         }
     }
 
@@ -1351,6 +1366,39 @@ mod tests {
         let link = tmp.path().join("other/link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(vfs.is_read_only(&link));
+    }
+
+    #[test]
+    fn a_read_only_root_that_does_not_exist_yet_is_still_protected() {
+        let tmp = TempDir::new("ro-lazy");
+        let lazy = tmp.path().join("lazy");
+        let vfs = Vfs::new(VfsConfig {
+            volumes: vec![
+                ("WORK".to_string(), tmp.path().to_path_buf()),
+                ("LAZY".to_string(), lazy.clone()),
+            ],
+            cwd: "WORK:".to_string(),
+            read_only: vec!["LAZY".to_string()],
+            ..Default::default()
+        })
+        .expect("build vfs");
+        // The temp dir may sit behind a symlink (macOS's /var).
+        assert!(vfs.is_read_only(&lazy));
+        assert!(vfs.is_read_only(&lazy.join("x")));
+        assert!(vfs.check_movable(tmp.path()).is_err());
+        assert!(!vfs.is_read_only(&tmp.path().join("other")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_a_read_only_volume_can_be_moved_but_not_written_through() {
+        let tmp = TempDir::new("ro-move-link");
+        let vfs = read_only_vfs(&tmp, &["SRC"]);
+        let target = tmp.touch("src/f.txt");
+        let link = tmp.path().join("other/link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(vfs.check_movable(&link).is_ok());
+        assert!(vfs.check_writable(&link).is_err());
     }
 
     #[test]
