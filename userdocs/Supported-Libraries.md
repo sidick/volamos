@@ -434,13 +434,13 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `AllocateTagItems`/`FreeTagItems`.
 - `Stricmp`/`Strnicmp`/`ToUpper`/`ToLower`.
 - 32-bit math helpers: `SMult32`/`UMult32`/`SDivMod32`/`UDivMod32`, and
-  the 64-bit products `SMult64`/`UMult64`. Those return their result
-  as the Kickstart 3.1 library does on the `--cpu` in use: on a 68020
-  or later the low longword in `D0` and the high one in `D1`; on a
-  68000/68010 the other way round, with that ROM's own inexact
-  negation for a negative `SMult64` result. Workbench 3.1.4's `C:Info`
-  expects the 68020 order, so under the default `--cpu 68000` it shows
-  a wrong disk size, as it would against a real 3.1 ROM on a 68000.
+  the 64-bit products `SMult64`/`UMult64`, which return the exact
+  product with the low longword in `D0` and the high one in `D1`, as
+  the Kickstart 3.1 library does on a 68020 or later. That ROM swaps
+  the halves on a 68000/68010 (and negates a negative `SMult64` result
+  inexactly there); volamos gives the 68020 answer on every `--cpu`,
+  since that is what programs expect — Workbench 3.1.4's `C:Info`
+  shows a wrong disk size otherwise.
 - Amiga date conversions: `Amiga2Date`/`Date2Amiga`/`CheckDate`.
 
 ## locale.library
