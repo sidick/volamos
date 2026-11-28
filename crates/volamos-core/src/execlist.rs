@@ -196,10 +196,13 @@ pub const NT_MESSAGE: u8 = 5;
 /// `NT_REPLYMSG` (7).
 pub const NT_REPLYMSG: u8 = 7;
 
-/// `mp_Flags` value for "reply by Signal" (the default/only mode this
-/// runtime supports, since it never actually delivers a signal -- see the
-/// module docs).
+/// `mp_Flags` value for "signal `mp_SigTask` with `mp_SigBit`" -- the
+/// default action (see [`signal_port_task`]).
 pub const PA_SIGNAL: u8 = 0;
+
+/// `mp_Flags` value for "reply by `Cause()`ing the software interrupt
+/// in `mp_SoftInt`" (`<exec/ports.h>`).
+pub const PA_SOFTINT: u8 = 1;
 
 /// Mask of the `PF_ACTION` field in `mp_Flags` (`<exec/ports.h>`): the
 /// low two bits select [`PA_SIGNAL`] (0), `PA_SOFTINT` (1) or
@@ -229,12 +232,16 @@ pub(crate) fn port_signal_target<M: AddressSpace + ?Sized>(
     (task != 0 && bit != MSGPORT_SIGBIT_PLACEHOLDER && bit < 32).then_some((task, bit))
 }
 
-/// What real `PutMsg` does after queueing: if the port's action is
-/// [`PA_SIGNAL`] and `mp_SigTask` is set, it `Signal`s that task with
-/// `1 << mp_SigBit`, which is what wakes a task blocked in `Wait` (or
-/// in [`WaitPort`]) on the port. `PA_SOFTINT` ports (where `mp_SigTask`
-/// is a `struct Interrupt*`, not a task) and `PA_IGNORE` ports are left
-/// alone.
+/// What real `PutMsg` does after queueing -- its arrival action. If the
+/// port's action is [`PA_SIGNAL`] and `mp_SigTask` is set, it `Signal`s
+/// that task with `1 << mp_SigBit`, which is what wakes a task blocked in
+/// `Wait` (or in [`WaitPort`]) on the port. If it is [`PA_SOFTINT`], it
+/// `Cause()`s the `struct Interrupt` in `mp_SoftInt` (`<exec/ports.h>`:
+/// an alias of `mp_SigTask`; NDK 3.2 `exec.doc` `PutMsg`: "cause a
+/// software interrupt (specified by MP_SIGTASK)"). That queues it here;
+/// [`crate::dispatch::Runtime::run`] runs it as soon as the library call
+/// that delivered the message returns (issue #463). `PA_IGNORE` ports are
+/// left alone.
 ///
 /// Skips a port whose `mp_SigBit` is [`MSGPORT_SIGBIT_PLACEHOLDER`] --
 /// the embedded `pr_MsgPort` and Intuition's window ports carry no
@@ -250,6 +257,13 @@ pub(crate) fn signal_port_task<M: AddressSpace + ?Sized>(
     tasks: &mut crate::taskswitch::TaskScheduler,
     port: u32,
 ) {
+    if mem.read_u8(port + MP_FLAGS) & PF_ACTION == PA_SOFTINT {
+        let node = mem.read_u32(port + MP_SIGTASK);
+        if node != 0 {
+            tasks.softints.queue_from_port(mem, port, node);
+        }
+        return;
+    }
     let Some((task, bit)) = port_signal_target(mem, port) else {
         return;
     };
@@ -1523,11 +1537,11 @@ mod tests {
     fn put_msg_does_not_signal_ignore_softint_placeholder_or_unknown_task_ports_359() {
         for (task, bit, flags) in [
             (MAIN, 20, 2),                         // PA_IGNORE
-            (MAIN, 20, 1),                         // PA_SOFTINT: mp_SigTask is an Interrupt*
+            (MAIN, 20, 1), // PA_SOFTINT: mp_SigTask is an Interrupt*, Cause()d instead
             (MAIN, MSGPORT_SIGBIT_PLACEHOLDER, 0), // no real bit
-            (MAIN, 0xFF, 0),                       // out of range, must not shift-panic
-            (0x4000, 20, 0),                       // a task the scheduler doesn't know
-            (0, 20, 0),                            // no task at all
+            (MAIN, 0xFF, 0), // out of range, must not shift-panic
+            (0x4000, 20, 0), // a task the scheduler doesn't know
+            (0, 20, 0),    // no task at all
         ] {
             let mut mem = port_mem(task, bit, flags);
             let mut tasks = crate::taskswitch::TaskScheduler::new(MAIN);

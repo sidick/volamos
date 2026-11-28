@@ -2250,21 +2250,28 @@ fn permit_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
 /// the exactly parallel `TDNestCnt` either (see [`forbid_handler`]), and
 /// giving `Disable`/`Enable` a guest-visible counter while their sibling
 /// pair keeps its count host-side would be an inconsistency with no
-/// real payoff. Unlike `Forbid`'s count, nothing here branches on this
-/// one at all (there's no interrupt delivery to gate), so a maintained
-/// counter would only be a guest-visible number, not an actual
-/// guarantee. A guest that inspects the field directly instead of
+/// real payoff. A guest that inspects the field directly instead of
 /// trusting `Disable`/`Enable`'s return contract is already relying on
 /// behavior this API-level runtime doesn't promise.
+///
+/// The one interrupt this runtime does deliver is a software interrupt
+/// (`Cause`, or a message to a `PA_SOFTINT` port), and `Disable` holds
+/// those back until the matching `Enable`, as real Kickstart 3.1 does
+/// (checked under Copperline, issue #463): so the nest count is kept,
+/// host-side, in [`crate::execint::SoftInts`], and the pending ones run
+/// as the outermost `Enable` returns.
 fn disable_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     // Disable() is the other way to freeze the system before walking
     // `ExecBase.MemList`; see `forbid_handler`.
     ctx.heap.sync_memlist(&mut *ctx.mem);
+    ctx.tasks.softints.disable();
     Ok(())
 }
 
-/// See [`disable_handler`].
-fn enable_handler<C: Cpu>(_ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+/// See [`disable_handler`]. An unbalanced `Enable` is ignored, as the
+/// count can't go below "enabled".
+fn enable_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    ctx.tasks.softints.enable();
     Ok(())
 }
 

@@ -304,6 +304,9 @@ pub struct TaskScheduler {
     /// [`TaskState::BlockedOnSemaphore`]) and must be able to tell
     /// "I was handed it" from "this is a fresh, contended obtain".
     semaphore_grants: std::collections::BTreeSet<(u32, u32)>,
+    /// Software interrupts queued by `Cause` or a `PA_SOFTINT` port and
+    /// not yet run (issue #463): see [`crate::execint::SoftInts`].
+    pub(crate) softints: crate::execint::SoftInts,
 }
 
 impl TaskScheduler {
@@ -323,6 +326,7 @@ impl TaskScheduler {
             forbid_nest: 0,
             incoming_forbid_nest: 0,
             semaphore_grants: std::collections::BTreeSet::new(),
+            softints: crate::execint::SoftInts::default(),
         }
     }
 
