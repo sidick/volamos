@@ -472,10 +472,13 @@ impl DosState {
             new_path
         };
         // Both ends: moving an object out of a read-only volume changes
-        // it as much as moving one in (issue #455).
-        for path in [&old_path, &new_path] {
-            vfs.check_writable(path).map_err(|e| map_vfs_error(&e))?;
-        }
+        // it as much as moving one in, and moving a directory that holds
+        // a read-only one would take it out from under its protection
+        // (issue #455).
+        vfs.check_movable(&old_path)
+            .map_err(|e| map_vfs_error(&e))?;
+        vfs.check_writable(&new_path)
+            .map_err(|e| map_vfs_error(&e))?;
         std::fs::rename(&old_path, &new_path).map_err(|e| map_io_error(&e))?;
         let old_sidecar = dosmeta::sidecar_path(&old_path);
         if old_sidecar.exists() {
@@ -759,6 +762,10 @@ impl DosState {
             .ok_or(ERROR_INVALID_LOCK)?
             .host_path
             .clone();
+        // A hard link to a read-only file would be a writable name for it
+        // (issue #455): nothing on the host can tell the two apart later.
+        vfs.check_writable(&dest_host_path)
+            .map_err(|e| map_vfs_error(&e))?;
         std::fs::hard_link(&dest_host_path, &resolved.host_path).map_err(|e| map_io_error(&e))
     }
 

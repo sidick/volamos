@@ -192,10 +192,11 @@ examine anything. Every call that would change something fails with
 write-protected floppy:
 
 - creating, deleting or renaming files, directories and links;
-- opening a file with `MODE_NEWFILE` or `MODE_READWRITE` (an existing
-  file is not truncated);
-- writing to, or changing the size of, a file opened with
-  `MODE_OLDFILE`, which opens normally for reading;
+- opening a file with `MODE_NEWFILE` (an existing file is not
+  truncated), or with `MODE_READWRITE` when it doesn't exist yet;
+- writing to, or changing the size of, an existing file, which opens
+  normally for reading with `MODE_OLDFILE` or `MODE_READWRITE`, as on a
+  write-protected disk under Kickstart 3.1;
 - `SetProtection`, `SetComment`, `SetFileDate` and `SetOwner`, and the
   packets behind them;
 - global variables (`SetVar` with `GVF_GLOBAL_ONLY`) when `ENV:` is on

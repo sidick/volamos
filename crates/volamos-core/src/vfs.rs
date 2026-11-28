@@ -451,9 +451,11 @@ pub struct Resolved {
 pub struct Vfs {
     config: VfsConfig,
     /// The host directories [`VfsConfig::read_only`] names, as resolved
-    /// when this `Vfs` was built -- not canonicalized yet, since a lazy
-    /// default volume's directory may not exist until first use.
-    read_only_roots: Vec<PathBuf>,
+    /// when this `Vfs` was built, each with its canonical form once that
+    /// can be had: a lazy default volume's directory may not exist until
+    /// first use, so it is looked for again until it does (see
+    /// [`Self::read_only_root`]).
+    read_only_roots: Vec<(PathBuf, std::sync::OnceLock<PathBuf>)>,
 }
 
 impl Vfs {
@@ -472,7 +474,10 @@ impl Vfs {
         for name in &vfs.config.read_only {
             roots.extend(vfs.assign_targets(name.trim_end_matches(':'), 0)?);
         }
-        vfs.read_only_roots = roots;
+        vfs.read_only_roots = roots
+            .into_iter()
+            .map(|root| (root, std::sync::OnceLock::new()))
+            .collect();
         Ok(vfs)
     }
 
@@ -496,9 +501,53 @@ impl Vfs {
         let entry = canonical_entry(host_path);
         let target = fs::canonicalize(host_path).ok();
         self.read_only_roots.iter().any(|root| {
-            let root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-            entry.starts_with(&root) || target.as_ref().is_some_and(|t| t.starts_with(&root))
+            let root = self.read_only_root(root);
+            entry.starts_with(root.as_ref())
+                || target
+                    .as_ref()
+                    .is_some_and(|t| t.starts_with(root.as_ref()))
         })
+    }
+
+    /// Whether moving or renaming the host object at `host_path` would
+    /// change a read-only volume: it is inside one, or it *contains* one
+    /// (renaming a writable parent of a read-only directory would move
+    /// that directory out from under its protection). For `Rename`'s
+    /// source; `Err` is [`VfsError::ReadOnly`].
+    pub fn check_movable(&self, host_path: &Path) -> Result<(), VfsError> {
+        self.check_writable(host_path)?;
+        if self.read_only_roots.is_empty() {
+            return Ok(());
+        }
+        let entry = canonical_entry(host_path);
+        if self
+            .read_only_roots
+            .iter()
+            .any(|root| self.read_only_root(root).starts_with(&entry))
+        {
+            return Err(VfsError::ReadOnly {
+                host_path: host_path.to_path_buf(),
+            });
+        }
+        Ok(())
+    }
+
+    /// A read-only root's canonical host path, cached once it exists.
+    /// The root as configured keeps the assign's own spelling, so on a
+    /// case-sensitive host it is first matched to the directory's real
+    /// name, as path resolution would (`LIBS: -> SYS:libs` finding
+    /// `SYS/Libs`). Until it exists the configured path is used as it is.
+    fn read_only_root<'a>(
+        &self,
+        (root, canonical): &'a (PathBuf, std::sync::OnceLock<PathBuf>),
+    ) -> std::borrow::Cow<'a, Path> {
+        if let Some(canon) = canonical.get() {
+            return std::borrow::Cow::Borrowed(canon);
+        }
+        match on_disk_case(root).and_then(|p| fs::canonicalize(p).ok()) {
+            Some(canon) => std::borrow::Cow::Borrowed(canonical.get_or_init(|| canon)),
+            None => std::borrow::Cow::Borrowed(root),
+        }
     }
 
     /// The current directory, as an Amiga path string.
@@ -1014,16 +1063,20 @@ fn apply_parent_pops(
     Ok(stack)
 }
 
-/// Whether `name` may be used as one host path component taken from a
-/// guest-supplied Amiga path. Rejects the names that would let a guest
-/// leave the directory it is resolving under -- `.`, `..`, anything
-/// containing a path separator, and NUL -- since [`find_case_insensitive`]
-/// only ever matches names `read_dir` lists (which never includes `.`/
-/// `..`), but the append-verbatim branch of [`resolve_named_components`]
-/// and the auto-assign root join take the guest's spelling as-is. Without
-/// this, `MakeLink("SYS:esc", "SYS:..", TRUE)` created a host symlink to
-/// the volume's parent, and `--auto-assign` resolved `/etc:hosts` to
-/// `/etc/hosts` (issue #358).
+/// `path` as it is spelled on disk, each component matched
+/// case-insensitively against its directory's listing where the exact
+/// spelling doesn't exist ([`find_case_insensitive`]); `None` if some
+/// component isn't there at all.
+fn on_disk_case(path: &Path) -> Option<PathBuf> {
+    if path.exists() {
+        return Some(path.to_path_buf());
+    }
+    let parent = on_disk_case(path.parent()?)?;
+    let name = path.file_name()?.to_str()?;
+    let found = find_case_insensitive(&parent, name).ok()??;
+    Some(parent.join(found))
+}
+
 /// `path` with its directory part canonicalized (from the deepest part
 /// that exists) and the rest, including its own last component, kept as
 /// written: where the entry itself lives, without following it if it is
@@ -1053,6 +1106,16 @@ fn canonical_entry(path: &Path) -> PathBuf {
     }
 }
 
+/// Whether `name` may be used as one host path component taken from a
+/// guest-supplied Amiga path. Rejects the names that would let a guest
+/// leave the directory it is resolving under -- `.`, `..`, anything
+/// containing a path separator, and NUL -- since [`find_case_insensitive`]
+/// only ever matches names `read_dir` lists (which never includes `.`/
+/// `..`), but the append-verbatim branch of [`resolve_named_components`]
+/// and the auto-assign root join take the guest's spelling as-is. Without
+/// this, `MakeLink("SYS:esc", "SYS:..", TRUE)` created a host symlink to
+/// the volume's parent, and `--auto-assign` resolved `/etc:hosts` to
+/// `/etc/hosts` (issue #358).
 pub(crate) fn is_safe_component(name: &str) -> bool {
     !(name.is_empty()
         || name == "."
@@ -1288,6 +1351,34 @@ mod tests {
         let link = tmp.path().join("other/link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(vfs.is_read_only(&link));
+    }
+
+    #[test]
+    fn a_directory_containing_a_read_only_volume_cannot_be_moved() {
+        let tmp = TempDir::new("ro-move");
+        let vfs = read_only_vfs(&tmp, &["SRC"]);
+        tmp.mkdir("other/sub");
+        // WORK:'s root holds src: renaming WORK:src itself, or the root,
+        // is refused; renaming a sibling is not.
+        assert!(vfs.check_movable(&tmp.path().join("src")).is_err());
+        assert!(vfs.check_movable(tmp.path()).is_err());
+        assert!(vfs.check_movable(&tmp.path().join("other")).is_ok());
+    }
+
+    #[test]
+    fn a_read_only_assign_spelled_in_another_case_still_protects() {
+        let tmp = TempDir::new("ro-case");
+        tmp.mkdir("Libs");
+        let vfs = Vfs::new(VfsConfig {
+            volumes: vec![("SYS".to_string(), tmp.path().to_path_buf())],
+            assigns: vec![("LIBS".to_string(), vec!["SYS:libs".to_string()])],
+            cwd: "SYS:".to_string(),
+            read_only: vec!["LIBS".to_string()],
+            ..Default::default()
+        })
+        .expect("build vfs");
+        assert!(vfs.is_read_only(&tmp.path().join("Libs/x.library")));
+        assert!(!vfs.is_read_only(&tmp.path().join("other")));
     }
 
     #[test]

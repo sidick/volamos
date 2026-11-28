@@ -281,9 +281,11 @@ fn host_space(_path: &std::path::Path) -> Option<(u64, u64)> {
 }
 
 /// Fills the `struct InfoData` at `addr`. `host_dir` is a directory on
-/// the volume being asked about, used for the capacity fields and the
-/// disk state (`ID_WRITE_PROTECTED` when it is read-only); `None`, or a
-/// host that can't answer, gives the fixed fallback.
+/// the volume being asked about, used for the capacity fields; `None`,
+/// or a host that can't answer, gives the fixed fallback. The disk state
+/// is `ID_WRITE_PROTECTED` when the volume itself is read-only -- its
+/// root, not just `host_dir`, so a read-only assign inside a writable
+/// volume doesn't make `C:Info` call the whole volume "Read Only".
 ///
 /// `id_VolumeNode` points at the volume's `DosList` node
 /// ([`crate::dosdevlist::volume_node`]): real `C:Info` takes the
@@ -298,15 +300,20 @@ fn fill_info_data(
     host_dir: Option<&std::path::Path>,
     volume: Option<String>,
 ) {
-    let read_only = host_dir
-        .zip(dos.vfs.as_ref())
-        .is_some_and(|(dir, vfs)| vfs.is_read_only(dir));
     let volume = volume.or_else(|| {
         let (dir, vfs) = host_dir.zip(dos.vfs.as_ref())?;
         let dir = if dir.is_dir() { dir } else { dir.parent()? };
         let path = vfs.amiga_path_for_host_dir(dir)?;
         Some(path.split_once(':')?.0.to_string())
     });
+    let root = volume
+        .as_deref()
+        .and_then(|name| volume_host_dir(dos, name));
+    let read_only = root
+        .as_deref()
+        .or(host_dir)
+        .zip(dos.vfs.as_ref())
+        .is_some_and(|(dir, vfs)| vfs.is_read_only(dir));
     let node = volume.map_or(0, |name| {
         crate::dosdevlist::volume_node(heap, mem, dos, &name)
     });
@@ -1171,6 +1178,27 @@ mod tests {
         assert_ne!(node, 0);
         let name_bptr = rt.memory().read_u32(node + 40);
         assert_eq!(read_bstr(rt.memory(), addr_from_bptr(name_bptr)), b"SYS");
+    }
+
+    #[test]
+    fn a_read_only_assign_inside_a_writable_volume_leaves_it_validated() {
+        let tmp = TempDir::new("ro-assign-info");
+        std::fs::create_dir(tmp.path.join("Libs")).unwrap();
+        let vfs = Vfs::new(VfsConfig {
+            volumes: vec![("SYS".to_string(), tmp.path.clone())],
+            assigns: vec![("LIBS".to_string(), vec!["SYS:Libs".to_string()])],
+            cwd: "SYS:".to_string(),
+            read_only: vec!["LIBS".to_string()],
+            ..Default::default()
+        })
+        .expect("build vfs");
+        let mut dos = crate::dosfile::DosState::new(Some(vfs));
+        let mut heap = crate::guestmem::GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x8000);
+        let libs = tmp.path.join("Libs");
+        fill_info_data(&mut dos, &mut heap, &mut mem, 0x6000, Some(&libs), None);
+        assert_eq!(mem.read_u32(0x6000 + ID_DISKSTATE_OFFSET), ID_VALIDATED);
+        assert_ne!(mem.read_u32(0x6000 + ID_VOLUMENODE_OFFSET), 0);
     }
 
     #[test]

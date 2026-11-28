@@ -267,19 +267,31 @@ pub fn map_vfs_error(err: &VfsError) -> i32 {
 /// host file for this access mode" decision, just with a different
 /// caller-supplied `FileHandle` to register the result into.
 ///
-/// On a read-only volume (`vfs`'s [`Vfs::is_read_only`], issue #455),
-/// `MODE_NEWFILE` and `MODE_READWRITE` fail with
+/// On a read-only volume (`vfs`'s [`Vfs::is_read_only`], issue #455)
+/// this behaves as Kickstart 3.1's FFS does on a write-protected floppy
+/// (checked under Copperline): `MODE_NEWFILE` fails with
 /// [`ERROR_DISK_WRITE_PROTECTED`] before anything is created or
-/// truncated, and `MODE_OLDFILE` opens the file for reading only, so a
-/// later `Write` fails (see [`DosState::write`]).
+/// truncated, and so does `MODE_READWRITE` on a file that doesn't exist
+/// yet; `MODE_OLDFILE`, and `MODE_READWRITE` on an existing file, open
+/// it for reading only, so a later `Write` fails with that error (see
+/// [`DosState::write`]).
 fn open_host_file_for_mode(
     vfs: &Vfs,
     host_path: &std::path::Path,
     access_mode: i32,
 ) -> Result<File, i32> {
     let read_only = vfs.is_read_only(host_path);
-    if read_only && access_mode != MODE_OLDFILE {
-        return Err(ERROR_DISK_WRITE_PROTECTED);
+    if read_only {
+        if access_mode == MODE_NEWFILE || !host_path.exists() {
+            return Err(ERROR_DISK_WRITE_PROTECTED);
+        }
+        if host_path.is_dir() {
+            return Err(ERROR_OBJECT_WRONG_TYPE);
+        }
+        return OpenOptions::new()
+            .read(true)
+            .open(host_path)
+            .map_err(|e| map_io_error(&e));
     }
     if access_mode == MODE_NEWFILE {
         OpenOptions::new()
@@ -311,12 +323,6 @@ fn open_host_file_for_mode(
         // (EISDIR) and are left as they were.
         if host_path.is_dir() {
             return Err(ERROR_OBJECT_WRONG_TYPE);
-        }
-        if read_only {
-            return OpenOptions::new()
-                .read(true)
-                .open(host_path)
-                .map_err(|e| map_io_error(&e));
         }
         OpenOptions::new()
             .read(true)
@@ -2785,30 +2791,35 @@ mod tests {
         .expect("build vfs");
         let mut dos = DosState::new(Some(vfs));
 
-        // Creating or truncating fails before anything happens on the host.
-        for mode in [MODE_NEWFILE, MODE_READWRITE] {
+        // As Kickstart 3.1's FFS on a write-protected floppy: creating or
+        // truncating fails before anything happens on the host...
+        for (name, mode) in [
+            ("SYS:keep.txt", MODE_NEWFILE),
+            ("SYS:new.txt", MODE_NEWFILE),
+            ("SYS:new.txt", MODE_READWRITE),
+        ] {
             assert_eq!(
-                dos.open(&mut heap, &mut mem, "SYS:keep.txt", mode),
+                dos.open(&mut heap, &mut mem, name, mode),
+                Err(ERROR_DISK_WRITE_PROTECTED),
+                "{name} {mode}"
+            );
+        }
+        assert!(!tmp.path().join("new.txt").exists());
+
+        // ...while an existing file opens, reads, and refuses writes and
+        // resizes, in either mode.
+        for mode in [MODE_OLDFILE, MODE_READWRITE] {
+            let fh = dos
+                .open(&mut heap, &mut mem, "SYS:keep.txt", mode)
+                .expect("an existing file opens on a read-only volume");
+            let addr = addr_from_bptr(fh);
+            assert_eq!(dos.read(addr, 4), Ok(b"keep".to_vec()));
+            assert_eq!(dos.write(addr, b"x"), Err(ERROR_DISK_WRITE_PROTECTED));
+            assert_eq!(
+                dos.set_file_size(addr, 0, OFFSET_BEGINNING),
                 Err(ERROR_DISK_WRITE_PROTECTED)
             );
         }
-        assert_eq!(
-            dos.open(&mut heap, &mut mem, "SYS:new.txt", MODE_NEWFILE),
-            Err(ERROR_DISK_WRITE_PROTECTED)
-        );
-        assert!(!tmp.path().join("new.txt").exists());
-
-        // An existing file opens, reads, and refuses writes and resizes.
-        let fh = dos
-            .open(&mut heap, &mut mem, "SYS:keep.txt", MODE_OLDFILE)
-            .expect("MODE_OLDFILE opens on a read-only volume");
-        let addr = addr_from_bptr(fh);
-        assert_eq!(dos.read(addr, 4), Ok(b"keep".to_vec()));
-        assert_eq!(dos.write(addr, b"x"), Err(ERROR_DISK_WRITE_PROTECTED));
-        assert_eq!(
-            dos.set_file_size(addr, 0, OFFSET_BEGINNING),
-            Err(ERROR_DISK_WRITE_PROTECTED)
-        );
         assert_eq!(fs::read(tmp.path().join("keep.txt")).unwrap(), b"keep");
     }
 

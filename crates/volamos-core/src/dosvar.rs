@@ -122,6 +122,8 @@ fn global_delete(vfs: Option<&Vfs>, name: &[u8]) -> Result<(), i32> {
         Ok(resolved) => resolved,
         Err(_) => return Ok(()),
     };
+    // Only once it exists: deleting a missing variable succeeds silently
+    // even on a read-only ENV: (issue #455).
     vfs.check_writable(&resolved.host_path)
         .map_err(|e| map_vfs_error(&e))?;
     match std::fs::remove_file(&resolved.host_path) {

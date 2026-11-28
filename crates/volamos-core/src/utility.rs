@@ -656,8 +656,10 @@ fn mult32_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
 /// The NDK 3.2 autodoc says only `D0:D1`. The real V40 (Kickstart 3.1)
 /// library answers this way on a 68020 or later (the CPU's own
 /// `MULU.L`/`MULS.L D1,D1:D0`), measured by the `tests/utilitycheck.c`
-/// oracle comparison in Simon's own `utility.library` replacement
-/// (`~/src/utility.library`); the real Workbench 3.1.4 `C:Info` relies
+/// oracle comparison in the AmigaPorts `utility.library` replacement
+/// (<https://github.com/AmigaPorts/utility.library>, run against the
+/// Kickstart 3.1 ROM under Copperline, which shares volamos's m68k core);
+/// the real Workbench 3.1.4 `C:Info` relies
 /// on it, storing `D1` at offset 0 and `D0` at offset 4 of a big-endian
 /// 64-bit disk size. On a 68000/68010 that ROM returns the halves the
 /// other way round, and `SMult64` negates a negative result inexactly
@@ -766,7 +768,7 @@ mod tests {
 
     #[test]
     fn mult64_gives_the_real_v40_librarys_68020_answers() {
-        // The real ROM's (D0, D1) on a 68020, from ~/src/utility.library's
+        // The real ROM's (D0, D1) on a 68020, from AmigaPorts/utility.library's
         // tests/utilitycheck.c oracle comparison.
         let cases = [
             (70000, 70000, false, (605_032_704, 1)),

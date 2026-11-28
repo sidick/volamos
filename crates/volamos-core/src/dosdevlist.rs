@@ -137,7 +137,15 @@ pub(crate) fn volume_node(
     let Ok(node) = heap.alloc(&mut *mem, DOSLIST_SIZE) else {
         return 0;
     };
-    let name_bytes = name.as_bytes();
+    // The volume's own spelling (`-V Work:...` is "Work"), whatever case
+    // the caller had it in: the DoPkt path only has the uppercased key.
+    let configured = dos.vfs.as_ref().and_then(|vfs| {
+        vfs.volumes()
+            .iter()
+            .find(|(vol, _)| vol.eq_ignore_ascii_case(name))
+            .map(|(vol, _)| vol.clone())
+    });
+    let name_bytes = configured.as_deref().unwrap_or(name).as_bytes();
     let Ok(name_addr) = heap.alloc(&mut *mem, name_bytes.len() as u32 + 2) else {
         let _ = heap.free(node);
         return 0;
@@ -493,6 +501,16 @@ mod tests {
         })
         .expect("build vfs");
         (heap, mem, DosState::new(Some(vfs)))
+    }
+
+    #[test]
+    fn a_volume_node_keeps_the_volumes_own_spelling_whatever_it_is_asked_as() {
+        let (mut heap, mut mem, mut dos) = setup(&["Work"]);
+        let node = volume_node(&mut heap, &mut mem, &mut dos, "WORK");
+        assert_ne!(node, 0);
+        let name = addr_from_bptr(mem.read_u32(node + DOL_NAME_OFFSET));
+        assert_eq!(read_bstr(&mem, name), b"Work");
+        assert_eq!(volume_node(&mut heap, &mut mem, &mut dos, "work"), node);
     }
 
     #[test]
