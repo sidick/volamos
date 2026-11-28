@@ -138,3 +138,16 @@ fn a_bad_limit_is_a_usage_error() {
         assert_eq!(output.status.code(), Some(2), "{flags:?}");
     }
 }
+
+#[test]
+fn a_limit_still_exits_97_under_the_sanitizer() {
+    // --sanitize forces the interpreter, and its own exit code (99) must
+    // not hide that the run never finished.
+    let output = run(&["--sanitize", "--max-instructions", "1M"], "looper");
+    assert_eq!(output.status.code(), Some(97), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("(1000000 instructions)"),
+        "{}",
+        stderr(&output)
+    );
+}

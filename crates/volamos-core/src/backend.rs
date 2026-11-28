@@ -328,6 +328,13 @@ pub struct M68kCpu {
     /// see [`Cpu::set_run_limits`]. `None` keeps the batch loop exactly
     /// as it was.
     limits: Option<crate::cpu::RunLimits>,
+    /// Instructions this CPU may still run under [`Self::limits`] before
+    /// it next looks at the shared count and the stop flag -- kept
+    /// locally so the interpreter's one-instruction batches don't touch
+    /// an atomic each time. `0` means "check now".
+    allowance: u32,
+    /// Instructions run since the shared count was last updated.
+    unpublished: u32,
 }
 
 impl M68kCpu {
@@ -524,42 +531,168 @@ impl M68kCpu {
             cycles: 0,
             instructions: 0,
             limits: None,
+            allowance: 0,
+            unpublished: 0,
         }
     }
 
     /// How many instructions the next batch may run under
-    /// [`Self::limits`]: `want`, cut down to what is left of the budget
-    /// and to [`LIMIT_CHECK_BATCH`] so the stop flag is looked at often;
-    /// or the limit that has been reached.
-    fn limited_batch(&self, want: u32) -> Result<u32, crate::cpu::LimitKind> {
+    /// [`Self::limits`]: `want`, cut down to this CPU's
+    /// [`Self::allowance`]; or the limit that has been reached. An
+    /// exhausted allowance is renewed from the shared state -- at most
+    /// [`LIMIT_CHECK_BATCH`], and no more than is left of the budget.
+    fn limited_batch(&mut self, want: u32) -> Result<u32, crate::cpu::LimitKind> {
         use std::sync::atomic::Ordering;
-        let Some(limits) = &self.limits else {
+        if self.limits.is_none() {
             return Ok(want);
-        };
-        if limits
-            .stop
-            .as_ref()
-            .is_some_and(|s| s.load(Ordering::Relaxed))
-        {
-            return Err(crate::cpu::LimitKind::Stopped);
         }
-        let mut batch = want.min(LIMIT_CHECK_BATCH);
-        if let Some(max) = limits.max_instructions {
-            let left = max.saturating_sub(limits.used.load(Ordering::Relaxed));
-            if left == 0 {
-                return Err(crate::cpu::LimitKind::Instructions);
+        if self.allowance == 0 {
+            self.publish();
+            let Some(limits) = &self.limits else {
+                return Ok(want);
+            };
+            if limits
+                .stop
+                .as_ref()
+                .is_some_and(|s| s.load(Ordering::Relaxed))
+            {
+                return Err(crate::cpu::LimitKind::Stopped);
             }
-            batch = batch.min(u32::try_from(left).unwrap_or(u32::MAX));
+            let mut allowance = LIMIT_CHECK_BATCH;
+            if let Some(max) = limits.max_instructions {
+                let left = max.saturating_sub(limits.used.load(Ordering::Relaxed));
+                if left == 0 {
+                    return Err(crate::cpu::LimitKind::Instructions);
+                }
+                allowance = allowance.min(u32::try_from(left).unwrap_or(u32::MAX));
+            }
+            self.allowance = allowance;
         }
-        Ok(batch)
+        Ok(want.min(self.allowance))
     }
 
-    /// Counts `n` retired instructions against [`Self::limits`].
-    fn spend(&self, n: u32) {
+    /// Counts `n` retired instructions against [`Self::allowance`].
+    fn spend(&mut self, n: u32) {
+        if self.limits.is_some() {
+            self.allowance = self.allowance.saturating_sub(n);
+            self.unpublished = self.unpublished.saturating_add(n);
+        }
+    }
+
+    /// Adds [`Self::unpublished`] to the shared count and gives up the
+    /// rest of the allowance: done whenever [`Cpu::run`] returns, since
+    /// another CPU sharing the limits (a `System()` child) may run
+    /// before this one runs again.
+    fn publish(&mut self) {
         if let Some(limits) = &self.limits {
-            limits
-                .used
-                .fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
+            limits.used.fetch_add(
+                u64::from(self.unpublished),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        self.unpublished = 0;
+        self.allowance = 0;
+    }
+
+    /// [`Cpu::run`]'s batch loop, which [`Cpu::run`] follows with
+    /// [`Self::publish`] however it stopped.
+    fn run_batches(&mut self, mem: &mut FlatMemory) -> StopReason {
+        // `--clock-mhz` (issue #102) takes over the whole run loop: see
+        // `Self::run_via_cycles`'s doc for why `run_batch` (`self.jit`
+        // either way) can't participate in cycle-derived `ReadEClock`
+        // timing at all, and why the CLI refuses to let both be
+        // requested at once rather than picking a winner here.
+        if self.clock_hz.is_some() {
+            return self.run_via_cycles(mem);
+        }
+
+        use m68k::BatchExit;
+
+        // An installed shadow map forces batches of one instruction even
+        // with the JIT requested. `fast_mem` returning `None` already
+        // keeps the *checks* correct under a large batch, but the PC
+        // published below is only republished once per batch, so a
+        // multi-instruction batch would attribute every violation in it
+        // to the batch's first PC -- a silently misleading report, which
+        // for a debugging tool is worse than a slow one. The CLI also
+        // forces `--sanitize` to turn the JIT off, but deriving it here
+        // too means a caller that installs a shadow map directly
+        // (bypassing the CLI) still gets precise attribution rather
+        // than depending on remembering to pair the two flags.
+        let max_instructions = if self.jit && mem.shadow().is_none() && !mem.has_store_ports() {
+            u32::MAX
+        } else {
+            1
+        };
+
+        loop {
+            let pc = self.pc();
+            // Two bytes: an opcode word. Mapped means in any RAM segment,
+            // not just below the primary one's length (issue #332).
+            if !AddressSpace::is_mapped(mem, pc, 2) {
+                return StopReason::PcOutOfBounds { pc };
+            }
+            let max_instructions = match self.limited_batch(max_instructions) {
+                Ok(n) => n,
+                Err(kind) => return StopReason::LimitReached(kind),
+            };
+            // See `Cpu::step`'s matching comment -- same "publish before
+            // executing" reasoning applies per batch here.
+            if let Some(shadow) = mem.shadow_mut() {
+                shadow.set_current_pc(pc);
+            }
+            // With a shadow map installed `max_instructions` is 1 (see
+            // above), so these per-instruction hooks really do bracket
+            // exactly one instruction here, same as in `step`. They are
+            // no-ops when no shadow map is installed, which is what
+            // keeps the unsanitized batch path untouched.
+            let op = self.sanitize_before_instruction(mem, pc);
+            let result = self.core.run_batch(mem, max_instructions, &[]);
+            self.sanitize_after_instruction(mem, op);
+            self.spend(result.instructions);
+            match result.exit {
+                BatchExit::BudgetExhausted => continue,
+                BatchExit::Stopped => return StopReason::Halted,
+                BatchExit::WatchedPc { .. } => {
+                    unreachable!("no watch_pcs are ever passed to run_batch")
+                }
+                BatchExit::BoundaryRequested => {
+                    unreachable!(
+                        "FlatMemory never overrides batch_boundary, whose default \
+                         implementation always returns false"
+                    )
+                }
+                BatchExit::AlineTrap { opcode } => {
+                    return StopReason::Trap(TrapInfo {
+                        kind: TrapKind::ALine { opcode },
+                        pc: self.core.ppc,
+                    });
+                }
+                BatchExit::FlineTrap { opcode } => {
+                    return StopReason::Trap(TrapInfo {
+                        kind: TrapKind::FLine { opcode },
+                        pc: self.core.ppc,
+                    });
+                }
+                BatchExit::TrapInstruction { trap_num } => {
+                    return StopReason::Trap(TrapInfo {
+                        kind: TrapKind::Trap { trap_num },
+                        pc: self.core.ppc,
+                    });
+                }
+                BatchExit::Breakpoint { bp_num } => {
+                    return StopReason::Trap(TrapInfo {
+                        kind: TrapKind::Breakpoint { bp_num },
+                        pc: self.core.ppc,
+                    });
+                }
+                BatchExit::IllegalInstruction { opcode } => {
+                    return StopReason::Trap(TrapInfo {
+                        kind: TrapKind::Illegal { opcode },
+                        pc: self.core.ppc,
+                    });
+                }
+            }
         }
     }
 }
@@ -834,9 +967,8 @@ impl M68kCpu {
             // are instructions left: every instruction takes at least
             // one cycle, so the budget is never overshot, and it ends
             // exactly where the interpreter's would.
-            let budget = match self.limited_batch(u32::MAX) {
-                Ok(n) if self.limits.is_some() => n as i32,
-                Ok(_) => CYCLE_BUDGET,
+            let budget = match self.limited_batch(CYCLE_BUDGET as u32) {
+                Ok(n) => n as i32,
                 Err(kind) => return StopReason::LimitReached(kind),
             };
             let result = self.core.run_for_cycles(mem, budget);
@@ -968,103 +1100,9 @@ impl Cpu for M68kCpu {
     /// always, in `--no-jit` mode's batch-of-1) just resumes the batch
     /// loop rather than returning early.
     fn run(&mut self, mem: &mut Self::Memory) -> StopReason {
-        // `--clock-mhz` (issue #102) takes over the whole run loop: see
-        // `Self::run_via_cycles`'s doc for why `run_batch` (`self.jit`
-        // either way) can't participate in cycle-derived `ReadEClock`
-        // timing at all, and why the CLI refuses to let both be
-        // requested at once rather than picking a winner here.
-        if self.clock_hz.is_some() {
-            return self.run_via_cycles(mem);
-        }
-
-        use m68k::BatchExit;
-
-        // An installed shadow map forces batches of one instruction even
-        // with the JIT requested. `fast_mem` returning `None` already
-        // keeps the *checks* correct under a large batch, but the PC
-        // published below is only republished once per batch, so a
-        // multi-instruction batch would attribute every violation in it
-        // to the batch's first PC -- a silently misleading report, which
-        // for a debugging tool is worse than a slow one. The CLI also
-        // forces `--sanitize` to turn the JIT off, but deriving it here
-        // too means a caller that installs a shadow map directly
-        // (bypassing the CLI) still gets precise attribution rather
-        // than depending on remembering to pair the two flags.
-        let max_instructions = if self.jit && mem.shadow().is_none() && !mem.has_store_ports() {
-            u32::MAX
-        } else {
-            1
-        };
-
-        loop {
-            let pc = self.pc();
-            // Two bytes: an opcode word. Mapped means in any RAM segment,
-            // not just below the primary one's length (issue #332).
-            if !AddressSpace::is_mapped(mem, pc, 2) {
-                return StopReason::PcOutOfBounds { pc };
-            }
-            let max_instructions = match self.limited_batch(max_instructions) {
-                Ok(n) => n,
-                Err(kind) => return StopReason::LimitReached(kind),
-            };
-            // See `Cpu::step`'s matching comment -- same "publish before
-            // executing" reasoning applies per batch here.
-            if let Some(shadow) = mem.shadow_mut() {
-                shadow.set_current_pc(pc);
-            }
-            // With a shadow map installed `max_instructions` is 1 (see
-            // above), so these per-instruction hooks really do bracket
-            // exactly one instruction here, same as in `step`. They are
-            // no-ops when no shadow map is installed, which is what
-            // keeps the unsanitized batch path untouched.
-            let op = self.sanitize_before_instruction(mem, pc);
-            let result = self.core.run_batch(mem, max_instructions, &[]);
-            self.sanitize_after_instruction(mem, op);
-            self.spend(result.instructions);
-            match result.exit {
-                BatchExit::BudgetExhausted => continue,
-                BatchExit::Stopped => return StopReason::Halted,
-                BatchExit::WatchedPc { .. } => {
-                    unreachable!("no watch_pcs are ever passed to run_batch")
-                }
-                BatchExit::BoundaryRequested => {
-                    unreachable!(
-                        "FlatMemory never overrides batch_boundary, whose default \
-                         implementation always returns false"
-                    )
-                }
-                BatchExit::AlineTrap { opcode } => {
-                    return StopReason::Trap(TrapInfo {
-                        kind: TrapKind::ALine { opcode },
-                        pc: self.core.ppc,
-                    });
-                }
-                BatchExit::FlineTrap { opcode } => {
-                    return StopReason::Trap(TrapInfo {
-                        kind: TrapKind::FLine { opcode },
-                        pc: self.core.ppc,
-                    });
-                }
-                BatchExit::TrapInstruction { trap_num } => {
-                    return StopReason::Trap(TrapInfo {
-                        kind: TrapKind::Trap { trap_num },
-                        pc: self.core.ppc,
-                    });
-                }
-                BatchExit::Breakpoint { bp_num } => {
-                    return StopReason::Trap(TrapInfo {
-                        kind: TrapKind::Breakpoint { bp_num },
-                        pc: self.core.ppc,
-                    });
-                }
-                BatchExit::IllegalInstruction { opcode } => {
-                    return StopReason::Trap(TrapInfo {
-                        kind: TrapKind::Illegal { opcode },
-                        pc: self.core.ppc,
-                    });
-                }
-            }
-        }
+        let reason = self.run_batches(mem);
+        self.publish();
+        reason
     }
 
     fn data_register(&self, reg: DataRegister) -> u32 {

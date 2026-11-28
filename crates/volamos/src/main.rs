@@ -512,15 +512,17 @@ fn parse_key_arg(s: &str) -> Result<String, String> {
     Ok(s.to_string())
 }
 
-/// Parses a `--read-only NAME` argument.
+/// Parses a `--timeout SECONDS` argument.
 fn parse_timeout_arg(s: &str) -> Result<f64, String> {
     config::parse_timeout("--timeout", s)
 }
 
+/// Parses a `--max-instructions N` argument.
 fn parse_max_instructions_arg(s: &str) -> Result<u64, String> {
     config::parse_instruction_count("--max-instructions", s)
 }
 
+/// Parses a `--read-only NAME` argument.
 fn parse_read_only_arg(s: &str) -> Result<String, String> {
     config::read_only_name(s).map_err(|e| e.replace("READ_ONLY", "--read-only"))
 }
@@ -3028,6 +3030,7 @@ fn run_nested_program(
     // --timeout/--max-instructions cover the whole run: a limit reached
     // here ends this command (-1 to its caller) and then the caller,
     // at its own next check.
+    let flush_each_write = run_limits.stop.is_some();
     runtime.set_run_limits(run_limits);
     // The command's shell starts with a copy of the caller's local
     // variables (NP_CopyVars, see SystemRequest::local_vars).
@@ -3036,8 +3039,19 @@ fn run_nested_program(
     }
 
     let stdout = io::stdout();
-    let mut out = GuestStdout::new(stdout.lock());
-    let result = runtime.run(&mut out, None).unwrap_or(-1);
+    let mut out = GuestStdout::new(stdout.lock(), flush_each_write);
+    let result = match runtime.run(&mut out, None) {
+        // Said here, where the time went; the caller then stops at its
+        // own next check and reports too.
+        Err(e @ volamos_core::dispatch::RuntimeError::LimitReached { .. }) => {
+            eprintln!(
+                "volamos: {} (run by System()/Execute()): {e}",
+                host_path.display()
+            );
+            -1
+        }
+        other => other.unwrap_or(-1),
+    };
     if runtime.cpu_library_open_failed() {
         eprintln!(
             "volamos: --cpu-library: OpenLibrary failed in the nested run of {}, so it was not run",
@@ -3323,9 +3337,10 @@ fn run(opts: &Options) -> Result<i32, String> {
         .transpose()?;
     let nested_cpu_library = cpu_library_name.clone();
     // Started here, before the System() runner below captures the
-    // limits, and kept until the end of this function: dropping
-    // `_watchdog` is what tells a --timeout watchdog the run is over.
-    let (limits, _watchdog) = run_limits(opts);
+    // limits; dropping `watchdog` once the guest is done is what tells a
+    // --timeout watchdog the run is over, so the reports below can't be
+    // cut short by it.
+    let (limits, watchdog) = run_limits(opts);
     runtime.set_run_limits(limits.clone());
     let nested_limits = limits;
     runtime.set_system_runner(move |req| {
@@ -3353,7 +3368,7 @@ fn run(opts: &Options) -> Result<i32, String> {
     });
 
     let stdout = io::stdout();
-    let mut out = GuestStdout::new(stdout.lock());
+    let mut out = GuestStdout::new(stdout.lock(), opts.timeout.is_some());
 
     let verbose = opts.verbose;
     let snoop = opts.snoop;
@@ -3370,7 +3385,10 @@ fn run(opts: &Options) -> Result<i32, String> {
     if let Some(name) = &cpu_library_name {
         runtime.prepare_cpu_library(name)?;
     }
-    let result = match runtime.run(&mut out, Some(&mut trace)) {
+    let run_result = runtime.run(&mut out, Some(&mut trace));
+    drop(watchdog);
+    let mut limit_reached = false;
+    let result = match run_result {
         // --timeout/--max-instructions (issue #453): reported here, with
         // the guest's location, and exits 97 rather than 98.
         Err(volamos_core::dispatch::RuntimeError::LimitReached {
@@ -3395,6 +3413,7 @@ fn run(opts: &Options) -> Result<i32, String> {
                 "volamos: {}: {what} ({instructions} instructions), at {pc:#010x}{location}",
                 opts.program
             );
+            limit_reached = true;
             Ok(LIMIT_EXIT_CODE)
         }
         other => other.map_err(|e| format!("{}: {e}", opts.program)),
@@ -3437,6 +3456,9 @@ fn run(opts: &Options) -> Result<i32, String> {
         ));
     }
     match result {
+        // A limit's 97 says the run never finished, which neither the
+        // sanitizer's 99 nor a shell's return code may hide.
+        _ if limit_reached => Ok(LIMIT_EXIT_CODE),
         Ok(_) if violated => Ok(SANITIZER_EXIT_CODE),
         other => other,
     }
@@ -3787,14 +3809,18 @@ fn locale_is_utf8(var: impl Fn(&str) -> Option<String>) -> bool {
 /// translation came out.
 struct GuestStdout<'a> {
     out: io::StdoutLock<'a>,
+    /// Flush after every write: when stdout is a terminal, and under
+    /// `--timeout`, whose watchdog may end the process from another
+    /// thread (while this lock is held) with a partial line -- a prompt
+    /// the guest is now waiting at -- still buffered.
     interactive: bool,
     scratch: Vec<u8>,
 }
 
 impl<'a> GuestStdout<'a> {
-    fn new(out: io::StdoutLock<'a>) -> Self {
+    fn new(out: io::StdoutLock<'a>, timeout: bool) -> Self {
         use std::io::IsTerminal;
-        let interactive = io::stdout().is_terminal();
+        let interactive = timeout || io::stdout().is_terminal();
         Self {
             out,
             interactive,

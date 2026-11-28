@@ -619,8 +619,6 @@ pub(crate) fn built_in_defaults(volumes_dir: Option<PathBuf>) -> Overrides {
     overrides
 }
 
-/// A `READ_ONLY`/`--read-only` value: a volume or assign name, with or
-/// without its trailing `:` (`SRC` and `SRC:` are the same).
 /// Parses a `TIMEOUT`/`--timeout` value (`key` names it in errors): a
 /// positive number of seconds, fractions allowed (`30`, `0.5`).
 pub(crate) fn parse_timeout(key: &str, value: &str) -> Result<f64, String> {
@@ -658,6 +656,8 @@ pub(crate) fn parse_instruction_count(key: &str, value: &str) -> Result<u64, Str
     }
 }
 
+/// A `READ_ONLY`/`--read-only` value: a volume or assign name, with or
+/// without its trailing `:` (`SRC` and `SRC:` are the same).
 pub(crate) fn read_only_name(value: &str) -> Result<String, String> {
     let name = value.trim().trim_end_matches(':');
     if name.is_empty() || name.contains(':') || name.contains('/') {
