@@ -102,12 +102,16 @@
 //!
 //! Each of these stops the run with a [`DispatchError::HandlerFailed`]
 //! naming the call, rather than returning bytes volamos can't vouch for.
-//! None of them can happen with the default keymap:
+//! The first three are about the keymap, and the default one has none
+//! of them; the rest are about the arguments, whatever the keymap:
 //!
 //! - A key-up event for a key whose type has `KCF_DOWNUP`.
 //! - A key type with both `KCF_STRING` and `KCF_DEAD`.
-//! - `MapANSI` with a negative `count` or `length`.
-//! - `MapANSI` of a character only a double-dead sequence gives.
+//! - `MapANSI` over a keymap with double-dead keys, which this
+//!   implementation doesn't search.
+//! - `MapANSI` with a negative `count` or `length` (a `-1` count does not
+//!   mean "up to the `NUL`"), or a `string` running past the end of
+//!   memory.
 //! - `SetKeyMapDefault(NULL)`.
 
 use std::cell::RefCell;
@@ -664,12 +668,15 @@ impl<M: AddressSpace + ?Sized> KeyMap<'_, M> {
                 let index = match self.dead_index(event.prev1) {
                     None => 0,
                     Some(first) => {
+                        // RKRM Libraries, "Double-Dead Keys": the most
+                        // recent dead key's index times its factor, plus
+                        // the earlier dead key's index if there is one.
                         let factor = first >> DP_2DFACSHIFT;
-                        match self.dead_index(event.prev2) {
-                            Some(second) if factor != 0 => {
-                                (first & DP_2DINDEXMASK) * factor + (second & DP_2DINDEXMASK)
-                            }
-                            _ => first & DP_2DINDEXMASK,
+                        let index = first & DP_2DINDEXMASK;
+                        match (factor, self.dead_index(event.prev2)) {
+                            (0, _) => index,
+                            (_, Some(second)) => index * factor + (second & DP_2DINDEXMASK),
+                            (_, None) => index * factor,
                         }
                     }
                 };
@@ -821,28 +828,43 @@ pub(crate) fn map_ansi<M: AddressSpace + ?Sized>(
     room: usize,
 ) -> Result<AnsiResult, String> {
     let keys = KeyMap { mem, base: keymap };
-    let candidates = keys.ansi_candidates();
+    if keys.has_double_dead() {
+        return Err(
+            "this keymap has double-dead keys: MapANSI over them is not implemented".into(),
+        );
+    }
+    Ok(map_ansi_with(&keys.ansi_candidates(), text, room))
+}
+
+/// [`map_ansi`] over the default keymap host-side, whose candidates are
+/// worked out once.
+fn map_ansi_host_default(text: &[u8], room: usize) -> AnsiResult {
+    static CANDIDATES: LazyLock<Vec<Candidate>> = LazyLock::new(|| {
+        KeyMap {
+            mem: &*HOST_DEFAULT,
+            base: 0,
+        }
+        .ansi_candidates()
+    });
+    map_ansi_with(&CANDIDATES, text, room)
+}
+
+/// Greedy `MapANSI` of `text` over `candidates`, in preference order.
+fn map_ansi_with(candidates: &[Candidate], text: &[u8], room: usize) -> AnsiResult {
     let mut pairs = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
         let Some((bytes, these)) = candidates.iter().find(|(bytes, _)| rest.starts_with(bytes))
         else {
-            if keys.has_double_dead() {
-                return Err(format!(
-                    "byte {:#04x} isn't on any key or single dead-key sequence of this keymap, \
-                     which has double-dead keys: those are not implemented",
-                    rest[0]
-                ));
-            }
-            return Ok(AnsiResult::Unmappable(pairs));
+            return AnsiResult::Unmappable(pairs);
         };
         if pairs.len() + these.len() > room {
-            return Ok(AnsiResult::Overflow(pairs));
+            return AnsiResult::Overflow(pairs);
         }
         pairs.extend_from_slice(these);
         rest = &rest[bytes.len()..];
     }
-    Ok(AnsiResult::Mapped(pairs))
+    AnsiResult::Mapped(pairs)
 }
 
 /// The bytes raw key `code` gives on the default keymap, unshifted or
@@ -970,16 +992,23 @@ fn map_ansi_handler<C: Cpu>(
             "count {count} or length {length} is negative: not implemented"
         )));
     }
+    if u64::from(string) + count as u64 > ctx.mem.len() as u64 {
+        return Err(fail(format!(
+            "string {string:#010x} with count {count} runs past the end of memory"
+        )));
+    }
     let text: Vec<u8> = (0..count as u32)
         .map(|i| ctx.mem.read_u8(string + i))
         .collect();
-    let result = with_keymap(
-        ctx,
-        state,
-        ctx.cpu.address_register(AddressRegister(2)),
-        |mem, km| map_ansi(mem, km, &text, length as usize),
-    )
-    .map_err(fail)?;
+    let keymap = ctx.cpu.address_register(AddressRegister(2));
+    let result = if keymap == 0 && state.installed.is_none() {
+        map_ansi_host_default(&text, length as usize)
+    } else {
+        with_keymap(ctx, state, keymap, |mem, km| {
+            map_ansi(mem, km, &text, length as usize)
+        })
+        .map_err(fail)?
+    };
     let (pairs, actual) = match result {
         AnsiResult::Mapped(pairs) => {
             let n = pairs.len() as i32;
@@ -1007,7 +1036,7 @@ fn ask_key_map_default_handler<C: Cpu>(
         (Some(installed), _) => installed,
         (None, Some(copy)) => copy,
         (None, None) => {
-            let size = layout(0).len() as u32;
+            let size = HOST_DEFAULT.len() as u32;
             let base = ctx.heap.alloc(&mut *ctx.mem, size).map_err(|e| {
                 handler_failed(
                     "AskKeyMapDefault",
@@ -1067,13 +1096,8 @@ pub(crate) fn register_keymap_handlers<C: Cpu + 'static>(
     }
     reg!("SetKeyMapDefault", set_key_map_default_handler::<C>);
     reg!("AskKeyMapDefault", ask_key_map_default_handler::<C>);
-    reg!("MapRawKey", |ctx, state: &mut KeymapState| {
-        map_raw_key_handler::<C>(ctx, state)
-    });
-    reg!(
-        "MapANSI",
-        |ctx, state: &mut KeymapState| map_ansi_handler::<C>(ctx, state)
-    );
+    reg!("MapRawKey", map_raw_key_handler::<C>);
+    reg!("MapANSI", map_ansi_handler::<C>);
     state
 }
 
@@ -1357,26 +1381,60 @@ mod tests {
         assert!(err.contains("both KCF_STRING and KCF_DEAD"), "{err}");
     }
 
-    #[test]
-    fn a_double_dead_index_combines_both_prefixes_as_the_rkrm_describes() {
-        // Make Alt+F's index 1 carry a factor of 6 (DP_2DFACSHIFT), and
-        // give 'e' a 13-entry table: index = 1 * 6 + Alt+G's 2 = 8.
-        let base = 0x1_0000;
+    /// The default keymap at `base`, with Alt+F made a double-dead key
+    /// (index 1, factor 6) and 'e' ($12) given an 18-entry table of its
+    /// own whose entry `i` is `0x40 + i`: three rows of six, as the RKRM
+    /// describes for one double-dead key type.
+    fn double_dead_keymap(base: u32) -> FlatMemory {
         let mut mem = FlatMemory::new(0x2_0000);
-        for (i, byte) in layout(base).into_iter().enumerate() {
-            mem.write_u8(base + i as u32, byte);
+        let image = layout(base);
+        for (i, byte) in image.iter().enumerate() {
+            mem.write_u8(base + i as u32, *byte);
         }
         let keys = KeyMap { mem: &mem, base };
         let f_alt = keys.entry(0x23) + 2 * 2;
-        let e_table = keys.entry(0x12) + u32::from(mem.read_u8(keys.entry(0x12) + 1));
+        let map = mem.read_u32(base + KM_LO_KEY_MAP);
         mem.write_u8(f_alt + 1, (6 << DP_2DFACSHIFT) | 1);
-        mem.write_u8(e_table + 8, 0x42);
-        let event = KeyEvent {
-            prev1: (0x23, IEQUALIFIER_LALT),
-            prev2: (0x24, IEQUALIFIER_LALT),
-            ..key(0x12, 0)
+        // 'e' is KCF_DEAD | KC_VANILLA: eight pairs, all DPF_MOD to the
+        // table right after them.
+        let descriptor = base + image.len() as u32;
+        for i in 0..8 {
+            mem.write_u8(descriptor + 2 * i, DPF_MOD);
+            mem.write_u8(descriptor + 2 * i + 1, 16);
+        }
+        for i in 0..18 {
+            mem.write_u8(descriptor + 16 + i, 0x40 + i as u8);
+        }
+        mem.write_u32(map + 4 * 0x12, descriptor);
+        mem
+    }
+
+    #[test]
+    fn a_double_dead_index_combines_both_prefixes_as_the_rkrm_describes() {
+        // RKRM Libraries, "Double-Dead Keys": the most recent dead key's
+        // index times its factor, plus the earlier one's index.
+        let base = 0x1_0000;
+        let mem = double_dead_keymap(base);
+        let e = |prev1, prev2| {
+            let event = KeyEvent {
+                prev1,
+                prev2,
+                ..key(0x12, 0)
+            };
+            map_raw_key(&mem, base, &event).unwrap()
         };
-        assert_eq!(map_raw_key(&mem, base, &event).unwrap(), [0x42]);
+        // Alt+G (index 2) then Alt+F: 1 * 6 + 2.
+        assert_eq!(
+            e((0x23, IEQUALIFIER_LALT), (0x24, IEQUALIFIER_LALT)),
+            [0x48]
+        );
+        // Alt+F alone: "this product is used as the final index".
+        assert_eq!(e((0x23, IEQUALIFIER_LALT), (0, 0)), [0x46]);
+        // An ordinary dead key: just its index.
+        assert_eq!(e((0x24, IEQUALIFIER_LALT), (0, 0)), [0x42]);
+        // And MapANSI refuses such a keymap rather than guess.
+        let err = map_ansi(&mem, base, b"a", 4).unwrap_err();
+        assert!(err.contains("double-dead"), "{err}");
     }
 
     // --- the library through real trap dispatch ---
@@ -1627,5 +1685,29 @@ mod tests {
             }),
             "MapANSI",
         );
+        // A count reaching past the end of memory fails before reading it.
+        fails(
+            program(|w| {
+                move_a(w, 0, TEXT);
+                move_d(w, 0, 0x7FFF_0000);
+                move_a(w, 1, BUF);
+                move_d(w, 1, 8);
+                move_a(w, 2, 0);
+                jsr(w, "MapANSI");
+            }),
+            "MapANSI",
+        );
+    }
+
+    #[test]
+    fn the_cached_default_candidates_map_like_the_generic_search() {
+        for text in [&b"abc"[..], b"\x9bA\xe9\r\n", b"\x1e*"] {
+            for room in [0, 1, 2, 8] {
+                assert_eq!(
+                    map_ansi_host_default(text, room),
+                    map_ansi(&*HOST_DEFAULT, 0, text, room).unwrap()
+                );
+            }
+        }
     }
 }

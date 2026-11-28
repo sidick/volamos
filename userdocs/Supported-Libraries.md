@@ -611,13 +611,16 @@ and `MapANSI` of every byte.
   If the pairs won't fit in `length`, it returns -1, with the pairs of
   the characters before it written.
 
-These fail the run with an error naming the call; none can come up with
-the default keymap:
+These fail the run with an error naming the call. The first three
+depend on the keymap, and the default one has none of them:
 
 - A key-up event for a key whose type has `KCF_DOWNUP`.
 - A key type with both `KCF_STRING` and `KCF_DEAD`.
-- `MapANSI` with a negative `count` or `length`, or of a character
-  only a double dead-key sequence types.
+- `MapANSI` over a keymap with double dead keys (a third-party keymap
+  such as the German one). `MapRawKey` handles those, following the
+  RKRM.
+- `MapANSI` with a negative `count` or `length` (`-1` doesn't mean "up
+  to the `NUL`"), or a `string` running past the end of memory.
 - `SetKeyMapDefault(NULL)`.
 
 ## expansion.library
