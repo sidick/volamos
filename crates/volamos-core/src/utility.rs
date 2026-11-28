@@ -649,6 +649,71 @@ fn mult32_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
     Ok(())
 }
 
+/// `UMult64`/`SMult64` (LVO -204/-198, V39: `D0` = `arg1`, `D1` =
+/// `arg2`): the 64-bit product in `D0:D1`. The NDK 3.2 autodoc doesn't
+/// say which register holds which half, and the real V40 (Kickstart 3.1)
+/// library answers differently per CPU, picking its routine from
+/// `ExecBase->AttnFlags` as this does. Measured against that ROM by the
+/// `tests/utilitycheck.c` oracle comparison in Simon's own
+/// `utility.library` replacement (`~/src/utility.library`, its
+/// `src/math.c` documents the derivation):
+///
+/// - **68020 and later:** the exact product, low longword in `D0`, high
+///   in `D1` -- the CPU's own `MULU.L`/`MULS.L D1,D1:D0`. The real
+///   Workbench 3.1.4 `C:Info` relies on this, storing `D1` at offset 0
+///   and `D0` at offset 4 of a big-endian 64-bit size.
+/// - **68000/68010:** the other way round, high in `D0` and low in
+///   `D1`. `UMult64` is exact; `SMult64` multiplies the magnitudes and,
+///   when exactly one argument is negative, negates them with the ROM's
+///   own non-two's-complement rule: the high word is always
+///   incremented after inverting, the low word only when the magnitude
+///   product's high word is zero. (`SMult64(-7, 6)` gives
+///   `0x00000000:0xFFFFFFD6`, not `0xFFFFFFFF:0xFFFFFFD6`.)
+///
+/// Found missing while running the real `C:Info` (issue #455).
+fn mult64_handler<C: Cpu, const SIGNED: bool>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    let arg1 = ctx.cpu.data_register(DataRegister(0));
+    let arg2 = ctx.cpu.data_register(DataRegister(1));
+    let attn_flags = ctx
+        .mem
+        .read_u16(crate::dispatch::EXEC_LIBRARY_BASE + crate::dispatch::EXEC_BASE_ATTNFLAGS_OFFSET);
+    let (d0, d1) = mult64(arg1, arg2, SIGNED, attn_flags & AFF_68020 != 0);
+    ctx.cpu.set_data_register(DataRegister(0), d0);
+    ctx.cpu.set_data_register(DataRegister(1), d1);
+    Ok(())
+}
+
+/// `ExecBase->AttnFlags` bit for a 68020 or later (`exec/execbase.h`).
+const AFF_68020: u16 = 1 << 1;
+
+/// [`mult64_handler`]'s `(D0, D1)` for `arg1 * arg2`.
+fn mult64(arg1: u32, arg2: u32, signed: bool, cpu020: bool) -> (u32, u32) {
+    if cpu020 {
+        let product = if signed {
+            (i64::from(arg1 as i32) * i64::from(arg2 as i32)) as u64
+        } else {
+            u64::from(arg1) * u64::from(arg2)
+        };
+        return (product as u32, (product >> 32) as u32);
+    }
+    if !signed {
+        let product = u64::from(arg1) * u64::from(arg2);
+        return ((product >> 32) as u32, product as u32);
+    }
+    let magnitude =
+        u64::from((arg1 as i32).unsigned_abs()) * u64::from((arg2 as i32).unsigned_abs());
+    let (hi, lo) = ((magnitude >> 32) as u32, magnitude as u32);
+    if (arg1 as i32) < 0 && (arg2 as i32) < 0 || (arg1 as i32) >= 0 && (arg2 as i32) >= 0 {
+        return (hi, lo);
+    }
+    (
+        (!hi).wrapping_add(1),
+        (!lo).wrapping_add(u32::from(hi == 0)),
+    )
+}
+
 /// `SDivMod32` (LVO -150: `D0` = signed dividend, `D1` = signed
 /// divisor). `D0` = quotient, `D1` = remainder (both signed,
 /// truncating division -- Rust's `/`/`%` on `i32` already match this).
@@ -716,6 +781,8 @@ pub fn register_utility_handlers<C: Cpu + 'static>(
     reg!("CheckDate", check_date_handler::<C>);
     reg!("SMult32", mult32_handler::<C>);
     reg!("UMult32", mult32_handler::<C>);
+    reg!("UMult64", mult64_handler::<C, false>);
+    reg!("SMult64", mult64_handler::<C, true>);
     reg!("SDivMod32", sdivmod32_handler::<C>);
     reg!("UDivMod32", udivmod32_handler::<C>);
 }
@@ -724,6 +791,43 @@ pub fn register_utility_handlers<C: Cpu + 'static>(
 #[allow(clippy::vec_init_then_push)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mult64_matches_the_real_v40_library_per_cpu() {
+        // The real ROM's answers, from ~/src/utility.library's
+        // tests/utilitycheck.c oracle comparison: (D0, D1) on a 68000,
+        // then on a 68020.
+        /// `(arg1, arg2, signed, (D0, D1) on a 68000, (D0, D1) on a 68020)`.
+        type Case = (u32, u32, bool, (u32, u32), (u32, u32));
+        let cases: [Case; 4] = [
+            (70000, 70000, false, (1, 605_032_704), (605_032_704, 1)),
+            (
+                -70000i32 as u32,
+                70000,
+                true,
+                (0xFFFF_FFFF, 0xDBEF_EEFF),
+                (0xDBEF_EF00, 0xFFFF_FFFE),
+            ),
+            (
+                -7i32 as u32,
+                6,
+                true,
+                (0, 0xFFFF_FFD6),
+                (0xFFFF_FFD6, 0xFFFF_FFFF),
+            ),
+            (
+                -70000i32 as u32,
+                -70000i32 as u32,
+                true,
+                (1, 605_032_704),
+                (605_032_704, 1),
+            ),
+        ];
+        for (a, b, signed, on_68000, on_68020) in cases {
+            assert_eq!(mult64(a, b, signed, false), on_68000, "68000 {a:#x}*{b:#x}");
+            assert_eq!(mult64(a, b, signed, true), on_68020, "68020 {a:#x}*{b:#x}");
+        }
+    }
     use crate::backend::{M68kCpu, TRAP_TABLE_END};
     use crate::dispatch::{Runtime, StartConfig, UTILITY_LIBRARY_BASE};
     use crate::memory::FlatMemory;

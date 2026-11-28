@@ -765,7 +765,7 @@ const EXEC_BASE_SOFTVER_OFFSET: u32 = 34;
 /// itself *is* the documented interface. Found missing while running
 /// the real `CPU` command (Workbench 3.1.4 `C:`), which reports
 /// "System: <model> <fpu> ..." based on it.
-const EXEC_BASE_ATTNFLAGS_OFFSET: u32 = 296;
+pub(crate) const EXEC_BASE_ATTNFLAGS_OFFSET: u32 = 296;
 
 /// Byte offset of `ExecBase.SysFlags` from [`EXEC_LIBRARY_BASE`]: a
 /// `UWORD` at `LibNode` (34) + `SoftVer`/`LowMemChkSum` (4) +

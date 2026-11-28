@@ -70,6 +70,27 @@
 //! doesn't exist at all, it's appended verbatim (preserving the caller's
 //! given case) rather than erroring, so `Open(..., MODE_NEWFILE)` creates
 //! a file with the name the guest asked for.
+//!
+//! # Read-only volumes
+//!
+//! [`VfsConfig::read_only`] names volumes and assigns whose host
+//! directories the guest must not change (issue #455). They are resolved
+//! to host directories once, when the [`Vfs`] is built (an assign to all
+//! of its targets), and [`Vfs::check_writable`] is what every call that
+//! creates, deletes, renames, writes or changes the metadata of a host
+//! object asks first; it fails with [`VfsError::ReadOnly`], which
+//! dos.library reports as `ERROR_DISK_WRITE_PROTECTED` (214), as a
+//! write-protected disk does.
+//!
+//! Protection belongs to the *host directory*, not to the name it was
+//! reached by: a writable volume whose root contains a read-only one
+//! cannot be used to write inside it, and nor can a symlink into it. The
+//! check compares canonical host paths -- both the object's own entry
+//! (its directory canonicalized, its name as written, so a link can be
+//! told from its target) and, when it exists, its fully resolved target
+//! -- and refuses if either lies inside a read-only directory. That errs
+//! towards refusing: deleting a link that lives on a writable volume but
+//! points into a read-only one is refused too.
 
 use std::fmt;
 use std::fs;
@@ -132,6 +153,12 @@ pub enum VfsError {
         /// A human-readable description of what was wrong.
         reason: String,
     },
+    /// The object is inside a read-only volume or assign
+    /// ([`VfsConfig::read_only`]), and the operation would change it.
+    ReadOnly {
+        /// The host path the operation was refused for.
+        host_path: PathBuf,
+    },
     /// A host filesystem operation failed for a reason not covered
     /// above (permissions, I/O error, etc).
     Io {
@@ -157,6 +184,9 @@ impl fmt::Display for VfsError {
             }
             VfsError::InvalidPath { reason } => {
                 write!(f, "invalid path: {reason}")
+            }
+            VfsError::ReadOnly { host_path } => {
+                write!(f, "read-only: {}", host_path.display())
             }
             VfsError::Io { message } => write!(f, "I/O error: {message}"),
         }
@@ -317,6 +347,10 @@ pub struct VfsConfig {
     /// finished, tracked independently in `crate::Options::
     /// ephemeral_dirs` in the `volamos` binary crate -- see its doc.
     pub lazy_volumes: Vec<LazyVolume>,
+    /// Volume and assign names (case-insensitive) whose host directories
+    /// the guest may read but not change -- see the module docs'
+    /// "Read-only volumes". Each must resolve when the [`Vfs`] is built.
+    pub read_only: Vec<String>,
 }
 
 impl VfsConfig {
@@ -416,17 +450,55 @@ pub struct Resolved {
 #[derive(Debug, Clone)]
 pub struct Vfs {
     config: VfsConfig,
+    /// The host directories [`VfsConfig::read_only`] names, as resolved
+    /// when this `Vfs` was built -- not canonicalized yet, since a lazy
+    /// default volume's directory may not exist until first use.
+    read_only_roots: Vec<PathBuf>,
 }
 
 impl Vfs {
-    /// Build a `Vfs` from a config, validating that `cwd` resolves.
+    /// Build a `Vfs` from a config, validating that `cwd` resolves, and
+    /// that every [`VfsConfig::read_only`] name does.
     pub fn new(config: VfsConfig) -> Result<Self, VfsError> {
-        let vfs = Vfs { config };
+        let mut vfs = Vfs {
+            config,
+            read_only_roots: Vec::new(),
+        };
         // Validate cwd resolves to *some* volume root (doesn't need to
         // exist on the host as a directory for us to accept it as
         // configuration, but the volume/assign chain must be sound).
         vfs.expand_to_volume_root(&vfs.config.cwd)?;
+        let mut roots = Vec::new();
+        for name in &vfs.config.read_only {
+            roots.extend(vfs.assign_targets(name.trim_end_matches(':'), 0)?);
+        }
+        vfs.read_only_roots = roots;
         Ok(vfs)
+    }
+
+    /// Whether the guest may change the host object at `host_path`: `Err`
+    /// ([`VfsError::ReadOnly`]) when it lies inside a read-only volume or
+    /// assign. See the module docs' "Read-only volumes".
+    pub fn check_writable(&self, host_path: &Path) -> Result<(), VfsError> {
+        if self.is_read_only(host_path) {
+            return Err(VfsError::ReadOnly {
+                host_path: host_path.to_path_buf(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether `host_path` lies inside a read-only volume or assign.
+    pub fn is_read_only(&self, host_path: &Path) -> bool {
+        if self.read_only_roots.is_empty() {
+            return false;
+        }
+        let entry = canonical_entry(host_path);
+        let target = fs::canonicalize(host_path).ok();
+        self.read_only_roots.iter().any(|root| {
+            let root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            entry.starts_with(&root) || target.as_ref().is_some_and(|t| t.starts_with(&root))
+        })
     }
 
     /// The current directory, as an Amiga path string.
@@ -952,6 +1024,35 @@ fn apply_parent_pops(
 /// this, `MakeLink("SYS:esc", "SYS:..", TRUE)` created a host symlink to
 /// the volume's parent, and `--auto-assign` resolved `/etc:hosts` to
 /// `/etc/hosts` (issue #358).
+/// `path` with its directory part canonicalized (from the deepest part
+/// that exists) and the rest, including its own last component, kept as
+/// written: where the entry itself lives, without following it if it is
+/// a link. For [`Vfs::is_read_only`].
+fn canonical_entry(path: &Path) -> PathBuf {
+    let (Some(mut base), Some(name)) = (path.parent(), path.file_name()) else {
+        return fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    };
+    let mut tail = vec![name];
+    loop {
+        let dir = if base.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            base
+        };
+        if let Ok(mut canon) = fs::canonicalize(dir) {
+            canon.extend(tail.iter().rev());
+            return canon;
+        }
+        match (base.parent(), base.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name);
+                base = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 pub(crate) fn is_safe_component(name: &str) -> bool {
     !(name.is_empty()
         || name == "."
@@ -1124,6 +1225,84 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    /// A `Vfs` with volumes `WORK:` (the temp dir) and `SRC:` (its `src`
+    /// subdirectory), an assign `LIBS: -> SRC:libs`, and `read_only`.
+    fn read_only_vfs(tmp: &TempDir, read_only: &[&str]) -> Vfs {
+        tmp.mkdir("src/libs");
+        tmp.mkdir("other");
+        Vfs::new(VfsConfig {
+            volumes: vec![
+                ("WORK".to_string(), tmp.path().to_path_buf()),
+                ("SRC".to_string(), tmp.path().join("src")),
+            ],
+            assigns: vec![("LIBS".to_string(), vec!["SRC:libs".to_string()])],
+            cwd: "WORK:".to_string(),
+            read_only: read_only.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        })
+        .expect("build vfs")
+    }
+
+    #[test]
+    fn a_read_only_volume_protects_its_directory_however_it_is_reached() {
+        let tmp = TempDir::new("ro-volume");
+        let vfs = read_only_vfs(&tmp, &["src"]);
+        let via_src = vfs
+            .resolve("SRC:new.txt", ResolveMode::ParentMustExist)
+            .unwrap();
+        let via_work = vfs
+            .resolve("WORK:src/new.txt", ResolveMode::ParentMustExist)
+            .unwrap();
+        assert_eq!(
+            vfs.check_writable(&via_src),
+            Err(VfsError::ReadOnly {
+                host_path: via_src.clone()
+            })
+        );
+        // The writable volume that contains it can't write inside it...
+        assert!(vfs.is_read_only(&via_work));
+        // ...but everywhere else on it is writable, the volume's own
+        // root included.
+        assert!(!vfs.is_read_only(&tmp.path().join("other/x")));
+        assert!(!vfs.is_read_only(tmp.path()));
+        // A not-yet-existing path deeper down is still inside.
+        assert!(vfs.is_read_only(&tmp.path().join("src/a/b/c")));
+    }
+
+    #[test]
+    fn a_read_only_assign_protects_its_targets_only() {
+        let tmp = TempDir::new("ro-assign");
+        let vfs = read_only_vfs(&tmp, &["LIBS:"]);
+        assert!(vfs.is_read_only(&tmp.path().join("src/libs/x.library")));
+        assert!(!vfs.is_read_only(&tmp.path().join("src/x.txt")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_into_a_read_only_volume_is_protected() {
+        let tmp = TempDir::new("ro-symlink");
+        let vfs = read_only_vfs(&tmp, &["SRC"]);
+        let target = tmp.touch("src/f.txt");
+        let link = tmp.path().join("other/link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(vfs.is_read_only(&link));
+    }
+
+    #[test]
+    fn nothing_is_read_only_by_default_and_an_unknown_name_is_an_error() {
+        let tmp = TempDir::new("ro-none");
+        let vfs = read_only_vfs(&tmp, &[]);
+        assert!(!vfs.is_read_only(&tmp.path().join("src/x")));
+        let err = Vfs::new(VfsConfig {
+            volumes: vec![("WORK".to_string(), tmp.path().to_path_buf())],
+            cwd: "WORK:".to_string(),
+            read_only: vec!["NOPE".to_string()],
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(matches!(err, VfsError::UnknownVolume { .. }), "{err:?}");
     }
 
     /// Whether `dir`'s host filesystem is case-sensitive. Tests that

@@ -364,6 +364,8 @@ impl DosState {
         if resolved.host_path.exists() {
             return Err(crate::dosfile::ERROR_OBJECT_EXISTS);
         }
+        vfs.check_writable(&resolved.host_path)
+            .map_err(|e| map_vfs_error(&e))?;
         std::fs::create_dir(&resolved.host_path).map_err(|e| map_io_error(&e))?;
         self.new_lock(
             heap,
@@ -391,6 +393,8 @@ impl DosState {
             .ok_or(crate::dosfile::ERROR_OBJECT_NOT_FOUND)?;
         let host_path = vfs
             .resolve(name, ResolveMode::MustExist)
+            .map_err(|e| map_vfs_error(&e))?;
+        vfs.check_writable(&host_path)
             .map_err(|e| map_vfs_error(&e))?;
         // symlink_metadata: deleting a soft link removes the link itself.
         // `metadata` followed it, so a link to a directory took the
@@ -467,6 +471,11 @@ impl DosState {
         } else {
             new_path
         };
+        // Both ends: moving an object out of a read-only volume changes
+        // it as much as moving one in (issue #455).
+        for path in [&old_path, &new_path] {
+            vfs.check_writable(path).map_err(|e| map_vfs_error(&e))?;
+        }
         std::fs::rename(&old_path, &new_path).map_err(|e| map_io_error(&e))?;
         let old_sidecar = dosmeta::sidecar_path(&old_path);
         if old_sidecar.exists() {
@@ -742,6 +751,8 @@ impl DosState {
         if resolved.host_path.exists() {
             return Err(crate::dosfile::ERROR_OBJECT_EXISTS);
         }
+        vfs.check_writable(&resolved.host_path)
+            .map_err(|e| map_vfs_error(&e))?;
         let dest_host_path = self
             .locks
             .get(&dest_lock_addr)
@@ -783,6 +794,8 @@ impl DosState {
         if resolved.host_path.exists() {
             return Err(crate::dosfile::ERROR_OBJECT_EXISTS);
         }
+        vfs.check_writable(&resolved.host_path)
+            .map_err(|e| map_vfs_error(&e))?;
         let target_host_path = vfs
             .resolve(dest_amiga_path, ResolveMode::ParentMustExist)
             .map_err(|e| map_vfs_error(&e))?;
