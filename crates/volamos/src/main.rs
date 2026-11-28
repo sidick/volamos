@@ -3801,7 +3801,9 @@ fn locale_is_utf8(var: impl Fn(&str) -> Option<String>) -> bool {
 /// when it is a terminal. Rust's stdout is line-buffered, so a prompt (`0> `,
 /// `>>> `), which ends without a newline, would otherwise sit unseen until
 /// the next line of output -- after the user has typed the command it was
-/// asking for. Pipes and files stay buffered.
+/// asking for. Pipes and files stay line-buffered, except that under
+/// `--timeout` a write that ends without a newline is flushed too (see
+/// [`Self::flush_partial`]).
 ///
 /// Every write also goes through [`terminal_filter`]'s translation. A
 /// write always reports the guest's whole buffer as written, so
@@ -3809,21 +3811,25 @@ fn locale_is_utf8(var: impl Fn(&str) -> Option<String>) -> bool {
 /// translation came out.
 struct GuestStdout<'a> {
     out: io::StdoutLock<'a>,
-    /// Flush after every write: when stdout is a terminal, and under
-    /// `--timeout`, whose watchdog may end the process from another
-    /// thread (while this lock is held) with a partial line -- a prompt
-    /// the guest is now waiting at -- still buffered.
+    /// Flush after every write: stdout is a terminal.
     interactive: bool,
+    /// Flush a write that leaves a partial line buffered: under
+    /// `--timeout`, whose watchdog may end the process from another
+    /// thread (while this lock is held), a prompt the guest is now
+    /// blocked at would otherwise be lost. A complete line has already
+    /// gone out through the line buffering.
+    flush_partial: bool,
     scratch: Vec<u8>,
 }
 
 impl<'a> GuestStdout<'a> {
-    fn new(out: io::StdoutLock<'a>, timeout: bool) -> Self {
+    fn new(out: io::StdoutLock<'a>, flush_partial: bool) -> Self {
         use std::io::IsTerminal;
-        let interactive = timeout || io::stdout().is_terminal();
+        let interactive = io::stdout().is_terminal();
         Self {
             out,
             interactive,
+            flush_partial,
             scratch: Vec::new(),
         }
     }
@@ -3853,7 +3859,7 @@ impl io::Write for GuestStdout<'_> {
         } else {
             self.out.write(buf)?
         };
-        if self.interactive {
+        if self.interactive || (self.flush_partial && !buf.ends_with(b"\n")) {
             self.out.flush()?;
         }
         Ok(n)

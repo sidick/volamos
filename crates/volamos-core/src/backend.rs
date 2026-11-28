@@ -548,9 +548,7 @@ impl M68kCpu {
         }
         if self.allowance == 0 {
             self.publish();
-            let Some(limits) = &self.limits else {
-                return Ok(want);
-            };
+            let limits = self.limits.as_ref().expect("checked above");
             if limits
                 .stop
                 .as_ref()
@@ -571,10 +569,16 @@ impl M68kCpu {
         Ok(want.min(self.allowance))
     }
 
-    /// Counts `n` retired instructions against [`Self::allowance`].
-    fn spend(&mut self, n: u32) {
+    /// Counts `n` retired instructions, which took `cost` out of
+    /// [`Self::allowance`]: `n` itself for a `run_batch` batch, the
+    /// cycles for a `--clock-mhz` one -- never less than `n`, since
+    /// every instruction takes at least one cycle. Charging cycles there
+    /// keeps the interval between checks about one batch long instead
+    /// of a tail of ever-smaller ones, while the allowance still never
+    /// exceeds the instructions left.
+    fn spend(&mut self, n: u32, cost: u32) {
         if self.limits.is_some() {
-            self.allowance = self.allowance.saturating_sub(n);
+            self.allowance = self.allowance.saturating_sub(cost.max(n));
             self.unpublished = self.unpublished.saturating_add(n);
         }
     }
@@ -649,7 +653,7 @@ impl M68kCpu {
             let op = self.sanitize_before_instruction(mem, pc);
             let result = self.core.run_batch(mem, max_instructions, &[]);
             self.sanitize_after_instruction(mem, op);
-            self.spend(result.instructions);
+            self.spend(result.instructions, result.instructions);
             match result.exit {
                 BatchExit::BudgetExhausted => continue,
                 BatchExit::Stopped => return StopReason::Halted,
@@ -972,7 +976,10 @@ impl M68kCpu {
                 Err(kind) => return StopReason::LimitReached(kind),
             };
             let result = self.core.run_for_cycles(mem, budget);
-            self.spend(result.instructions);
+            self.spend(
+                result.instructions,
+                u32::try_from(result.cycles.max(0)).unwrap_or(u32::MAX),
+            );
             // `cycles` is documented as "actual CPU cycles consumed" for
             // a positive budget, so this is never negative in practice;
             // `max(0)` is just cheap insurance against ever underflowing
@@ -1290,6 +1297,8 @@ impl Cpu for M68kCpu {
     }
 
     fn set_run_limits(&mut self, limits: crate::cpu::RunLimits) {
+        // Whatever ran under the old limits is theirs.
+        self.publish();
         self.limits = limits.active().then_some(limits);
     }
 

@@ -140,14 +140,16 @@ fn a_bad_limit_is_a_usage_error() {
 }
 
 #[test]
-fn a_limit_still_exits_97_under_the_sanitizer() {
-    // --sanitize forces the interpreter, and its own exit code (99) must
-    // not hide that the run never finished.
-    let output = run(&["--sanitize", "--max-instructions", "1M"], "looper");
-    assert_eq!(output.status.code(), Some(97), "{}", stderr(&output));
-    assert!(
-        stderr(&output).contains("(1000000 instructions)"),
-        "{}",
-        stderr(&output)
+fn a_limit_exits_97_even_when_the_sanitizer_found_something() {
+    // fixtures/nullspin writes through NULL before it spins: the
+    // sanitizer reports it, and its exit code (99) must not hide that
+    // the run never finished.
+    let output = run(
+        &["--sanitize-lowmem", "--max-instructions", "1M"],
+        "nullspin",
     );
+    let stderr = stderr(&output);
+    assert!(stderr.contains("1 violation(s)"), "{stderr}");
+    assert!(stderr.contains("(1000000 instructions)"), "{stderr}");
+    assert_eq!(output.status.code(), Some(97), "{stderr}");
 }
