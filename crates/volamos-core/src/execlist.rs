@@ -534,7 +534,9 @@ fn get_msg_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
 /// project, `~/src/amisnap`), which waits on its own reply port after
 /// `PutMsg`ing a request to itself synchronously (so the port is
 /// already non-empty by the time `WaitPort` runs).
-fn wait_port_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+fn wait_port_handler<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let port = ctx.cpu.address_register(AddressRegister(0));
     let list = port + MP_MSGLIST;
     ctx.timers.fire_due(ctx.mem, ctx.tasks);
@@ -587,7 +589,12 @@ fn wait_port_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
         ctx.mem.write_u32(task + crate::exectask::TC_SIGWAIT, mask);
 
         // Block like `Wait` does: the wake re-traps into this call, which
-        // re-checks the list from the top.
+        // re-checks the list from the top. A pending software interrupt
+        // runs first, as for `Wait`.
+        if crate::execint::retry_after_softints(ctx)? {
+            ctx.mem.write_u32(task + crate::exectask::TC_SIGWAIT, 0);
+            return Ok(());
+        }
         if ctx
             .tasks
             .block_current_on_signal(ctx.cpu, ctx.mem, ctx.trap_pc, mask)
@@ -1534,14 +1541,27 @@ mod tests {
     }
 
     #[test]
+    fn a_pa_softint_port_queues_its_interrupt_instead_of_signalling_463() {
+        const IS: u32 = 0x5000;
+        let mut mem = port_mem(IS, 20, PA_SOFTINT);
+        mem.write_u8(IS + 8, 2); // ln_Type = NT_INTERRUPT
+        mem.write_u32(IS + 18, 0x6000); // is_Code
+        let mut tasks = crate::taskswitch::TaskScheduler::new(MAIN);
+        signal_port_task(&mut mem, &mut tasks, PORT);
+        assert_eq!(mem.read_u8(IS + 8), 11, "queued: NT_SOFTINT");
+        assert!(crate::execint::softints_pending(&tasks.softints));
+        assert_eq!(recvd(&mem, MAIN), 0, "no signal");
+    }
+
+    #[test]
     fn put_msg_does_not_signal_ignore_softint_placeholder_or_unknown_task_ports_359() {
         for (task, bit, flags) in [
             (MAIN, 20, 2),                         // PA_IGNORE
-            (MAIN, 20, 1), // PA_SOFTINT: mp_SigTask is an Interrupt*, Cause()d instead
+            (0, 20, 1),                            // PA_SOFTINT with no Interrupt
             (MAIN, MSGPORT_SIGBIT_PLACEHOLDER, 0), // no real bit
-            (MAIN, 0xFF, 0), // out of range, must not shift-panic
-            (0x4000, 20, 0), // a task the scheduler doesn't know
-            (0, 20, 0),    // no task at all
+            (MAIN, 0xFF, 0),                       // out of range, must not shift-panic
+            (0x4000, 20, 0),                       // a task the scheduler doesn't know
+            (0, 20, 0),                            // no task at all
         ] {
             let mut mem = port_mem(task, bit, flags);
             let mut tasks = crate::taskswitch::TaskScheduler::new(MAIN);

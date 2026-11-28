@@ -1844,7 +1844,7 @@ fn free_signal_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// docs' "`Wait`: trapping unrunnable blocking waits" section, and
 /// [`crate::taskswitch`]'s module doc for the issue #121 blocking path
 /// below, which replaces what used to be an unconditional failure.
-fn wait_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+fn wait_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let signal_set = ctx.cpu.data_register(DataRegister(0));
     let task = ctx.current_task;
     fold_pending_host_break(ctx.mem, ctx.tasks);
@@ -1872,6 +1872,11 @@ fn wait_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
         // scratch, which is also why there's nothing here that
         // "remembers" to deliver `satisfied` on wake -- the re-entered
         // call above does that fresh.
+        // A software interrupt still to run (one the timer check just
+        // queued, issue #463) may be what signals us: run it first.
+        if crate::execint::retry_after_softints(ctx)? {
+            return Ok(());
+        }
         ctx.mem.write_u32(task + TC_SIGWAIT, signal_set);
         if ctx
             .tasks
@@ -3014,7 +3019,7 @@ fn reject_console_io(
 /// on memory without one keeps the CPU, and the `DoIO` caller only runs
 /// again once it traps. The other timer commands complete at once, in
 /// [`run_io_request`].
-fn do_io_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+fn do_io_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let ioreq = ctx.cpu.address_register(AddressRegister(1));
     reject_console_io(ctx.mem, ioreq, -456, "DoIO")?;
     let device = ctx.mem.read_u32(ioreq + IO_DEVICE_OFFSET);
@@ -3093,7 +3098,7 @@ fn send_io_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
 ///
 /// A task blocked here is woken early if another task `AbortIO`s the
 /// request ([`abort_io_handler`]), and returns `IOERR_ABORTED`.
-fn wait_io_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+fn wait_io_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let ioreq = ctx.cpu.address_register(AddressRegister(1));
     // A task that is already recorded as waiting on this request is
     // finishing a wait it started on an earlier trap (woken at the
