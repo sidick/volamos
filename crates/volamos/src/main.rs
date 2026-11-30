@@ -1445,6 +1445,21 @@ fn value_flag_spellings() -> &'static [String] {
     })
 }
 
+/// The letters of the value-taking short flags in [`Cli`] (`V`, `a`), from
+/// [`value_flag_spellings`]. Computed once per process.
+fn value_short_letters() -> &'static [char] {
+    static LETTERS: std::sync::OnceLock<Vec<char>> = std::sync::OnceLock::new();
+    LETTERS.get_or_init(|| {
+        value_flag_spellings()
+            .iter()
+            .filter_map(|s| {
+                let s = s.strip_prefix('-')?;
+                (!s.starts_with('-') && s.chars().count() == 1).then(|| s.chars().next())?
+            })
+            .collect()
+    })
+}
+
 /// For a grouped short-flag token (`-vV`, `-sa`, `-vVFOO:/tmp`): clap
 /// reads the cluster left to right, and the first flag that takes a
 /// value ends it -- the rest of the token is that value (`-VFOO:/tmp`),
@@ -1459,16 +1474,7 @@ fn short_cluster_takes_next_token(arg: &str) -> Option<bool> {
     if rest.starts_with('-') || rest.chars().count() < 2 {
         return None;
     }
-    static VALUE_SHORTS: std::sync::OnceLock<Vec<char>> = std::sync::OnceLock::new();
-    let value_shorts = VALUE_SHORTS.get_or_init(|| {
-        value_flag_spellings()
-            .iter()
-            .filter_map(|s| {
-                let s = s.strip_prefix('-')?;
-                (!s.starts_with('-') && s.chars().count() == 1).then(|| s.chars().next())?
-            })
-            .collect()
-    });
+    let value_shorts = value_short_letters();
     let mut chars = rest.chars().peekable();
     while let Some(c) = chars.next() {
         if value_shorts.contains(&c) {
