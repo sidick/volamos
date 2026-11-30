@@ -125,7 +125,10 @@ fn zsh(generated: &str) -> Option<String> {
     // `hostdir:_default`, and zsh misplaces `-V`'s argument; with `-A`
     // below, that ends option completion before <program>. With the
     // description's own colons escaped, `]:` only ever starts a value
-    // name, so the replacement can't touch anything else.
+    // name, so the replacement can't touch anything else. Reported as
+    // https://github.com/clap-rs/clap/issues/6586; once clap_complete
+    // escapes value names itself this finds nothing to replace, and can
+    // go.
     let mut escaped = generated.to_string();
     for arg in Cli::command().get_arguments() {
         for name in arg.get_value_names().into_iter().flatten() {
