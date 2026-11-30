@@ -2588,21 +2588,79 @@ const BLOCKED_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 /// input, a socket, a `Wait()` with nothing to signal), which the flag
 /// cannot end, so the watchdog has to. Anything else -- an odd reading,
 /// or an even one that moved -- is progress, and the watchdog waits for
-/// the next reading.
-#[derive(Debug, Default)]
+/// the next reading; except that an odd reading repeated
+/// [`STALLED_READINGS`] times is a CPU that has stopped retiring
+/// instructions, and is ended too.
+///
+/// Host-side work that is not waiting -- a `System()` loading a large
+/// child, a huge `Read()` -- looks the same as waiting from here, and
+/// is ended as "blocked" if one such call outlasts a grace; that was so
+/// before #471 as well, and the message is right in spirit: the time
+/// went to the host, not to guest instructions.
+#[derive(Debug)]
 struct BlockedWatch {
     /// The previous reading of the phase.
-    last: Option<u64>,
+    last: u64,
+    /// How many readings in a row, the latest included, were `last`.
+    repeated: u32,
+}
+
+/// How many consecutive readings, one per [`BLOCKED_GRACE`], the
+/// `--timeout` watchdog accepts with the run in guest code at the same
+/// phase before it gives up waiting for the CPU to see the stop flag
+/// ([`Verdict::Stalled`]). A CPU that is executing instructions reaches
+/// a limit check within `LIMIT_CHECK_BATCH` of them, which takes tens
+/// of milliseconds even in a sanitized debug build, so this many graces
+/// without one means the CPU is not retiring instructions at all (a
+/// hang in the emulator core, say), and `--timeout` still has to end
+/// the process: fail loudly instead of hanging the host. Generous, so
+/// that no slow-but-running guest is taken for one.
+const STALLED_READINGS: u32 = 30;
+
+/// What one reading of [`volamos_core::cpu::RunLimits::phase`] tells
+/// the `--timeout` watchdog (see [`BlockedWatch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// The run has moved since the previous reading, or is in guest code
+    /// and will see the stop flag at its next limit check: keep waiting.
+    Running,
+    /// The run has been in the same host call since the previous
+    /// reading: a library call waiting on the host, which the stop flag
+    /// cannot end.
+    Blocked,
+    /// The run has been in guest code at the same phase for
+    /// [`STALLED_READINGS`] readings: the CPU is not retiring
+    /// instructions.
+    Stalled,
 }
 
 impl BlockedWatch {
-    /// Records the reading `phase` and says whether the run has been in
-    /// the same host call since the previous one.
-    fn is_blocked(&mut self, phase: u64) -> bool {
-        let blocked =
-            volamos_core::cpu::RunLimits::phase_is_host(phase) && self.last == Some(phase);
-        self.last = Some(phase);
-        blocked
+    /// A watch seeded with the reading taken as the stop flag is raised,
+    /// so a run blocked at the deadline is ended one grace later, not
+    /// two.
+    fn new(phase: u64) -> Self {
+        Self {
+            last: phase,
+            repeated: 1,
+        }
+    }
+
+    /// Records the reading `phase` and says what it means.
+    fn read(&mut self, phase: u64) -> Verdict {
+        if phase == self.last {
+            self.repeated += 1;
+        } else {
+            self.last = phase;
+            self.repeated = 1;
+        }
+        let in_host = volamos_core::cpu::RunLimits::phase_is_host(phase);
+        if in_host && self.repeated >= 2 {
+            Verdict::Blocked
+        } else if !in_host && self.repeated >= STALLED_READINGS {
+            Verdict::Stalled
+        } else {
+            Verdict::Running
+        }
     }
 }
 
@@ -2626,7 +2684,7 @@ fn run_limits(
         max_instructions: opts.max_instructions,
         used: Default::default(),
         stop: stop.clone(),
-        phase: Default::default(),
+        ..Default::default()
     };
     let phase = limits.phase.clone();
     let watchdog = opts.timeout.zip(stop).map(|(secs, stop)| {
@@ -2640,24 +2698,32 @@ fn run_limits(
                     return;
                 }
                 stop.store(true, Ordering::Relaxed);
-                // The first reading is taken with the flag, so a guest
-                // blocked at the deadline is ended one grace later, not
-                // two. A CPU running guest code sees the flag at its next
+                // A CPU running guest code sees the flag at its next
                 // limit check and the run ends on its own, dropping
                 // `done`; the watchdog only has to end a run that stays in
                 // one host call for a whole grace (see `BlockedWatch`).
-                let mut watch = BlockedWatch::default();
-                watch.is_blocked(phase.load(Ordering::Relaxed));
+                let mut watch = BlockedWatch::new(phase.load(Ordering::Relaxed));
                 loop {
                     if finished.recv_timeout(BLOCKED_GRACE) != Err(RecvTimeoutError::Timeout) {
                         return;
                     }
-                    if watch.is_blocked(phase.load(Ordering::Relaxed)) {
-                        eprintln!(
-                            "volamos: {program}: timed out after {secs}s, while blocked in a \
-                             library call waiting on the host"
-                        );
-                        volamos_core::exectask::exit_now(LIMIT_EXIT_CODE);
+                    match watch.read(phase.load(Ordering::Relaxed)) {
+                        Verdict::Running => {}
+                        Verdict::Blocked => {
+                            eprintln!(
+                                "volamos: {program}: timed out after {secs}s, while blocked in \
+                                 a library call waiting on the host"
+                            );
+                            volamos_core::exectask::exit_now(LIMIT_EXIT_CODE);
+                        }
+                        Verdict::Stalled => {
+                            eprintln!(
+                                "volamos: {program}: timed out after {secs}s, and the CPU then \
+                                 retired no instructions for {}s",
+                                BLOCKED_GRACE.as_secs() * u64::from(STALLED_READINGS)
+                            );
+                            volamos_core::exectask::exit_now(LIMIT_EXIT_CODE);
+                        }
                     }
                 }
             })
@@ -4174,24 +4240,34 @@ mod tests {
     /// build whose `LIMIT_CHECK_BATCH` instructions outlast the grace.
     #[test]
     fn a_guest_running_instructions_is_never_blocked_however_slow() {
-        let mut watch = BlockedWatch::default();
-        for _ in 0..100 {
-            assert!(!watch.is_blocked(7));
+        // The seed is the first reading; STALLED_READINGS - 2 more are
+        // still "running", the one after that is the stall.
+        let mut watch = BlockedWatch::new(7);
+        for _ in 2..STALLED_READINGS {
+            assert_eq!(watch.read(7), Verdict::Running);
         }
+        // Past any limit check's reach the CPU has stopped: not
+        // "blocked", but ended all the same (fail loudly, never hang).
+        assert_eq!(watch.read(7), Verdict::Stalled);
+        // Any movement starts the count over.
+        let mut watch = BlockedWatch::new(7);
+        for _ in 2..STALLED_READINGS {
+            assert_eq!(watch.read(7), Verdict::Running);
+        }
+        assert_eq!(watch.read(9), Verdict::Running);
+        assert_eq!(watch.read(9), Verdict::Running);
     }
 
     /// A run in the same host call at two consecutive readings is
-    /// blocked; the first reading alone is not, however long the run has
-    /// already been in host code before the flag was raised.
+    /// blocked; the seeding reading alone is not, however long the run
+    /// has already been in host code before the flag was raised.
     #[test]
     fn the_same_host_call_at_two_readings_is_blocked() {
-        let mut watch = BlockedWatch::default();
-        assert!(!watch.is_blocked(8));
-        assert!(watch.is_blocked(8));
+        let mut watch = BlockedWatch::new(8);
+        assert_eq!(watch.read(8), Verdict::Blocked);
         // From the very start of a run, before any instruction.
-        let mut watch = BlockedWatch::default();
-        assert!(!watch.is_blocked(0));
-        assert!(watch.is_blocked(0));
+        let mut watch = BlockedWatch::new(0);
+        assert_eq!(watch.read(0), Verdict::Blocked);
     }
 
     /// A guest that calls libraries, or one that was in a host call at
@@ -4199,16 +4275,15 @@ mod tests {
     /// next, is making progress and is left to reach its own check.
     #[test]
     fn a_moving_phase_is_progress_whichever_side_it_lands_on() {
-        let mut watch = BlockedWatch::default();
-        // Host call, then a different host call: progress.
-        assert!(!watch.is_blocked(2));
-        assert!(!watch.is_blocked(6));
+        let mut watch = BlockedWatch::new(2);
+        // A different host call: progress.
+        assert_eq!(watch.read(6), Verdict::Running);
         // Then guest code, then the same guest batch still running.
-        assert!(!watch.is_blocked(7));
-        assert!(!watch.is_blocked(7));
+        assert_eq!(watch.read(7), Verdict::Running);
+        assert_eq!(watch.read(7), Verdict::Running);
         // Then a host call that lasts: blocked at the second reading.
-        assert!(!watch.is_blocked(8));
-        assert!(watch.is_blocked(8));
+        assert_eq!(watch.read(8), Verdict::Running);
+        assert_eq!(watch.read(8), Verdict::Blocked);
     }
 
     #[test]

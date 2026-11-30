@@ -704,8 +704,9 @@ $ echo $?
 ```
 
 A program that sleeps in library calls between a few instructions (a
-`Delay()` loop) is stopped by `--timeout` as the call it is in returns,
-with the same report. So is a program that is running slowly -- under
+`Delay()` loop, with each sleep shorter than the second below) is
+stopped by `--timeout` as the call it is in returns, with the same
+report. So is a program that is running slowly -- under
 `--sanitize`, or on a loaded machine: `--timeout` decides by whether
 the program is executing instructions, not by how fast, and a program
 that is gets the report above with its location, however long its

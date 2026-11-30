@@ -2806,9 +2806,12 @@ mod tests {
     /// The flag is raised from another thread once the loop has
     /// published its first batch, so the raise lands inside a run, not
     /// before it (`a_raised_stop_flag_stops_a_call_free_loop` covers
-    /// that). The CPU may already have passed the check that follows the
-    /// publish, so the bound is one full batch past the count seen at
-    /// the raise, whichever side of the check the raise landed on.
+    /// that). The count is read *after* the raise: every batch published
+    /// by then was followed by at most one check that missed the flag,
+    /// so the CPU stops within one more batch of that count, whichever
+    /// side of a check the raise landed on. Read before the raise, the
+    /// count could miss a batch published in between and the bound would
+    /// be off by one batch.
     #[test]
     fn a_raised_stop_flag_is_seen_within_one_check_batch() {
         use std::sync::atomic::Ordering;
@@ -2830,9 +2833,8 @@ mod tests {
                         );
                         std::thread::yield_now();
                     }
-                    let seen = used.load(Ordering::Relaxed);
                     stop.store(true, Ordering::Relaxed);
-                    seen
+                    used.load(Ordering::Relaxed)
                 })
             };
             let (reason, _) = run_limited_loop(mode, limits);
