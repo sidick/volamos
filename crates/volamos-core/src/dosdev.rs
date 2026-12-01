@@ -752,6 +752,22 @@ mod tests {
     }
 
     #[test]
+    fn reading_exactly_the_length_of_a_file_returns_all_of_it() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        let fh = addr_from_bptr(
+            dos.open(&mut heap, &mut mem, "DH0:exact.txt", MODE_NEWFILE)
+                .unwrap(),
+        );
+        assert_eq!(dos.write(fh, b"hello from filetest\n").unwrap(), 20);
+        assert!(dos.close(&mut heap, fh));
+        let fh = addr_from_bptr(
+            dos.open(&mut heap, &mut mem, "DH0:exact.txt", MODE_OLDFILE)
+                .unwrap(),
+        );
+        assert_eq!(dos.read(fh, 20).unwrap(), b"hello from filetest\n");
+    }
+
+    #[test]
     fn a_read_only_volume_refuses_to_create_a_file() {
         let (mut dos, mut heap, mut mem, _) = mounted(false);
         assert_eq!(
