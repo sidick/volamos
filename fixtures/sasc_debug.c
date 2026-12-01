@@ -29,6 +29,20 @@ static int triple(int n)
     return r;
 }
 static int bump(int v) { return v + 1; }
+static int scoped(int a)
+{
+    typedef int local_t;
+    struct lt { int p, q; };
+    local_t t = a;
+    struct lt s;
+    s.p = t;
+    {
+        int inner = a + 1;
+        s.q = inner;
+        calls += inner - inner;
+    }
+    return s.p + s.q - 2 * a - 1;
+}
 static int look(struct rec *r)
 {
     return r->fn(r->m) - 8;
@@ -52,5 +66,5 @@ int main(void)
     w[0] = "ab"; w[1] = "cd";
     rec.words = w;
     return initialized - 42 + origin.x - 1 + calls - 3 + uninitialized - 3
-        + look(&rec) + (rec.bf.b - 17) + (rec.bf.a - 5) + (fixed.c + 3);
+        + scoped(5) + look(&rec) + (rec.bf.b - 17) + (rec.bf.a - 5) + (fixed.c + 3);
 }

@@ -147,35 +147,62 @@ parameters and locals.
 
 The function map follows immediately: one **FMAP** per function.
 
-### FMAP, 7 bytes
+### FMAP, 7 bytes (11 for a function with blocks)
 
 | Size | |
 | --- | --- |
-| u8 | last line − first line |
+| u8 | bit `0x80`: the function has blocks; the other seven bits: last line − first line |
 | u32 | offset of the function's FUNC record |
+| u32 | *only if the first byte has `0x80`*: the offset of the function's **last** BLK (see [BLK](#blk-blocks)) |
 | u16 | first line |
+
+The FMAPs follow one another, so a reader that steps through them 7 bytes at a
+time is lost at the first function that has a block, and finds the next
+functions at the wrong places.
 
 ### FUNC, 26 bytes
 
 | Offset | Size | |
 | --- | --- | --- |
-| 0 | u16 | what follows the record: `0x08` parameters, `0x40` `static`s declared in the function, `0x80` locals (more bits for others) |
-| 2 | u16 | not yet understood |
+| 0 | u16 | what follows the record, each a chain of records, in this order: `0x08` parameters, `0x10` TAGs, `0x20` typedefs, `0x40` `static`s, `0x80` locals |
+| 2 | u16 | not yet understood (0 in every sample, see below) |
 | 4 | u16 | name (offset into the string table) |
-| 6 | u32 | attr (`0x11200002` for an external function, `0x01200002` for a static one) |
+| 6 | u32 | attr: the low byte is the type the function **returns** (`02` for `int`, `05` for `double`, `07` for `void`); the rest are flags, below |
 | 10 | u32 | the function's code offset in the module |
-| 14 | u16 | not yet understood |
-| 16 | u16 | `afstrt` (dumpobj's name): the bytes of stack the function uses below its return address, the stack locals and the saved registers together (16 for four saved registers, 68 for 68 bytes of locals, 16 for 8 of each) |
-| 18 | u16 | not yet understood |
-| 20 | u16 | `prmsiz`: bytes of parameters on the stack |
+| 14 | u16 | not yet understood (0 in every sample) |
+| 16 | u16 | `afstrt` (dumpobj's name): the bytes of stack the function uses below its return address, the stack locals and the saved registers together (16 for four saved registers, 68 for 68 bytes of locals, 16 for 8 of each). Saved FP registers count 12 bytes each |
+| 18 | u16 | not yet understood (0 in every sample) |
+| 20 | u16 | `prmsiz`: bytes of parameters, 4 for each (`int f(int a, char **v)` has 8) |
 | 22 | u16 | registers saved: bit *n* is D0-D7, A0-A7 as 0-15 |
-| 24 | u16 | floating-point registers saved |
+| 24 | u16 | FP registers saved: bit *n* is FP*n* (`0x00c0` for FP6 and FP7, with `CPU=68030 MATH=68881`) |
 
-The parameters, then the function's `static`s, then the locals, follow as
-**ID** records, each chain ending at the first ID without the "next" flag. Read
-them in that order: a function with a `static` has a chain between the
-parameters and the locals, and taking the first chain after the parameters for
-the locals shows the wrong variables.
+The flags of the attr (above the return type in the low byte):
+
+| attr | |
+| --- | --- |
+| `0x10000000` | external (`0x11200002`); a `static` function has `0x01200002` |
+| `0x00200000` | always set |
+| `0x00080000` | `__stdargs` (and `...`) |
+| `0x00400000` | `__regargs` (together with `0x00080000`) |
+| `0x00000800` | `__saveds` |
+| `0x00000100` | `__interrupt` |
+| `0x00000010` | `__asm` (parameters in the registers the declaration names) |
+
+None of these was needed to read the variables, but they mean what they say:
+the compiler's `scdebug.library` (the debug generator) builds them from the
+function's declaration. The three fields marked "not yet understood" were
+**zero in every function compiled**, with `__saveds`, `__interrupt`,
+`__asm`, `__regargs`, `...`, FP code, local typedefs and structures, nested
+blocks, `static`s, and a prototype with `void`, and are most likely reserved.
+
+The chains follow as **ID** records (and TAGs and their members), each ending
+at the first record without the "next" flag. Read them in that order: a
+function with a `static`, or with a structure, union, enumeration or typedef of
+its own, has chains between the parameters and the locals, and taking the first
+chain after the parameters for the locals shows the wrong variables. The TAGs
+are followed by their members or enumerators, as in the global list, and the
+typedefs are IDs. A variable that uses one of them refers to it by offset, as
+usual, so what matters is knowing how long each chain is.
 
 The `static`s are IDs like the file-scope ones (see
 [File-scope variables](#file-scope-variables)): their last field is an offset in
@@ -183,6 +210,34 @@ the module's data or BSS, not on the stack. The compiler also adds a `static`
 for each local aggregate that is initialised (`struct pt p = { 1, 2 };`): a
 template, named `?_s_p`, that `p` is copied from. It is not a variable of the
 program, and is left out.
+
+### BLK: blocks
+
+A block (`{ ... }` with variables of its own, declared inside a function) is
+a `BLK`. It is not in the function's chains: the FMAP gives the function's
+**last** block, and each block links back to the one before it at its level,
+so a reader finds the blocks from the last to the first.
+
+| Size | |
+| --- | --- |
+| u8 | flags: `0x10` the block has variables, `0x20` a link to the block before it follows, `0x40` a link to the last block inside it follows |
+| u16 | not yet understood (0) |
+| u16 | the offset of the block's variables: a chain of IDs, as the function's locals |
+| u32 | *if `0x40`*: the offset of the last block inside this one |
+| u32 | *if `0x20`*: the offset of the block before this one, at the same level |
+| u16 | first line |
+| u16 | last line |
+
+The record is 9, 13 or 17 bytes. The link to the block inside comes first and
+the one to the block before second, although `dumpobj` prints them the other
+way (the bytes are the authority: its output also leaves a block out,
+one of the blocks it names as inside another).
+
+The block's range is in **source lines**, not addresses: the code of the
+block is that of the instructions with those lines in the `LINE` table, from
+the first to the one before the next line outside it, which is how volamos
+gives gdb a range for it. Two blocks may declare variables with the same
+name, and the innermost one is the one gdb shows while the pc is in it.
 
 ### ID, 13 bytes (plus 4 for a structure or typedef, plus CTX records for deeper pointers and arrays)
 
@@ -380,7 +435,7 @@ pointer at entry downwards, is:
 | entry sp + 4 | the first parameter, if it is passed on the stack |
 | entry sp | the return address |
 | entry sp - 4, -8, ... | the stack locals (`offset` in an ID) |
-| below the locals | the registers the function saves, the lowest register at the lowest address (`movem.l regs,-(sp)` or `move.l reg,-(sp)`) |
+| below the locals | the saved FP registers, 12 bytes each (`fmovem.x fp6-fp7,-(sp)`), then the saved registers, the lowest register at the lowest address (`movem.l regs,-(sp)` or `move.l reg,-(sp)`) |
 
 A prologue is a stack check, then room for the locals (`subq`/`suba #n,sp`),
 then the register save. `afstrt` is the size of locals and saved registers

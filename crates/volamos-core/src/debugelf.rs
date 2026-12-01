@@ -45,7 +45,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::loader::{HunkFile, HunkKind};
-use crate::sasc::{self, Encoding, Kind, Location, Module, Type, Var, base_type};
+use crate::sasc::{self, Block, Encoding, Kind, Location, Module, Type, Var, base_type};
 
 const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
@@ -100,7 +100,19 @@ pub fn build(file: &HunkFile, source_path: &dyn Fn(&str) -> String) -> Option<Ve
 
     let (globals, data_sections) = locate_globals(file, &modules);
     let abbrev = abbreviations();
-    let info = debug_info(&comp_name, &comp_dir, code_size, &funcs, &globals, &modules);
+    let line_offsets: Vec<(u32, u32)> = lines
+        .iter()
+        .map(|&(_, line, offset)| (line, offset))
+        .collect();
+    let info = debug_info(
+        &comp_name,
+        &comp_dir,
+        code_size,
+        &funcs,
+        &globals,
+        &modules,
+        &line_offsets,
+    );
     let line = line_program(&lines, code_size);
     let frame = debug_frame(&hunk.data, &funcs, &modules);
     let (symtab, strtab) = symbols(&funcs);
@@ -418,6 +430,7 @@ fn symbols(funcs: &[Func]) -> (Vec<u8>, Vec<u8>) {
 const DW_TAG_ARRAY_TYPE: u8 = 0x01;
 const DW_TAG_ENUMERATION_TYPE: u8 = 0x04;
 const DW_TAG_FORMAL_PARAMETER: u8 = 0x05;
+const DW_TAG_LEXICAL_BLOCK: u8 = 0x0B;
 const DW_TAG_MEMBER: u8 = 0x0D;
 const DW_TAG_POINTER_TYPE: u8 = 0x0F;
 const DW_TAG_COMPILE_UNIT: u8 = 0x11;
@@ -486,6 +499,7 @@ const AB_UNION: u8 = 20;
 const AB_ENUM: u8 = 21;
 const AB_ENUMERATOR: u8 = 22;
 const AB_MEMBER_BITS: u8 = 23;
+const AB_BLOCK: u8 = 24;
 
 /// `.debug_abbrev`: the shapes of the entries `debug_info` writes.
 fn abbreviations() -> Vec<u8> {
@@ -606,6 +620,12 @@ fn abbreviations() -> Vec<u8> {
             (DW_AT_LOCATION, DW_FORM_BLOCK1),
             (DW_AT_EXTERNAL, DW_FORM_FLAG),
         ],
+    );
+    abbrev(
+        AB_BLOCK,
+        DW_TAG_LEXICAL_BLOCK,
+        true,
+        &[(DW_AT_LOW_PC, DW_FORM_ADDR), (DW_AT_HIGH_PC, DW_FORM_ADDR)],
     );
     abbrev(
         AB_VOID_POINTER,
@@ -880,6 +900,93 @@ fn location(var: &Var) -> Vec<u8> {
     }
 }
 
+/// A block of a function, ready to be written: its range of code, its
+/// variables with their type DIEs, and the blocks inside it.
+struct PlannedBlock<'a> {
+    low: u32,
+    high: u32,
+    vars: Vec<(&'a Var, u32)>,
+    blocks: Vec<PlannedBlock<'a>>,
+}
+
+/// The range of code of a block that covers lines `first` to `last`, within
+/// the function `low..high`: from the first instruction with one of those
+/// lines to the next instruction with a line that is not. `lines` are
+/// `(line, offset)` for the whole code hunk. `None` if there is no code with
+/// one of them.
+fn block_range(
+    lines: &[(u32, u32)],
+    low: u32,
+    high: u32,
+    first: u32,
+    last: u32,
+) -> Option<(u32, u32)> {
+    let mut inside = lines
+        .iter()
+        .filter(|&&(line, offset)| (first..=last).contains(&line) && (low..high).contains(&offset))
+        .map(|&(_, offset)| offset);
+    let start = inside.next()?;
+    let (start, end) = inside.fold((start, start), |(lo, hi), o| (lo.min(o), hi.max(o)));
+    let after = lines
+        .iter()
+        .map(|&(_, offset)| offset)
+        .filter(|&o| o > end && o < high)
+        .min()
+        .unwrap_or(high);
+    (start < after).then_some((start, after))
+}
+
+/// The blocks of function `f` that have code, with their types written. A
+/// block without code has its blocks taken up a level instead.
+fn plan_blocks<'a>(
+    blocks: &'a [Block],
+    module: usize,
+    f: &Func,
+    lines: &[(u32, u32)],
+    types: &mut TypeDies,
+) -> Vec<PlannedBlock<'a>> {
+    let mut out = Vec::new();
+    for b in blocks {
+        let inner = plan_blocks(&b.blocks, module, f, lines, types);
+        let Some((low, high)) = block_range(lines, f.low, f.high, b.first_line, b.last_line) else {
+            out.extend(inner);
+            continue;
+        };
+        let vars = b
+            .autos
+            .iter()
+            // Without a frame table a stack variable has no place.
+            .filter(|v| f.unwind_known || matches!(v.location, Location::Register(_)))
+            .map(|v| (v, types.type_ref(module, &v.ty)))
+            .collect();
+        out.push(PlannedBlock {
+            low,
+            high,
+            vars,
+            blocks: inner,
+        });
+    }
+    out
+}
+
+fn write_block(out: &mut Vec<u8>, b: &PlannedBlock) {
+    out.push(AB_BLOCK);
+    out.extend(b.low.to_be_bytes());
+    out.extend(b.high.to_be_bytes());
+    for (v, type_ref) in &b.vars {
+        let expr = location(v);
+        out.push(AB_VARIABLE);
+        cstr(&v.name, out);
+        out.extend(type_ref.to_be_bytes());
+        out.push(expr.len() as u8);
+        out.extend(expr);
+    }
+    for inner in &b.blocks {
+        write_block(out, inner);
+    }
+    out.push(0);
+}
+
 /// The DIE of a variable at an address: a file-scope one, or a `static`
 /// in a function (which is not external).
 fn write_global(out: &mut Vec<u8>, g: &Placed, type_ref: u32) {
@@ -910,6 +1017,7 @@ fn debug_info(
     funcs: &[Func],
     globals: &[Placed],
     modules: &[Module],
+    lines: &[(u32, u32)],
 ) -> Vec<u8> {
     let mut unit = vec![AB_COMPILE_UNIT];
     cstr("volamos", &mut unit);
@@ -952,7 +1060,14 @@ fn debug_info(
             Some(key) => globals.iter().filter(|g| g.function == Some(key)).collect(),
             None => Vec::new(),
         };
-        if vars.is_empty() && statics.is_empty() {
+        // The blocks that have a range of code, with their variables.
+        let blocks = match f.src6 {
+            Some((mi, fi)) => {
+                plan_blocks(&modules[mi].functions[fi].blocks, mi, f, lines, &mut types)
+            }
+            None => Vec::new(),
+        };
+        if vars.is_empty() && statics.is_empty() && blocks.is_empty() {
             let entry = &mut types.dies;
             entry.push(AB_SUBPROGRAM);
             cstr(&f.name, entry);
@@ -986,6 +1101,9 @@ fn debug_info(
         }
         for (g, r) in statics.iter().zip(&static_refs) {
             write_global(entry, g, *r);
+        }
+        for block in &blocks {
+            write_block(entry, block);
         }
         entry.push(0);
     }
@@ -1030,7 +1148,8 @@ fn long(code: &[u8], at: usize) -> Option<u32> {
 /// `(bytes, length)` if the word at `at` starts an instruction SAS/C uses in
 /// a prologue to make room on the stack (`subq #n,sp`, `suba #n,sp`,
 /// `lea -n(sp),sp`) or to save registers (`movem.l regs,-(sp)`,
-/// `move.l reg,-(sp)`): the number of bytes it pushes and its length.
+/// `move.l reg,-(sp)`, `fmovem.x regs,-(sp)`): the number of bytes it
+/// pushes and its length.
 fn stack_change(code: &[u8], at: usize) -> Option<(u32, usize)> {
     let w = word(code, at)?;
     match w {
@@ -1038,7 +1157,12 @@ fn stack_change(code: &[u8], at: usize) -> Option<(u32, usize)> {
         0x9EFC => word(code, at + 2)
             .filter(|&n| n < 0x8000)
             .map(|n| (u32::from(n), 4)), // suba.w #n,sp
-        0x9FFC => Some((long(code, at + 2)?, 6)),                  // suba.l #n,sp
+        // fmovem.x list,-(sp): 12 bytes for each FP register saved.
+        0xF227 => {
+            let list = word(code, at + 2)?;
+            (list & 0xFF00 == 0xE000).then(|| (12 * (list & 0xFF).count_ones(), 4))
+        }
+        0x9FFC => Some((long(code, at + 2)?, 6)), // suba.l #n,sp
         0x4FEF => {
             let disp = word(code, at + 2)? as i16; // lea -n(sp),sp
             (disp < 0).then(|| (u32::from(disp.unsigned_abs()), 4))
@@ -1928,6 +2052,16 @@ mod tests {
     /// push of each saved register, so that the frame information can be
     /// worked out. See [`unit_with_code`] for any other code.
     fn unit_for(src6_hex: &str, code: usize, symbols: &[(&str, u32)]) -> (Die, Vec<ElfSection>) {
+        unit_for_lines(src6_hex, code, &[(1, 0)], symbols)
+    }
+
+    /// As [`unit_for`], with these `(line, offset)` entries in the `LINE` block.
+    fn unit_for_lines(
+        src6_hex: &str,
+        code: usize,
+        lines: &[(u32, u32)],
+        symbols: &[(&str, u32)],
+    ) -> (Die, Vec<ElfSection>) {
         let module = sasc::parse(&crate::sasc_testdata::bytes(src6_hex)).unwrap();
         let mut bytes = code_of(&vec![0x4E71; code / 2]);
         for f in &module.functions {
@@ -1942,7 +2076,7 @@ mod tests {
             let at = (module.base + f.offset) as usize;
             bytes[at..at + 2 * words.len()].copy_from_slice(&code_of(&words));
         }
-        unit_with_code(src6_hex, bytes, symbols)
+        unit_with_code_lines(src6_hex, bytes, lines, symbols)
     }
 
     /// As [`unit_for`], with this code.
@@ -1951,11 +2085,20 @@ mod tests {
         code: Vec<u8>,
         symbols: &[(&str, u32)],
     ) -> (Die, Vec<ElfSection>) {
+        unit_with_code_lines(src6_hex, code, &[(1, 0)], symbols)
+    }
+
+    fn unit_with_code_lines(
+        src6_hex: &str,
+        code: Vec<u8>,
+        lines: &[(u32, u32)],
+        symbols: &[(&str, u32)],
+    ) -> (Die, Vec<ElfSection>) {
         let mut h = hunk(
             HunkKind::Code,
             0,
             vec![
-                line_block("a.c", &[(1, 0)]),
+                line_block("a.c", lines),
                 crate::sasc_testdata::bytes(src6_hex),
             ],
             vec![symbol_block(symbols)],
@@ -2748,5 +2891,111 @@ mod tests {
         // The exported ones are at file scope.
         assert_eq!(address(child(&unit, "exported")), 128);
         assert_eq!(address(child(&unit, "exp_bss")), 128 + 100 + 4);
+    }
+
+    // --- Blocks, and the FP registers of a prologue ---
+
+    fn blocks_of(die: &Die) -> Vec<&Die> {
+        die.children
+            .iter()
+            .filter(|c| c.tag == DW_TAG_LEXICAL_BLOCK)
+            .collect()
+    }
+
+    fn range(die: &Die) -> (u32, u32) {
+        (die.num(DW_AT_LOW_PC), die.num(DW_AT_HIGH_PC))
+    }
+
+    /// `(line, offset)` for each of `lines`, at `2 * (line - first)`.
+    fn spread(lines: &[u32], first: u32) -> Vec<(u32, u32)> {
+        lines.iter().map(|&l| (l, 2 * (l - first))).collect()
+    }
+
+    #[test]
+    fn a_block_is_a_lexical_block_over_the_code_of_its_lines_with_its_own_variables() {
+        // `f`'s two blocks are at lines 11 to 15 and 17 to 19, and each declares `inner`.
+        let m = sasc::parse(&crate::sasc_testdata::bytes(src6::SC2)).unwrap();
+        assert!(
+            m.functions[1].offset >= 0x30,
+            "`main` is after the code used here"
+        );
+        let lines = spread(&[4, 7, 10, 11, 15, 17, 19, 22], 4);
+        let (unit, _) = unit_for_lines(src6::SC2, 0x100, &lines, &[]);
+        let f = child(&unit, "f");
+        let blocks = blocks_of(f);
+        // From the first instruction of line 11 to the next one with another line.
+        assert_eq!(
+            blocks.iter().map(|b| range(b)).collect::<Vec<_>>(),
+            [(14, 26), (26, 36)]
+        );
+        let first = members(blocks[0]);
+        assert_eq!(
+            first.iter().map(|v| v.name()).collect::<Vec<_>>(),
+            ["inner", "s2"]
+        );
+        assert_eq!(type_of(&unit, first[0]).name(), "int");
+        assert_eq!(type_of(&unit, first[1]).name(), "lt");
+        assert_eq!(type_of(&unit, members(blocks[1])[0]).name(), "char");
+        // The function's own variables are not in them.
+        assert!(f.children.iter().any(|c| c.name() == "t"));
+        assert!(
+            !blocks
+                .iter()
+                .any(|b| b.children.iter().any(|v| v.name() == "t"))
+        );
+    }
+
+    #[test]
+    fn blocks_nest_as_lexical_blocks_in_lexical_blocks() {
+        let m = sasc::parse(&crate::sasc_testdata::bytes(src6::BK)).unwrap();
+        let lines = spread(&[4, 5, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26], 4);
+        assert!(
+            m.functions[1].offset as usize > 2 * 22,
+            "`h` is after the code used here"
+        );
+        let (unit, _) = unit_for_lines(src6::BK, 0x200, &lines, &[]);
+        let g = child(&unit, "g");
+        let top = blocks_of(g);
+        assert_eq!(top.len(), 2, "b1 and c1");
+        let b1_children = blocks_of(top[0]);
+        assert_eq!(b1_children.len(), 2, "b2 and b2b inside b1");
+        assert_eq!(blocks_of(b1_children[0]).len(), 1, "b3 inside b2");
+        assert_eq!(members(blocks_of(b1_children[0])[0])[0].name(), "b3");
+        assert_eq!(members(top[1])[0].name(), "c1");
+        // Inside their parents' code.
+        let (lo, hi) = range(top[0]);
+        for b in &b1_children {
+            let (l, h) = range(b);
+            assert!(lo <= l && h <= hi, "{:?} in {:?}", (l, h), (lo, hi));
+        }
+    }
+
+    #[test]
+    fn a_block_with_no_code_of_its_own_gives_its_blocks_to_the_one_around_it() {
+        // No instruction has a line of `b1`'s 6 to 20, so the block is not, and
+        // neither is `b2b`. The line 22 to 24 block is.
+        let lines = spread(&[4, 5, 22, 24, 26], 4);
+        let (unit, _) = unit_for_lines(src6::BK, 0x200, &lines, &[]);
+        let g = child(&unit, "g");
+        let blocks = blocks_of(g);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(members(blocks[0])[0].name(), "c1");
+    }
+
+    #[test]
+    fn the_fp_registers_a_prologue_saves_are_part_of_its_frame() {
+        // `fmovem.x fp6-fp7,-(sp)` pushes 12 bytes for each register.
+        assert_eq!(stack_change(&code_of(&[0xF227, 0xE0C0]), 0), Some((24, 4)));
+        assert_eq!(stack_change(&code_of(&[0xF227, 0xE001]), 0), Some((12, 4)));
+        // A mask that is not a static list for -(sp) is not one of these.
+        assert_eq!(stack_change(&code_of(&[0xF227, 0xF0C0]), 0), None);
+        // `subq.w #4,sp; fmovem.x fp6-fp7,-(sp); move.l d7,-(sp)`: the frame of `fd`
+        // built with a 68881, 4 + 24 + 4 = 32 bytes with D7 saved.
+        let code = code_of(&[0x594F, 0xF227, 0xE0C0, 0x2F07, 0x4E75]);
+        assert_eq!(
+            frame_instructions(&code, 0, 10, 32, &[7]),
+            Some(vec![0x44, 0x0E, 0x24, 0x87, 0x09]),
+            "advance 8 bytes; CFA = sp + 36; D7 at the bottom of the frame"
+        );
     }
 }

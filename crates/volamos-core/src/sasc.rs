@@ -35,17 +35,24 @@
 //! string table, and `ver6.00\0`. The GIH ("global info header") is a
 //! presence mask (bit 0 FUNC, 1 TAGS, 2 TDEFS, 3 STATS, 4 EXTS, 5 PPS), the
 //! number of functions if bit 0 is set, and a `u32` offset of each other
-//! list whose bit is set. The function map follows it: one 7-byte FMAP per
-//! function (`u8` last line less first line, `u32` offset of the FUNC, `u16`
-//! first line).
+//! list whose bit is set. The function map follows it: one FMAP per function,
+//! 7 bytes, or 11 if the function has blocks: a `u8` (bit 0x80: it has blocks,
+//! and the rest is last line less first line), the `u32` offset of the FUNC,
+//! the `u32` offset of its last BLK if it has blocks, and the `u16` first
+//! line.
 //!
-//! A FUNC is 26 bytes: `u16` mask of what follows it (0x08 parameters, 0x40
-//! `static`s, 0x80 locals), `u16` name at 4 (an offset into the strings), `u32` code offset
+//! A FUNC is 26 bytes: `u16` mask of what follows it (0x08 parameters, 0x10
+//! TAGs, 0x20 typedefs, 0x40 `static`s, 0x80 locals), `u16` name at 4 (an offset into the strings), `u32` code offset
 //! at 10, `u16` `afstrt` at 16 (bytes of stack below the return address:
 //! locals and saved registers together), and at 22 a `u16` mask of the
-//! registers saved (bit n = D0-D7, A0-A7 as 0-15). Its parameters, then its
-//! `static`s, then its locals follow as IDs, each chain ending at the first
-//! ID without the "next" flag. The `static`s are like file-scope variables,
+//! registers saved (bit n = D0-D7, A0-A7 as 0-15), and a `u16` of FP
+//! registers saved at 24 (bit n = FPn, 12 bytes each, in `afstrt`). The attr
+//! at 6 has the return type in its low byte (`void` 0x07, `double` 0x05), and
+//! flags above it for the calling convention. Its parameters, then its TAGs
+//! (with their members), typedefs, `static`s and locals follow, in that order,
+//! each chain ending at the first record without the "next" flag. A
+//! function's own TAGs and typedefs are only skipped: what uses them refers
+//! to them by offset. The `static`s are like file-scope variables,
 //! with a data or BSS offset in place of the stack offset; names starting
 //! `?` are the compiler's templates for initialised aggregates, and not
 //! variables.
@@ -87,6 +94,14 @@
 //! for an enumeration. A structure or union is followed, if bit 0x10 of its
 //! flags is set, by its members; an enumeration by its enumerators, as IDs
 //! whose last field is the value.
+//!
+//! A BLK (a block with variables of its own) is a `u8` of flags (0x10 it has
+//! variables, 0x20 a link to the block before it, 0x40 a link to the last
+//! block inside it), a `u16`, the `u16` offset of its variables (a chain of
+//! IDs), the `u32` link to the last block inside, if 0x40, the `u32` link to
+//! the block before, if 0x20 (in that order), and the `u16` first and last
+//! lines. The FMAP gives a function's last block, and the others are found
+//! through the links, last to first.
 //!
 //! A MEM is like an ID with other flag bits: 0x01 structure, union or
 //! enumeration (a `u32` TAG offset follows the name), 0x04 pointer, 0x08
@@ -226,6 +241,8 @@ pub struct Function {
     pub last_line: u32,
     pub params: Vec<Var>,
     pub autos: Vec<Var>,
+    /// The blocks in it (`{ ... }` with variables of their own), in order.
+    pub blocks: Vec<Block>,
     /// The `static` variables declared in the function: like file-scope
     /// ones, but only in scope in it.
     pub statics: Vec<Global>,
@@ -235,6 +252,17 @@ pub struct Function {
     pub saved: Vec<u8>,
     /// Where the next function starts, or the end of the module's code.
     pub end: u32,
+}
+
+/// A block in a function: a scope of its own for variables, between two of the
+/// source's lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub first_line: u32,
+    pub last_line: u32,
+    pub autos: Vec<Var>,
+    /// The blocks inside it, in order.
+    pub blocks: Vec<Block>,
 }
 
 /// A variable at file scope that this module defines.
@@ -314,10 +342,25 @@ const TAG_AGGREGATE: u32 = 0x10;
 /// SAS/C treats a plain `int` bit-field as unsigned.
 const BITS_SIGNED: u32 = 0x40;
 const FUNC_PARMS: u16 = 0x08;
+const FUNC_TAGS: u16 = 0x10;
+const FUNC_TDEFS: u16 = 0x20;
 const FUNC_STATS: u16 = 0x40;
 const FUNC_AUTOS: u16 = 0x80;
 const FUNC_SIZE: usize = 26;
-const FMAP_SIZE: usize = 7;
+/// In an FMAP's first byte: the function has blocks, whose last one the FMAP
+/// then gives, after the FUNC's offset. The rest of the byte is the number of
+/// lines the function has, less one.
+const FMAP_BLOCKS: u8 = 0x80;
+/// A BLK's flags: variables, a link to the previous block at its level, and a
+/// link to the last block inside it.
+const BLK_AUTOS: u8 = 0x10;
+const BLK_SLINK: u8 = 0x20;
+const BLK_CLINK: u8 = 0x40;
+const BLK_KNOWN: u8 = BLK_AUTOS | BLK_SLINK | BLK_CLINK;
+/// How deep blocks nest, and how many one level may have, before a damaged
+/// block's links are taken for a loop.
+const MAX_BLOCK_DEPTH: usize = 32;
+const MAX_BLOCKS: usize = 4096;
 const ID_SIZE: usize = 13;
 /// In the attr's top byte.
 const ATTR_IN_REGISTER: u8 = 0x20;
@@ -725,6 +768,106 @@ fn read_ids(types: &mut Types, at: usize) -> (Vec<Var>, Option<usize>) {
     }
 }
 
+/// The offset after the chain of TAGs at `at`, with the members or
+/// enumerators of each, or `None` if it can't be followed.
+fn skip_tags(types: &Types, at: usize) -> Option<usize> {
+    let mut at = at;
+    loop {
+        let tag = types.read(at, Record::Tag).ok()?;
+        at += tag.length;
+        if tag.flags & TAG_MEMBERS != 0 {
+            let aggregate = (tag.attr >> 24) & TAG_AGGREGATE != 0;
+            loop {
+                if aggregate {
+                    let m = types.read(at, Record::Member).ok()?;
+                    at += m.length;
+                    if m.flags & MEM_FLAGS.next == 0 {
+                        break;
+                    }
+                } else {
+                    let e = types.read(at, Record::Id).ok()?;
+                    at += e.length;
+                    if e.flags & ID_NEXT == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        if tag.flags & ID_NEXT == 0 {
+            return Some(at);
+        }
+    }
+}
+
+/// The offset after the chain of IDs at `at`, or `None` if it can't be
+/// followed.
+fn skip_ids(types: &Types, at: usize) -> Option<usize> {
+    let mut at = at;
+    loop {
+        let id = types.read(at, Record::Id).ok()?;
+        at += id.length;
+        if id.flags & ID_NEXT == 0 {
+            return Some(at);
+        }
+    }
+}
+
+/// The blocks that end with the BLK at `last`, and come before it, at one
+/// level: a block links back to the one before it, and the function, or the
+/// block around them, to the last. In source order.
+fn read_blocks(types: &mut Types, last: usize, depth: usize) -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut at = Some(last);
+    while let Some(a) = at.filter(|_| out.len() < MAX_BLOCKS && depth < MAX_BLOCK_DEPTH) {
+        let Some((block, previous)) = read_block(types, a, depth) else {
+            break;
+        };
+        out.push(block);
+        at = previous;
+    }
+    out.reverse();
+    out
+}
+
+/// The BLK at `at`, and the offset of the one before it at its level.
+fn read_block(types: &mut Types, at: usize, depth: usize) -> Option<(Block, Option<usize>)> {
+    let area = &types.area;
+    let flags = *area.get(at)?;
+    if flags & !BLK_KNOWN != 0 {
+        return None;
+    }
+    let decl = usize::from(u16_at(area, at + 3).ok()?);
+    let mut p = at + 5;
+    // The link to the last block inside comes first, then the one to the
+    // block before.
+    let (mut child, mut previous) = (None, None);
+    if flags & BLK_CLINK != 0 {
+        child = Some(u32_at(area, p).ok()? as usize);
+        p += 4;
+    }
+    if flags & BLK_SLINK != 0 {
+        previous = Some(u32_at(area, p).ok()? as usize);
+        p += 4;
+    }
+    let first_line = u32::from(u16_at(area, p).ok()?);
+    let last_line = u32::from(u16_at(area, p + 2).ok()?);
+    let autos = if flags & BLK_AUTOS != 0 {
+        read_ids(types, decl).0
+    } else {
+        Vec::new()
+    };
+    let blocks = child.map_or_else(Vec::new, |c| read_blocks(types, c, depth + 1));
+    Some((
+        Block {
+            first_line,
+            last_line,
+            autos,
+            blocks,
+        },
+        previous,
+    ))
+}
+
 /// Bits of the top byte of a global's attr.
 const ATTR_DEFINED: u8 = 0x01;
 const ATTR_BSS: u8 = 0x80;
@@ -837,11 +980,20 @@ fn parse_inner(payload: &[u8]) -> Result<Option<Module>> {
 
     let mut types = Types::new(area.to_vec(), strings.clone());
     let mut functions = Vec::new();
-    for i in 0..count {
-        let fmap = at + FMAP_SIZE * i;
-        let span = *area.get(fmap).ok_or(Unsupported)?;
+    // The FMAPs are 7 bytes, or 11 for a function with blocks.
+    let mut fmap = at;
+    for _ in 0..count {
+        let flags = *area.get(fmap).ok_or(Unsupported)?;
+        let span = flags & !FMAP_BLOCKS;
         let off = u32_at(area, fmap + 1)? as usize;
-        let first = u16_at(area, fmap + 5)?;
+        let mut p = fmap + 5;
+        let mut last_block = None;
+        if flags & FMAP_BLOCKS != 0 {
+            last_block = Some(u32_at(area, p)? as usize);
+            p += 4;
+        }
+        let first = u16_at(area, p)?;
+        fmap = p + 2;
         let func = area.get(off..off + FUNC_SIZE).ok_or(Unsupported)?;
         let has = u16_at(func, 0)?;
         let mut cursor = Some(off + FUNC_SIZE);
@@ -851,12 +1003,25 @@ fn parse_inner(payload: &[u8]) -> Result<Option<Module>> {
         if let (true, Some(c)) = (has & FUNC_PARMS != 0, cursor) {
             (params, cursor) = read_ids(&mut types, c);
         }
+        // The function's own structures, unions and enumerations, and its
+        // typedefs, come between the parameters and the `static`s. Their
+        // types are found by offset, so the chains only need skipping.
+        if let (true, Some(c)) = (has & FUNC_TAGS != 0, cursor) {
+            cursor = skip_tags(&types, c);
+        }
+        if let (true, Some(c)) = (has & FUNC_TDEFS != 0, cursor) {
+            cursor = skip_ids(&types, c);
+        }
         if let (true, Some(c)) = (has & FUNC_STATS != 0, cursor) {
             (statics, cursor) = read_global_chain(&mut types, c, true);
         }
         if let (true, Some(c)) = (has & FUNC_AUTOS != 0, cursor) {
             (autos, _) = read_ids(&mut types, c);
         }
+        let blocks = match last_block {
+            Some(last) => read_blocks(&mut types, last, 0),
+            None => Vec::new(),
+        };
         let saved_mask = u16_at(func, 22)?;
         functions.push(Function {
             name: string_at(&strings, usize::from(u16_at(func, 4)?)),
@@ -865,6 +1030,7 @@ fn parse_inner(payload: &[u8]) -> Result<Option<Module>> {
             last_line: u32::from(first) + u32::from(span),
             params,
             autos,
+            blocks,
             statics,
             frame: u16_at(func, 16)?,
             saved: (0..16u8).filter(|r| saved_mask & (1 << r) != 0).collect(),
@@ -1504,5 +1670,152 @@ mod tests {
         assert!(record(5).read(0, Record::Member).is_ok());
         assert!(record(0).read(0, Record::Member).is_err());
         assert!(record(40).read(0, Record::Member).is_err());
+    }
+
+    // --- Blocks, and the function's own tags and typedefs ---
+
+    fn block_vars(b: &Block, types: &Types) -> (u32, u32, Vec<String>) {
+        (b.first_line, b.last_line, all(&b.autos, types))
+    }
+
+    #[test]
+    fn a_function_after_one_with_blocks_is_found_because_its_fmap_is_longer() {
+        // An FMAP is 7 bytes, or 11 with the link to the function's blocks.
+        for hex in [data::SC2, data::BK, data::B2] {
+            let m = parse_hex(hex);
+            assert_eq!(
+                m.functions.last().map(|f| f.name.as_str()),
+                Some("main"),
+                "the last function"
+            );
+        }
+        let m = parse_hex(data::BK);
+        let names: Vec<&str> = m.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["g", "h", "main"]);
+        // The line span is the low seven bits: 0x96 is 22 lines, not 150.
+        assert_eq!(
+            (m.functions[0].first_line, m.functions[0].last_line),
+            (4, 26)
+        );
+    }
+
+    #[test]
+    fn a_functions_own_tags_and_typedefs_are_skipped_to_find_its_variables() {
+        let m = parse_hex(data::SC2);
+        let f = &m.functions[0];
+        assert_eq!(all(&f.params, &m.types), ["a:int@reg7"]);
+        assert_eq!(
+            all(&f.autos, &m.types),
+            ["t:local_t@reg6", "s:struct lt@sp-8"],
+            "after `struct lt`, `enum le` and the typedef `local_t`"
+        );
+        let lt = tagged_named(&m, "lt");
+        assert_eq!(lt.members.len(), 2);
+        // `enum le` is not used by a variable, so nothing has read it yet.
+        let mut types = m.types.clone();
+        types.resolve_tagged(110).unwrap();
+        let le = types.tagged(110).unwrap();
+        assert_eq!((le.kind, le.name.as_str()), (Kind::Enum, "le"));
+        assert_eq!(
+            le.enumerators,
+            [("LE_A".to_string(), 0), ("LE_B".to_string(), 1)]
+        );
+    }
+
+    #[test]
+    fn blocks_have_their_own_variables_and_lines() {
+        let m = parse_hex(data::SC2);
+        let blocks: Vec<_> = m.functions[0]
+            .blocks
+            .iter()
+            .map(|b| block_vars(b, &m.types))
+            .collect();
+        assert_eq!(
+            blocks,
+            [
+                (
+                    11,
+                    15,
+                    vec![
+                        "inner:int@sp-12".to_string(),
+                        "s2:struct lt@sp-20".to_string()
+                    ]
+                ),
+                (17, 19, vec!["inner:char@sp-9".to_string()]),
+            ],
+            "two blocks that each declare `inner`, in source order"
+        );
+    }
+
+    #[test]
+    fn blocks_nest_and_follow_each_other_through_their_links() {
+        let m = parse_hex(data::BK);
+        let g = &m.functions[0];
+        let top: Vec<_> = g
+            .blocks
+            .iter()
+            .map(|b| (b.first_line, b.last_line))
+            .collect();
+        assert_eq!(
+            top,
+            [(6, 20), (22, 24)],
+            "b1 and c1, the function links to the last"
+        );
+        let b1 = &g.blocks[0];
+        let inner: Vec<_> = b1
+            .blocks
+            .iter()
+            .map(|b| (b.first_line, b.last_line))
+            .collect();
+        assert_eq!(
+            inner,
+            [(8, 14), (16, 18)],
+            "b2, then b2b, which links back to it"
+        );
+        let b2 = &b1.blocks[0];
+        assert_eq!(b2.blocks.len(), 1);
+        assert_eq!(all(&b2.blocks[0].autos, &m.types), ["b3:int@sp-12"]);
+        assert_eq!(all(&g.blocks[1].autos, &m.types), ["c1:int@sp-4"]);
+        assert_eq!(m.functions[1].blocks.len(), 1);
+    }
+
+    #[test]
+    fn a_block_with_a_block_before_it_and_one_inside_has_both_links() {
+        // The link to the block inside comes first in the record, then the one before.
+        let m = parse_hex(data::B2);
+        let k = &m.functions[0];
+        let top: Vec<_> = k
+            .blocks
+            .iter()
+            .map(|b| (b.first_line, b.last_line))
+            .collect();
+        assert_eq!(top, [(5, 7), (9, 15)]);
+        assert!(k.blocks[0].blocks.is_empty());
+        assert_eq!(k.blocks[1].blocks.len(), 1);
+        assert_eq!(all(&k.blocks[1].blocks[0].autos, &m.types), ["c:int@sp-8"]);
+        assert_eq!(all(&k.blocks[1].autos, &m.types), ["b:int@sp-4"]);
+    }
+
+    #[test]
+    fn a_block_whose_links_loop_is_not_followed_forever() {
+        // A BLK whose link to the block before it is itself.
+        let mut area = vec![BLK_AUTOS | BLK_SLINK, 0, 0, 0, 0];
+        area.extend(0u32.to_be_bytes()); // the link: back to offset 0
+        area.extend([0, 5, 0, 6]); // lines
+        let mut types = Types::new(area, b"x\0".to_vec());
+        let blocks = read_blocks(&mut types, 0, 0);
+        assert!(blocks.len() <= MAX_BLOCKS);
+    }
+
+    #[test]
+    fn the_functions_attr_gives_its_return_type_and_calling_convention_and_the_fp_registers_saved()
+    {
+        let m = parse_hex(data::FVFP);
+        let names: Vec<&str> = m.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["fd", "ss", "ii", "sa", "as", "va", "ra", "main"]);
+        // Its frame includes the FP registers it saves, 12 bytes each: D7 (4),
+        // FP6 and FP7 (24), and a float (4).
+        assert_eq!(m.functions[0].frame, 32);
+        assert_eq!(m.functions[0].saved, [7]);
     }
 }

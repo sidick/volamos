@@ -1906,7 +1906,9 @@ Supported:
     their types: the basic types, `void`, pointers and arrays to any depth,
     structures, unions, bit-fields, enumerations, pointers to functions
     and typedefs, which may be members of each other, and the `static`s
-    declared in a function. gdb opens the source on the host: a name such as
+    declared in a function, with the structures, unions, enumerations and
+    typedefs it declares, and the variables of its blocks (`{ ... }`), which
+    gdb shows only while the program is inside them. gdb opens the source on the host: a name such as
     `WORK:src/prog.c` is looked up as the program would, through its
     [volumes and assigns](Volumes-and-Assigns.md), so give
     [`-V`](#-v-volume-namehostdir) the volume the program was built on.
