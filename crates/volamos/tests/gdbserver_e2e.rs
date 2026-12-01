@@ -1131,6 +1131,16 @@ fn a_program_with_line_info_offers_gdb_its_debug_information_as_a_file() {
     );
     assert_eq!(gdb.request(&format!("vFile:close:{fd}")), "F0");
     assert_eq!(
+        gdb.request(&format!("vFile:pread:{fd},4,0")),
+        "F-1,09",
+        "closed: EBADF"
+    );
+    // Opening to write (O_WRONLY is 1) is refused: the file is read-only.
+    assert_eq!(
+        gdb.request(&format!("vFile:open:{SYMBOLS_PATH_HEX},1,0")),
+        "F-1,1e"
+    );
+    assert_eq!(
         gdb.request("vFile:pread:63,4,0"),
         "F-1,09",
         "a descriptor never opened: EBADF"

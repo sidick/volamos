@@ -103,10 +103,9 @@ fn sleb(mut value: i32, out: &mut Vec<u8>) {
 }
 
 fn cstr(text: &str, out: &mut Vec<u8>) {
-    out.extend(
-        text.chars()
-            .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?')),
-    );
+    // UTF-8, as the host paths gdb opens are; Amiga names were decoded
+    // to `String` by the loader already.
+    out.extend(text.as_bytes());
     out.push(0);
 }
 
@@ -192,6 +191,13 @@ fn debug_info(name: &str, comp_dir: &str, code_size: u32) -> (Vec<u8>, Vec<u8>) 
 fn symbols(table: &[(String, u32)], code_size: u32) -> (Vec<u8>, Vec<u8>) {
     let has = |name: &str| table.iter().any(|(n, _)| n == name);
     let strip = has("_main") && !has("main");
+    // A name that would collide with another symbol keeps its prefix.
+    let stripped = |name: &str| -> String {
+        match name.strip_prefix('_') {
+            Some(rest) if strip && !rest.is_empty() && !has(rest) => rest.to_string(),
+            _ => name.to_string(),
+        }
+    };
     let mut symtab = vec![0u8; 16];
     let mut strtab = vec![0u8];
     for (i, (name, value)) in table.iter().enumerate() {
@@ -201,16 +207,12 @@ fn symbols(table: &[(String, u32)], code_size: u32) -> (Vec<u8>, Vec<u8>) {
         let end = table
             .get(i + 1)
             .map_or(code_size, |(_, v)| (*v).min(code_size));
-        let shown = if strip {
-            name.strip_prefix('_').unwrap_or(name)
-        } else {
-            name
-        };
+        let shown = stripped(name);
         symtab.extend((strtab.len() as u32).to_be_bytes());
         symtab.extend(value.to_be_bytes());
         symtab.extend(end.saturating_sub(*value).to_be_bytes());
         symtab.extend([STT_FUNC_GLOBAL, 0, 0, 1]); // info, other, section 1 (.text)
-        cstr(shown, &mut strtab);
+        cstr(&shown, &mut strtab);
     }
     (symtab, strtab)
 }
@@ -634,6 +636,25 @@ mod tests {
                 ("helper".into(), 16, 12),
                 ("_startup".into(), 28, 12)
             ]
+        );
+    }
+
+    #[test]
+    fn a_stripped_name_that_collides_keeps_its_prefix_and_host_paths_stay_utf8() {
+        let f = file(hunk(
+            HunkKind::Code,
+            16,
+            vec![line_block("a.c", &[(1, 0)])],
+            vec![symbol_block(&[("_main", 0), ("_foo", 4), ("foo", 8)])],
+        ));
+        let host = |_: &str| "/Users/jos\u{e9}/a.c".to_string();
+        let all = sections(&build(&f, &host).unwrap());
+        let strtab = String::from_utf8(section(&all, ".strtab").to_vec()).unwrap();
+        assert!(strtab.contains("\0main\0_foo\0foo\0"), "{strtab:?}");
+        let info = String::from_utf8(section(&all, ".debug_info").to_vec());
+        assert!(
+            info.unwrap().contains("jos\u{e9}"),
+            "valid UTF-8, not Latin-1"
         );
     }
 

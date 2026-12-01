@@ -383,6 +383,8 @@ struct Debugger<'a> {
     offsets: Option<ProgramOffsets>,
     /// The program's debug information, served to gdb as a file.
     symbols: Option<&'a [u8]>,
+    /// Whether gdb has the symbols file open (host I/O's descriptor).
+    symbols_open: bool,
     /// The program's own hunks, for `monitor segments`. Empty when the
     /// program was loaded through `LoadSeg`.
     program: &'a [(HunkKind, Segment)],
@@ -1180,6 +1182,7 @@ fn session(
         trace,
         offsets: layout.offsets,
         symbols: layout.symbols.as_deref(),
+        symbols_open: false,
         program: &layout.program,
         breakpoints: Vec::new(),
         resume: Resume::Continue,
@@ -1616,7 +1619,7 @@ impl Debugger<'_> {
     /// The debug information behind descriptor `fd`.
     fn symbols_file(&self, fd: u32) -> HostIoResult<&[u8], Self> {
         self.symbols
-            .filter(|_| fd == SYMBOLS_FD)
+            .filter(|_| fd == SYMBOLS_FD && self.symbols_open)
             .ok_or(HostIoError::Errno(HostIoErrno::EBADF))
     }
 }
@@ -1664,12 +1667,16 @@ impl HostIoOpen for Debugger<'_> {
     fn open(
         &mut self,
         filename: &[u8],
-        _flags: HostIoOpenFlags,
+        flags: HostIoOpenFlags,
         _mode: HostIoOpenMode,
     ) -> HostIoResult<u32, Self> {
-        // Only the symbols exist, read-only whatever the flags ask: gdb
-        // opens nothing else, and `pwrite` is not offered.
-        if filename == SYMBOLS_PATH {
+        // Only the symbols exist, and only to read: gdb opens nothing
+        // else.
+        let writes = HostIoOpenFlags::O_WRONLY | HostIoOpenFlags::O_RDWR | HostIoOpenFlags::O_CREAT;
+        if filename == SYMBOLS_PATH && flags.intersects(writes) {
+            Err(HostIoError::Errno(HostIoErrno::EROFS))
+        } else if filename == SYMBOLS_PATH {
+            self.symbols_open = true;
             Ok(SYMBOLS_FD)
         } else {
             Err(HostIoError::Errno(HostIoErrno::ENOENT))
@@ -1679,7 +1686,9 @@ impl HostIoOpen for Debugger<'_> {
 
 impl HostIoClose for Debugger<'_> {
     fn close(&mut self, fd: u32) -> HostIoResult<(), Self> {
-        self.symbols_file(fd).map(|_| ())
+        self.symbols_file(fd)?;
+        self.symbols_open = false;
+        Ok(())
     }
 }
 
