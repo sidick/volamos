@@ -651,41 +651,94 @@ impl FfsVolume {
         }
     }
 
-    /// A new lock naming `lba` -- `0` when `lba` is the root, so the
-    /// null lock is reused rather than allocating a handle nobody needs
-    /// to free.
+    /// A new lock naming `lba`. The root gets a real handle like any other
+    /// object, so a lock on it is never confused with `0`, which as an
+    /// argument means "the root" and as a result means failure (or, for
+    /// `ACTION_PARENT`, "no parent").
     fn dup_lock(&mut self, lba: u64) -> u32 {
-        let root = self.volume().root_lba();
-        if lba == root {
-            0
-        } else {
-            self.alloc_handle(Handle::Lock(lba))
+        self.alloc_handle(Handle::Lock(lba))
+    }
+
+    /// Walks `path` from the directory `start` and returns the header block
+    /// it names, which may be the root. AmigaDOS path syntax: a leading `:`
+    /// is the volume root; an empty component other than a trailing one is
+    /// a hop to the parent (`/` is the parent, `a//b` is `b` beside `a`).
+    fn walk(&mut self, start: u64, path: &[u8]) -> Result<u64, u32> {
+        let (mut here, path) = match path.strip_prefix(b":") {
+            Some(rest) => (self.volume().root_lba(), rest),
+            None => (start, path),
+        };
+        let segments: Vec<&[u8]> = path.split(|&c| c == b'/').collect();
+        for (i, seg) in segments.iter().enumerate() {
+            if seg.is_empty() {
+                if i + 1 == segments.len() {
+                    break;
+                }
+                here = self.parent_of(here)?;
+                continue;
+            }
+            match self.volume().lookup(here, seg) {
+                Ok(Some(e)) => here = e.lba,
+                Ok(None) => return Err(err::OBJECT_NOT_FOUND),
+                Err(e) => return Err(map_read_error(&e)),
+            }
+            // Only the last component may be a file.
+            if i + 1 < segments.len()
+                && segments[i + 1..].iter().any(|s| !s.is_empty())
+                && !self.is_dir(here)?
+            {
+                return Err(err::OBJECT_WRONG_TYPE);
+            }
+        }
+        Ok(here)
+    }
+
+    /// The directory above `lba`; the root has none.
+    fn parent_of(&mut self, lba: u64) -> Result<u64, u32> {
+        if lba == self.volume().root_lba() {
+            return Err(err::OBJECT_NOT_FOUND);
+        }
+        match self.volume().entry_at(lba) {
+            Ok(e) => Ok(e.parent as u64),
+            Err(e) => Err(map_read_error(&e)),
         }
     }
 
-    /// Split a (possibly multi-component) path relative to `dir_lba`
-    /// into its final parent directory and leaf name -- what
-    /// `amiga_ffs::Mutator`'s `(parent, name)`-keyed API needs from a
-    /// packet's single path-carrying name argument.
-    fn split_parent(&mut self, dir_lba: u64, path: &[u8]) -> Result<(u64, Vec<u8>), u32> {
-        let mut components: Vec<&[u8]> = path
-            .split(|&c| c == b'/')
-            .filter(|c| !c.is_empty())
-            .collect();
-        let leaf = match components.pop() {
-            Some(l) => l.to_vec(),
-            None => return Err(err::INVALID_COMPONENT_NAME),
-        };
-        let mut here = dir_lba;
-        for comp in components {
-            match self.volume().lookup(here, comp) {
-                Ok(Some(e)) if e.kind.is_directory() => here = e.lba,
-                Ok(Some(_)) => return Err(err::OBJECT_WRONG_TYPE),
-                Ok(None) => return Err(err::DIR_NOT_FOUND),
-                Err(e) => return Err(map_read_error(&e)),
-            }
+    fn is_dir(&mut self, lba: u64) -> Result<bool, u32> {
+        if lba == self.volume().root_lba() {
+            return Ok(true);
         }
-        Ok((here, leaf))
+        match self.volume().entry_at(lba) {
+            Ok(e) => Ok(e.kind.is_directory()),
+            Err(e) => Err(map_read_error(&e)),
+        }
+    }
+
+    /// Splits `path` into the directory holding its last component and that
+    /// component's name, which is what `amiga_ffs::Mutator`'s
+    /// `(parent, name)`-keyed API needs. The directory part is walked with
+    /// [`Self::walk`], so a leading `/` or `:` and a `//` mean what they do
+    /// in a lookup.
+    fn split_parent(&mut self, dir_lba: u64, path: &[u8]) -> Result<(u64, Vec<u8>), u32> {
+        let trimmed = path.strip_suffix(b"/").unwrap_or(path);
+        let (dir_part, leaf) = match trimmed.iter().rposition(|&c| c == b'/' || c == b':') {
+            Some(i) => (&trimmed[..=i], &trimmed[i + 1..]),
+            None => (&trimmed[..0], trimmed),
+        };
+        if leaf.is_empty() {
+            return Err(err::INVALID_COMPONENT_NAME);
+        }
+        let dir = self.walk(dir_lba, dir_part).map_err(|e| {
+            if e == err::OBJECT_NOT_FOUND {
+                err::DIR_NOT_FOUND
+            } else {
+                e
+            }
+        })?;
+        if !self.is_dir(dir)? {
+            return Err(err::OBJECT_WRONG_TYPE);
+        }
+        Ok((dir, leaf.to_vec()))
     }
 
     /// Blocks an entry occupies, for `fib_NumBlocks`: the header alone
@@ -988,13 +1041,9 @@ impl FfsVolume {
             Some(n) => n,
             None => return (DOSFALSE, err::INVALID_COMPONENT_NAME),
         };
-        if name.is_empty() {
-            return (self.dup_lock(dir_lba), 0);
-        }
-        match self.volume().lookup_path(dir_lba, &name) {
-            Ok(Some(entry)) => (self.dup_lock(entry.lba), 0),
-            Ok(None) => (DOSFALSE, err::OBJECT_NOT_FOUND),
-            Err(e) => (DOSFALSE, map_read_error(&e)),
+        match self.walk(dir_lba, &name) {
+            Ok(lba) => (self.dup_lock(lba), 0),
+            Err(code) => (DOSFALSE, code),
         }
     }
 
@@ -1024,13 +1073,12 @@ impl FfsVolume {
             Some(l) => l,
             None => return (DOSFALSE, err::OBJECT_NOT_FOUND),
         };
-        let root = self.volume().root_lba();
-        if lba == root {
+        if lba == self.volume().root_lba() {
             return (0, 0);
         }
-        match self.volume().entry_at(lba) {
-            Ok(entry) => (self.dup_lock(entry.parent as u64), 0),
-            Err(e) => (DOSFALSE, map_read_error(&e)),
+        match self.parent_of(lba) {
+            Ok(parent) => (self.dup_lock(parent), 0),
+            Err(code) => (DOSFALSE, code),
         }
     }
 
@@ -2244,6 +2292,71 @@ mod tests {
     /// backend exists to not have -- a `DOS\7` volume read at the
     /// classic offset comes back with every name empty). Gated on the
     /// file existing; not part of a plain `cargo test` run otherwise.
+    // -- path syntax and the root lock -------------------------------------
+
+    fn locate(vol: &mut FfsVolume, mem: &mut FakeMem, dir: u32, name: &[u8]) -> (u32, u32) {
+        let bptr = put_bstr(mem, 0x2000, name);
+        vol.execute(action::LOCATE_OBJECT, args3(dir, bptr, 0), mem)
+    }
+
+    fn examined_name(vol: &mut FfsVolume, mem: &mut FakeMem, lock: u32) -> Vec<u8> {
+        let (r1, r2) = vol.execute(action::EXAMINE_OBJECT, args2(lock, 0x3000 / 4), mem);
+        assert_eq!((r1, r2), (DOSTRUE, 0));
+        let len = mem.0[0x3000 + 8] as usize;
+        mem.0[0x3000 + 9..0x3000 + 9 + len].to_vec()
+    }
+
+    #[test]
+    fn locking_the_root_gives_a_real_handle_not_the_failure_value() {
+        let mut vol = open_ro();
+        let mut mem = ram();
+        let (root, res2) = locate(&mut vol, &mut mem, 0, b"");
+        assert_eq!(res2, 0);
+        assert_ne!(root, 0);
+        assert_eq!(examined_name(&mut vol, &mut mem, root), b"TestVol");
+        let (via_colon, _) = locate(&mut vol, &mut mem, 0, b":");
+        assert_ne!(via_colon, 0);
+    }
+
+    #[test]
+    fn parent_of_a_top_level_entry_is_the_root_and_of_the_root_is_nothing() {
+        let mut vol = open_ro();
+        let mut mem = ram();
+        let (sub, _) = locate(&mut vol, &mut mem, 0, b"sub");
+        let (parent, res2) = vol.execute(action::PARENT, args1(sub), &mut mem);
+        assert_eq!(res2, 0);
+        assert_ne!(parent, 0, "the root is a lock, not 'no parent'");
+        assert_eq!(examined_name(&mut vol, &mut mem, parent), b"TestVol");
+        assert_eq!(vol.execute(action::PARENT, args1(parent), &mut mem), (0, 0));
+    }
+
+    #[test]
+    fn a_leading_slash_is_a_hop_to_the_parent_and_a_double_slash_is_one_too() {
+        let mut vol = open_ro();
+        let mut mem = ram();
+        let (sub, _) = locate(&mut vol, &mut mem, 0, b"sub");
+        let (up, res2) = locate(&mut vol, &mut mem, sub, b"/readme.txt");
+        assert_eq!(res2, 0);
+        assert_eq!(examined_name(&mut vol, &mut mem, up), b"readme.txt");
+        let (beside, res2) = locate(&mut vol, &mut mem, 0, b"sub//readme.txt");
+        assert_eq!(res2, 0);
+        assert_eq!(examined_name(&mut vol, &mut mem, beside), b"readme.txt");
+        let (_, res2) = locate(&mut vol, &mut mem, 0, b"/");
+        assert_eq!(
+            res2,
+            err::OBJECT_NOT_FOUND,
+            "the root has no parent to hop to"
+        );
+    }
+
+    #[test]
+    fn a_file_in_the_middle_of_a_path_is_the_wrong_type() {
+        let mut vol = open_ro();
+        let mut mem = ram();
+        let (_, res2) = locate(&mut vol, &mut mem, 0, b"readme.txt/x");
+        assert_eq!(res2, err::OBJECT_WRONG_TYPE);
+    }
+
     // -- the disk and memory seams --------------------------------------
 
     #[test]
