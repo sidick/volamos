@@ -268,28 +268,6 @@ fn decode(command: u16) -> Option<Decoded> {
     }
 }
 
-/// Lets a `Box<dyn BlockDevice>` stand where a sized `BlockDevice` is
-/// needed, to share it as a [`SharedBlockDevice`].
-struct BoxedDevice(Box<dyn BlockDevice>);
-
-impl BlockDevice for BoxedDevice {
-    fn total_blocks(&self) -> u64 {
-        self.0.total_blocks()
-    }
-    fn read_only(&self) -> bool {
-        self.0.read_only()
-    }
-    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> std::io::Result<()> {
-        self.0.read_blocks(lba, buf)
-    }
-    fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> std::io::Result<()> {
-        self.0.write_blocks(lba, buf)
-    }
-    fn sync(&mut self) -> std::io::Result<()> {
-        self.0.sync()
-    }
-}
-
 /// `struct Unit` (`exec/devices.h`): a `MsgPort` (34 bytes), `unit_flags`,
 /// `unit_pad`, `unit_OpenCnt`. What a request's `io_Unit` points at.
 pub const UNIT_STRUCT_SIZE: u32 = 38;
@@ -353,6 +331,15 @@ impl ScsiUnit {
         self.geometry.total_sectors * u64::from(SECTOR_SIZE)
     }
 
+    /// The last opener has closed the unit, and with it goes the right to
+    /// have interrupts caused or requests answered: the memory they name
+    /// may be freed by now.
+    fn drop_registrations(&mut self) {
+        self.change_ints.clear();
+        self.remove_int = 0;
+        self.held.clear();
+    }
+
     fn media_present(&self) -> bool {
         self.media.present.get()
     }
@@ -407,7 +394,7 @@ impl ScsiDevice {
         label: String,
         removable: bool,
     ) {
-        let dev: SharedBlockDevice = Rc::new(RefCell::new(BoxedDevice(dev)));
+        let dev: SharedBlockDevice = Rc::new(RefCell::new(dev));
         let media = Rc::new(SharedMedia {
             present: Cell::new(true),
             // A disk has been inserted once, as on a real drive: a count
@@ -468,9 +455,17 @@ impl ScsiDevice {
             .collect()
     }
 
-    /// The numbers of the units, in order.
-    pub fn unit_numbers(&self) -> Vec<u32> {
-        self.units.keys().copied().collect()
+    /// Causes the interrupts for any media change another runtime made
+    /// since this one last looked, on every unit: called as a nested
+    /// `Execute()`/`System()` returns.
+    pub(crate) fn notice_changes<M: AddressSpace>(
+        &mut self,
+        mem: &mut M,
+        tasks: &mut TaskScheduler,
+    ) {
+        for unit in self.units.values_mut() {
+            unit.sync_shared(mem, tasks);
+        }
     }
 
     /// Syncs every writable unit, as the run ends. Errors are returned
@@ -606,6 +601,9 @@ fn scsi_close<C: Cpu>(ctx: &mut HandlerContext<'_, C>, ioreq: u32) -> Result<(),
     if let Some(unit) = ctx.disks.unit_by_struct(unit_struct) {
         unit.open_count = unit.open_count.saturating_sub(1);
         let count = unit.open_count;
+        if count == 0 {
+            unit.drop_registrations();
+        }
         ctx.mem.write_u16(unit_struct + 36, count);
         ctx.disks.open_count = ctx.disks.open_count.saturating_sub(1);
         ctx.mem
@@ -697,10 +695,15 @@ fn abort_kept<M: AddressSpace>(
         false
     };
     if was_kept {
-        mem.write_u8(ioreq + IO_ERROR_OFFSET, IOERR_ABORTED as u8);
-        mem.write_u32(ioreq + IO_ACTUAL, 0);
-        crate::execio::reply_io_request(mem, tasks, ioreq);
+        reply_aborted(mem, tasks, ioreq);
     }
+}
+
+/// Replies a request the unit was keeping with `IOERR_ABORTED`.
+fn reply_aborted<M: AddressSpace>(mem: &mut M, tasks: &mut TaskScheduler, ioreq: u32) {
+    mem.write_u8(ioreq + IO_ERROR_OFFSET, IOERR_ABORTED as u8);
+    mem.write_u32(ioreq + IO_ACTUAL, 0);
+    crate::execio::reply_io_request(mem, tasks, ioreq);
 }
 
 /// Runs and replies every request `CMD_STOP` held back, in order.
@@ -792,55 +795,58 @@ fn run<M: AddressSpace>(
         mem.write_u32(ioreq + IO_ACTUAL, 0);
         return Exec::Done(TDERR_DISKCHANGED);
     }
-    let done = |error: i8| Exec::Done(error);
     match d.op {
         Op::Read | Op::Write | Op::Format | Op::Seek => {
             if unit.stopped {
                 unit.held.push_back(ioreq);
                 return Exec::Kept;
             }
-            done(transfer_checked(unit, mem, ioreq, d))
+            Exec::Done(transfer_checked(unit, mem, ioreq, d))
         }
-        Op::Update => done(match unit.dev.borrow_mut().sync() {
+        Op::Update => Exec::Done(match unit.dev.borrow_mut().sync() {
             Ok(()) => finish(mem, ioreq, 0),
             Err(_) => TDERR_NOTSPECIFIED,
         }),
-        Op::Clear => done(finish(mem, ioreq, 0)),
+        Op::Clear => Exec::Done(finish(mem, ioreq, 0)),
         Op::Flush => {
             // Aborts what `CMD_STOP` is holding; change interrupts stay.
-            let held: Vec<u32> = unit.held.drain(..).collect();
-            for r in held {
-                unit.held.push_back(r);
-                abort_kept(unit, mem, tasks, r);
+            while let Some(held) = unit.held.pop_front() {
+                reply_aborted(mem, tasks, held);
             }
-            done(finish(mem, ioreq, 0))
+            Exec::Done(finish(mem, ioreq, 0))
         }
         Op::Stop => {
             unit.stopped = true;
-            done(finish(mem, ioreq, 0))
+            Exec::Done(finish(mem, ioreq, 0))
         }
         Op::Start => {
             unit.stopped = false;
             release_held(unit, mem, tasks);
-            done(finish(mem, ioreq, 0))
+            Exec::Done(finish(mem, ioreq, 0))
         }
         Op::Reset => {
             unit.motor_on = false;
             unit.stopped = false;
             release_held(unit, mem, tasks);
-            done(finish(mem, ioreq, 0))
+            Exec::Done(finish(mem, ioreq, 0))
         }
         Op::Remove => {
-            unit.remove_int = mem.read_u32(ioreq + IO_DATA);
-            done(finish(mem, ioreq, 0))
+            // NULL clears it; anything else must be an interrupt that can
+            // be caused, refused now rather than when the disk changes.
+            let node = mem.read_u32(ioreq + IO_DATA);
+            if node != 0 && crate::execint::SoftInts::validate_node(mem, node).is_err() {
+                return Exec::Done(IOERR_BADADDRESS);
+            }
+            unit.remove_int = node;
+            Exec::Done(finish(mem, ioreq, 0))
         }
         Op::AddChangeInt => {
             let node = mem.read_u32(ioreq + IO_DATA);
             if mem.read_u32(ioreq + IO_LENGTH) < 22 {
-                return done(IOERR_BADLENGTH);
+                return Exec::Done(IOERR_BADLENGTH);
             }
             if node == 0 || crate::execint::SoftInts::validate_node(mem, node).is_err() {
-                return done(IOERR_BADADDRESS);
+                return Exec::Done(IOERR_BADADDRESS);
             }
             unit.change_ints.push((ioreq, node));
             Exec::Kept
@@ -851,35 +857,35 @@ fn run<M: AddressSpace>(
             // completes with this call).
             let node = mem.read_u32(ioreq + IO_DATA);
             let Some(at) = unit.change_ints.iter().position(|&(_, n)| n == node) else {
-                return done(IOERR_BADADDRESS);
+                return Exec::Done(IOERR_BADADDRESS);
             };
             let (held, _) = unit.change_ints.remove(at);
             if held != ioreq {
                 mem.write_u8(held + IO_ERROR_OFFSET, 0);
                 crate::execio::reply_io_request(mem, tasks, held);
             }
-            done(finish(mem, ioreq, 0))
+            Exec::Done(finish(mem, ioreq, 0))
         }
         Op::Eject => {
             if !unit.removable {
-                return done(TDERR_NOTSPECIFIED);
+                return Exec::Done(TDERR_NOTSPECIFIED);
             }
             let eject = mem.read_u32(ioreq + IO_LENGTH) != 0;
             unit.set_media(mem, tasks, !eject);
-            done(finish(mem, ioreq, 0))
+            Exec::Done(finish(mem, ioreq, 0))
         }
         Op::Motor => {
             // `io_Actual` is the previous state, as the autodoc says.
             let previous = u32::from(unit.motor_on);
             unit.motor_on = mem.read_u32(ioreq + IO_LENGTH) != 0;
-            done(finish(mem, ioreq, previous))
+            Exec::Done(finish(mem, ioreq, previous))
         }
-        Op::ChangeNum => done(finish(mem, ioreq, unit.change_count())),
-        Op::ChangeState => done(finish(mem, ioreq, u32::from(!unit.media_present()))),
-        Op::ProtStatus => done(finish(mem, ioreq, u32::from(unit.read_only()))),
-        Op::GetGeometry => done(get_geometry(unit, mem, ioreq)),
-        Op::DeviceQuery => done(device_query(mem, ioreq)),
-        Op::ScsiCmd => done(scsi_cmd(unit, mem, tasks, ioreq)),
+        Op::ChangeNum => Exec::Done(finish(mem, ioreq, unit.change_count())),
+        Op::ChangeState => Exec::Done(finish(mem, ioreq, u32::from(!unit.media_present()))),
+        Op::ProtStatus => Exec::Done(finish(mem, ioreq, u32::from(unit.read_only()))),
+        Op::GetGeometry => Exec::Done(get_geometry(unit, mem, ioreq)),
+        Op::DeviceQuery => Exec::Done(device_query(mem, ioreq)),
+        Op::ScsiCmd => Exec::Done(scsi_cmd(unit, mem, tasks, ioreq)),
     }
 }
 
@@ -1196,7 +1202,9 @@ fn run_cdb<M: AddressSpace>(
 ) -> Result<u32, Sense> {
     let total = unit.geometry.total_sectors;
     // With no media in the drive, only the commands that don't touch it
-    // answer; the rest are NOT READY, MEDIUM NOT PRESENT.
+    // answer (SPC: INQUIRY and REQUEST SENSE answer whatever the unit's
+    // state, and START STOP UNIT is how it is loaded again); the rest are
+    // NOT READY, MEDIUM NOT PRESENT.
     let needs_media = !matches!(cdb[0], 0x03 | 0x12 | 0x1B | 0x16 | 0x17);
     if needs_media && !unit.media_present() {
         return Err(Sense::NO_MEDIA);
@@ -1952,6 +1960,80 @@ mod tests {
         m.write_u8(INT_A + 8, 2);
         issue(p, &mut m, TD_CHANGESTATE, 0, 0, 0, 0);
         assert_eq!(type_of(&m, INT_A), 2, "no new change, no new interrupt");
+    }
+
+    #[test]
+    fn td_remove_checks_its_interrupt_and_null_clears_it() {
+        let mut u = removable_unit(8);
+        let mut m = memory();
+        interrupt(&mut m, INT_A);
+        assert_eq!(issue(&mut u, &mut m, TD_REMOVE, 0, INT_A, 0, 0).0, 0);
+        assert_eq!(u.remove_int, INT_A);
+        m.write_u32(INT_B + 18, 0); // an Interrupt with is_Code == NULL
+        assert_eq!(
+            issue(&mut u, &mut m, TD_REMOVE, 0, INT_B, 0, 0).0,
+            IOERR_BADADDRESS
+        );
+        assert_eq!(u.remove_int, INT_A, "a refused one changes nothing");
+        assert_eq!(issue(&mut u, &mut m, TD_REMOVE, 0, 0, 0, 0).0, 0);
+        assert_eq!(u.remove_int, 0, "NULL clears it");
+    }
+
+    #[test]
+    fn closing_the_unit_drops_what_clients_left_with_it() {
+        let mut u = removable_unit(8);
+        let mut m = memory();
+        interrupt(&mut m, INT_A);
+        exec_at(&mut u, &mut m, REQ, TD_ADDCHANGEINT, 22, INT_A, 0, 0);
+        issue(&mut u, &mut m, TD_REMOVE, 0, INT_A, 0, 0);
+        issue(&mut u, &mut m, CMD_STOP, 0, 0, 0, 0);
+        exec_at(&mut u, &mut m, REQ2, CMD_READ, 512, BUF, 0, 0);
+        u.drop_registrations();
+        assert!(u.change_ints.is_empty() && u.held.is_empty() && u.remove_int == 0);
+        issue(&mut u, &mut m, TD_EJECT, 1, 0, 0, 0);
+        assert_eq!(type_of(&m, INT_A), 2, "nothing is caused after the close");
+    }
+
+    #[test]
+    fn notice_changes_causes_the_interrupts_when_a_nested_run_returns() {
+        let mut parent = ScsiDevice::new();
+        parent.add_unit(
+            0,
+            Box::new(MemBlockDevice::new(8, false)),
+            0x50,
+            "d".to_string(),
+            true,
+        );
+        let mut child = ScsiDevice::new();
+        for disk in parent.shared_disks() {
+            child.attach(disk, 0x90);
+        }
+        let mut m = memory();
+        interrupt(&mut m, INT_A);
+        exec_at(
+            parent.units.get_mut(&0).unwrap(),
+            &mut m,
+            REQ,
+            TD_ADDCHANGEINT,
+            22,
+            INT_A,
+            0,
+            0,
+        );
+        issue(
+            child.units.get_mut(&0).unwrap(),
+            &mut m,
+            TD_EJECT,
+            1,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(type_of(&m, INT_A), 2, "still waiting");
+        // No request on the parent's unit: only the runtime noticing as
+        // `Execute()` returns.
+        TASKS.with(|t| parent.notice_changes(&mut m, &mut t.borrow_mut()));
+        assert_eq!(type_of(&m, INT_A), NT_SOFTINT);
     }
 
     #[test]

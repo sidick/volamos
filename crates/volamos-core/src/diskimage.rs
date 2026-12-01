@@ -83,6 +83,25 @@ pub trait BlockDevice {
     fn sync(&mut self) -> io::Result<()>;
 }
 
+/// Lets a boxed disk stand where a sized one is needed (to share it).
+impl BlockDevice for Box<dyn BlockDevice> {
+    fn total_blocks(&self) -> u64 {
+        (**self).total_blocks()
+    }
+    fn read_only(&self) -> bool {
+        (**self).read_only()
+    }
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> io::Result<()> {
+        (**self).read_blocks(lba, buf)
+    }
+    fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> io::Result<()> {
+        (**self).write_blocks(lba, buf)
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        (**self).sync()
+    }
+}
+
 /// A disk shared between the runtime and the nested runtimes its
 /// `System()`/`Execute()` calls start (they have their own guest memory,
 /// but one disk): single-threaded, so a plain `RefCell`.

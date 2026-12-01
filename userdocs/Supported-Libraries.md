@@ -627,8 +627,12 @@ driver.
   `Interrupt`) or `AbortIO` (`IOERR_ABORTED`) ends it. With no disk, a
   read, write, format or seek is `TDERR_DiskChanged` and `TEST UNIT READY`
   is NOT READY, MEDIUM NOT PRESENT. A command started with `Execute()`
-  shares the unit, so `tdeject` run that way ejects the parent's disk and
-  the parent's interrupts run at its next request on the unit.
+  or `System()` shares the unit, so `tdeject` run that way ejects the
+  parent's disk and the parent's interrupts run as that call returns. The
+  last `CloseDevice` of a unit drops the interrupts and held requests its
+  clients left, since their memory may be gone. A fixed unit refuses
+  `START STOP UNIT` with LOEJ (CHECK CONDITION, ILLEGAL REQUEST), as a
+  real hard disk does.
 - **`CMD_STOP`** holds back reads, writes, formats and seeks until
   `CMD_START` or `CMD_RESET` runs them in order; `CMD_FLUSH` aborts them
   with `IOERR_ABORTED` instead.
