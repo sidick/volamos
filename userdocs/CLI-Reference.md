@@ -1920,8 +1920,11 @@ Supported:
     the hunk, so `info sharedlibrary` lists them as `/volamos/hunkN.elf` and
     breakpoints and stepping by line, `backtrace` and `list` work in all of
     them. A function with no `SRC6` information (hand-written assembler) has
-    no frame table, so `backtrace` stops at it. File-scope variables are those of the
-    first hunk's modules.
+    no frame table, so `backtrace` stops at it. The file-scope variables of
+    every hunk's modules are in the first hunk's file, as where they are does
+    not depend on the hunk of the module; the `static`s of functions in the
+    later hunks are not. A program whose first hunk is not code (a data hunk
+    first) has all its code hunks as libraries, with no variables.
 
     Not covered: the parameters of a function type (gdb sees `int (*)()`), and a variable
     that moves between registers in optimised code. A file-scope variable

@@ -539,7 +539,7 @@ impl Target for Debugger<'_> {
     fn support_libraries(&mut self) -> Option<LibrariesOps<'_, Self>> {
         self.symbols
             .iter()
-            .any(|f| f.load_at.is_some())
+            .any(|f| matches!(f.role, Role::Library(_)))
             .then_some(self)
     }
 
@@ -1073,12 +1073,19 @@ pub fn serve(
                         .map_or_else(|| name.to_string(), |p| p.to_string_lossy().into_owned())
                 })
                 .into_iter()
-                .map(|f| SymbolFile {
-                    load_at: (f.path != debugelf::PROGRAM_PATH)
-                        .then(|| load.hunk_addrs.get(f.hunk).copied())
-                        .flatten(),
-                    path: f.path,
-                    elf: f.elf,
+                // A hunk with no load address was not loaded, and has no
+                // symbols to give gdb.
+                .filter_map(|f| {
+                    let role = if f.is_program {
+                        Role::Program
+                    } else {
+                        Role::Library(load.hunk_addrs.get(f.hunk).copied()?)
+                    };
+                    Some(SymbolFile {
+                        path: f.path,
+                        elf: f.elf,
+                        role,
+                    })
                 })
                 .collect()
             })
@@ -1190,12 +1197,20 @@ struct Layout {
     symbols: Vec<SymbolFile>,
 }
 
-/// A file of debug information, and, if it is not the first hunk's, where
-/// its hunk was loaded: gdb is told to load it there.
+/// A file of debug information.
 struct SymbolFile {
     path: String,
     elf: Vec<u8>,
-    load_at: Option<u32>,
+    role: Role,
+}
+
+/// What gdb is to do with a file of debug information.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// The first hunk's: the program's file, moved by `qOffsets`.
+    Program,
+    /// Another hunk's: a library, loaded at the address of the hunk.
+    Library(u32),
 }
 
 /// Serves one gdb connection, with the guest stopped. `ended` is the
@@ -1651,9 +1666,7 @@ impl Debugger<'_> {
     /// as the program's file: gdb relocates it with `qOffsets`, as it does the
     /// program's own symbols, so the user gives gdb no file.
     fn program_file(&self) -> Option<&SymbolFile> {
-        self.symbols
-            .first()
-            .filter(|f| f.path == debugelf::PROGRAM_PATH)
+        self.symbols.iter().find(|f| f.role == Role::Program)
     }
 
     /// The debug information behind descriptor `fd`, if it is open.
@@ -1670,8 +1683,10 @@ impl Debugger<'_> {
     /// "library-list" of the gdb manual's remote protocol).
     fn library_list(&self) -> String {
         let mut xml = String::from("<library-list version=\"1.0\">\n");
-        for f in self.symbols.iter().filter(|f| f.load_at.is_some()) {
-            let at = f.load_at.unwrap_or(0);
+        for (f, at) in self.symbols.iter().filter_map(|f| match f.role {
+            Role::Library(at) => Some((f, at)),
+            Role::Program => None,
+        }) {
             xml.push_str(&format!(
                 "<library name=\"{}\"><section address=\"0x{at:x}\"/></library>\n",
                 f.path

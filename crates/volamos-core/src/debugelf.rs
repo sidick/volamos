@@ -73,6 +73,10 @@ pub struct SymbolFile {
     pub elf: Vec<u8>,
     /// The hunk of the program it describes.
     pub hunk: usize,
+    /// Whether it is the program's own file (the first hunk's): gdb finds it
+    /// by `qXfer:exec-file` and moves it by `qOffsets`. The others are loaded
+    /// where their hunk is.
+    pub is_program: bool,
 }
 
 /// The path of the first hunk's file, which `qXfer:exec-file` names: gdb
@@ -97,6 +101,7 @@ pub fn build_all(file: &HunkFile, source_path: &dyn Fn(&str) -> String) -> Vec<S
                 path,
                 elf,
                 hunk: index,
+                is_program: index == 0,
             })
         })
         .collect()
@@ -132,13 +137,35 @@ fn build_hunk(
         .to_string();
 
     // The modules compiled with `DEBUG=SYMBOL` or more.
-    let modules: Vec<Module> = hunk
+    let mut modules: Vec<Module> = hunk
         .debug_blocks
         .iter()
         .filter(|b| sasc::is_src6(b))
         .filter_map(|b| sasc::parse(b))
         .collect();
-    let mut funcs = functions(code_size, &modules, hunk.symbol_table().entries());
+    // This hunk's modules come first: the functions are theirs, and refer to
+    // them by index. The first hunk's file also has the file-scope variables
+    // of the modules in the other code hunks, as where those are does not
+    // depend on the hunk they are in.
+    let own_modules = modules.len();
+    if primary {
+        for (i, other) in file.hunks.iter().enumerate() {
+            if i != index && other.kind == HunkKind::Code {
+                modules.extend(
+                    other
+                        .debug_blocks
+                        .iter()
+                        .filter(|b| sasc::is_src6(b))
+                        .filter_map(|b| sasc::parse(b)),
+                );
+            }
+        }
+    }
+    let mut funcs = functions(
+        code_size,
+        &modules[..own_modules],
+        hunk.symbol_table().entries(),
+    );
     for f in &mut funcs {
         if let Some((mi, fi)) = f.src6 {
             let function = &modules[mi].functions[fi];
@@ -757,6 +784,8 @@ struct TypeDies<'a> {
     at: HashMap<TypeKey, u32>,
     fixups: Vec<(usize, TypeKey)>,
     building: HashSet<TypeKey>,
+    /// Whether a bit-field was written: it needs DWARF 4.
+    bit_fields: bool,
 }
 
 /// The size of a unit header, which DIE offsets count from.
@@ -869,6 +898,7 @@ impl TypeDies<'_> {
                     let dep = dep.as_ref().expect("a member has a type");
                     match member.bits {
                         Some(bits) => {
+                            self.bit_fields = true;
                             body.push(AB_MEMBER_BITS);
                             cstr(&member.name, &mut body);
                             let r = self.reference(dep, here + body.len());
@@ -1087,6 +1117,7 @@ fn debug_info(
         at: HashMap::new(),
         fixups: Vec::new(),
         building: HashSet::new(),
+        bit_fields: false,
     };
 
     for g in globals.iter().filter(|g| g.function.is_none()) {
@@ -1162,11 +1193,13 @@ fn debug_info(
         entry.push(0);
     }
     types.dies.push(0);
+    // Version 4 if there is a bit-field, for its `DW_AT_data_bit_offset`:
+    // the layout of the unit's header is the same as version 2's, which a
+    // gdb that is older reads.
+    let version: u16 = if types.bit_fields { 4 } else { 2 };
     let dies = types.finish();
 
-    // Version 4, for `DW_AT_data_bit_offset` of the bit-fields: the layout of
-    // the unit's header is the same as version 2's.
-    let mut body = 4u16.to_be_bytes().to_vec(); // version
+    let mut body = version.to_be_bytes().to_vec();
     body.extend(0u32.to_be_bytes()); // abbrev offset
     body.push(4); // address size
     body.extend(dies);
@@ -2022,7 +2055,7 @@ mod tests {
         }
         let unit_end = 4 + u32::from_be_bytes(info[..4].try_into().unwrap()) as usize;
         assert_eq!(unit_end, info.len(), "the unit's length");
-        assert_eq!(&info[4..6], &[0, 4], "DWARF 4");
+        assert!(matches!(info[5], 2 | 4), "DWARF 2, or 4 with a bit-field");
         assert_eq!(info[10], 4, "4-byte addresses");
         let mut at = 11;
         let mut stack: Vec<Die> = Vec::new();
@@ -3138,8 +3171,11 @@ mod tests {
     }
 
     #[test]
-    fn the_variables_are_in_the_first_hunks_file_and_not_in_the_others() {
-        // `GLOB`'s module in the second code hunk: it has variables, in the data hunk.
+    fn the_variables_of_every_hunks_modules_are_in_the_first_hunks_file() {
+        // `GLOB`'s module is in the second code hunk, and its variables are in
+        // the data hunk: where they are does not depend on the hunk the module
+        // is in, so the first file has them, and the second, which is that
+        // hunk's code, has none.
         let first = hunk(
             HunkKind::Code,
             128,
@@ -3165,16 +3201,39 @@ mod tests {
         let file = hunks_file(vec![first, second, data]);
         let files = build_all(&file, &identity);
         assert_eq!(files.len(), 2);
-        for f in &files {
+        let variables = |f: &SymbolFile| -> Vec<String> {
             let all = sections(&f.elf);
-            assert!(!all.iter().any(|s| s.0 == ".data"), "{}", f.path);
             let unit = parse_dies(section(&all, ".debug_abbrev"), section(&all, ".debug_info"));
-            assert!(
-                !unit.children.iter().any(|c| c.tag == DW_TAG_VARIABLE),
-                "{}: no variables",
-                f.path
-            );
-        }
+            let mut names: Vec<String> = unit
+                .children
+                .iter()
+                .filter(|c| c.tag == DW_TAG_VARIABLE)
+                .map(Die::name)
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            variables(&files[0]),
+            ["buf", "ext", "g", "gp", "init", "sinit", "stat_"]
+        );
+        assert!(files[0].is_program && !files[1].is_program);
+        assert!(variables(&files[1]).is_empty());
+        assert!(
+            sections(&files[0].elf).iter().any(|s| s.0 == ".data"),
+            "and the section they are in"
+        );
+        assert!(!sections(&files[1].elf).iter().any(|s| s.0 == ".data"));
+    }
+
+    #[test]
+    fn the_unit_is_dwarf_4_only_when_a_bit_field_needs_it() {
+        let version = |info: &[u8]| u16::from_be_bytes([info[4], info[5]]);
+        let (_, plain) = unit_for(src6::D, 0x2C, &[]);
+        assert_eq!(version(section(&plain, ".debug_info")), 2);
+        // `TY`'s `main` has a structure with bit-fields.
+        let (_, bits) = unit_for(src6::TY, 0x100, &[]);
+        assert_eq!(version(section(&bits, ".debug_info")), 4);
     }
 
     #[test]
