@@ -312,12 +312,16 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   genuinely blocks and switches to another runnable task instead of
   always failing loudly, `Signal` wakes a blocked task, and `Permit`
   (after `Forbid`+`SysFlags |= SFB_SAR`)/same-priority `SetTaskPri`
-  voluntarily yield — no time-slicing: a switch happens at one of
-  those explicit points, or when a pending timer request or `Delay`
-  comes due while the running task spins without calling the system,
-  in which case the task it wakes takes the CPU if its priority is at
-  least the running task's (real exec would switch from the timer
-  interrupt, or at the end of the quantum). `AddTask`/`RemTask` follow the NDK
+  voluntarily yield. A task that spins without calling the system is
+  also stopped, as real exec's timer interrupt would stop it, when a
+  pending timer request or `Delay` comes due — the task it wakes takes
+  the CPU at once if it outranks the running one — and when its
+  quantum (exec's 4 ticks, 80 ms) ends while a task of equal or higher
+  priority is ready, so equal-priority tasks are time-sliced
+  round-robin. `Forbid`/`Disable` hold a preemption back until the
+  outermost `Permit`/`Enable`, as on real exec. The slice is coarse: it
+  is checked between batches of instructions, never inside a library
+  call, and nothing is preempted while only one task exists. `AddTask`/`RemTask` follow the NDK
   autodocs: a `struct Task` the program built itself — amiga.lib's
   `CreateTask`, the way devsoak and DiskSpeed start their helper tasks
   — is really scheduled, with `finalPC` (or, for a NULL one, exec's

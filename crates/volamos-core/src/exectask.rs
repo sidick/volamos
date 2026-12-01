@@ -2116,8 +2116,9 @@ fn check_signal_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
 ///   unset fields must be zero") is initialised here so `RemTask` can
 ///   always walk it. `CreateTask` has already `NewList`ed it and added
 ///   its `AllocEntry` result.
-/// - `tc_SigAlloc` starts as the 16 system-reserved signals
-///   (`SysBase->TaskSigAlloc`, [`SIG_SYSTEM_RESERVED`]) and
+/// - `ln_Type` becomes `NT_TASK`, `tc_SigAlloc` starts as the 16
+///   system-reserved signals (`SysBase->TaskSigAlloc`,
+///   [`SIG_SYSTEM_RESERVED`]) and
 ///   `tc_IDNestCnt`/`tc_TDNestCnt` as -1, as real `AddTask` sets them
 ///   (AROS `rom/exec/addtask.c`) -- a `CreateTask` TCB is `MEMF_CLEAR`
 ///   and would otherwise hand `AllocSignal(-1)` the break signals.
@@ -2139,9 +2140,9 @@ fn check_signal_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
 /// (the runtime was single-tasking), which `DiskSpeed`'s CPU-availability
 /// counter task tolerated by reading as 0% CPU available. Its task now
 /// runs whenever the main task blocks, yields or is time-sliced, and
-/// the main task gets the CPU back when its `Delay` comes due (the run
-/// loop's timer-deadline preemption, see `crate::taskswitch`), so that
-/// figure changes: `DiskSpeed` reports a real CPU Speed Rating.
+/// the main task gets the CPU back when its `Delay` comes due (within a
+/// quantum, see `crate::taskswitch`), so that figure changes:
+/// `DiskSpeed` reports a real CPU Speed Rating.
 ///
 /// A task still alive when the main program exits is simply abandoned
 /// with the run, as a `CreateNewProc` child is: the whole guest ends with
@@ -2199,6 +2200,7 @@ fn add_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
         final_pc
     };
     ctx.mem.write_u32(sp, final_pc);
+    ctx.mem.write_u8(task + LN_TYPE, NT_TASK);
     ctx.mem.write_u32(task + TC_SIGALLOC, SIG_SYSTEM_RESERVED);
     ctx.mem.write_u8(task + TC_IDNESTCNT, 0xFF);
     ctx.mem.write_u8(task + TC_TDNESTCNT, 0xFF);

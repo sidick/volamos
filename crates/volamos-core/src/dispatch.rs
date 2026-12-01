@@ -848,6 +848,13 @@ pub const CONTINUATION_STUB_ADDR: u32 = 0x0104;
 /// slice can run a little long, never short.
 pub(crate) const QUANTUM: std::time::Duration = std::time::Duration::from_millis(80);
 
+/// How often a run with more than one task looks at the host break flag
+/// while the guest runs without trapping (see [`Runtime::quantum_end`]'s
+/// neighbour in the run loop): the folding itself happens at traps, as
+/// always, and this only covers a task spinning while the main task
+/// waits for the break.
+const HOST_BREAK_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Guest address of the task-exit stub (issue #121) -- see
 /// [`crate::taskswitch`]'s module doc and [`crate::exectask::
 /// create_task`]'s doc. Sits in the same unused headroom immediately
@@ -5080,6 +5087,14 @@ impl<C: Cpu + 'static> Runtime<C> {
                     } else {
                         self.quantum_end = None;
                     }
+                    // A host break (SIGINT) is folded at traps; a task
+                    // that spins while the main task waits for it never
+                    // traps, so poll the flag too while there is more
+                    // than one task.
+                    if self.host_break_folding && self.tasks.has_others() {
+                        let poll = Instant::now() + HOST_BREAK_POLL;
+                        deadline = Some(deadline.map_or(poll, |d| d.min(poll)));
+                    }
                     self.cpu.set_preempt_deadline(deadline);
                     self.cpu.run(&mut self.mem)
                 }
@@ -5198,13 +5213,18 @@ impl<C: Cpu + 'static> Runtime<C> {
                     // call, as one queued by any other host-side
                     // completion does.
                     self.timers.fire_due(&mut self.mem, &mut self.tasks);
-                    if self.quantum_end.is_some_and(|end| Instant::now() >= end) {
+                    if self.host_break_folding {
+                        exectask::fold_pending_host_break(&mut self.mem, &mut self.tasks);
+                    }
+                    let quantum_over = self.quantum_end.is_some_and(|end| Instant::now() >= end);
+                    if quantum_over {
                         self.quantum_end = None;
                     }
-                    if self
-                        .tasks
-                        .preempt_if_ready_outranks_or_ties(&self.cpu, &self.mem)
-                    {
+                    if self.tasks.preempt_if_ready_outranks_or_ties(
+                        &self.cpu,
+                        &self.mem,
+                        quantum_over,
+                    ) {
                         self.apply_pending_task_switch();
                     }
                     handled_trap = false;
@@ -5435,9 +5455,9 @@ impl<C: Cpu + 'static> Runtime<C> {
                     // the task inside `Forbid()`/`Disable()` happens at
                     // the outermost `Permit()`/`Enable()` instead, as
                     // real exec's deferred `Schedule()` does.
-                    if self.tasks.take_deferred_preempt() {
+                    if let Some(allow_tie) = self.tasks.take_deferred_preempt() {
                         self.tasks
-                            .preempt_if_ready_outranks_or_ties(&self.cpu, &self.mem);
+                            .preempt_if_ready_outranks_or_ties(&self.cpu, &self.mem, allow_tie);
                         if self.tasks.has_pending_switch() {
                             self.apply_pending_task_switch();
                         }
