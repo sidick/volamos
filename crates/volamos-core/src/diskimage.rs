@@ -83,6 +83,11 @@ pub trait BlockDevice {
     fn sync(&mut self) -> io::Result<()>;
 }
 
+/// A disk shared between the runtime and the nested runtimes its
+/// `System()`/`Execute()` calls start (they have their own guest memory,
+/// but one disk): single-threaded, so a plain `RefCell`.
+pub type SharedBlockDevice = std::rc::Rc<std::cell::RefCell<dyn BlockDevice>>;
+
 /// A disk image held in a host file.
 pub struct DiskImage {
     file: File,
@@ -221,7 +226,7 @@ impl BlockDevice for MemBlockDevice {
     }
 }
 
-/// A parsed `-D`/`--disk` argument: `IMAGE[,rw][,ro][,unit=N]`.
+/// A parsed `-D`/`--disk` argument: `IMAGE[,rw][,ro][,removable][,unit=N]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiskImageSpec {
     pub path: PathBuf,
@@ -229,6 +234,8 @@ pub struct DiskImageSpec {
     pub read_only: bool,
     /// The `scsi.device` unit to give it, or the next free one.
     pub unit: Option<u32>,
+    /// `,removable`: the unit's media can be ejected and inserted.
+    pub removable: bool,
 }
 
 /// The highest unit number accepted: `scsi.device` encodes target in the
@@ -249,13 +256,17 @@ impl DiskImageSpec {
         }
         let mut read_only = true;
         let mut unit = None;
+        let mut removable = false;
         for option in fields {
             match option {
                 "rw" => read_only = false,
                 "ro" => read_only = true,
+                "removable" => removable = true,
                 _ => {
                     let number = option.strip_prefix("unit=").ok_or_else(|| {
-                        format!("unknown disk option {option:?} (expected rw, ro or unit=N)")
+                        format!(
+                            "unknown disk option {option:?} (expected rw, ro, removable or unit=N)"
+                        )
                     })?;
                     let number: u32 = number
                         .parse()
@@ -274,6 +285,7 @@ impl DiskImageSpec {
             path: PathBuf::from(path),
             read_only,
             unit,
+            removable,
         })
     }
 }
@@ -292,9 +304,11 @@ mod tests {
 
     #[test]
     fn a_spec_takes_rw_and_unit_options() {
-        let spec = DiskImageSpec::parse("a.hdf,rw,unit=3").unwrap();
+        let spec = DiskImageSpec::parse("a.hdf,rw,unit=3,removable").unwrap();
         assert!(!spec.read_only);
         assert_eq!(spec.unit, Some(3));
+        assert!(spec.removable);
+        assert!(!DiskImageSpec::parse("a.hdf").unwrap().removable);
         assert!(DiskImageSpec::parse("a.hdf,rw,ro").unwrap().read_only);
     }
 
