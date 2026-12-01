@@ -38,17 +38,51 @@ Reading symbols from target:/volamos/program.elf...
 ```
 
 Breakpoints by line and by function (SAS/C's `_main` is `main` to gdb),
-`step`, `next`, `backtrace` and `list` work.
+`step`, `next`, `backtrace` and `list` work. Compiled with `DEBUG=SYMBOL` or
+`FULL` the `SRC6` block adds more, and the functions that block describes,
+static ones too (`triple` below is `static`, so it has no `HUNK_SYMBOL`),
+come with their parameters and locals:
 
-**Not yet: variables and types.** `print` of a variable, `info locals` and
-`info args` need the `SRC6` block described below, which volamos does not
-read yet. A working prototype that does, as a Python converter plus a gdb
-script, supporting parameters, locals, structures, typedefs, arrays, globals
-and statics, is in the draft
-[pull request #494](https://github.com/sidick/volamos/pull/494)
-(`tools/hunk2dwarf.py`, `tools/sasc_src6.py` and their tests). The
-format below was reverse engineered while writing it, and the real SAS/C
-6.58 blocks in its tests are the evidence for the layouts.
+```console
+(gdb) break triple
+Breakpoint 1 at 0x3ca4: file prog.c, line 2.
+(gdb) continue
+Breakpoint 1, triple (n=0) at prog.c:2
+(gdb) info locals
+r = 0
+(gdb) bt
+#0  triple (n=0) at prog.c:2
+#1  0x00003ce2 in main () at prog.c:11
+(gdb) up
+(gdb) info locals
+i = 0
+total = 0
+```
+
+`print`, `info args`, `info locals`, `up`/`down` and `finish` work, with the
+basic types, pointers, arrays, structures with their members, and typedefs
+of these:
+
+```console
+(gdb) info locals
+p = {x = 1, y = 2}
+arr = {4, 5, 6}
+name = "ab\000\000\000\000\000"
+pp = 0x9fff94
+```
+
+**Not covered:** file-scope variables (globals and `static`s), unions,
+bit-fields, arrays inside structures, arrays of pointers, programs with more
+than one code hunk (only the first is used), and variables that move between
+registers in optimised code. A variable of a type that is not covered is
+left out, not shown wrongly. The stack frame has one more limit, described
+under [The stack frame](#the-stack-frame).
+
+A prototype that also did globals and statics, as a Python converter with a
+gdb script, is in the draft
+[pull request #494](https://github.com/sidick/volamos/pull/494). The format
+below was reverse engineered while writing it, and the real SAS/C 6.58
+blocks in its tests are the evidence for the layouts.
 
 ## The blocks
 
@@ -245,7 +279,7 @@ caller put it on the stack.
 The caller pushes a call's arguments (`move.l d7,-(sp)`, `pea ...`) and pops
 them after the call, sometimes a few instructions later, so inside a call the
 stack pointer is lower than the frame says. That is what makes unwinding
-need care, and why the prototype's `hunk2dwarf.py` writes call-frame information from the
+need care, and why volamos writes call-frame information from the
 frame size and the register mask, and a row for each call that has a pop
 after it (it gives up on a call followed by another before any pop).
 
@@ -253,6 +287,24 @@ after it (it gives up on a call followed by another before any pop).
 prologue and around calls. At an `rts` or while registers are being restored
 it is not exact, so stepping into the last instructions of a function can show
 a wrong caller until the return.
+
+SAS/C also sometimes pushes the arguments of several calls in a row and pops
+them all once, at the end:
+
+```text
+pea  sp@(36)       ; push, call
+bsr  sink
+pea  sp@(32)       ; push again before the first is popped
+bsr  sink
+...
+lea  sp@(20),sp    ; one pop for all five
+```
+
+The amount to pop is not known per call, so only the last call before the
+pop gets a row, and in the earlier calls `up` shows the caller's variables
+4 bytes (one pushed argument) off for each push still pending. Following
+that exactly needs the length of every instruction, which volamos does not
+decode here.
 
 ## Checking a build with dumpobj
 
@@ -286,8 +338,8 @@ lists only that a debug record exists.
   words). Michael Sinz's `findhit.c` (Enforcer) reads `LINE` and the older SAS/C
   5.x `SRC ` block, and confirms the 24-bit masking and the 6.50 quirk.
 - The `SRC6` layout: reverse engineered here, with `dumpobj -d` as the
-  oracle. The prototype's `tools/sasc_src6.py` (in #494) is the decoder, and its tests
-  (`tools/test_sasc_src6.py`) use real SAS/C 6.58 blocks and the values
+  oracle. `crates/volamos-core/src/sasc.rs` is the decoder, and its tests
+  (`sasc_testdata.rs`) use real SAS/C 6.58 blocks and the values
   `dumpobj` printed for them.
 - Not found anywhere public: a description of `SRC6`, `HEAD` or the
   symbolic records. amitools, vasm, vlink and the gcc tools handle `LINE` only.
