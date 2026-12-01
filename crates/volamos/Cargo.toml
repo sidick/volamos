@@ -20,5 +20,9 @@ clap_complete = "4"
 clap_mangen = "0.3"
 
 # Opens the pseudo-terminal for tests/setmode_raw_e2e.rs (a unix-only test).
+[dev-dependencies]
+# To make a gzip-compressed disk image for the `-D` end-to-end tests.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

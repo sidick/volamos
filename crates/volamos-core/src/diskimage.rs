@@ -211,6 +211,69 @@ impl MemBlockDevice {
     pub fn bytes(&self) -> &[u8] {
         &self.data
     }
+
+    /// A disk holding `data`, which loses a tail that is not a whole block.
+    pub fn from_bytes(mut data: Vec<u8>, read_only: bool) -> Self {
+        data.truncate(data.len() / SECTOR_SIZE as usize * SECTOR_SIZE as usize);
+        Self {
+            data,
+            read_only,
+            fail_io: false,
+        }
+    }
+}
+
+/// The two bytes a gzip stream starts with.
+const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
+
+/// The most a gzip-compressed image may decompress to: it is held in memory.
+const MAX_GZIP_IMAGE: u64 = 2 << 30;
+
+/// Opens the image at `path` as a disk. A gzip-compressed one (`.adz`,
+/// `.hdz`, or any file that starts with the gzip magic: the name is not
+/// what is looked at) is decompressed into memory and is **read-only**,
+/// since there is nowhere to write it back to; anything else is a raw image
+/// in a file, as [`DiskImage::open`] has it.
+pub fn open_image(path: &Path, read_only: bool) -> Result<Box<dyn BlockDevice>, String> {
+    let mut magic = [0u8; 2];
+    let is_gzip = File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && magic == GZIP_MAGIC;
+    if !is_gzip {
+        return Ok(Box::new(DiskImage::open(path, read_only)?));
+    }
+    if !read_only {
+        return Err(format!(
+            "disk image {} is gzip-compressed and so read-only: it can't be opened with rw",
+            path.display()
+        ));
+    }
+    let file =
+        File::open(path).map_err(|e| format!("can't open disk image {}: {e}", path.display()))?;
+    file.try_lock_shared()
+        .map_err(|_| format!("disk image {} is in use by another process", path.display()))?;
+    let mut data = Vec::new();
+    // One byte more than the limit, to tell a file that is exactly that big
+    // from one that is bigger.
+    flate2::read::MultiGzDecoder::new(file)
+        .take(MAX_GZIP_IMAGE + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("can't decompress disk image {}: {e}", path.display()))?;
+    if data.len() as u64 > MAX_GZIP_IMAGE {
+        return Err(format!(
+            "disk image {} decompresses to more than {} MiB",
+            path.display(),
+            MAX_GZIP_IMAGE >> 20
+        ));
+    }
+    if data.len() < SECTOR_SIZE as usize {
+        return Err(format!(
+            "disk image {} is smaller than one {SECTOR_SIZE}-byte block",
+            path.display()
+        ));
+    }
+    Ok(Box::new(MemBlockDevice::from_bytes(data, true)))
 }
 
 impl BlockDevice for MemBlockDevice {
@@ -392,5 +455,85 @@ mod tests {
                 .contains("smaller")
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A directory of this test's own for its files.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("volamos-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn a_gzip_image_is_read_whole_into_a_read_only_disk() {
+        let dir = scratch("gzip");
+        // 880 KiB with a recognisable block 3, and a stray 100 bytes at the end.
+        let mut raw = vec![0u8; 1760 * 512 + 100];
+        raw[3 * 512..4 * 512].fill(0x5A);
+        // The name is no matter: it is the gzip magic that is looked for.
+        for name in ["disk.adz", "disk.hdz", "plain.img"] {
+            let path = dir.join(name);
+            std::fs::write(&path, gzip(&raw)).unwrap();
+            let mut disk = open_image(&path, true).unwrap();
+            assert_eq!(
+                disk.total_blocks(),
+                1760,
+                "{name}: the partial block is dropped"
+            );
+            assert!(disk.read_only());
+            let mut block = [0u8; 512];
+            disk.read_blocks(3, &mut block).unwrap();
+            assert_eq!(block, [0x5A; 512]);
+        }
+    }
+
+    #[test]
+    fn a_gzip_image_cannot_be_opened_for_writing() {
+        let dir = scratch("gzip-rw");
+        let path = dir.join("disk.adz");
+        std::fs::write(&path, gzip(&[0u8; 1024])).unwrap();
+        let err = open_image(&path, false).err().expect("an error");
+        assert!(err.contains("read-only") && err.contains("rw"), "{err}");
+    }
+
+    #[test]
+    fn a_damaged_or_too_small_gzip_image_is_an_error_naming_the_file() {
+        let dir = scratch("gzip-bad");
+        let good = gzip(&[7u8; 4096]);
+        // Cut short: the stream ends before it should.
+        let cut = dir.join("cut.hdz");
+        std::fs::write(&cut, &good[..good.len() / 2]).unwrap();
+        let err = open_image(&cut, true).err().expect("an error");
+        assert!(
+            err.contains("can't decompress") && err.contains("cut.hdz"),
+            "{err}"
+        );
+        // Smaller than a block once decompressed.
+        let tiny = dir.join("tiny.adz");
+        std::fs::write(&tiny, gzip(&[1u8; 100])).unwrap();
+        let err = open_image(&tiny, true).err().expect("an error");
+        assert!(err.contains("smaller than one"), "{err}");
+    }
+
+    #[test]
+    fn a_raw_image_is_still_a_locked_file() {
+        let dir = scratch("raw-open");
+        let path = dir.join("disk.hdf");
+        std::fs::write(&path, vec![0u8; 8 * 512]).unwrap();
+        let first = open_image(&path, false).unwrap();
+        assert!(!first.read_only());
+        assert!(
+            open_image(&path, false)
+                .err()
+                .expect("an error")
+                .contains("in use")
+        );
     }
 }

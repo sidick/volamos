@@ -4666,7 +4666,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                 spec.path.display()
             ));
         }
-        let image = crate::diskimage::DiskImage::open(&spec.path, spec.read_only)?;
+        let image = crate::diskimage::open_image(&spec.path, spec.read_only)?;
         let unit_struct = self
             .heap
             .alloc(&mut self.mem, crate::scsidev::UNIT_STRUCT_SIZE)
@@ -4677,7 +4677,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         self.mem.write_u8(unit_struct + crate::execlist::LN_TYPE, 4); // NT_MSGPORT
         self.disks.add_unit(
             unit,
-            Box::new(image),
+            image,
             unit_struct,
             path.display().to_string(),
             spec.removable,
