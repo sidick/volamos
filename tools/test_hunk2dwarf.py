@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """Tests for hunk2dwarf.py (issue #493), run with
-`python3 -m unittest discover -s tools -p 'test_hunk2dwarf.py'`.
+`python3 tools/test_hunk2dwarf.py` (as CI does).
 
 The committed `fixtures/linetest` (a real PhxAss `LINEDEBUG` build) is the
 input; the generated line program is decoded here by a small, separate
 decoder for exactly the opcodes the tool emits.
 """
 
+import contextlib
+import io
 import os
 import struct
 import sys
+import tempfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hunk2dwarf as h  # noqa: E402
@@ -88,6 +92,77 @@ def decode_line_program(blob):
     return files, rows
 
 
+def long(*values):
+    return b"".join(struct.pack(">I", v) for v in values)
+
+
+def padded(text):
+    data = text.encode()
+    return data + b"\0" * (-len(data) % 4)
+
+
+def hunk_file(symbols, lines, code=b"\x4e\x75" * 16):
+    """A one-hunk executable with `(name, offset)` symbols and
+    `(line, offset)` pairs for `dbg.c`."""
+    blob = long(h.HUNK_HEADER, 0, 1, 0, 0, len(code) // 4)
+    blob += long(h.HUNK_CODE, len(code) // 4) + code
+    if symbols:
+        blob += long(h.HUNK_SYMBOL)
+        for name, offset in symbols:
+            blob += long(len(padded(name)) // 4) + padded(name) + long(offset)
+        blob += long(0)
+    name = padded("WORK:dbg.c")
+    payload = long(0) + b"LINE" + long(len(name) // 4) + name
+    for line, offset in lines:
+        payload += long(line, offset)
+    blob += long(h.HUNK_DEBUG, len(payload) // 4) + payload
+    return blob + long(h.HUNK_END)
+
+
+LAST_ELF = None  # the bytes of the ELF the last run_tool call wrote
+
+
+def elf_functions(elf):
+    """`{name: (value, size)}` from an ELF's .symtab, as hunk2dwarf writes it."""
+    (shoff,) = struct.unpack_from(">I", elf, 32)
+    shnum = struct.unpack_from(">H", elf, 48)[0]
+    headers = [struct.unpack_from(">10I", elf, shoff + 40 * i) for i in range(shnum)]
+    symtab, strtab = headers[5], headers[6]
+    result = {}
+    for i in range(1, symtab[5] // 16):
+        name, value, size, *_ = struct.unpack_from(">IIIBBH", elf, symtab[4] + 16 * i)
+        start = strtab[4] + name
+        result[elf[start : elf.index(b"\0", start)].decode()] = (value, size)
+    return result
+
+
+def run_tool(blob, *extra):
+    """Runs `main()` on `blob`; returns (exit code or None, stdout, the
+    ELF's path, its .gdb script text or None)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "dbg prog")  # a space, as in a macOS path
+        out = os.path.join(tmp, "out dir.elf")
+        with open(src, "wb") as f:
+            f.write(blob)
+        argv = ["hunk2dwarf", src, "-o", out, *extra]
+        stdout, code = io.StringIO(), None
+        with contextlib.redirect_stdout(stdout), unittest.mock.patch.object(sys, "argv", argv):
+            try:
+                h.main()
+            except SystemExit as e:
+                code = e.code
+        script = None
+        if os.path.exists(out + ".gdb"):
+            with open(out + ".gdb") as f:
+                script = f.read()
+        global LAST_ELF
+        LAST_ELF = None
+        if os.path.exists(out):
+            with open(out, "rb") as f:
+                LAST_ELF = f.read()
+        return code, stdout.getvalue(), out, script
+
+
 class Hunk2Dwarf(unittest.TestCase):
     def setUp(self):
         with open(FIXTURE, "rb") as f:
@@ -136,14 +211,64 @@ class Hunk2Dwarf(unittest.TestCase):
         )
         text = headers[1]
         self.assertEqual(elf[text[4] : text[4] + text[5]], code.data)
-        symtab, strtab = headers[5], headers[6]
-        syms = [struct.unpack_from(">IIIBBH", elf, symtab[4] + 16 * i) for i in range(symtab[5] // 16)]
-        got = {elf[strtab[4] + s[0] : strtab[4] + elf[strtab[4] + s[0] :].index(b"\0") + s[0]].decode(): (s[1], s[2]) for s in syms[1:]}
+        got = elf_functions(elf)
         self.assertEqual(got, {"start": (0, 8), "main": (8, 8)})
 
     def test_map_turns_an_amiga_volume_into_a_host_directory(self):
         self.assertEqual(h.map_path("WORK:x/a.c", [("work:", "/h")]), "/h/x/a.c")
         self.assertEqual(h.map_path("SYS:a.c", [("work:", "/h")]), "SYS:a.c")
+
+    def test_the_script_anchors_on_main_and_quotes_the_path(self):
+        # SAS/C names `main` `_main`; gdb strips the underscore from the
+        # hunk file's symbols, and so does the converter, so they agree.
+        blob = hunk_file([("___startup", 0), ("_main", 8)], [(2, 0), (3, 8)])
+        code, out, elf, script = run_tool(blob)
+        self.assertIsNone(code)
+        self.assertIn("set $hunk2dwarf_text = (unsigned long)&'main' - 8", script)
+        self.assertIn(f'add-symbol-file "{elf}" $hunk2dwarf_text', script)
+        self.assertIn("2 functions", out)
+
+    def test_keep_underscore_keeps_the_symbol_names(self):
+        blob = hunk_file([("_main", 8)], [(2, 8)])
+        _, _, _, script = run_tool(blob, "--keep-underscore")
+        self.assertIn("&'_main' - 8", script)
+
+    def test_a_program_with_no_main_is_anchored_on_its_first_symbol(self):
+        _, _, _, script = run_tool(hunk_file([("start", 4), ("other", 12)], [(1, 4)]))
+        self.assertIn("&'start' - 4", script)
+
+    def test_with_no_symbols_the_elf_is_written_and_the_manual_command_said(self):
+        code, out, elf, script = run_tool(hunk_file([], [(1, 0), (2, 4)]))
+        self.assertIsNone(code)
+        self.assertIsNone(script, "nothing to anchor a script on")
+        self.assertIn("add-symbol-file", out)
+
+    def test_labels_at_one_address_all_get_the_whole_size(self):
+        blob = hunk_file([("a", 0), ("b", 0), ("c", 16)], [(1, 0)])
+        code, _, _, _ = run_tool(blob)
+        self.assertIsNone(code)
+        self.assertEqual(elf_functions(LAST_ELF), {"a": (0, 16), "b": (0, 16), "c": (16, 16)})
+
+    def test_no_debug_data_and_bad_input_are_clear_errors(self):
+        code, _, _, _ = run_tool(hunk_file([("main", 0)], []))
+        self.assertIn("no LINE debug data", str(code))
+        code, _, _, _ = run_tool(b"\x7fELF" + bytes(64))
+        self.assertIn("not a hunk executable", str(code))
+        code, _, _, _ = run_tool(hunk_file([("main", 0)], [(1, 0)])[:30])
+        self.assertIn("truncated", str(code))
+
+    def test_map_needs_volume_colon_equals_dir(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, _, _, _ = run_tool(hunk_file([("main", 0)], [(1, 0)]), "--map", "WORK=/x")
+        self.assertEqual(code, 2)
+
+    def test_entries_past_the_code_are_dropped(self):
+        blob = hunk_file([("main", 0)], [(1, 0), (2, 8), (9, 9999)])
+        _, out, _, _ = run_tool(blob)
+        self.assertIn("2 line entries", out)
+
+    def test_map_drops_a_leading_slash_instead_of_replacing_the_directory(self):
+        self.assertEqual(h.map_path("WORK:/a.c", [("WORK:", "/h")]), "/h/a.c")
 
     def test_leb128(self):
         self.assertEqual(h.uleb(0), b"\0")

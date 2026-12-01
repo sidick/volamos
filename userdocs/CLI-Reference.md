@@ -1946,7 +1946,10 @@ Breakpoint 1, main () at /home/me/src/prog.c:11
 ```
 
 `--map VOLUME:=DIR` (repeatable) turns an Amiga volume in a recorded source
-path (`WORK:prog.c`) into a host directory, so gdb finds the source. The
+path (`WORK:prog.c`) into a host directory, so gdb finds the source, and
+`-o FILE` names the ELF (default: the program's name plus `.elf`). Like
+gdb's reader for the hunk file, the tool drops the one leading `_` SAS/C
+puts on C names (`_main` is `main`); `--keep-underscore` keeps it. The
 script places the symbol file at the address gdb has moved `main` to, so it
 works wherever volamos loaded the program; a program with no `main` uses
 its first symbol, and one with no symbols at all gets the ELF and a
