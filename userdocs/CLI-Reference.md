@@ -1914,6 +1914,62 @@ With [`--cpu-library`](#-cpu-library-file), the library is opened before
 volamos waits for gdb, which still finds the program stopped at its
 first instruction.
 
+### SAS/C and PhxAss programs
+
+The `m68k-amigaos-gdb` of m68k-amigaos-gcc reads gcc's stabs, not the
+`LINE` debug blocks that SAS/C (`sc DEBUG=LINE` or `DEBUG=FULL`) and
+PhxAss (`LINEDEBUG`) write, so gdb sees such a program's function symbols
+(if you link with `ADDSYM`) but no source lines. `tools/hunk2dwarf.py`
+converts those blocks (it is in the repository's `tools/` directory, and needs
+only Python 3) to an ELF file with DWARF line information that gdb
+loads as a symbol file:
+
+```console
+$ tools/hunk2dwarf.py prog -o prog.elf --map WORK:=/home/me/src
+prog.elf: 70 line entries, 55 functions
+gdb script prog.elf.gdb: `source` it after `target remote`
+$ volamos --gdbserver 2345 prog
+```
+
+and in another terminal, with the hunk file as the executable:
+
+```console
+$ m68k-amigaos-gdb prog
+(gdb) target remote :2345
+(gdb) source prog.elf.gdb
+(gdb) break prog.c:11
+Breakpoint 1 at 0x38de: file /home/me/src/prog.c, line 11.
+(gdb) continue
+Breakpoint 1, main () at /home/me/src/prog.c:11
+11	        total += triple(i);
+(gdb) next
+```
+
+`--map VOLUME:=DIR` (repeatable) turns an Amiga volume in a recorded source
+path (`WORK:prog.c`) into a host directory, so gdb finds the source. The
+script places the symbol file at the address gdb has moved `main` to, so it
+works wherever volamos loaded the program; a program with no `main` uses
+its first symbol, and one with no symbols at all gets the ELF and a
+message saying to run `add-symbol-file prog.elf ADDR` with the `.text`
+address from `info files`.
+
+What it gives you: breakpoints by `file:line`, `list`, and `next`/`step`
+by source line, in every source file the program was built from. What it
+doesn't:
+
+- **Static functions are not named.** They have no `HUNK_SYMBOL`, so gdb
+  shows them as the symbol before them (`@_XCEXIT` for a static function
+  in a program's first module, say), although lines and stepping are
+  right.
+- **No locals or types, and no frame information.** `print` of a local
+  and `info locals` don't work, and `backtrace` and `finish` rely on gdb's
+  own prologue analysis, which assumes gcc's A6 frame pointer; SAS/C uses A5.
+- Only the first code hunk is converted.
+
+Line numbers are one per statement, as in
+[the sanitizer's `file:line`](#-sanitize), so a step goes statement to
+statement.
+
 Limitations:
 
 - gdb sees a single thread, with the registers of the current task, and
