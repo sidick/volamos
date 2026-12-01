@@ -130,7 +130,7 @@ The function map follows immediately: one **FMAP** per function.
 | 6 | u32 | attr (`0x11200002` for an external function, `0x01200002` for a static one) |
 | 10 | u32 | the function's code offset in the module |
 | 14 | u16 | not yet understood |
-| 16 | u16 | `afstrt` (dumpobj's name): the bytes of stack the function uses below its return address, the saved registers and the stack locals together (16 for four saved registers, 68 for 68 bytes of locals) |
+| 16 | u16 | `afstrt` (dumpobj's name): the bytes of stack the function uses below its return address, the stack locals and the saved registers together (16 for four saved registers, 68 for 68 bytes of locals, 16 for 8 of each) |
 | 18 | u16 | not yet understood |
 | 20 | u16 | `prmsiz`: bytes of parameters on the stack |
 | 22 | u16 | registers saved: bit *n* is D0-D7, A0-A7 as 0-15 |
@@ -147,7 +147,7 @@ at the first ID without the "next" flag.
 | 1 | u16 | not yet understood |
 | 3 | u16 | name |
 | 5 | u32 | attr: the **type** in the low byte, and bit `0x20` of the top byte if it **lives in a register** |
-| 9 | i32 | the register number (D0-D7 = 0-7, A0-A7 = 8-15), or a signed offset from A5, the frame pointer |
+| 9 | i32 | the register number (D0-D7 = 0-7, A0-A7 = 8-15), or a signed offset from the **stack pointer on entry** to the function, where the return address is: `-4` is the first longword below it, `+4` the first parameter on the stack |
 
 Types (the attr's low byte; `0x08` is added for unsigned):
 
@@ -166,16 +166,37 @@ member), `TAG`, `PPS` and the global `ID`s have longer records (extra fields
 for the aggregate, `aggr`, and `field`); they are located by the GIH offsets
 but not decoded.
 
-### Where the registers went
+### The stack frame
 
-SAS/C passes the first parameters on the stack and loads them into registers in
-the prologue, keeps locals in registers where it can (D7 downwards, then A5
-and further), and uses `link a5` only for a function with stack locals.
-A small function has no frame pointer at all: a stack check, then
-`movem.l regs,-(sp)`, the body, `movem.l (sp)+,regs`, `rts`. gdb cannot find
-the caller from that, so `hunk2dwarf.py` reads each function's prologue
-(`link a5` and the register push) and writes the call-frame information that
-describes it.
+SAS/C code has **no frame pointer**: it does not use `link a5` (checked on
+functions with stack locals and stack parameters). A frame, from the stack
+pointer at entry downwards, is:
+
+| Where | What |
+| --- | --- |
+| entry sp + 8, +12, ... | the second and later parameters pushed by the caller (the first is at +4; arguments are pushed right to left) |
+| entry sp + 4 | the first parameter, if it is passed on the stack |
+| entry sp | the return address |
+| entry sp - 4, -8, ... | the stack locals (`offset` in an ID) |
+| below the locals | the registers the function saves, the lowest register at the lowest address (`movem.l regs,-(sp)` or `move.l reg,-(sp)`) |
+
+A prologue is a stack check, then room for the locals (`subq`/`suba #n,sp`),
+then the register save. `afstrt` is the size of locals and saved registers
+together. The first parameters are copied into registers in the prologue, and
+the ID says which; a parameter's ID with a positive offset is where the
+caller put it on the stack.
+
+The caller pushes a call's arguments (`move.l d7,-(sp)`, `pea ...`) and pops
+them after the call, sometimes a few instructions later, so inside a call the
+stack pointer is lower than the frame says. That is what makes unwinding
+need care, and why `hunk2dwarf.py` writes call-frame information from the
+frame size and the register mask, and a row for each call that has a pop
+after it (it gives up on a call followed by another before any pop).
+
+**The limits of that:** the frame information describes a function after its
+prologue and around calls. At an `rts` or while registers are being restored
+it is not exact, so stepping into the last instructions of a function can show
+a wrong caller until the return.
 
 ## Checking a build with dumpobj
 

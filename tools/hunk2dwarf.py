@@ -32,6 +32,7 @@ write yourself.
 """
 
 import argparse
+import bisect
 import os
 import struct
 import sys
@@ -75,7 +76,9 @@ def parse_hunks(blob):
         pos += 4 * names
     u32()  # table size
     first, last = u32(), u32()
-    pos += 4 * (last - first + 1)  # the hunks' sizes; each hunk says its own
+    for _ in range(last - first + 1):  # the hunks' sizes; each hunk says its own
+        if u32() >> 30 == 3:
+            u32()  # both memory bits set: a longword of memory flags follows
 
     hunks = []
     current = None
@@ -84,7 +87,10 @@ def parse_hunks(blob):
         if kind in (HUNK_CODE, HUNK_DATA, HUNK_BSS):
             current = Hunk(kind)
             hunks.append(current)
-            longs = u32() & SIZE_MASK
+            size_word = u32()
+            if size_word >> 30 == 3:
+                u32()  # both memory bits set: a longword of memory flags follows
+            longs = size_word & SIZE_MASK
             current.size = longs * 4
             if kind != HUNK_BSS:
                 if pos + current.size > len(blob):
@@ -231,9 +237,11 @@ class Fn:
     """A function for the debug info: where it is, and, when SAS/C's SRC6
     block named them, its parameters and locals (`sasc_src6.Var`s)."""
 
-    def __init__(self, name, low, high, params=(), autos=()):
+    def __init__(self, name, low, high, params=(), autos=(), frame=0, saved=()):
         self.name, self.low, self.high = name, low, high
         self.params, self.autos = list(params), list(autos)
+        self.frame = frame  # bytes of stack below the return address (locals and saved registers)
+        self.saved = list(saved)  # numbers of the registers saved, ascending
 
 
 def as_fn(f):
@@ -241,10 +249,12 @@ def as_fn(f):
 
 
 def location(var):
-    """DWARF location expression: the register, or A5 plus the offset."""
+    """DWARF location expression: the register, or an offset from the frame
+    base, which is the CFA. SAS/C's offsets count from the stack pointer on
+    entry, where the return address is, and the CFA is 4 above that."""
     if var.reg is not None:
         return bytes([0x50 + var.reg])  # DW_OP_reg0 + n (D0-D7 = 0-7, A0-A7 = 8-15)
-    return bytes([0x7D]) + sleb(var.offset)  # DW_OP_breg13: A5 + offset
+    return bytes([0x91]) + sleb(var.offset - 4)  # DW_OP_fbreg
 
 
 def debug_info(cu_name, comp_dir, code_size, functions, line_offset=0):
@@ -262,7 +272,7 @@ def debug_info(cu_name, comp_dir, code_size, functions, line_offset=0):
         abbrev += uleb(attr) + uleb(form)
     abbrev += b"\0\0"
     abbrev += uleb(3) + uleb(0x2E) + bytes([1])  # subprogram with variables
-    for attr, form in ((0x03, 0x08), (0x11, 0x01), (0x12, 0x01)):
+    for attr, form in ((0x03, 0x08), (0x11, 0x01), (0x12, 0x01), (0x40, 0x0A)):  # + frame_base (block1)
         abbrev += uleb(attr) + uleb(form)
     abbrev += b"\0\0"
     for code, tag in ((4, 0x34), (5, 0x05)):  # variable, formal_parameter
@@ -307,7 +317,7 @@ def debug_info(cu_name, comp_dir, code_size, functions, line_offset=0):
             dies += uleb(2) + cstr(fn.name) + struct.pack(">II", fn.low, fn.high) + bytes([1])
             continue
         refs = [type_ref(v.type) for _, v in variables]  # types first: DIEs can't nest here
-        dies += uleb(3) + cstr(fn.name) + struct.pack(">II", fn.low, fn.high)
+        dies += uleb(3) + cstr(fn.name) + struct.pack(">II", fn.low, fn.high) + bytes([1, 0x9C])  # DW_OP_call_frame_cfa
         for (code, v), ref in zip(variables, refs):
             expr = location(v)
             dies += uleb(code) + cstr(v.name) + struct.pack(">I", ref) + bytes([len(expr)]) + expr
@@ -318,42 +328,93 @@ def debug_info(cu_name, comp_dir, code_size, functions, line_offset=0):
 
 
 # DWARF register numbers for m68k: D0-D7 are 0-7, A0-A7 8-15, the return
-# address column (the PC) 24. A7 is the stack pointer, A5 SAS/C's frame pointer.
-SP, A5, RA = 15, 13, 24
-OP_LINK_A5 = 0x4E55  # link a5,#disp (word displacement follows)
-OP_MOVEM_PUSH = 0x48E7  # movem.l regs,-(sp) (the register mask follows)
-PROLOGUE_BYTES = 40  # how far into a function to look for its register push
+# address column (the PC) 24. A7 is the stack pointer.
+SP, RA = 15, 24
+PROLOGUE_BYTES = 48  # how far into a function to look for its stack adjustments
+CLEANUP_WINDOW = 16  # how far after a call to look for the code that pops its arguments
 
 
-def prologue(code, low, high):
-    """What a SAS/C function does with the stack at its start: `(link, push)`
-    where `link` is `(address after the link, bytes of locals)` or None,
-    and `push` is `(address after the push, [register numbers saved])` or
-    None. SAS/C emits a stack check, then `link a5` when it has stack locals,
-    then `movem.l regs,-(sp)`; small functions have only the push."""
-    end = min(high, low + PROLOGUE_BYTES, len(code) - 3)
-    link = push = None
-    at = low
-    while at + 4 <= end:
-        (word,) = struct.unpack_from(">H", code, at)
-        if word == OP_LINK_A5 and link is None and push is None:
-            (disp,) = struct.unpack_from(">h", code, at + 2)
-            link = (at + 4, -disp)
-            at += 4
-        elif word == OP_MOVEM_PUSH and push is None:
-            (mask,) = struct.unpack_from(">H", code, at + 2)
-            # Predecrement masks are reversed: bit 0 is A7, bit 15 is D0.
-            regs = sorted(15 - bit for bit in range(16) if mask & (1 << bit))
-            push = (at + 4, regs)
-            break
-        else:
+def stack_change(code, at):
+    """`(bytes, length)` if the word at `at` starts an instruction SAS/C uses
+    in a prologue to make room on the stack (`subq #n,sp`, `suba #n,sp`,
+    `lea -n(sp),sp`) or to save registers (`movem.l regs,-(sp)`,
+    `move.l reg,-(sp)`): the number of bytes it pushes and its length."""
+    (word,) = struct.unpack_from(">H", code, at)
+    if word == 0x48E7 and at + 4 <= len(code):  # movem.l regs,-(sp): a reversed mask
+        (mask,) = struct.unpack_from(">H", code, at + 2)
+        return 4 * bin(mask).count("1"), 4
+    if word & 0xFFF0 == 0x2F00:  # move.l Dn/An,-(sp)
+        return 4, 2
+    if word & 0xF1FF in (0x514F, 0x518F):  # subq.w/.l #n,sp
+        return ((word >> 9) & 7) or 8, 2
+    if word == 0x9EFC and at + 4 <= len(code):  # suba.w #n,sp
+        return struct.unpack_from(">H", code, at + 2)[0], 4
+    if word == 0x9FFC and at + 6 <= len(code):  # suba.l #n,sp
+        return struct.unpack_from(">I", code, at + 2)[0], 6
+    if word == 0x4FEF and at + 4 <= len(code):  # lea -n(sp),sp
+        (disp,) = struct.unpack_from(">h", code, at + 2)
+        if disp < 0:
+            return -disp, 4
+    return None
+
+
+def prologue_end(code, low, high, frame):
+    """The address after the stack adjustments of a function's prologue, found
+    by adding them up until they come to `frame` (the bytes of stack the
+    function uses below its return address, from SRC6): scanning on past
+    that would take an argument push in the body for a register save. None
+    if they don't add up."""
+    end = min(high, low + PROLOGUE_BYTES)
+    at, total = low, 0
+    while at + 2 <= min(end, len(code)):
+        change = stack_change(code, at)
+        if change is None:
             at += 2
-    return link, push
+            continue
+        total += change[0]
+        at += change[1]
+        if total == frame:
+            return at
+        if total > frame:
+            return None
+    return None
+
+
+def call_end(code, at):
+    """The address after the call instruction at `at`, or None if it isn't
+    one: bsr.s/.w, jsr abs.l, jsr d16(An) or d16(pc)."""
+    (word,) = struct.unpack_from(">H", code, at)
+    if word & 0xFF00 == 0x6100:
+        return at + (4 if word & 0xFF == 0 else 2)
+    if word == 0x4EB9:
+        return at + 6
+    if word & 0xFFF8 == 0x4EA8 or word == 0x4EBA:
+        return at + 4
+    return None
+
+
+def cleanup(code, at):
+    """`(bytes, length)` if the instruction at `at` pops bytes from the stack
+    after a call (`addq #n,sp`, `lea n(sp),sp`, `adda #n,sp`), else (0, 0)."""
+    if at + 2 > len(code):
+        return 0, 0
+    (word,) = struct.unpack_from(">H", code, at)
+    if word & 0xF1FF in (0x504F, 0x508F):
+        return ((word >> 9) & 7) or 8, 2
+    if at + 4 <= len(code):
+        (arg,) = struct.unpack_from(">H", code, at + 2)
+        if word == 0x4FEF and arg < 0x8000:
+            return arg, 4
+        if word == 0xDEFC:
+            return arg, 4
+    return 0, 0
 
 
 def advance(delta):
     """DW_CFA_advance_loc for `delta` bytes (code alignment is 2)."""
     units = delta // 2
+    if units == 0:
+        return b""
     if units < 0x40:
         return bytes([0x40 | units])
     if units < 0x100:
@@ -362,28 +423,47 @@ def advance(delta):
 
 
 def frame_instructions(code, fn):
-    """CFI for `fn`: the CFA is sp+4 on entry; `link a5` makes it a5+8, and
-    each register push says where the registers went."""
-    link, push = prologue(code, fn.low, fn.high)
+    """CFI for `fn`: the CFA is sp+4 on entry; once the prologue has made its
+    room and saved its registers it is sp+4+frame, with the registers at the
+    bottom of the frame. SAS/C callers push arguments and pop them after the
+    call, so around each call the stack pointer is lower than the frame says."""
+    end = prologue_end(code, fn.low, fn.high, fn.frame) if fn.frame else None
+    if fn.frame and end is None:
+        return b""  # not the shape this knows: say nothing rather than something wrong
     out = bytearray()
-    at = fn.low
-    cfa_offset = 4  # CFA = base register + this
-    base_is_a5 = False
-    if link is not None:
-        out += advance(link[0] - at) + bytes([0x0C]) + uleb(A5) + uleb(8)  # DW_CFA_def_cfa a5, 8
-        out += bytes([0x80 | A5]) + uleb(2)  # a5 saved at CFA-8
-        at, cfa_offset, base_is_a5 = link[0], 8, True
-    if push is not None:
-        after, regs = push
-        out += advance(after - at)
-        n = len(regs)
-        if not base_is_a5:
-            out += bytes([0x0E]) + uleb(cfa_offset + 4 * n)  # DW_CFA_def_cfa_offset
-            top = cfa_offset + 4 * n  # distance of the lowest saved register below the CFA
-        else:
-            top = cfa_offset + link[1] + 4 * n
-        for index, reg in enumerate(regs):
-            out += bytes([0x80 | reg]) + uleb((top - 4 * index) // 4)
+    at, base = fn.low, 4
+    if end is not None:
+        total = 4 + fn.frame
+        out += advance(end - at) + bytes([0x0E]) + uleb(total)  # DW_CFA_def_cfa_offset
+        for index, reg in enumerate(fn.saved):  # lowest register at the lowest address
+            out += bytes([0x80 | reg]) + uleb((total - 4 * index) // 4)  # DW_CFA_offset
+        at, base = end, total
+    cursor = at
+    limit = min(fn.high, len(code))
+    while cursor + 2 <= limit:
+        stop = call_end(code, cursor)
+        if stop is None:
+            cursor += 2
+            continue
+        # SAS/C pops a call's arguments itself, not always at once: look for the
+        # `addq #n,sp` (or the like) in the next few instructions, giving up
+        # at another call, which would make the amount ambiguous.
+        popped, after = 0, None
+        probe = stop
+        while probe + 2 <= min(limit, stop + CLEANUP_WINDOW):
+            if call_end(code, probe) is not None:
+                break
+            popped, length = cleanup(code, probe)
+            if popped:
+                after = probe + length
+                break
+            probe += 2
+        if not popped:
+            cursor = stop
+            continue
+        out += advance(cursor - at) + bytes([0x0E]) + uleb(base + popped)  # arguments pushed
+        out += advance(after - cursor) + bytes([0x0E]) + uleb(base)  # popped again
+        at = cursor = after
     return bytes(out)
 
 
@@ -485,7 +565,7 @@ def main():
     if sum(h.kind == HUNK_CODE for h in hunks) > 1:
         print("hunk2dwarf: warning: more than one code hunk; only the first is converted", file=sys.stderr)
     # Entries past the end of the code belong to something else.
-    code.lines = [entry for entry in code.lines if entry[2] <= code.size]
+    code.lines = [entry for entry in code.lines if entry[2] < code.size]
     if not code.lines:
         sys.exit(f"hunk2dwarf: {args.hunkfile}: no LINE debug data in the code hunk "
                  "(build with SAS/C DEBUG=LINE or DEBUG=FULL, and don't link with NODEBUG)")
@@ -493,24 +573,36 @@ def main():
     # SAS/C's SRC6 block names every function of the modules compiled with
     # DEBUG=SYMBOL or more, statics too, with their parameters and locals.
     # They take the place of the symbol table's entries at the same address.
-    modules = [m for m in (sasc_src6.parse_src6(p) for p in code.src6) if m]
-    src6 = [
-        Fn(f.name, m.base + f.offset, m.base + f.end, f.params, f.autos)
-        for m in modules
-        for f in m.functions
-    ]
+    modules = []
+    for payload in code.src6:
+        try:
+            module = sasc_src6.parse_src6(payload)
+        except (struct.error, IndexError, ValueError) as e:
+            print(f"hunk2dwarf: warning: skipping an SRC6 block I can't read ({e})", file=sys.stderr)
+            continue
+        if module is not None:
+            modules.append(module)
+
+    def strip(name):
+        return name[1:] if not args.keep_underscore and name.startswith("_") and len(name) > 1 else name
+
+    symbols = sorted((v, n) for n, v in code.symbols if v < code.size)
+    starts = sorted({v for v, _ in symbols} | {m.base + f.offset for m in modules for f in m.functions})
+
+    def next_start(after):
+        """The next distinct start after `after`, else the end of the code: a
+        function runs to it, so labels at one address (aliases) all get the
+        whole size, not zero."""
+        at = bisect.bisect_right(starts, after)
+        return starts[at] if at < len(starts) else code.size
+
+    src6 = []
+    for m in modules:
+        for f in m.functions:
+            low = m.base + f.offset
+            src6.append(Fn(f.name, low, min(m.base + f.end, next_start(low)), f.params, f.autos, f.frame, f.saved))
     covered = {f.low for f in src6}
-    ordered = sorted((v, n) for n, v in code.symbols if v < code.size and v not in covered)
-    starts = sorted({v for v, _ in ordered} | covered)
-    functions = []
-    for value, name in ordered:
-        # A function runs to the next *distinct* start, so labels at one
-        # address (aliases) all get the whole size, not zero.
-        later = [s for s in starts if s > value]
-        high = later[0] if later else code.size
-        if not args.keep_underscore and name.startswith("_") and len(name) > 1:
-            name = name[1:]
-        functions.append(Fn(name, value, high))
+    functions = [Fn(strip(n), v, next_start(v)) for v, n in symbols if v not in covered]
     functions = sorted(functions + src6, key=lambda f: (f.low, f.name))
 
     cu_name = map_path(code.lines[0][0], mappings)
@@ -523,9 +615,12 @@ def main():
     output = args.output or args.hunkfile + ".elf"
     with open(output, "wb") as f:
         f.write(elf)
-    # gdb relocates the hunk file's own symbols to the load address; one of
-    # them places the ELF too. `main` if there is one, else the first.
-    anchor = next((f for f in functions if f.name == "main"), functions[0] if functions else None)
+    # gdb relocates the hunk file's own symbols to the load address, and one of
+    # them places the ELF too: `main` if the symbol table has one, else its
+    # first. It has to be one of the hunk file's own symbols: SRC6's names
+    # are not in gdb's view of the hunk file.
+    from_symbols = [(v, strip(n)) for v, n in symbols]
+    anchor = next(((v, n) for v, n in from_symbols if n == "main"), from_symbols[0] if from_symbols else None)
     variables = sum(len(f.params) + len(f.autos) for f in functions)
     print(f"{output}: {len(code.lines)} line entries, {len(functions)} functions, "
           f"{variables} variables from {len(modules)} SRC6 module(s)")
@@ -536,7 +631,7 @@ def main():
         return
     script = output + ".gdb"
     with open(script, "w") as f:
-        f.write(GDB_SCRIPT.format(elf=os.path.abspath(output), anchor=anchor.name, offset=anchor.low))
+        f.write(GDB_SCRIPT.format(elf=os.path.abspath(output), anchor=anchor[1], offset=anchor[0]))
     print(f"gdb script {script}: `source` it after `target remote`")
 
 

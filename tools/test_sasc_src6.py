@@ -15,7 +15,7 @@ import sasc_src6_data as data  # noqa: E402
 
 def describe(var):
     kind = var.type[0] if var.type[0] != "*" else var.type[1][0] + "*"
-    where = f"reg{var.reg}" if var.reg is not None else f"A5{var.offset:+d}"
+    where = f"reg{var.reg}" if var.reg is not None else f"sp{var.offset:+d}"
     return f"{var.name}:{kind}@{where}"
 
 
@@ -46,13 +46,31 @@ class Src6(unittest.TestCase):
         self.assertEqual(
             [describe(v) for v in main.autos],
             [
-                "c1:char@A5-4", "c2:unsigned char@A5-56", "s1:short@A5-60",
-                "s2:unsigned short@A5-64", "i1:int@A5-68", "i2:unsigned int@A5-8",
-                "l1:long@A5-12", "l2:unsigned long@A5-16", "f1:float@A5-20",
-                "d1:double@A5-28", "p1:int*@A5-32", "p2:char*@A5-36",
+                "c1:char@sp-4", "c2:unsigned char@sp-56", "s1:short@sp-60",
+                "s2:unsigned short@sp-64", "i1:int@sp-68", "i2:unsigned int@sp-8",
+                "l1:long@sp-12", "l2:unsigned long@sp-16", "f1:float@sp-20",
+                "d1:double@sp-28", "p1:int*@sp-32", "p2:char*@sp-36",
             ],
             "the array `arr` is located but not decoded, so it is left out",
         )
+
+    def test_frame_size_and_saved_registers_come_from_the_function_record(self):
+        (main,) = s.parse_src6(data.G).functions
+        self.assertEqual((main.frame, main.saved), (16, [5, 6, 7, 13]))
+        two, main = s.parse_src6(data.D).functions
+        self.assertEqual((two.frame, two.saved, main.frame, main.saved), (4, [7], 0, []))
+        (t_main,) = s.parse_src6(data.T).functions
+        self.assertEqual((t_main.frame, t_main.saved), (68, []), "stack locals, no saved registers")
+
+    def test_an_id_of_a_kind_with_a_longer_record_ends_the_chain_and_what_follows(self):
+        area_at = 20 + 8  # the base word, tag, sizes, name length and the 8-byte name
+        mangled = bytearray(data.D)
+        id_at = area_at + 58  # `two`'s parameter `n`
+        self.assertEqual(mangled[id_at] & 0xFF, 0)
+        mangled[id_at] |= 0x40  # a flag this doesn't know
+        two, main = s.parse_src6(bytes(mangled)).functions
+        self.assertEqual((two.params, two.autos), ([], []), "left out, not decoded as something else")
+        self.assertEqual(main.name, "main", "the other function is still found")
 
     def test_something_that_is_not_a_version_6_block_is_not_decoded(self):
         self.assertIsNone(s.parse_src6(b"\0\0\0\0LINE" + bytes(40)))

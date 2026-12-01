@@ -285,32 +285,79 @@ class Hunk2Dwarf(unittest.TestCase):
 
     # --- SRC6: named static functions, variables, frame information ---
 
-    # `two` (22 bytes: a stack check, `moveml d6-d7,-(sp)`, filler) then `main`.
+    # `two` (22 bytes: a stack check, `move.l d7,-(sp)`, filler) then `main`.
     D_CODE = (
         bytes.fromhex("bfec02006500060a")  # cmp.l 512(a4),sp ; bcs.w
-        + bytes.fromhex("48e70300")  # movem.l d6-d7,-(sp)
-        + bytes.fromhex("4e71") * 4 + bytes.fromhex("4e75")  # nop x4 ; rts
+        + bytes.fromhex("2f07")  # move.l d7,-(sp)
+        + bytes.fromhex("4e71") * 5 + bytes.fromhex("4e75")  # nop x5 ; rts
         + bytes.fromhex("4e71") * 10 + bytes.fromhex("4e75")  # main: nops ; rts
     )
 
-    def test_prologue_finds_the_register_push_and_a_frame_link(self):
-        push_only = h.prologue(self.D_CODE, 0, 22)
-        self.assertEqual(push_only, (None, (12, [6, 7])))
-        linked = bytes.fromhex("4e55ffbc48e70100") + bytes(8)  # link a5,#-68 ; movem.l d7,-(sp)
-        self.assertEqual(h.prologue(linked, 0, 16), ((4, 68), (8, [7])))
-        self.assertEqual(h.prologue(bytes.fromhex("4e75") * 8, 0, 16), (None, None), "a leaf with nothing")
+    def test_stack_change_recognises_what_a_prologue_uses_and_nothing_else(self):
+        def change(hexcode):
+            return h.stack_change(bytes.fromhex(hexcode) + bytes(4), 0)
+
+        self.assertEqual(change("48e70300"), (8, 4), "movem.l d6-d7,-(sp)")
+        self.assertEqual(change("48e70700"), (12, 4), "movem.l d5-d7,-(sp)")
+        self.assertEqual(change("2f07"), (4, 2), "move.l d7,-(sp)")
+        self.assertEqual(change("514f"), (8, 2), "subq.w #8,sp")
+        self.assertEqual(change("594f"), (4, 2), "subq.w #4,sp")
+        self.assertEqual(change("9efc0044"), (68, 4), "suba.w #68,sp")
+        self.assertEqual(change("4feffff4"), (12, 4), "lea -12(sp),sp")
+        self.assertIsNone(change("4fef000c"), "lea 12(sp),sp pops")
+        self.assertIsNone(change("4e75"), "rts")
+        self.assertIsNone(change("584f"), "addq.w #4,sp pops")
+
+    def test_prologue_end_stops_when_the_adjustments_come_to_the_frame_size(self):
+        # subq #8,sp ; movem.l d6-d7,-(sp) ; then an argument push that looks
+        # just like a register save, which must not count.
+        code = bytes.fromhex("514f48e703002f07") + bytes(8)
+        self.assertEqual(h.prologue_end(code, 0, 16, 16), 6)
+        self.assertEqual(h.prologue_end(code, 0, 16, 20), 8, "the push is counted if the frame says so")
+        self.assertIsNone(h.prologue_end(code, 0, 16, 5), "overshoots: not this shape")
+        self.assertIsNone(h.prologue_end(bytes.fromhex("4e75") * 8, 0, 16, 4), "nothing to add up")
 
     def test_frame_instructions_describe_where_the_registers_went(self):
-        fn = h.Fn("two", 0, 22)
-        # advance 12 bytes, CFA = sp+12, d6 at CFA-12 and d7 at CFA-8.
-        self.assertEqual(h.frame_instructions(self.D_CODE, fn), bytes([0x46, 0x0E, 12, 0x86, 3, 0x87, 2]))
-        linked = bytes.fromhex("4e55ffbc48e70100") + bytes(8)
-        # link: CFA = a5+8 with a5 at CFA-8; then d7 at CFA-8-68-4.
+        fn = h.Fn("two", 0, 22, frame=4, saved=[7])
+        # advance 10 bytes, CFA = sp+8, d7 at CFA-8.
+        self.assertEqual(h.frame_instructions(self.D_CODE, fn), bytes([0x45, 0x0E, 8, 0x87, 2]))
+        # Two registers and eight bytes of locals: CFA = sp+20, d6 at CFA-20, d7 at CFA-16.
+        two_regs = bytes.fromhex("514f48e70300") + bytes(8)
         self.assertEqual(
-            h.frame_instructions(linked, h.Fn("f", 0, 16)),
-            bytes([0x42, 0x0C, 13, 8, 0x8D, 2, 0x42, 0x87, 20]),
+            h.frame_instructions(two_regs, h.Fn("f", 0, 14, frame=16, saved=[6, 7])),
+            bytes([0x43, 0x0E, 20, 0x86, 5, 0x87, 4]),
         )
-        self.assertEqual(h.frame_instructions(bytes.fromhex("4e75") * 8, h.Fn("leaf", 0, 16)), b"")
+        self.assertEqual(h.frame_instructions(self.D_CODE, h.Fn("leaf", 0, 22)), b"", "no frame, nothing to say")
+        self.assertEqual(h.frame_instructions(self.D_CODE, h.Fn("odd", 0, 22, frame=4000)), b"", "doesn't add up")
+
+    def test_a_call_with_pushed_arguments_lowers_the_cfa_until_they_are_popped(self):
+        code = (
+            bytes.fromhex("bfec02006500060a")  # stack check
+            + bytes.fromhex("2f07")  # 8: move.l d7,-(sp)  (the saved register)
+            + bytes.fromhex("2f06")  # 10: move.l d6,-(sp)  (an argument)
+            + bytes.fromhex("61000010")  # 12: bsr.w
+            + bytes.fromhex("4e71")  # 16: something between the call and the pop
+            + bytes.fromhex("584f")  # 18: addq.w #4,sp
+            + bytes.fromhex("4e75")  # 20: rts
+        )
+        fn = h.Fn("f", 0, 22, frame=4, saved=[7])
+        self.assertEqual(
+            h.frame_instructions(code, fn),
+            bytes([0x45, 0x0E, 8, 0x87, 2,  # prologue: CFA = sp+8, d7 at CFA-8
+                   0x41, 0x0E, 12,  # the call: 4 bytes of arguments on the stack
+                   0x44, 0x0E, 8]),  # popped at 20
+        )
+
+    def test_two_calls_before_a_cleanup_give_no_rows_for_the_first(self):
+        # The first call's pushes can't be told from the second's: say nothing for it.
+        code = (
+            bytes.fromhex("bfec02006500060a2f07")
+            + bytes.fromhex("61000010")  # 10: bsr.w, no cleanup before the next call
+            + bytes.fromhex("61000010")  # 14: bsr.w
+            + bytes.fromhex("584f4e75")  # 18: addq.w #4,sp ; rts
+        )
+        out = h.frame_instructions(code, h.Fn("f", 0, 22, frame=4, saved=[7]))
+        self.assertEqual(out, bytes([0x45, 0x0E, 8, 0x87, 2, 0x42, 0x0E, 12, 0x43, 0x0E, 8]))
 
     def test_the_debug_info_is_well_formed_and_its_type_references_resolve(self):
         n = src6.Var("n", ("int", 4, "signed"), 7, None)
@@ -338,7 +385,7 @@ class Hunk2Dwarf(unittest.TestCase):
             elif code in (2, 3):  # subprogram
                 end = info.index(b"\0", at)
                 names.append(info[at:end].decode())
-                at = end + 1 + 8 + (1 if code == 2 else 0)
+                at = end + 1 + 8 + (1 if code == 2 else 2)  # the external flag, or the frame base
                 depth += code == 3
             elif code in (4, 5):  # variable, parameter
                 end = info.index(b"\0", at)
@@ -374,6 +421,26 @@ class Hunk2Dwarf(unittest.TestCase):
         self.assertIn("&'main' - 54", script)
         self.assertIn("1 variables from 1 SRC6 module", out)
         self.assertIn(b".debug_frame", LAST_ELF)
+        self.assertIn(bytes([0x45, 0x0E, 8, 0x87, 2]), LAST_ELF, "two's frame info: d7 saved at CFA-8")
+
+    def test_a_hunk_with_memory_flag_longwords_is_read_past_them(self):
+        code = bytes.fromhex("4e714e75") * 2
+        blob = long(h.HUNK_HEADER, 0, 1, 0, 0, 0xC0000002, 0x00000001)  # both memory bits: a flags longword
+        blob += long(h.HUNK_CODE, 0xC0000002, 0x00000001) + code + long(h.HUNK_END)
+        (hunk,) = h.parse_hunks(blob)
+        self.assertEqual((hunk.size, hunk.data), (8, code))
+
+    def test_a_truncated_or_unreadable_src6_block_still_leaves_the_line_data(self):
+        broken = bytearray(src6_data.A)
+        broken[20 + 8 + 0:20 + 8 + 4] = struct.pack(">I", 0x7FFFFFFF)  # the GIH offset: far outside
+        blob = hunk_file([("_main", 0)], [(3, 0)], bytes.fromhex("4e75") * 6, bytes(broken))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code, out, _, _ = run_tool(blob)
+        self.assertIsNone(code)
+        self.assertIsNotNone(LAST_ELF, "the ELF is still written")
+        self.assertIn("skipping an SRC6 block", err.getvalue())
+        self.assertIn("1 line entries", out)
 
     def test_leb128(self):
         self.assertEqual(h.uleb(0), b"\0")

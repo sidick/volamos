@@ -49,8 +49,17 @@ first ID without the "next" flag. An ID is 13 bytes:
     u8   flags: 0x02 next, 0x10 pointer to the type, 0x20 array
     u16  ?                    u16  name
     u32  attr: low byte the type, bit 0x20 of the top byte "in a register"
-    i32  where: a register number (D0-D7 = 0-7, A0-A7 = 8-15) or an offset
-         from A5, the frame pointer
+    i32  where: a register number (D0-D7 = 0-7, A0-A7 = 8-15), or an offset
+         from the stack pointer *as it was on entry* (where the return
+         address is): -4 is the first longword below it, +4 the first
+         parameter on the stack. SAS/C has no frame pointer for these.
+
+The frame, from the entry stack pointer down: the return address, the stack
+locals, then the registers the function saves (lowest register at the
+lowest address); `afstrt` in the FUNC is the size of locals and saved
+registers together. Callers push arguments before a call and pop them
+after, so the stack pointer at the call is lower than at the caller's own
+frame.
 """
 
 import struct
@@ -78,18 +87,21 @@ ATTR_IN_REGISTER = 0x20  # in the attr's top byte
 class Var:
     """A parameter or local: `type` is `(name, size, encoding)` or
     `("*", base)` for a pointer to one; `reg` a register number or None;
-    `offset` the offset from A5 when it is not in a register."""
+    `offset` its offset from the entry stack pointer when it is not in a
+    register."""
 
     def __init__(self, name, type_, reg, offset):
         self.name, self.type, self.reg, self.offset = name, type_, reg, offset
 
 
 class Function:
-    def __init__(self, name, offset, first_line, last_line, params, autos):
+    def __init__(self, name, offset, first_line, last_line, params, autos, frame=0, saved=()):
         self.name = name
         self.offset = offset  # in the module's code
         self.first_line, self.last_line = first_line, last_line
         self.params, self.autos = params, autos
+        self.frame = frame  # `afstrt`: bytes of stack below the return address
+        self.saved = list(saved)  # numbers of the registers it saves, ascending
         self.end = None  # filled by Module: where the next function starts
 
 
@@ -113,8 +125,10 @@ def _string(table, offset):
 
 def _read_ids(area, at, strings):
     """The chain of IDs from `at`, ending at the first without the next
-    flag, and the offset after it. Variables whose type isn't decoded
-    (arrays, structures, unknown codes) are left out."""
+    flag, and the offset after it, or None for the offset if the chain
+    cannot be followed to its end (a record of a kind this doesn't know the
+    length of): what follows it is then unknown too. Variables whose type
+    isn't decoded (arrays, unknown codes) are left out."""
     out = []
     while at + ID_SIZE <= len(area):
         flags = area[at]
@@ -123,15 +137,15 @@ def _read_ids(area, at, strings):
         (where,) = struct.unpack_from(">i", area, at + 9)
         at += ID_SIZE
         if flags & ~(ID_NEXT | ID_POINTER | ID_ARRAY):
-            break  # an aggregate or something else with a longer record
+            return out, None  # an aggregate or something with a longer record
         base = BASE_TYPES.get(attr & 0xFF)
         if base is not None and not flags & ID_ARRAY:
             type_ = ("*", base) if flags & ID_POINTER else base
             in_register = bool((attr >> 24) & ATTR_IN_REGISTER)
             out.append(Var(name, type_, where if in_register else None, None if in_register else where))
         if not flags & ID_NEXT:
-            break
-    return out, at
+            return out, at
+    return out, None
 
 
 def parse_src6(payload):
@@ -168,10 +182,14 @@ def parse_src6(payload):
         cursor = off + FUNC_SIZE
         if has & FUNC_PARMS:
             params, cursor = _read_ids(area, cursor, strings)
-        if has & FUNC_AUTOS:
+        if has & FUNC_AUTOS and cursor is not None:
             autos, cursor = _read_ids(area, cursor, strings)
+        mask = _u16(func, 22)
         functions.append(
-            Function(_string(strings, _u16(func, 4)), _u32(func, 10), first, first + d, params, autos)
+            Function(
+                _string(strings, _u16(func, 4)), _u32(func, 10), first, first + d, params, autos,
+                frame=_u16(func, 16), saved=[r for r in range(16) if mask & (1 << r)],
+            )
         )
     functions.sort(key=lambda f: f.offset)
     for i, f in enumerate(functions):
