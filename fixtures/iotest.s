@@ -21,8 +21,10 @@
 ;   10-11. amiga.lib BeginIO with IOF_QUICK (TR_GETSYSTIME): the flag is
 ;      kept and no message is posted.
 ;   12. BeginIO with io_Flags 0: the request is replied to the port.
-;   13-14. BeginIO with IOF_QUICK of a 20 ms TR_ADDREQUEST: completes
-;      inside BeginIO, flag kept, io_Error 0, nothing on the port.
+;   13-14. BeginIO with IOF_QUICK of a 20 ms TR_ADDREQUEST: as on real
+;      timer.device the request is asynchronous -- IOF_QUICK cleared and
+;      CheckIO says in progress -- so the caller WaitIOs (devsoak's
+;      op_do_sync SUBMIT_QUICK idiom): io_Error 0, port empty.
 ;   15-18. BeginIO with io_Flags 0 of a 50 ms TR_ADDREQUEST: CheckIO says
 ;      in progress, WaitIO returns 0, CheckIO then says done, and the
 ;      port is empty.
@@ -182,10 +184,15 @@ start:
         move.b  #1,IO_FLAGS(a1)
         bsr     beginio
         move.l  tr,a1
-        btst    #0,IO_FLAGS(a1)
-        beq     fail13
-        tst.b   IO_ERROR(a1)
+        btst    #0,IO_FLAGS(a1)         ; IOF_QUICK cleared: async
         bne     fail13
+        jsr     -468(a6)                ; CheckIO: in progress
+        tst.l   d0
+        bne     fail13
+        move.l  tr,a1
+        jsr     -474(a6)                ; WaitIO
+        tst.l   d0
+        bne     fail14
         bsr     portempty
         bne     fail14
 

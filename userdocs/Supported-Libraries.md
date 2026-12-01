@@ -380,8 +380,11 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `AbortIO` at -36), so amiga.lib's `BeginIO()`, which jumps through
   `io_Device`, works and leaves `io_Flags` as you set them. A `DoIO`,
   `SendIO`, `WaitIO` or `AbortIO` on a request whose `io_Device` is not
-  an open device (it never opened, or its `OpenDevice` failed) stops the
-  run with an error naming the call.
+  an open device (it never opened, its `OpenDevice` failed, or it was
+  closed) stops the run with an error naming the call. `OpenDevice`
+  leaves the request marked replied, so `CheckIO` on one that was never
+  sent says it is done, and sets `io_Device` to `NULL` if it fails;
+  `CloseDevice` sets `io_Device` and `io_Unit` to -1.
 - `Alert`, `RawDoFmt` (a field width or precision is capped at 4096).
 - `SetFunction` (`A1` = library, `A0.W` = the function's offset, `D0` = the
   new function, as in the NDK) — patches a single library jump-table
@@ -573,10 +576,9 @@ with `IOERR_ABORTED`, if another task aborts its request.
 A synchronous `DoIO(TR_ADDREQUEST)` suspends only the calling task,
 as `Delay()` does: the other tasks run until its time is up, measured
 in microseconds, and a request that is due at once (`{0, 0}`) still
-gives them a turn. amiga.lib's `BeginIO` with `IOF_QUICK` set does the
-same and leaves the flag set, so no `WaitIO` is needed; a real
-`timer.device` clears `IOF_QUICK` for `TR_ADDREQUEST` and replies later,
-which code checking the flag after `BeginIO` handles either way.
+gives them a turn. amiga.lib's `BeginIO` of a `TR_ADDREQUEST` is
+asynchronous even with `IOF_QUICK` set, as on a real `timer.device`: the
+flag is cleared and the request is replied when its time comes.
 
 A `TR_ADDREQUEST` follows its unit, as on a real machine, so the unit
 you pass to `OpenDevice` decides what `tr_time` means (a request copied

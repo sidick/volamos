@@ -3273,28 +3273,31 @@ fn run_io_request(mem: &mut dyn AddressSpace, ioreq: u32) -> i8 {
 /// complete at once, in [`run_io_request`]; `crate::execio` replies them
 /// to their port unless they were sent quick.
 ///
-/// `TR_ADDREQUEST` sent quick (`DoIO`, or amiga.lib `BeginIO` with
-/// `IOF_QUICK`) waits here for its time, keeping `IOF_QUICK`: it
-/// suspends only the calling task, the way `Delay` does
+/// `TR_ADDREQUEST` through `DoIO` waits here for its time, keeping
+/// `IOF_QUICK`: it suspends only the calling task, the way `Delay` does
 /// ([`crate::dosdate::block_current_for`]), so the other tasks run until
 /// its time is up -- to the microsecond, so a `sleep_for(100us)` loop
 /// gives them the CPU too -- and no message is ever posted, as for any
 /// quick request. A request already due when it starts (`{0, 0}`, which
 /// code uses as a yield) still gives the other ready tasks a turn, as the
-/// timer's reply does on real hardware. Real `timer.device` always clears
-/// `IOF_QUICK` for `TR_ADDREQUEST` and replies later; honouring the flag
-/// instead is what the exec autodocs permit any device ("This function
+/// timer's reply does on real hardware. Real `timer.device` clears
+/// `IOF_QUICK` and replies later, and `DoIO` then `WaitIO`s; completing it
+/// in place is what the exec autodocs permit any device ("This function
 /// first tries to complete the IO via the 'Quick I/O' mechanism", `DoIO`),
-/// keeps `DoIO` one trap, and leaves the reply port and its signal bit
-/// untouched, as they always have been here.
+/// gives the caller the same wait, and leaves the reply port and its
+/// signal bit untouched, as they always have been here.
 ///
-/// `TR_ADDREQUEST` sent without `IOF_QUICK` (`SendIO`) is kept in
-/// [`PendingTimers`] and completed -- replied -- once its deadline
-/// passes (issue #237); see that type's doc for why it cannot just sleep.
+/// Every other `TR_ADDREQUEST` -- `SendIO`, and amiga.lib `BeginIO` with
+/// or without `IOF_QUICK` -- is asynchronous, as on real `timer.device`:
+/// `IOF_QUICK` is cleared, the request is kept in [`PendingTimers`] and
+/// completed -- replied -- once its deadline passes (issue #237; see that
+/// type's doc for why it cannot just sleep), and `AbortIO` can cancel it.
+/// A `BeginIO` caller that started a timeout this way must not find
+/// itself asleep inside `BeginIO`.
 fn timer_begin_io<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
     ioreq: u32,
-    _call: IoCall,
+    call: IoCall,
 ) -> Result<BeginIo, DispatchError> {
     if ctx.mem.read_u16(ioreq + IO_COMMAND_OFFSET) != TR_ADDREQUEST {
         let error = run_io_request(ctx.mem, ioreq);
@@ -3302,7 +3305,10 @@ fn timer_begin_io<C: Cpu + 'static>(
         return Ok(BeginIo::Done);
     }
     let duration = timer_request_duration(&*ctx.cpu, ctx.mem, ioreq);
-    if ctx.mem.read_u8(ioreq + IO_FLAGS_OFFSET) & IOF_QUICK == 0 {
+    let flags = ctx.mem.read_u8(ioreq + IO_FLAGS_OFFSET);
+    if flags & IOF_QUICK == 0 || !call.is_do_io() {
+        ctx.mem
+            .write_u8(ioreq + IO_FLAGS_OFFSET, flags & !IOF_QUICK);
         ctx.timers.push(
             ioreq,
             std::time::Instant::now() + duration,
@@ -7157,7 +7163,7 @@ mod tests {
         timers.push(0x1600, deadline, 0x2000);
         timers.remove_owned_by(0x1000);
         assert!(
-            !timers.request_deadline(0x1500).is_some(),
+            timers.request_deadline(0x1500).is_none(),
             "the exiting task's own entry must be dropped"
         );
         assert!(
@@ -7175,7 +7181,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         timers.push(0x1500, deadline, 0x1000);
         assert!(timers.remove(0x1500));
-        assert!(!timers.request_deadline(0x1500).is_some());
+        assert!(timers.request_deadline(0x1500).is_none());
     }
 
     #[test]

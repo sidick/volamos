@@ -1486,8 +1486,9 @@ against `timer.device`, step by step, each failing step printing `ERR`
 and exiting with its own code (the list is in the source's header):
 `SendIO` of a command that completes at once is replied to the reply
 port; `DoIO` and amiga.lib's `BeginIO` (a jump through `io_Device`-30)
-with `IOF_QUICK` complete without a message; `BeginIO` with `io_Flags` 0
-is replied; `CheckIO` before and after a `TR_ADDREQUEST` completes;
+with `IOF_QUICK` complete `TR_GETSYSTIME` without a message; `BeginIO`
+with `io_Flags` 0 is replied; a `TR_ADDREQUEST` through `BeginIO` stays
+asynchronous even with `IOF_QUICK`, as on real `timer.device`; `CheckIO` before and after a `TR_ADDREQUEST` completes;
 `AbortIO` of a pending request through exec and through the device's
 `-36` vector (`WaitIO` returns `IOERR_ABORTED` at once), and of a
 completed one (no effect); requests in flight from the main task and an

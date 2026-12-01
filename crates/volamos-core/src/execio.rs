@@ -215,6 +215,12 @@ impl IoCall {
         }
     }
 
+    /// Whether this is exec's `DoIO`, which waits for the request whatever
+    /// the device does, so a device may complete it synchronously.
+    pub(crate) fn is_do_io(&self) -> bool {
+        self.library == "exec.library" && self.lvo == -456
+    }
+
     /// A [`DispatchError::HandlerFailed`] naming this call.
     pub(crate) fn fail(&self, message: String) -> DispatchError {
         DispatchError::HandlerFailed {
@@ -476,10 +482,24 @@ fn open_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     let unit = ctx.cpu.data_register(DataRegister(0));
     let ioreq = ctx.cpu.address_register(AddressRegister(1));
     let flags = ctx.cpu.data_register(DataRegister(1));
+    // The request starts out as exec leaves it before calling the
+    // device's Open (AROS `rom/exec/opendevice.c`): no error, the caller's
+    // flags, and replied -- so CheckIO/WaitIO on a request that was opened
+    // but never sent say "done" at once.
+    ctx.mem.write_u8(ioreq + IO_ERROR_OFFSET, 0);
+    ctx.mem.write_u8(ioreq + IO_FLAGS_OFFSET, flags as u8);
+    ctx.mem.write_u8(ioreq + LN_TYPE, NT_REPLYMSG);
     let error = match ctx.devices.by_name(&name) {
         Some(driver) => (driver.open)(ctx, ioreq, unit, flags)?,
         None => IOERR_OPENFAIL,
     };
+    if error != 0 {
+        // A failed open leaves no device behind: I/O on the request then
+        // fails loudly here (see `driver_for`), and `CloseDevice` of it is
+        // the harmless no-op exec.doc promises ("safe to CloseDevice() with
+        // an IORequest that ... failed to open").
+        ctx.mem.write_u32(ioreq + IO_DEVICE_OFFSET, 0);
+    }
     ctx.mem.write_u8(ioreq + IO_ERROR_OFFSET, error as u8);
     ctx.cpu
         .set_data_register(DataRegister(0), error as i32 as u32);
@@ -490,12 +510,17 @@ fn open_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// IORequest*`). No return value. Calls the device's `Close` if
 /// `io_Device` is a registered device, and is a no-op otherwise: real
 /// callers close a request whose `OpenDevice` failed (the real `C:/Date`
-/// does exactly that on its own failure path).
+/// does exactly that on its own failure path). After the device's `Close`,
+/// `io_Device` and `io_Unit` are set to -1, as AROS's
+/// `rom/exec/closedevice.c` does, so I/O on a closed request fails loudly
+/// (see `driver_for`) and a second `CloseDevice` is a no-op.
 fn close_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let ioreq = ctx.cpu.address_register(AddressRegister(1));
     let device = ctx.mem.read_u32(ioreq + IO_DEVICE_OFFSET);
     if let Some(driver) = ctx.devices.by_base(device) {
         (driver.close)(ctx, ioreq)?;
+        ctx.mem.write_u32(ioreq + IO_DEVICE_OFFSET, u32::MAX);
+        ctx.mem.write_u32(ioreq + IO_UNIT_OFFSET, u32::MAX);
     }
     Ok(())
 }
@@ -562,7 +587,8 @@ fn wait_io<C: Cpu + 'static>(
     let task = ctx.current_task;
     // Already recorded as waiting: finishing a wait an earlier trap of
     // this call started (woken by the reply, a deadline or an AbortIO).
-    let mut waited = ctx.timers.is_waiting(task, ioreq);
+    let retrap = ctx.timers.is_waiting(task, ioreq);
+    let mut waited = retrap;
     ctx.timers.fire_due(ctx.mem, ctx.tasks);
     if !is_complete(ctx.mem, ioreq) {
         let driver = driver_for(ctx, ioreq, call)?;
@@ -573,10 +599,14 @@ fn wait_io<C: Cpu + 'static>(
         }
     }
     ctx.timers.clear_waiter(task);
-    // A driver that slept with `Delay`'s machinery leaves the deadline
-    // memo behind when the request completed first; this task is in
-    // WaitIO, not Delay, so it is never this task's live Delay.
-    ctx.timers.remove_delay(task);
+    // A driver that slept with `Delay`'s machinery (timer.device's) leaves
+    // the deadline memo behind when the request completed first. Only on
+    // the re-trap of a WaitIO that blocked: then the memo is this wait's,
+    // never a Delay that a software interrupt running this WaitIO
+    // interrupted.
+    if retrap {
+        ctx.timers.remove_delay(task);
+    }
     let reply_port = ctx.mem.read_u32(ioreq + MN_REPLYPORT);
     if waited
         && let Some((owner, bit)) = crate::execlist::port_signal_target(ctx.mem, reply_port)
@@ -1072,6 +1102,49 @@ mod tests {
             rt.memory().read_u8(IOREQ + IO_ERROR_OFFSET) as i8,
             IOERR_OPENFAIL
         );
+    }
+
+    #[test]
+    fn an_opened_but_never_sent_request_is_done_for_check_io() {
+        // CreateIORequest-style NT_MESSAGE, then OpenDevice (Program::new):
+        // the common "if (CheckIO(tr)) { set up; SendIO(tr); }" kick-off.
+        let mut p = Program::new();
+        p.again(-468); // CheckIO
+        let (result, rt) = p.run();
+        assert_eq!(result.unwrap() as u32, IOREQ);
+        assert_eq!(rt.memory().read_u8(IOREQ + LN_TYPE), NT_REPLYMSG);
+    }
+
+    #[test]
+    fn close_device_trashes_io_device_so_later_io_fails_loudly() {
+        let mut p = Program::new();
+        p.again(-450); // CloseDevice
+        p.again(-450); // CloseDevice again: a no-op
+        p.io(CMD_AT_ONCE, -462); // SendIO on the closed request
+        let (result, rt) = p.run();
+        let message = loud_failure(result, "SendIO");
+        assert!(message.contains("not an open device"), "{message}");
+        assert_eq!(rt.memory().read_u32(IOREQ + IO_DEVICE_OFFSET), u32::MAX);
+        assert_eq!(rt.memory().read_u32(IOREQ + IO_UNIT_OFFSET), u32::MAX);
+    }
+
+    #[test]
+    fn a_failed_open_leaves_no_device_in_the_request() {
+        let mut p = Program::bare();
+        p.a1_ioreq();
+        // move.l #HELD_BASE,io_Device(a1): left over from an earlier open.
+        p.0.extend([
+            0x237C,
+            (HELD_BASE >> 16) as u16,
+            HELD_BASE as u16,
+            IO_DEVICE_OFFSET as u16,
+        ]);
+        p.0.extend([0x207C, ((NAME + 1) >> 16) as u16, (NAME + 1) as u16]);
+        p.0.extend([0x7000, 0x7200]);
+        p.call(-444); // OpenDevice("eld.device"): fails
+        let (result, rt) = p.run();
+        assert_eq!(result.unwrap(), i32::from(IOERR_OPENFAIL));
+        assert_eq!(rt.memory().read_u32(IOREQ + IO_DEVICE_OFFSET), 0);
     }
 
     #[test]
