@@ -295,6 +295,9 @@ pub struct SharedDisk {
     media: Rc<SharedMedia>,
     label: String,
     removable: bool,
+    /// Worked out once, when the image was added: nested runtimes share it
+    /// and do not read the disk's partition table again.
+    geometry: Geometry,
 }
 
 /// One disk behind `scsi.device`.
@@ -389,10 +392,25 @@ impl ScsiDevice {
     pub fn add_unit(
         &mut self,
         number: u32,
+        mut dev: Box<dyn BlockDevice>,
+        unit_struct: u32,
+        label: String,
+        removable: bool,
+    ) {
+        let geometry = crate::rdbdisk::geometry_of(&mut *dev);
+        self.add_unit_with(number, dev, unit_struct, label, removable, geometry);
+    }
+
+    /// As [`ScsiDevice::add_unit`], for a caller that has already worked out
+    /// the disk's geometry (and read its partition table to do it).
+    pub fn add_unit_with(
+        &mut self,
+        number: u32,
         dev: Box<dyn BlockDevice>,
         unit_struct: u32,
         label: String,
         removable: bool,
+        geometry: Geometry,
     ) {
         let dev: SharedBlockDevice = Rc::new(RefCell::new(dev));
         let media = Rc::new(SharedMedia {
@@ -409,6 +427,7 @@ impl ScsiDevice {
                 media,
                 label,
                 removable,
+                geometry,
             },
             unit_struct,
         );
@@ -418,7 +437,7 @@ impl ScsiDevice {
     /// the disk and its media state are shared, the guest-side state
     /// (`unit_struct`, open counts, held requests) is this runtime's own.
     pub fn attach(&mut self, disk: SharedDisk, unit_struct: u32) {
-        let geometry = crate::rdbdisk::geometry_of(&mut *disk.dev.borrow_mut());
+        let geometry = disk.geometry;
         self.units.insert(
             disk.number,
             ScsiUnit {
@@ -451,6 +470,7 @@ impl ScsiDevice {
                 media: Rc::clone(&unit.media),
                 label: unit.label.clone(),
                 removable: unit.removable,
+                geometry: unit.geometry,
             })
             .collect()
     }

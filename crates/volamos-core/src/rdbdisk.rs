@@ -88,15 +88,19 @@ impl PartitionTable {
     /// image, or a bare filesystem), `Err` with what is wrong if there is
     /// one that cannot be read.
     pub fn read(dev: &mut (impl BlockDevice + ?Sized)) -> Result<Option<Self>, String> {
+        // A disk shorter than the area an RDSK is looked for in cannot be
+        // scanned by `Rdb::parse` without reading past its end: look by hand,
+        // so that a read that fails after an RDSK was found is a real error.
         let total = dev.total_blocks();
+        if total < RDB_SEARCH_BLOCKS && !has_rdsk(dev, total)? {
+            return Ok(None);
+        }
         match Rdb::parse(&mut Source(dev)) {
             Ok(rdb) => {
                 let issues = rdb.validate().iter().map(ToString::to_string).collect();
                 Ok(Some(Self { rdb, issues }))
             }
             Err(RdbError::NoRdsk) => Ok(None),
-            // A disk too short to hold the search area has no table.
-            Err(RdbError::Io(e)) if total <= RDB_SEARCH_BLOCKS && is_past_end(&e) => Ok(None),
             Err(RdbError::BlockBytesMismatch { block_bytes, .. }) => Err(format!(
                 "the disk's RDB has {block_bytes}-byte blocks, and only {SECTOR_SIZE}-byte blocks \
                  are supported"
@@ -151,8 +155,17 @@ impl PartitionTable {
     }
 }
 
-fn is_past_end(e: &io::Error) -> bool {
-    e.kind() == io::ErrorKind::UnexpectedEof
+/// Whether any of the first `blocks` blocks of `dev` is an RDSK.
+fn has_rdsk(dev: &mut (impl BlockDevice + ?Sized), blocks: u64) -> Result<bool, String> {
+    let mut block = [0u8; SECTOR_SIZE as usize];
+    for lba in 0..blocks {
+        dev.read_blocks(lba, &mut block)
+            .map_err(|e| format!("can't read block {lba} of the disk: {e}"))?;
+        if block[..4] == *b"RDSK" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The geometry to report for `dev`: its RDB's if it has one it can use, and
