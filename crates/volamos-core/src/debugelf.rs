@@ -23,6 +23,12 @@
 //! - `.debug_info` and `.debug_abbrev`: one compile unit that covers the
 //!   code and points at the line table. That is all gdb needs to show
 //!   `file:line`, set breakpoints by line and step by line.
+//! - `.data` and `.bss`, with no contents: the first data and BSS hunks, at
+//!   the addresses the linker's layout gives them (after the hunks before
+//!   them), which gdb moves by the same `qOffsets` as the code. They hold
+//!   the file-scope variables `SRC6` describes, so `print init` and
+//!   `set var g = 42` work, `static`s included. A variable in any other
+//!   data hunk is left out, as gdb relocates only the first of each kind.
 //! - `.symtab`: the hunk's `HUNK_SYMBOL` names as functions, sized by
 //!   the next symbol. SAS/C prefixes every C name with `_`; when the
 //!   table has `_main` and no `main` that prefix is dropped, so that
@@ -44,6 +50,8 @@ use crate::sasc::{self, Encoding, Location, Module, Type, Var, base_type};
 const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
+const SHT_NOBITS: u32 = 8;
+const SHF_ALLOC_WRITE: u32 = 0x3;
 const SHF_ALLOC_EXEC: u32 = 0x6;
 const STT_FUNC_GLOBAL: u8 = 0x12;
 const EM_68K: u16 = 4;
@@ -90,14 +98,22 @@ pub fn build(file: &HunkFile, source_path: &dyn Fn(&str) -> String) -> Option<Ve
         }
     }
 
+    let (globals, data_sections) = locate_globals(file, &modules);
     let abbrev = abbreviations();
-    let info = debug_info(&comp_name, &comp_dir, code_size, &funcs, &modules);
+    let info = debug_info(&comp_name, &comp_dir, code_size, &funcs, &globals, &modules);
     let line = line_program(&lines, code_size);
     let frame = debug_frame(&hunk.data, &funcs, &modules);
     let (symtab, strtab) = symbols(&funcs);
-    Some(write_elf(
-        &hunk.data, &abbrev, &info, &line, &frame, &symtab, &strtab,
-    ))
+    Some(write_elf(&Parts {
+        code: &hunk.data,
+        abbrev: &abbrev,
+        info: &info,
+        line: &line,
+        frame: &frame,
+        symtab: &symtab,
+        strtab: &strtab,
+        data_sections: &data_sections,
+    }))
 }
 
 fn uleb(mut value: u32, out: &mut Vec<u8>) {
@@ -266,6 +282,108 @@ fn functions(code_size: u32, modules: &[Module], table: &[(String, u32)]) -> Vec
     out
 }
 
+/// A file-scope variable, placed in the linked hunks.
+struct Placed {
+    module: usize,
+    name: String,
+    ty: Type,
+    /// In the ELF's section for its hunk: the hunk's linked address plus
+    /// the variable's offset in it.
+    address: u32,
+    external: bool,
+}
+
+/// A section of the ELF for a data or BSS hunk, with no contents.
+struct DataSection {
+    name: &'static str,
+    address: u32,
+    size: u32,
+}
+
+/// Where each module's file-scope variables are in the linked hunks.
+///
+/// `SRC6` gives a variable's offset in its module's data or BSS, which the
+/// linker has placed somewhere in the executable: SAS/C's default puts both
+/// in one data hunk, the BSS after the data. The base comes from the
+/// `HUNK_SYMBOL` of any exported variable of the module (`_name`): the
+/// symbol's value less the variable's offset. A `static` has no symbol, and
+/// takes the base of its kind. A module with no exported variable of a kind,
+/// or whose variables disagree about the base, has none of that kind placed.
+///
+/// The ELF has a section for the first data hunk and the first BSS hunk, at
+/// their linked addresses (the sizes of the hunks before them): gdb moves
+/// each kind by the `qOffsets` the gdbserver reports, which are for the first
+/// hunk of each kind only.
+fn locate_globals(file: &HunkFile, modules: &[Module]) -> (Vec<Placed>, Vec<DataSection>) {
+    let mut linked_at = Vec::new();
+    let mut at = 0u32;
+    for h in &file.hunks {
+        linked_at.push(at);
+        at = at.saturating_add(h.reserved_size as u32);
+    }
+    let first = |kind| file.hunks.iter().position(|h| h.kind == kind);
+    let (first_data, first_bss) = (first(HunkKind::Data), first(HunkKind::Bss));
+
+    let mut symbol: HashMap<String, (usize, u32)> = HashMap::new();
+    for (index, h) in file.hunks.iter().enumerate() {
+        if h.kind != HunkKind::Code {
+            for (name, value) in h.symbol_table().entries() {
+                symbol.entry(name.clone()).or_insert((index, *value));
+            }
+        }
+    }
+
+    let mut placed = Vec::new();
+    let mut used: Vec<usize> = Vec::new();
+    for (mi, m) in modules.iter().enumerate() {
+        let mut bases: HashMap<bool, HashSet<(usize, u32)>> = HashMap::new();
+        for g in m.globals.iter().filter(|g| !g.is_static) {
+            let found = symbol
+                .get(&format!("_{}", g.name))
+                .and_then(|&(index, value)| Some((index, value.checked_sub(g.offset)?)));
+            if let Some(base) = found {
+                bases.entry(g.bss).or_default().insert(base);
+            }
+        }
+        for g in &m.globals {
+            let Some(found) = bases.get(&g.bss).filter(|b| b.len() == 1) else {
+                continue;
+            };
+            let &(index, base) = found.iter().next().expect("one base");
+            let in_hunk = base.saturating_add(g.offset);
+            if Some(index) != first_data && Some(index) != first_bss
+                || in_hunk as usize >= file.hunks[index].reserved_size
+            {
+                continue;
+            }
+            if !used.contains(&index) {
+                used.push(index);
+            }
+            placed.push(Placed {
+                module: mi,
+                name: g.name.clone(),
+                ty: g.ty.clone(),
+                address: linked_at[index] + in_hunk,
+                external: !g.is_static,
+            });
+        }
+    }
+    used.sort_unstable();
+    let sections = used
+        .iter()
+        .map(|&index| DataSection {
+            name: if Some(index) == first_data {
+                ".data"
+            } else {
+                ".bss"
+            },
+            address: linked_at[index],
+            size: file.hunks[index].reserved_size as u32,
+        })
+        .collect();
+    (placed, sections)
+}
+
 /// The symbol table and its strings.
 fn symbols(funcs: &[Func]) -> (Vec<u8>, Vec<u8>) {
     let mut symtab = vec![0u8; 16];
@@ -314,6 +432,7 @@ const DW_FORM_DATA4: u8 = 0x06;
 const DW_FORM_FLAG: u8 = 0x0C;
 const DW_FORM_STRING: u8 = 0x08;
 const DW_FORM_REF4: u8 = 0x13;
+const DW_OP_ADDR: u8 = 0x03;
 const DW_OP_PLUS_UCONST: u8 = 0x23;
 const DW_OP_REG0: u8 = 0x50;
 const DW_OP_FBREG: u8 = 0x91;
@@ -333,6 +452,8 @@ const AB_TYPEDEF: u8 = 10;
 const AB_ARRAY: u8 = 11;
 const AB_SUBRANGE: u8 = 12;
 const AB_SUBRANGE_OPEN: u8 = 13;
+const AB_GLOBAL: u8 = 14;
+const AB_GLOBAL_EXTERNAL: u8 = 15;
 
 /// `.debug_abbrev`: the shapes of the entries `debug_info` writes.
 fn abbreviations() -> Vec<u8> {
@@ -441,6 +562,18 @@ fn abbreviations() -> Vec<u8> {
         &[(DW_AT_UPPER_BOUND, DW_FORM_DATA4)],
     );
     abbrev(AB_SUBRANGE_OPEN, DW_TAG_SUBRANGE_TYPE, false, &[]);
+    abbrev(AB_GLOBAL, DW_TAG_VARIABLE, false, &variable);
+    abbrev(
+        AB_GLOBAL_EXTERNAL,
+        DW_TAG_VARIABLE,
+        false,
+        &[
+            (DW_AT_NAME, DW_FORM_STRING),
+            (DW_AT_TYPE, DW_FORM_REF4),
+            (DW_AT_LOCATION, DW_FORM_BLOCK1),
+            (DW_AT_EXTERNAL, DW_FORM_FLAG),
+        ],
+    );
     out.push(0);
     out
 }
@@ -616,6 +749,7 @@ fn debug_info(
     comp_dir: &str,
     code_size: u32,
     funcs: &[Func],
+    globals: &[Placed],
     modules: &[Module],
 ) -> Vec<u8> {
     let mut unit = vec![AB_COMPILE_UNIT];
@@ -634,6 +768,23 @@ fn debug_info(
         building: HashSet::new(),
     };
 
+    for g in globals {
+        let r = types.type_ref(g.module, &g.ty);
+        let entry = &mut types.dies;
+        entry.push(if g.external {
+            AB_GLOBAL_EXTERNAL
+        } else {
+            AB_GLOBAL
+        });
+        cstr(&g.name, entry);
+        entry.extend(r.to_be_bytes());
+        entry.push(5);
+        entry.push(DW_OP_ADDR);
+        entry.extend(g.address.to_be_bytes());
+        if g.external {
+            entry.push(1);
+        }
+    }
     for f in funcs {
         let vars: Vec<(u8, &Var, usize)> = match f.src6 {
             Some((mi, fi)) => {
@@ -943,15 +1094,29 @@ struct Section<'a> {
     entsize: u32,
 }
 
-fn write_elf(
-    code: &[u8],
-    abbrev: &[u8],
-    info: &[u8],
-    line: &[u8],
-    frame: &[u8],
-    symtab: &[u8],
-    strtab: &[u8],
-) -> Vec<u8> {
+/// What goes into the ELF.
+struct Parts<'a> {
+    code: &'a [u8],
+    abbrev: &'a [u8],
+    info: &'a [u8],
+    line: &'a [u8],
+    frame: &'a [u8],
+    symtab: &'a [u8],
+    strtab: &'a [u8],
+    data_sections: &'a [DataSection],
+}
+
+fn write_elf(parts: &Parts) -> Vec<u8> {
+    let Parts {
+        code,
+        abbrev,
+        info,
+        line,
+        frame,
+        symtab,
+        strtab,
+        data_sections,
+    } = *parts;
     let plain = |name, content| Section {
         name,
         kind: SHT_PROGBITS,
@@ -992,6 +1157,10 @@ fn write_elf(
         name_at.push(names.len() as u32);
         cstr(section.name, &mut names);
     }
+    for section in data_sections {
+        name_at.push(names.len() as u32);
+        cstr(section.name, &mut names);
+    }
     let shstrtab_name = names.len() as u32;
     cstr(".shstrtab", &mut names);
 
@@ -1018,6 +1187,24 @@ fn write_elf(
             section.info,
             1,
             section.entsize,
+        ]);
+    }
+    // Data sections have no contents: SHT_NOBITS, ALLOC | WRITE.
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
+    for (section, &name) in data_sections.iter().zip(&name_at[sections.len()..]) {
+        headers.push([
+            name,
+            SHT_NOBITS,
+            SHF_ALLOC_WRITE,
+            section.address,
+            out.len() as u32,
+            section.size,
+            0,
+            0,
+            4,
+            0,
         ]);
     }
     let at = place(&mut out, &names);
@@ -1939,5 +2126,196 @@ mod tests {
         };
         assert!(matches!(*inner, sasc::Type::Pointer(_)));
         let _ = types;
+    }
+
+    // --- File-scope variables ---
+
+    /// `GLOB` as linked: the module's 44 bytes of code, then one data hunk
+    /// of 100 bytes whose reserved size, 224, includes the BSS after it, as
+    /// SAS/C's default layout has it. The exported variables' symbols are
+    /// at their module offsets plus the two bases (data at 0, BSS at 152).
+    fn glob_file(data_symbols: &[(&str, u32)]) -> HunkFile {
+        let mut code = hunk(
+            HunkKind::Code,
+            44,
+            vec![
+                line_block("a.c", &[(1, 0)]),
+                crate::sasc_testdata::bytes(src6::GLOB),
+            ],
+            vec![],
+        );
+        code.reserved_size = 44;
+        let mut data = hunk(
+            HunkKind::Data,
+            100,
+            vec![],
+            vec![symbol_block(data_symbols)],
+        );
+        data.reserved_size = 224;
+        HunkFile {
+            hunks: vec![code, data],
+            overlay: None,
+        }
+    }
+
+    const GLOB_SYMBOLS: [(&str, u32); 5] = [
+        ("_init", 0),
+        ("_ext", 8),
+        ("_g", 152),
+        ("_gp", 160),
+        ("_buf", 168),
+    ];
+
+    fn placed(file: &HunkFile) -> Vec<(String, u32, bool)> {
+        let modules: Vec<Module> = file.hunks[0]
+            .debug_blocks
+            .iter()
+            .filter(|b| sasc::is_src6(b))
+            .filter_map(|b| sasc::parse(b))
+            .collect();
+        let mut out: Vec<(String, u32, bool)> = locate_globals(file, &modules)
+            .0
+            .into_iter()
+            .map(|g| (g.name, g.address, g.external))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_modules_data_and_bss_are_placed_from_the_symbols_of_its_exported_variables() {
+        // The data hunk is linked at 44, after the code: so `init` is 44,
+        // and the BSS part starts 152 further on, where `g` is.
+        let got = placed(&glob_file(&GLOB_SYMBOLS));
+        let row = |n: &str, a, e| (n.to_string(), a, e);
+        assert_eq!(
+            got,
+            [
+                row("buf", 44 + 168, true),
+                row("ext", 44 + 8, true),
+                row("g", 44 + 152, true),
+                row("gp", 44 + 160, true),
+                row("init", 44, true),
+                row("sinit", 44 + 4, false),
+                // A `static` has no symbol: it takes the base of its kind, BSS here.
+                row("stat_", 44 + 152 + 4, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_kind_with_no_exported_variable_or_with_disagreeing_ones_has_no_base() {
+        // Only the data variables have symbols: the BSS ones have no base.
+        let got = placed(&glob_file(&[("_init", 0), ("_ext", 8)]));
+        let names: Vec<&str> = got.iter().map(|g| g.0.as_str()).collect();
+        assert_eq!(names, ["ext", "init", "sinit"]);
+        // Two BSS symbols that imply different bases: none of them is placed.
+        let got = placed(&glob_file(&[("_init", 0), ("_g", 152), ("_buf", 169)]));
+        let names: Vec<&str> = got.iter().map(|g| g.0.as_str()).collect();
+        assert_eq!(
+            names,
+            ["ext", "init", "sinit"],
+            "the data ones, from `init`'s base"
+        );
+        assert!(
+            placed(&glob_file(&[])).is_empty(),
+            "no symbols (not linked with ADDSYM)"
+        );
+    }
+
+    #[test]
+    fn only_the_first_data_hunk_and_the_first_bss_hunk_have_a_section() {
+        // gdb moves a kind of hunk by one offset, for the first of it, so
+        // variables in a second data hunk are left out.
+        let mut file = glob_file(&GLOB_SYMBOLS);
+        let mut second = hunk(HunkKind::Data, 100, vec![], vec![]);
+        second.reserved_size = 100;
+        file.hunks.push(second);
+        let (variables, sections) = locate_globals(
+            &file,
+            &[sasc::parse(&crate::sasc_testdata::bytes(src6::GLOB)).unwrap()],
+        );
+        assert_eq!(variables.len(), 7);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(
+            (sections[0].name, sections[0].address, sections[0].size),
+            (".data", 44, 224)
+        );
+        // The symbols now in the second data hunk: nothing is placed.
+        let mut moved = glob_file(&[]);
+        moved.hunks.truncate(1);
+        let mut a = hunk(HunkKind::Data, 100, vec![], vec![]);
+        a.reserved_size = 8;
+        let mut b = hunk(
+            HunkKind::Data,
+            100,
+            vec![],
+            vec![symbol_block(&GLOB_SYMBOLS)],
+        );
+        b.reserved_size = 224;
+        moved.hunks.extend([a, b]);
+        assert!(placed(&moved).is_empty());
+    }
+
+    #[test]
+    fn globals_are_variables_with_addresses_and_the_exported_ones_are_external() {
+        let file = glob_file(&GLOB_SYMBOLS);
+        let all = sections(&build(&file, &identity).unwrap());
+        let unit = parse_dies(section(&all, ".debug_abbrev"), section(&all, ".debug_info"));
+        let variable = |name: &str| {
+            let v = unit
+                .children
+                .iter()
+                .find(|c| c.tag == DW_TAG_VARIABLE && c.name() == name);
+            v.unwrap_or_else(|| panic!("no {name}"))
+        };
+        let address = |v: &Die| {
+            let block = v.block(DW_AT_LOCATION);
+            assert_eq!(block[0], DW_OP_ADDR);
+            u32::from_be_bytes(block[1..5].try_into().unwrap())
+        };
+        assert_eq!(address(variable("init")), 44);
+        assert_eq!(address(variable("g")), 44 + 152);
+        assert_eq!(address(variable("sinit")), 48);
+        assert!(variable("g").attr(DW_AT_EXTERNAL).is_some());
+        assert!(
+            variable("sinit").attr(DW_AT_EXTERNAL).is_none(),
+            "a static is not external"
+        );
+        let gp = type_of(&unit, variable("gp"));
+        assert_eq!(
+            (gp.tag, gp.name()),
+            (DW_TAG_STRUCTURE_TYPE, "pt".to_string())
+        );
+        assert_eq!(type_of(&unit, variable("buf")).tag, DW_TAG_ARRAY_TYPE);
+    }
+
+    #[test]
+    fn the_data_hunk_is_a_section_with_no_contents_at_its_linked_address() {
+        let file = glob_file(&GLOB_SYMBOLS);
+        let elf = build(&file, &identity).unwrap();
+        let u32_at = |at: usize| u32::from_be_bytes(elf[at..at + 4].try_into().unwrap());
+        let shoff = u32_at(32) as usize;
+        let count = usize::from(u16::from_be_bytes(elf[48..50].try_into().unwrap()));
+        let all = sections(&elf);
+        let index = all
+            .iter()
+            .position(|s| s.0 == ".data")
+            .expect("a .data section");
+        let header = shoff + 40 * index;
+        assert_eq!(u32_at(header + 4), 8, "SHT_NOBITS");
+        assert_eq!(u32_at(header + 8), 3, "ALLOC | WRITE");
+        assert_eq!(
+            u32_at(header + 12),
+            44,
+            "the linked address: after the 44 bytes of code"
+        );
+        assert_eq!(u32_at(header + 20), 224, "the hunk's whole reserved size");
+        assert_eq!(
+            all.last().unwrap().0,
+            ".shstrtab",
+            "still the last, as the header says"
+        );
+        assert_eq!(count, all.len());
     }
 }

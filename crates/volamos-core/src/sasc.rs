@@ -10,7 +10,9 @@
 //! What is decoded: the module header, the function list, and each
 //! function's parameters and locals: name, where it lives, and its type
 //! (the basic types, pointers, arrays, structures with their members, and
-//! typedefs of these, to any depth of pointers and arrays). Not decoded:
+//! typedefs of these, to any depth of pointers and arrays), and the
+//! file-scope variables this module defines, with where in its data or BSS
+//! they are. Not decoded:
 //! unions, bit-fields, arrays in structures and function types. A variable of a type this can't
 //! describe is left out, and so is a chain of variables that stops at a
 //! record of a kind whose length is not known.
@@ -62,6 +64,17 @@
 //! byte each, or five for an array: a `u8` of kind (0x02 pointer, 0x04
 //! array) plus 0x08 if another CTX follows, and for an array a `u32` length
 //! (0xFFFFFFFF if unspecified).
+//!
+//! The STATS and EXTS lists that the GIH locates are chains of IDs, like a
+//! function's: the file-scope `static` variables, and the global ones (those
+//! the module defines and those it only declares `extern`). An ID's attr
+//! tells them apart by its top byte: 0x01 defined here, 0x02 declared only,
+//! 0x10 external linkage, 0x80 in BSS (else in the data hunk). The ID's last
+//! field is the variable's offset in the module's data or BSS, not a stack
+//! offset. After linking the module's data and BSS may sit anywhere in the
+//! executable's hunks, and these offsets stay relative to them: the base
+//! comes from the `HUNK_SYMBOL` of an exported variable (the symbol's value
+//! less the variable's offset).
 //!
 //! A TAG is an ID-shaped record (`u8` flags, `u16`, `u16` name, `u32` attr,
 //! `u32` *size*) for a structure, followed, if bit 0x10 of its flags is set,
@@ -169,6 +182,19 @@ pub struct Function {
     pub end: u32,
 }
 
+/// A variable at file scope that this module defines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Global {
+    pub name: String,
+    pub ty: Type,
+    /// Whether `offset` is in the module's BSS, not its data.
+    pub bss: bool,
+    /// In the module's data or BSS, not the hunk.
+    pub offset: u32,
+    /// Internal linkage: no `HUNK_SYMBOL` names it.
+    pub is_static: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Module {
     /// Of this module's code in the hunk, after linking.
@@ -177,6 +203,7 @@ pub struct Module {
     pub source: String,
     /// Ascending by offset.
     pub functions: Vec<Function>,
+    pub globals: Vec<Global>,
     pub types: Types,
 }
 
@@ -519,6 +546,50 @@ fn read_ids(types: &mut Types, at: usize) -> (Vec<Var>, Option<usize>) {
     }
 }
 
+/// Bits of the top byte of a global's attr.
+const ATTR_DEFINED: u8 = 0x01;
+const ATTR_BSS: u8 = 0x80;
+/// The GIH's presence bits, which are also the order of its lists.
+const GIH_TAGS: u8 = 0x02;
+const GIH_TDEFS: u8 = 0x04;
+const GIH_STATS: u8 = 0x08;
+const GIH_EXTS: u8 = 0x10;
+const GIH_PPS: u8 = 0x20;
+
+/// The file-scope variables that the chain of IDs at `at` defines, those it
+/// can decode: a declaration without a definition is not one.
+fn read_globals(types: &mut Types, at: usize, is_static: bool) -> Vec<Global> {
+    let mut out = Vec::new();
+    let mut at = at;
+    loop {
+        let (flags, length) = match types.variable(at) {
+            Ok((raw, ty)) => {
+                let top = (raw.attr >> 24) as u8;
+                if top & ATTR_DEFINED != 0 {
+                    out.push(Global {
+                        name: raw.name,
+                        ty,
+                        bss: top & ATTR_BSS != 0,
+                        offset: raw.last as u32,
+                        is_static,
+                    });
+                }
+                (raw.flags, raw.length)
+            }
+            // A variable of a type that can't be decoded: skip it if its
+            // length is known, else the rest of the chain is lost.
+            Err(Unsupported) => match types.read(at, Record::Id) {
+                Ok(raw) => (raw.flags, raw.length),
+                Err(Unsupported) => return out,
+            },
+        };
+        at += length;
+        if flags & ID_NEXT == 0 {
+            return out;
+        }
+    }
+}
+
 /// Whether `payload` is a `SRC6` block (from its base offset word).
 pub fn is_src6(payload: &[u8]) -> bool {
     payload.get(4..8) == Some(b"SRC6")
@@ -567,8 +638,14 @@ fn parse_inner(payload: &[u8]) -> Result<Option<Module>> {
         count = usize::from(u16_at(area, at)?);
         at += 2;
     }
-    // The other lists' offsets follow in bit order; only FUNC is read here.
-    at += 4 * (mask & 0x3E).count_ones() as usize;
+    // The offsets of the other lists follow, in bit order.
+    let mut lists = HashMap::new();
+    for bit in [GIH_TAGS, GIH_TDEFS, GIH_STATS, GIH_EXTS, GIH_PPS] {
+        if mask & bit != 0 {
+            lists.insert(bit, u32_at(area, at)? as usize);
+            at += 4;
+        }
+    }
 
     let mut types = Types::new(area.to_vec(), strings.clone());
     let mut functions = Vec::new();
@@ -606,11 +683,18 @@ fn parse_inner(payload: &[u8]) -> Result<Option<Module>> {
     for (i, f) in functions.iter_mut().enumerate() {
         f.end = starts.get(i + 1).copied().unwrap_or(code_size);
     }
+    let mut globals = Vec::new();
+    for (bit, is_static) in [(GIH_STATS, true), (GIH_EXTS, false)] {
+        if let Some(&list) = lists.get(&bit) {
+            globals.extend(read_globals(&mut types, list, is_static));
+        }
+    }
     Ok(Some(Module {
         base,
         code_size,
         source,
         functions,
+        globals,
         types,
     }))
 }
@@ -636,6 +720,47 @@ mod tests {
             Location::Stack(o) => format!("sp{o:+}"),
         };
         format!("{}:{}@{at}", v.name, type_name(&v.ty, types))
+    }
+
+    #[test]
+    fn file_scope_variables_say_which_area_they_are_in_and_where() {
+        let m = parse_hex(data::GLOB);
+        let mut got: Vec<(String, String, bool, u32, bool)> = m
+            .globals
+            .iter()
+            .map(|g| {
+                (
+                    g.name.clone(),
+                    type_name(&g.ty, &m.types),
+                    g.bss,
+                    g.offset,
+                    g.is_static,
+                )
+            })
+            .collect();
+        got.sort();
+        let row = |n: &str, t: &str, bss, o, s| (n.to_string(), t.to_string(), bss, o, s);
+        assert_eq!(
+            got,
+            [
+                row("buf", "char[16]", true, 16, false),
+                row("ext", "int", false, 8, false),
+                row("g", "int", true, 0, false),
+                row("gp", "struct pt", true, 8, false),
+                row("init", "int", false, 0, false),
+                row("sinit", "int", false, 4, true),
+                row("stat_", "int", true, 4, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_declaration_without_a_definition_is_not_a_global_of_the_module() {
+        // `extern int ext;` is declared, and defined elsewhere.
+        let m = parse_hex(data::GLOBX);
+        let mut names: Vec<&str> = m.globals.iter().map(|g| g.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["buf", "g", "gp", "init", "sinit", "stat_"]);
     }
 
     fn parse_hex(hex: &str) -> Module {
