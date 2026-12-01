@@ -119,7 +119,7 @@ pub trait PacketBackend {
 // Actions (§5) and DOS booleans
 // ---------------------------------------------------------------------------
 
-mod action {
+pub(crate) mod action {
     pub const LOCATE_OBJECT: u32 = 8;
     // 15 per NDK dos/dosextens.h -- 9 is ACTION_RENAME_DISK. The
     // protocol doc originally said 9; the 68k stub caught it against
@@ -159,13 +159,13 @@ mod action {
 }
 
 /// `dp_Res1`'s boolean convention.
-const DOSTRUE: u32 = 0xFFFF_FFFF;
-const DOSFALSE: u32 = 0;
+pub(crate) const DOSTRUE: u32 = 0xFFFF_FFFF;
+pub(crate) const DOSFALSE: u32 = 0;
 /// `Read`/`Write`'s error convention for `RES1`: not a count.
-const READ_WRITE_ERROR: u32 = 0xFFFF_FFFF;
+pub(crate) const READ_WRITE_ERROR: u32 = 0xFFFF_FFFF;
 
 /// `RES2` error codes, §6. Named for the AmigaDOS constant they carry.
-mod err {
+pub(crate) mod err {
     pub const OBJECT_IN_USE: u32 = 202;
     pub const OBJECT_EXISTS: u32 = 203;
     pub const DIR_NOT_FOUND: u32 = 204;
@@ -415,16 +415,6 @@ impl<'a> AnyVolume<'a> {
             Self::Mutator(v) => v.lookup(dir_lba, name),
         }
     }
-    fn lookup_path(
-        &mut self,
-        dir_lba: u64,
-        path: &[u8],
-    ) -> Result<Option<Entry>, FfsError<io::Error>> {
-        match self {
-            Self::Ro(v) => v.lookup_path(dir_lba, path),
-            Self::Mutator(v) => v.lookup_path(dir_lba, path),
-        }
-    }
     fn read_dir(&mut self, dir_lba: u64) -> Result<Vec<Entry>, FfsError<io::Error>> {
         match self {
             Self::Ro(v) => v.read_dir(dir_lba),
@@ -575,6 +565,25 @@ impl FfsVolume {
             reserved,
             inhibited: false,
         })
+    }
+
+    /// The path from the root to the object lock `handle` names, as the
+    /// names on disk spell it (`a/b/c`; empty for the root). `None` for a
+    /// handle that is not a lock.
+    pub fn lock_path(&mut self, handle: u32) -> Option<Vec<u8>> {
+        let mut lba = self.resolve_lock(handle)?;
+        let root = self.volume().root_lba();
+        let mut parts: Vec<Vec<u8>> = Vec::new();
+        while lba != root {
+            let entry = self.volume().entry_at(lba).ok()?;
+            parts.push(entry.name.clone());
+            lba = entry.parent as u64;
+            if parts.len() > 256 {
+                return None;
+            }
+        }
+        parts.reverse();
+        Some(parts.join(&b'/'))
     }
 
     /// Whether the volume accepts writes.
@@ -1791,7 +1800,7 @@ impl FfsVolume {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::diskimage::MemBlockDevice;
     use amiga_ffs::{FormatOptions, populate::Populator};
@@ -1895,7 +1904,7 @@ mod tests {
     /// bits and a comment set, and `big.dat` spanning multiple 512-byte
     /// FFS data blocks (no per-block header, so "multiple blocks" is
     /// exactly "more than 512 bytes").
-    fn build_test_volume() -> Vec<u8> {
+    pub(crate) fn build_test_volume() -> Vec<u8> {
         let opts = FormatOptions::new(Variant::Ffs, BLOCKS, b"TestVol");
         let medium = MemMedium::new(BLOCKS, BLOCK_SIZE);
         let mut pop = Populator::new(medium, &opts).unwrap();

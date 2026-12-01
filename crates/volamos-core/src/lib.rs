@@ -24,6 +24,7 @@ pub mod dosbuf;
 pub mod doscli;
 pub mod dosdate;
 pub mod dosdatestr;
+pub mod dosdev;
 pub mod dosdevlist;
 pub mod dosdevproc;
 pub mod dosexall;
