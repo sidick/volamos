@@ -348,7 +348,7 @@ fn obtain_semaphore_shared_handler<C: Cpu>(
 /// it), is unlinked from `ss_WaitQueue`, and is made runnable. Its
 /// `ss_QueueCount` increment, kept while it waited, now stands for the
 /// lock it holds -- so the count needs no further adjustment.
-fn release_and_hand_over<M: AddressSpace>(
+pub(crate) fn release_and_hand_over<M: AddressSpace>(
     mem: &mut M,
     heap: &mut crate::guestmem::GuestHeap,
     tasks: &mut crate::taskswitch::TaskScheduler,

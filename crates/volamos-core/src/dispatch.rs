@@ -839,6 +839,15 @@ pub(crate) const CACHE_BITS_DEFAULT: u32 = 0xC000_3111;
 /// LVOs starting at `0x02CC`.
 pub const CONTINUATION_STUB_ADDR: u32 = 0x0104;
 
+/// The time slice an equal-or-higher-priority ready task waits for the
+/// running one to finish before taking the CPU (issue #461, see
+/// [`Runtime::quantum_end`]): real exec's `ExecBase.Quantum` ("# of
+/// ticks per time slice", `<exec/execbase.h>`) defaults to 4 ticks of
+/// the 50 Hz VBlank, 80 ms (AROS `rom/exec/prepareexecbase.c` sets the
+/// same 4). Checked once per [`crate::backend`] check batch, so the
+/// slice can run a little long, never short.
+pub(crate) const QUANTUM: std::time::Duration = std::time::Duration::from_millis(80);
+
 /// Guest address of the task-exit stub (issue #121) -- see
 /// [`crate::taskswitch`]'s module doc and [`crate::exectask::
 /// create_task`]'s doc. Sits in the same unused headroom immediately
@@ -2765,6 +2774,15 @@ pub struct Runtime<C: Cpu> {
     /// Host-side `timer.device` state -- see [`HandlerContext::
     /// timers`]'s doc.
     timers: exectask::PendingTimers,
+    /// When the running task's time slice ends (issue #461): armed while
+    /// another task of equal or higher priority is `Ready`
+    /// ([`TaskScheduler::has_ready_rival`]), cleared at every committed
+    /// switch, and one of the two deadlines [`Cpu::set_preempt_deadline`]
+    /// is given (the other is the earliest pending timer). Counted from
+    /// when the rival appeared, not from the last library call, so a
+    /// task that keeps calling the system still gets sliced -- see
+    /// [`QUANTUM`].
+    quantum_end: Option<Instant>,
     /// Opt-in (see [`Self::enable_host_break_folding`]) for whether
     /// [`Self::run`]'s dispatch loop calls
     /// [`exectask::fold_pending_host_break`] on every trap. Defaults to
@@ -3685,6 +3703,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             bsdsocket: BsdSocketState::new(),
             intuition: crate::intuition::IntuitionState::new(),
             timers: exectask::PendingTimers::new(),
+            quantum_end: None,
             host_break_folding: false,
             stack_report_enabled: false,
             stopped_at_breakpoint: None,
@@ -4826,6 +4845,8 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// returned `true`) without actually recording one to apply -- a
     /// `TaskScheduler` bug, not a reachable runtime condition.
     fn apply_pending_task_switch(&mut self) {
+        // A new task gets a fresh quantum.
+        self.quantum_end = None;
         let pending = self
             .tasks
             .take_pending_restore()
@@ -5044,11 +5065,22 @@ impl<C: Cpu + 'static> Runtime<C> {
                     // Issue #461: the earliest pending timer request or
                     // `Delay` deadline is the one event that can make a
                     // task ready while another spins without calling
-                    // the system; stop there and look (see
-                    // `StopReason::Preempted`'s arm below). Not under
-                    // the debugger, whose single steps are its own.
-                    self.cpu
-                        .set_preempt_deadline(self.timers.earliest_deadline());
+                    // the system, and a ready task of equal or higher
+                    // priority gets the CPU when the running task's
+                    // quantum ends; stop at whichever comes first and
+                    // look (see `StopReason::Preempted`'s arm below).
+                    // Not under the debugger, whose single steps are
+                    // its own.
+                    let mut deadline = self.timers.earliest_deadline();
+                    if self.tasks.has_ready_rival(&self.mem) {
+                        let end = *self
+                            .quantum_end
+                            .get_or_insert_with(|| Instant::now() + QUANTUM);
+                        deadline = Some(deadline.map_or(end, |d| d.min(end)));
+                    } else {
+                        self.quantum_end = None;
+                    }
+                    self.cpu.set_preempt_deadline(deadline);
                     self.cpu.run(&mut self.mem)
                 }
                 Some(limits) => {
@@ -5147,16 +5179,28 @@ impl<C: Cpu + 'static> Runtime<C> {
                     });
                 }
                 StopReason::Preempted => {
-                    // A timer came due while the guest ran: complete it,
-                    // and if that readied a task that outranks or ties
-                    // the running one, it takes the CPU here -- real exec
-                    // would have switched from the timer interrupt (a
-                    // higher priority) or at the end of the quantum (an
-                    // equal one). A software interrupt the completion
-                    // queued (a `PA_SOFTINT` reply port) runs at the
-                    // next library call, as one queued by any other
-                    // host-side completion does.
+                    // A timer came due or the quantum ended while the
+                    // guest ran: complete what is due, and if a ready
+                    // task outranks or ties the running one, it takes
+                    // the CPU here -- real exec would have switched
+                    // from the timer interrupt (a higher priority) or
+                    // at the end of the quantum (an equal one). Real
+                    // exec's interrupt scheduler only switches out of
+                    // user mode; the S bit says nothing here, since
+                    // every task runs in the core's reset (supervisor)
+                    // state (see `spawn_process`'s note on `sr`), so a
+                    // `Supervisor()` routine or guest exception handler
+                    // that spins past a deadline is switched out like
+                    // any other code -- its frame is on the one stack
+                    // the task has, which the switch saves whole. A
+                    // software interrupt the completion queued (a
+                    // `PA_SOFTINT` reply port) runs at the next library
+                    // call, as one queued by any other host-side
+                    // completion does.
                     self.timers.fire_due(&mut self.mem, &mut self.tasks);
+                    if self.quantum_end.is_some_and(|end| Instant::now() >= end) {
+                        self.quantum_end = None;
+                    }
                     if self
                         .tasks
                         .preempt_if_ready_outranks_or_ties(&self.cpu, &self.mem)
@@ -5382,6 +5426,18 @@ impl<C: Cpu + 'static> Runtime<C> {
                     if let Some(new_pri) = self.tasks.take_reschedule_request() {
                         self.tasks
                             .reschedule_if_outranked(&self.cpu, &self.mem, new_pri);
+                        if self.tasks.has_pending_switch() {
+                            self.apply_pending_task_switch();
+                        }
+                    }
+
+                    // Issue #461: a timer-deadline preemption that found
+                    // the task inside `Forbid()`/`Disable()` happens at
+                    // the outermost `Permit()`/`Enable()` instead, as
+                    // real exec's deferred `Schedule()` does.
+                    if self.tasks.take_deferred_preempt() {
+                        self.tasks
+                            .preempt_if_ready_outranks_or_ties(&self.cpu, &self.mem);
                         if self.tasks.has_pending_switch() {
                             self.apply_pending_task_switch();
                         }

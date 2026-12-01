@@ -861,8 +861,8 @@ pub fn put_back_host_break() {
 /// main task in `Wait(done | SIGBREAKF_CTRL_C)` was never interrupted
 /// (issue #359). See the module docs' "Host `SIGINT`/`SIGTERM`" section
 /// for when this is called and its polling-granularity limitation (the
-/// woken main task still only runs at the next switch point -- there is
-/// no preemption).
+/// woken main task still only runs at the next switch point, or when
+/// the running task's quantum ends, see `crate::taskswitch`).
 pub fn fold_pending_host_break<M: AddressSpace>(mem: &mut M, tasks: &mut TaskScheduler) {
     // `Ctrl+D`/`E`/`F` typed in raw mode (issue #315) travel with the
     // `SIGINT`: the same console, the same task, the same delivery points.
@@ -2116,6 +2116,11 @@ fn check_signal_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
 ///   unset fields must be zero") is initialised here so `RemTask` can
 ///   always walk it. `CreateTask` has already `NewList`ed it and added
 ///   its `AllocEntry` result.
+/// - `tc_SigAlloc` starts as the 16 system-reserved signals
+///   (`SysBase->TaskSigAlloc`, [`SIG_SYSTEM_RESERVED`]) and
+///   `tc_IDNestCnt`/`tc_TDNestCnt` as -1, as real `AddTask` sets them
+///   (AROS `rom/exec/addtask.c`) -- a `CreateTask` TCB is `MEMF_CLEAR`
+///   and would otherwise hand `AllocSignal(-1)` the break signals.
 /// - `tc_State` becomes `TS_READY`. It is not updated at later switches
 ///   (this runtime keeps task state host-side, see
 ///   [`crate::taskswitch`]), and the task is not linked onto
@@ -2133,8 +2138,10 @@ fn check_signal_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
 /// Before issue #461 this returned success without scheduling anything
 /// (the runtime was single-tasking), which `DiskSpeed`'s CPU-availability
 /// counter task tolerated by reading as 0% CPU available. Its task now
-/// runs whenever the main task blocks or yields -- there is still no
-/// preemption -- so that figure changes.
+/// runs whenever the main task blocks, yields or is time-sliced, and
+/// the main task gets the CPU back when its `Delay` comes due (the run
+/// loop's timer-deadline preemption, see `crate::taskswitch`), so that
+/// figure changes: `DiskSpeed` reports a real CPU Speed Rating.
 ///
 /// A task still alive when the main program exits is simply abandoned
 /// with the run, as a `CreateNewProc` child is: the whole guest ends with
@@ -2192,6 +2199,9 @@ fn add_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
         final_pc
     };
     ctx.mem.write_u32(sp, final_pc);
+    ctx.mem.write_u32(task + TC_SIGALLOC, SIG_SYSTEM_RESERVED);
+    ctx.mem.write_u8(task + TC_IDNESTCNT, 0xFF);
+    ctx.mem.write_u8(task + TC_TDNESTCNT, 0xFF);
     ctx.mem.write_u8(task + TC_STATE, TS_READY);
 
     let mut a = [0u32; 8];
@@ -2297,6 +2307,19 @@ fn rem_task_handler<C: Cpu + 'static>(
     let mem_lists = mem_entry_lists(ctx.mem, task).map_err(fail)?;
     if let Some(sem) = ctx.tasks.blocked_on_semaphore(task) {
         crate::execsem::remove_waiter(ctx.mem, ctx.heap, sem, task);
+    }
+    // A semaphore `ReleaseSemaphore` handed to this task while it slept,
+    // which it never woke to collect, goes to the next waiter (or free)
+    // -- otherwise it would stay owned by a task that no longer exists.
+    for sem in ctx.tasks.take_semaphore_grants_of(task) {
+        crate::execsem::release_and_hand_over(ctx.mem, ctx.heap, ctx.tasks, sem, task).map_err(
+            |_| {
+                fail(format!(
+                    "RemTask({task:#010x}): the semaphore {sem:#010x} handed to this task while \
+                     it slept is not owned by it"
+                ))
+            },
+        )?;
     }
     ctx.tasks.remove(task);
     ctx.timers.remove_owned_by(task);
@@ -2517,14 +2540,14 @@ const SFB_SAR: u16 = 1 << 15;
 /// 3.1.4 `C:/Avail` binary, which calls `Forbid` before walking exec's
 /// memory-pool list and `Permit` after.
 ///
-/// This runtime has no preemption (switches only ever happen at a
-/// handler's own request -- see `crate::taskswitch`'s module doc), so
-/// nothing can interrupt a critical section regardless. Issue #262 found
-/// `Forbid` still matters for the *voluntary* switch points, though: it
-/// now keeps a real per-task nest count
-/// ([`crate::taskswitch::TaskScheduler::enter_forbid`]) so that a
-/// `SetTaskPri`-triggered reschedule, and `Permit`'s own `SFB_SAR`
-/// yield, wait for the outermost `Permit` the way real exec's do.
+/// This runtime switches tasks at a handler's own request and, since
+/// issue #461, when a timer deadline or the quantum ends while the
+/// running task spins (see `crate::taskswitch`'s module doc). Both
+/// honour `Forbid`: it keeps a real per-task nest count
+/// ([`crate::taskswitch::TaskScheduler::enter_forbid`], issue #262) so
+/// that a `SetTaskPri`-triggered reschedule, `Permit`'s own `SFB_SAR`
+/// yield and a deferred preemption wait for the outermost `Permit` the
+/// way real exec's do.
 ///
 /// The count is deliberately *not* mirrored into the guest-visible
 /// `ExecBase.TDNestCnt`/`Task.tc_TDNestCnt` bytes (nor is `Disable`'s
@@ -4547,6 +4570,101 @@ mod tests {
             rt.memory().read_u16(sem + 44) as i16,
             -1,
             "ss_QueueCount: free again, with the removed waiter uncounted"
+        );
+    }
+
+    #[test]
+    fn an_equal_priority_spinner_and_its_polling_creator_are_time_sliced_461() {
+        // Code-review finding: a creator polling `while (!flag);` for an
+        // equal-priority CreateTask child never yielded to it, and a
+        // spinner handed the CPU on a tie never gave it back. Real exec
+        // time-slices equal priorities (ExecBase.Quantum); so does the
+        // run loop now. The child sets the marker and spins forever; the
+        // parent polls the marker and exits with it -- both sides of
+        // the slice have to work for this to finish at all.
+        let _guard = lock_host_break();
+        let (mut rt, _) = add_task_program(
+            0,
+            &|marker| {
+                vec![
+                    move_imm_to_a(0),
+                    (marker >> 16) as u16,
+                    marker as u16,
+                    // poll: tst.l (a0); beq.s poll
+                    0x4A90,
+                    0x67FC,
+                    move_a_indirect_to_d0(0),
+                    RTS,
+                ]
+            },
+            &|marker| {
+                let mut w = write_marker_words(marker, 0x2E);
+                w.push(0x60FE); // bra.s *
+                w
+            },
+            None,
+        );
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(
+            code, 0x2E,
+            "the parent saw the child's write within a quantum or two"
+        );
+    }
+
+    #[test]
+    fn rem_task_of_a_task_already_handed_a_semaphore_gives_it_back_461() {
+        // Code-review finding: ReleaseSemaphore had handed the semaphore
+        // to the blocked child (ss_Owner = child, Ready, not yet run)
+        // when the parent RemTask'd it -- the grant was dropped and the
+        // semaphore stayed owned by a ghost. The parent's own Obtain
+        // afterwards must succeed.
+        let _guard = lock_host_break();
+        let sem = TRAP_TABLE_END + 0x800 + 0x90;
+        let sem_to_a0 = |w: &mut Vec<u16>| {
+            w.push(move_imm_to_a(0));
+            w.push((sem >> 16) as u16);
+            w.push(sem as u16);
+        };
+        let (mut rt, _) = add_task_program(
+            0,
+            &|_| {
+                let mut w = Vec::new();
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-558)); // InitSemaphore
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-564)); // ObtainSemaphore
+                w.extend_from_slice(&wait_words(JOIN_SIGNAL)); // -> child runs, blocks
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-570)); // ReleaseSemaphore: handed to the child
+                w.push(move_imm_to_a(1)); // A1 = tcb
+                w.push(((TRAP_TABLE_END + 0x800) >> 16) as u16);
+                w.push((TRAP_TABLE_END + 0x800) as u16);
+                w.extend_from_slice(&jsr_disp16_a6(-288)); // RemTask(child), before it ran
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-564)); // ObtainSemaphore: must not block
+                w.push(0x7000); // moveq #0,d0
+                w.push(RTS);
+                w
+            },
+            &|_| {
+                let mut w = signal_parent_words();
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-564)); // ObtainSemaphore: blocks
+                w.push(RTS);
+                w
+            },
+            None,
+        );
+        let mut out = Vec::new();
+        let code = rt
+            .run(&mut out, None)
+            .expect("the semaphore must not stay with the ghost");
+        assert_eq!(code, 0);
+        assert_eq!(
+            rt.memory().read_u32(sem + 40),
+            rt.current_task(),
+            "ss_Owner is the parent"
         );
     }
 
