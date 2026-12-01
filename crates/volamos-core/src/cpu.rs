@@ -112,8 +112,11 @@ pub enum StopReason {
     /// [`Cpu::pc`] is the next one it would have run.
     LimitReached(LimitKind),
     /// The deadline set with [`Cpu::set_preempt_deadline`] passed (issue
-    /// #461): a pending timer request or `Delay` is due, which may make
-    /// another task ready to take the CPU from the running one. The CPU
+    /// #461): a pending timer request or `Delay` is due (which may make
+    /// another task ready to take the CPU from the running one), the
+    /// running task's quantum has ended while another task of equal or
+    /// higher priority is ready, or it is time to look for a host break
+    /// (Ctrl-C) while more than one task exists. The CPU
     /// stopped between instructions, so [`Cpu::pc`] is the next one it
     /// would have run, and the caller may resume or switch tasks.
     Preempted,
@@ -226,11 +229,14 @@ pub trait Cpu {
 
     /// Asks later [`Cpu::run`] calls to stop with [`StopReason::Preempted`]
     /// once `deadline` has passed, checked between batches of
-    /// instructions (not after every one). `None` clears it. The
-    /// cooperative scheduler's one involuntary switch point (issue #461):
-    /// a `CreateTask` task that spins without ever calling the system --
-    /// `DiskSpeed`'s CPU-availability counter -- would otherwise hold the
-    /// CPU for good once its creator's `Delay` had handed it over. A
+    /// instructions (not after every one). `None` clears it. This is the
+    /// cooperative scheduler's one way to stop a task that isn't calling
+    /// the system (issue #461): the runtime sets the earliest of the next
+    /// pending timer or `Delay`, the end of the running task's quantum,
+    /// and the next host-break poll. Without it a `CreateTask` task that
+    /// spins without ever calling the system -- `DiskSpeed`'s
+    /// CPU-availability counter -- would hold the CPU for good once its
+    /// creator's `Delay` had handed it over. A
     /// backend that can't honour it ignores it (the default), and then
     /// such a guest hangs as before.
     fn set_preempt_deadline(&mut self, _deadline: Option<std::time::Instant>) {}

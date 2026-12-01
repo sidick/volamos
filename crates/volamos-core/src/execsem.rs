@@ -990,8 +990,10 @@ mod tests {
         // second real task couldn't exist yet when this module's
         // original design was written.
         //
-        // Since this runtime only switches tasks at an explicit
-        // blocking/yielding point (no preemption), the parent must
+        // Since this runtime switches tasks only at an explicit
+        // blocking/yielding point here (the time-slice preemption of
+        // issue #461 needs a whole quantum, far longer than this
+        // test), the parent must
         // voluntarily yield after spawning the child and before
         // releasing, so the child actually gets to run and attempt
         // (and block on) the contended Obtain before the parent

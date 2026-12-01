@@ -2069,6 +2069,16 @@ impl<C: Cpu> ContinuationStack<C> {
         Some((skip_epilogue, continuation))
     }
 
+    /// Drops every pending continuation `task` pushed: the task has ended
+    /// or been `RemTask`ed inside a trampolined call, so nothing will
+    /// return through the stub for it. Left behind, an entry would be
+    /// popped by the next task given the same address -- amiga.lib's
+    /// `CreateTask` very likely reuses the freed TCB -- and its closure
+    /// would run against that task (issue #461).
+    pub(crate) fn drop_owned_by(&mut self, task: u32) {
+        self.pending.retain(|(_, owner, _)| *owner != task);
+    }
+
     /// Sets the task that continuations pushed from now on belong to --
     /// see [`Self::owner`]'s doc.
     pub fn set_owner(&mut self, task: u32) {
@@ -2790,6 +2800,13 @@ pub struct Runtime<C: Cpu> {
     /// task that keeps calling the system still gets sliced -- see
     /// [`QUANTUM`].
     quantum_end: Option<Instant>,
+    /// When [`Self::run`] next stops a task that runs without trapping
+    /// to look for a host break ([`HOST_BREAK_POLL`]), while there is
+    /// more than one task. Kept here and re-armed only once it has
+    /// passed, so the deadline [`Cpu::set_preempt_deadline`] is given
+    /// stays the same from one library call to the next: a changed one
+    /// costs the backend a deadline check at its next batch.
+    host_break_poll: Option<Instant>,
     /// Opt-in (see [`Self::enable_host_break_folding`]) for whether
     /// [`Self::run`]'s dispatch loop calls
     /// [`exectask::fold_pending_host_break`] on every trap. Defaults to
@@ -3711,6 +3728,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             intuition: crate::intuition::IntuitionState::new(),
             timers: exectask::PendingTimers::new(),
             quantum_end: None,
+            host_break_poll: None,
             host_break_folding: false,
             stack_report_enabled: false,
             stopped_at_breakpoint: None,
@@ -5092,8 +5110,20 @@ impl<C: Cpu + 'static> Runtime<C> {
                     // traps, so poll the flag too while there is more
                     // than one task.
                     if self.host_break_folding && self.tasks.has_others() {
-                        let poll = Instant::now() + HOST_BREAK_POLL;
+                        let now = Instant::now();
+                        let poll = *self
+                            .host_break_poll
+                            .get_or_insert_with(|| now + HOST_BREAK_POLL);
+                        let poll = if poll <= now {
+                            let next = now + HOST_BREAK_POLL;
+                            self.host_break_poll = Some(next);
+                            next
+                        } else {
+                            poll
+                        };
                         deadline = Some(deadline.map_or(poll, |d| d.min(poll)));
+                    } else {
+                        self.host_break_poll = None;
                     }
                     self.cpu.set_preempt_deadline(deadline);
                     self.cpu.run(&mut self.mem)
@@ -5129,6 +5159,12 @@ impl<C: Cpu + 'static> Runtime<C> {
                         (true, WatchStart::AfterTrap) => limits.budget.min(1),
                         (true, _) => 0,
                     };
+                    // No preemption under the debugger: `run_watched` goes
+                    // through the same batch loop, so a deadline armed by
+                    // an earlier undebugged run (`--gdbserver-nowait`
+                    // attaching mid-run) would otherwise stop every step
+                    // before its first instruction once it had passed.
+                    self.cpu.set_preempt_deadline(None);
                     let mut left = granted;
                     let stop =
                         self.cpu
@@ -5794,6 +5830,28 @@ mod tests {
         let stop = rt.run_debug(&mut out, None, &mut limits);
 
         assert_eq!(stop, Ok(DebugStop::Breakpoint { pc: after_call }));
+    }
+
+    /// Test: a preemption deadline left armed by an undebugged run (as
+    /// when `--gdbserver-nowait` attaches mid-run) doesn't reach the
+    /// debugger: once past, it used to stop every `run_watched` before
+    /// its first instruction, and the step never ran. Run on a thread so
+    /// that regression fails the test instead of hanging it.
+    #[test]
+    fn run_debug_ignores_a_preemption_deadline_left_by_an_undebugged_run() {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut rt = runtime_with_a_library_call();
+            rt.cpu_mut().set_preempt_deadline(Some(Instant::now()));
+            let mut out = Vec::new();
+            let stop = rt.run_debug(&mut out, None, &mut limits(&[], 1));
+            let _ = done.send((stop, rt.cpu().pc()));
+        });
+        let (stop, pc) = result
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the step should not spin on the stale deadline");
+        assert_eq!(stop, Ok(DebugStop::BudgetExhausted));
+        assert_eq!(pc, TRAP_TABLE_END + 6, "one instruction ran");
     }
 
     /// Test: a budget of 0 runs nothing, and says so.
@@ -8657,5 +8715,29 @@ mod tests {
         assert!(skip, "B's was pushed by trampoline_now()");
         assert!(stack.pop_for(a).is_none());
         assert!(stack.pop_for(b).is_none());
+    }
+
+    /// Test: dropping a removed task's continuations leaves nothing for a
+    /// later task at the same address to pop, and keeps other tasks'
+    /// entries (issue #461).
+    #[test]
+    fn dropping_a_removed_tasks_continuations_keeps_the_others() {
+        let mut cpu = M68kCpu::new();
+        let mut mem = FlatMemory::new(0x1_0000);
+        cpu.set_address_register(AddressRegister(7), 0x8000);
+        let mut stack: ContinuationStack<M68kCpu> = ContinuationStack::new();
+        let (removed, other) = (0x1000u32, 0x2000u32);
+
+        stack.set_owner(removed);
+        stack.trampoline(&mut cpu, &mut mem, 0x100, |_| Ok(()));
+        stack.set_owner(other);
+        stack.trampoline(&mut cpu, &mut mem, 0x200, |_| Ok(()));
+        stack.set_owner(removed);
+        stack.trampoline(&mut cpu, &mut mem, 0x300, |_| Ok(()));
+
+        stack.drop_owned_by(removed);
+
+        assert!(stack.pop_for(removed).is_none());
+        assert!(stack.pop_for(other).is_some());
     }
 }

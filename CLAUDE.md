@@ -93,10 +93,13 @@ Program exit is the same mechanism: the initial stack's return address is
 - `taskswitch.rs` — **cooperative** scheduler added for `CreateNewProc`,
   also behind `AddTask`. Switches happen at specific handler-requested
   points (blocking `Wait`, `Signal` waking a blocked task, `Permit` after
-  `Forbid`+`SFB_SAR`, `SetTaskPri`, `AddTask`), plus one involuntary one:
-  a pending timer/`Delay` deadline stops a spinning task between
-  instruction batches (`StopReason::Preempted`) so the task it wakes can
-  take over if it outranks or ties. Deadlock is reported loudly, never
+  `Forbid`+`SFB_SAR`, `SetTaskPri`, `AddTask`), plus involuntary ones
+  between instruction batches (`StopReason::Preempted`): when a timer or
+  `Delay` falls due, a task it wakes that outranks the running one takes
+  over; when the running task's 80 ms quantum ends, a ready task of equal
+  or higher priority does; and while more than one task exists, a
+  spinning task is stopped every 100 ms to look for Ctrl-C. `Forbid` and
+  `Disable` hold all of these off. Deadlock is reported loudly, never
   hung — that "fail loudly instead of hanging the host" posture runs
   throughout the runtime.
 - `ContinuationStack` in `dispatch.rs` — the trampoline primitive for

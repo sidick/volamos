@@ -1609,8 +1609,12 @@ fn run_switch_hook_then<C: Cpu + 'static>(
 /// a timer (a joined thread whose joiner then does a timed condition
 /// wait) is not a deadlock; with none pending either, every remaining
 /// task is blocked for good and the run fails loudly
-/// ([`DispatchError::TaskDeadlock`]) rather than hanging.
+/// ([`DispatchError::TaskDeadlock`]) rather than hanging. Host
+/// continuations the task still had pending are dropped first: it ended
+/// inside a trampolined call, so nothing will return through the stub
+/// for them ([`crate::dispatch::ContinuationStack::drop_owned_by`]).
 fn leave_ended_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    ctx.continuations.drop_owned_by(ctx.current_task);
     loop {
         if ctx.tasks.terminate_current(ctx.mem).is_ok() {
             return Ok(());
@@ -2171,7 +2175,11 @@ fn add_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
     let sp_reg = ctx.mem.read_u32(task + TC_SPREG);
     let sp_lower = ctx.mem.read_u32(task + TC_SPLOWER);
     let sp_upper = ctx.mem.read_u32(task + TC_SPUPPER);
+    // An odd stack pointer is an address error at the task's first push
+    // on a 68000 or 68010, far from this call, and never intended on a
+    // later CPU either.
     if sp_lower >= sp_upper
+        || sp_reg & 1 != 0
         || sp_reg < sp_lower.wrapping_add(4)
         || sp_reg > sp_upper
         || !ctx.mem.is_mapped(sp_lower, sp_upper - sp_lower)
@@ -2239,12 +2247,15 @@ fn add_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
 ///   dropped from the scheduler whatever its state (ready, or blocked in
 ///   `Wait`/`ObtainSemaphore`/`Delay`/a pipe), its pending timer
 ///   requests are abandoned, its parked DOS state is dropped, and its
-///   `tc_MemEntry` lists are freed. Anything else it owned leaks, as on
-///   real exec ("Removing some other task is very dangerous. Generally it
-///   is best to arrange for tasks to call RemTask(0L) on themselves") --
+///   `tc_MemEntry` lists are freed. Its request on a semaphore's
+///   `ss_WaitQueue` is unlinked and freed if it was blocked there, and a
+///   semaphore handed to it while it slept goes to the next waiter. Any
+///   host continuation it had pending (it was inside a trampolined call)
+///   is dropped. Anything else it owned leaks, as on real exec
+///   ("Removing some other task is very dangerous. Generally it is best
+///   to arrange for tasks to call RemTask(0L) on themselves") --
 ///   including a `CreateNewProc` child's `struct Process` and stack,
-///   which DOS would have freed had it exited normally, and its node on
-///   a semaphore's `ss_WaitQueue` if it was blocked there.
+///   which DOS would have freed had it exited normally.
 /// - **The main program's own task**, from itself or a child, and a
 ///   **`CreateNewProc` process removing itself**: refused loudly. The CLI
 ///   process removing itself would leave the real Shell waiting for a
@@ -2326,6 +2337,7 @@ fn rem_task_handler<C: Cpu + 'static>(
     ctx.tasks.remove(task);
     ctx.timers.remove_owned_by(task);
     ctx.dos.parked_procs.remove(&task);
+    ctx.continuations.drop_owned_by(task);
     for list in mem_lists {
         crate::execmem::free_entry_impl(ctx, list)?;
     }
@@ -4321,6 +4333,25 @@ mod tests {
         let err = rt
             .run(&mut out, None)
             .expect_err("AddTask must refuse a TCB with no stack");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("AddTask") && msg.contains("no usable stack"),
+            "{msg}"
+        );
+    }
+
+    /// An odd `tc_SPReg`, within the stack's bounds, is refused at the call
+    /// rather than becoming an address error at the task's first push.
+    #[test]
+    fn add_task_with_an_odd_stack_pointer_fails_loudly_461() {
+        let _guard = lock_host_break();
+        let (mut rt, layout) = add_task_program(0, &|_| vec![RTS], &|_| vec![RTS], None);
+        let sp = rt.memory().read_u32(layout.tcb + TC_SPREG);
+        rt.memory_mut().write_u32(layout.tcb + TC_SPREG, sp - 1);
+        let mut out = Vec::new();
+        let err = rt
+            .run(&mut out, None)
+            .expect_err("AddTask must refuse an odd stack pointer");
         let msg = format!("{err:?}");
         assert!(
             msg.contains("AddTask") && msg.contains("no usable stack"),
