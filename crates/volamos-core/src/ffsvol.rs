@@ -167,6 +167,8 @@ pub(crate) const READ_WRITE_ERROR: u32 = 0xFFFF_FFFF;
 /// `RES2` error codes, §6. Named for the AmigaDOS constant they carry.
 pub(crate) mod err {
     pub const OBJECT_IN_USE: u32 = 202;
+    pub const SEEK_ERROR: u32 = 219;
+    pub const DELETE_PROTECTED: u32 = 222;
     pub const OBJECT_EXISTS: u32 = 203;
     pub const DIR_NOT_FOUND: u32 = 204;
     pub const OBJECT_NOT_FOUND: u32 = 205;
@@ -368,6 +370,12 @@ enum Backing {
 pub struct FfsVolume {
     backing: Backing,
     handles: HashMap<u32, Handle>,
+    /// The entries of a directory as `ACTION_EXAMINE_OBJECT` found them,
+    /// keyed by the lock examined (`0` for the root), which `EXAMINE_NEXT`
+    /// steps through: a file deleted mid-scan neither shifts the entries
+    /// after it nor ends the scan early, as it would if the directory were
+    /// read again for each call.
+    dir_snapshots: HashMap<u32, Vec<Entry>>,
     next_handle: u32,
     writable: bool,
     /// The shared disk, kept so `INHIBIT FALSE` can build a fresh [`Medium`]
@@ -557,6 +565,7 @@ impl FfsVolume {
         Ok(Self {
             backing,
             handles: HashMap::new(),
+            dir_snapshots: HashMap::new(),
             next_handle: 1,
             writable,
             dev,
@@ -615,6 +624,7 @@ impl FfsVolume {
             Backing::ReadOnly { vol, alloc }
         };
         self.handles.clear();
+        self.dir_snapshots.clear();
         Ok(())
     }
 
@@ -700,6 +710,15 @@ impl FfsVolume {
             }
         }
         Ok(here)
+    }
+
+    /// Whether a lock or an open file holds the object at `lba`: it is then
+    /// neither deleted nor renamed (`ERROR_OBJECT_IN_USE`).
+    fn in_use(&self, lba: u64) -> bool {
+        self.handles.values().any(|h| match h {
+            Handle::Lock(l) => *l == lba,
+            Handle::File(f) => f.header_lba == lba,
+        })
     }
 
     /// The directory above `lba`; the root has none.
@@ -976,8 +995,13 @@ fn fill_info_data(
         ID_WRITE_PROTECTED
     };
     info[8..12].copy_from_slice(&disk_state.to_be_bytes());
-    info[12..16].copy_from_slice(&(num_blocks as u32).to_be_bytes());
-    info[16..20].copy_from_slice(&(num_blocks_used as u32).to_be_bytes());
+    // A partition of 2^32 blocks or more reports as many as the field holds.
+    info[12..16].copy_from_slice(&u32::try_from(num_blocks).unwrap_or(u32::MAX).to_be_bytes());
+    info[16..20].copy_from_slice(
+        &u32::try_from(num_blocks_used)
+            .unwrap_or(u32::MAX)
+            .to_be_bytes(),
+    );
     info[20..24].copy_from_slice(&bytes_per_block.to_be_bytes());
     info[24..28].copy_from_slice(&disk_type.to_be_bytes());
     info[32..36].copy_from_slice(&DOSTRUE.to_be_bytes());
@@ -1064,6 +1088,7 @@ impl FfsVolume {
         match self.handles.get(&lock) {
             Some(Handle::Lock(_)) => {
                 self.handles.remove(&lock);
+                self.dir_snapshots.remove(&lock);
                 (DOSTRUE, 0)
             }
             _ => (DOSFALSE, err::OBJECT_NOT_FOUND),
@@ -1136,6 +1161,18 @@ impl FfsVolume {
                 is_dir,
             )
         };
+        // An examined directory is the one `EXAMINE_NEXT` steps through, as
+        // it was now.
+        if is_dir {
+            match self.volume().read_dir(lba) {
+                Ok(entries) => {
+                    self.dir_snapshots.insert(args[0], entries);
+                }
+                Err(e) => return (DOSFALSE, map_read_error(&e)),
+            }
+        } else {
+            self.dir_snapshots.remove(&args[0]);
+        }
         let num_blocks = self.count_blocks(lba, is_dir);
         let fib_addr = args[1].wrapping_mul(4);
         if !mem.is_mapped(fib_addr, FIB_SIZE) {
@@ -1168,32 +1205,35 @@ impl FfsVolume {
             Some(s) => u32::from_be_bytes(s.try_into().expect("read_bytes(_, 4) returns 4 bytes")),
             None => return (DOSFALSE, err::BAD_NUMBER),
         };
-        let entries = match self.volume().read_dir(dir_lba) {
-            Ok(e) => e,
-            Err(e) => return (DOSFALSE, map_read_error(&e)),
-        };
-        let index = key as usize;
-        if index >= entries.len() {
-            return (DOSFALSE, err::NO_MORE_ENTRIES);
+        // The snapshot `EXAMINE_OBJECT` took, or the directory as it is now
+        // for a scan that began without one.
+        if !self.dir_snapshots.contains_key(&args[0]) {
+            match self.volume().read_dir(dir_lba) {
+                Ok(entries) => {
+                    self.dir_snapshots.insert(args[0], entries);
+                }
+                Err(e) => return (DOSFALSE, map_read_error(&e)),
+            }
         }
-        let entry = &entries[index];
+        let index = key as usize;
+        let Some(entry) = self.dir_snapshots[&args[0]].get(index).cloned() else {
+            return (DOSFALSE, err::NO_MORE_ENTRIES);
+        };
+        let entry = &entry;
         let lba = entry.lba;
         let is_dir = entry.kind.is_directory();
         let comment = match self.volume().comment(entry) {
             Ok(c) => c,
             Err(e) => return (DOSFALSE, map_read_error(&e)),
         };
-        let (dir_entry_type, name, protection, size, date, owner) = {
-            let entry = &entries[index];
-            (
-                entry.kind.secondary_type(),
-                entry.name.clone(),
-                entry.protection,
-                entry.byte_size,
-                entry.date,
-                entry.owner,
-            )
-        };
+        let (dir_entry_type, name, protection, size, date, owner) = (
+            entry.kind.secondary_type(),
+            entry.name.clone(),
+            entry.protection,
+            entry.byte_size,
+            entry.date,
+            entry.owner,
+        );
         let num_blocks = self.count_blocks(lba, is_dir);
         if !mem.is_mapped(fib_addr, FIB_SIZE) {
             return (DOSFALSE, err::BAD_NUMBER);
@@ -1301,6 +1341,9 @@ impl FfsVolume {
         };
         match existing {
             Some(entry) if entry.kind != EntryKind::File => (DOSFALSE, err::OBJECT_WRONG_TYPE),
+            Some(entry) if entry.protection & amiga_ffs::meta::FIBF_WRITE != 0 => {
+                (DOSFALSE, err::WRITE_PROTECTED_FILE)
+            }
             Some(entry) => {
                 let mutator = self.mutator_mut().expect("writable checked above");
                 match mutator.truncate(parent_lba, &leaf, 0) {
@@ -1350,6 +1393,9 @@ impl FfsVolume {
         };
         match existing {
             Some(entry) if entry.kind != EntryKind::File => (DOSFALSE, err::OBJECT_WRONG_TYPE),
+            Some(entry) if entry.protection & amiga_ffs::meta::FIBF_WRITE != 0 => {
+                (DOSFALSE, err::WRITE_PROTECTED_FILE)
+            }
             Some(entry) => {
                 let h = self.alloc_handle(Handle::File(OpenFile {
                     parent_lba,
@@ -1463,7 +1509,12 @@ impl FfsVolume {
         // required-error table (§6) has no seek-specific code to answer
         // that refusal with, and clamping is safe (it can never place the
         // cursor somewhere a subsequent Read/Write would misbehave).
-        let new_pos = (base + offset).clamp(0, size) as u64;
+        let new_pos = base + offset;
+        // A position outside the file is an error, as in dos.library's Seek.
+        if !(0..=size).contains(&new_pos) {
+            return (READ_WRITE_ERROR, err::SEEK_ERROR);
+        }
+        let new_pos = new_pos as u64;
         if let Some(Handle::File(f)) = self.handles.get_mut(&args[0]) {
             f.position = new_pos;
         }
@@ -1471,11 +1522,17 @@ impl FfsVolume {
     }
 
     fn set_file_size(&mut self, args: [u32; 7]) -> (u32, u32) {
-        let (parent_lba, name, header_lba, pos) = match self.handles.get(&args[0]) {
-            Some(Handle::File(f)) => (f.parent_lba, f.name.clone(), f.header_lba, f.position),
+        let (parent_lba, name, header_lba, pos, can_write) = match self.handles.get(&args[0]) {
+            Some(Handle::File(f)) => (
+                f.parent_lba,
+                f.name.clone(),
+                f.header_lba,
+                f.position,
+                f.write,
+            ),
             _ => return (READ_WRITE_ERROR, err::OBJECT_NOT_FOUND),
         };
-        if !self.writable {
+        if !self.writable || !can_write {
             return (READ_WRITE_ERROR, err::WRITE_PROTECTED_FILE);
         }
         let size = match self.volume().file_chain(header_lba) {
@@ -1496,7 +1553,13 @@ impl FfsVolume {
             None => return (READ_WRITE_ERROR, err::WRITE_PROTECTED),
         };
         match mutator.truncate(parent_lba, &name, new_size) {
-            Ok(()) => (new_size as u32, 0),
+            Ok(()) => {
+                // The cursor does not stay beyond the new end.
+                if let Some(Handle::File(f)) = self.handles.get_mut(&args[0]) {
+                    f.position = f.position.min(new_size);
+                }
+                (new_size as u32, 0)
+            }
             Err(e) => (READ_WRITE_ERROR, map_mutate_error(&e)),
         }
     }
@@ -1540,6 +1603,18 @@ impl FfsVolume {
             Ok(p) => p,
             Err(code) => return (DOSFALSE, code),
         };
+        match self.volume().lookup(parent_lba, &leaf) {
+            Ok(Some(entry)) => {
+                if self.in_use(entry.lba) {
+                    return (DOSFALSE, err::OBJECT_IN_USE);
+                }
+                if entry.protection & amiga_ffs::meta::FIBF_DELETE != 0 {
+                    return (DOSFALSE, err::DELETE_PROTECTED);
+                }
+            }
+            Ok(None) => return (DOSFALSE, err::OBJECT_NOT_FOUND),
+            Err(e) => return (DOSFALSE, map_read_error(&e)),
+        }
         let mutator = self.mutator_mut().expect("writable checked above");
         match mutator.delete(parent_lba, &leaf) {
             Ok(_) => (DOSTRUE, 0),
@@ -1575,6 +1650,13 @@ impl FfsVolume {
             Ok(p) => p,
             Err(code) => return (DOSFALSE, code),
         };
+        match self.volume().lookup(src_parent, &src_leaf) {
+            Ok(Some(entry)) if self.in_use(entry.lba) => {
+                return (DOSFALSE, err::OBJECT_IN_USE);
+            }
+            Ok(_) => {}
+            Err(e) => return (DOSFALSE, map_read_error(&e)),
+        }
         let mutator = self.mutator_mut().expect("writable checked above");
         match mutator.rename(src_parent, &src_leaf, dst_parent, &dst_leaf) {
             Ok(()) => (DOSTRUE, 0),
@@ -1718,11 +1800,9 @@ impl FfsVolume {
             if self.inhibited {
                 return (DOSTRUE, 0);
             }
-            if !self.writable {
-                return (DOSFALSE, err::WRITE_PROTECTED);
-            }
             let _ = self.flush();
             self.handles.clear();
+            self.dir_snapshots.clear();
             self.inhibited = true;
             (DOSTRUE, 0)
         } else {
@@ -2366,6 +2446,168 @@ pub(crate) mod tests {
         assert_eq!(res2, err::OBJECT_WRONG_TYPE);
     }
 
+    // -- objects in use, protection, seeking ---------------------------------
+
+    fn open_input(vol: &mut FfsVolume, mem: &mut FakeMem, name: &[u8]) -> (u32, u32) {
+        let bptr = put_bstr(mem, 0x2400, name);
+        vol.execute(action::FINDINPUT, args3(0, 0, bptr), mem)
+    }
+
+    fn delete(vol: &mut FfsVolume, mem: &mut FakeMem, name: &[u8]) -> (u32, u32) {
+        let bptr = put_bstr(mem, 0x2500, name);
+        vol.execute(action::DELETE_OBJECT, args2(0, bptr), mem)
+    }
+
+    #[test]
+    fn an_object_held_by_a_lock_or_an_open_file_is_not_deleted_or_renamed() {
+        let mut vol = open_rw();
+        let mut mem = ram();
+        let (lock, res2) = locate(&mut vol, &mut mem, 0, b"sub");
+        assert_eq!(res2, 0);
+        assert_eq!(
+            delete(&mut vol, &mut mem, b"sub"),
+            (DOSFALSE, err::OBJECT_IN_USE)
+        );
+        vol.execute(action::FREE_LOCK, args1(lock), &mut mem);
+
+        let (ok, handle) = open_input(&mut vol, &mut mem, b"readme.txt");
+        assert_eq!(ok, DOSTRUE);
+        assert_eq!(
+            delete(&mut vol, &mut mem, b"readme.txt"),
+            (DOSFALSE, err::OBJECT_IN_USE)
+        );
+        let src = put_bstr(&mut mem, 0x2000, b"readme.txt");
+        let dst = put_bstr(&mut mem, 0x2100, b"moved.txt");
+        assert_eq!(
+            vol.execute(action::RENAME_OBJECT, args4(0, src, 0, dst), &mut mem),
+            (DOSFALSE, err::OBJECT_IN_USE),
+            "a rename would leave the handle writing to the wrong name"
+        );
+        vol.execute(action::END, args1(handle), &mut mem);
+        assert_eq!(delete(&mut vol, &mut mem, b"readme.txt"), (DOSTRUE, 0));
+    }
+
+    #[test]
+    fn a_delete_protected_file_is_not_deleted() {
+        let mut vol = open_rw();
+        let mut mem = ram();
+        let name = put_bstr(&mut mem, 0x2000, b"readme.txt");
+        let (r1, _) = vol.execute(
+            action::SET_PROTECT,
+            args4(0, 0, name, amiga_ffs::meta::FIBF_DELETE),
+            &mut mem,
+        );
+        assert_eq!(r1, DOSTRUE);
+        assert_eq!(
+            delete(&mut vol, &mut mem, b"readme.txt"),
+            (DOSFALSE, err::DELETE_PROTECTED)
+        );
+    }
+
+    #[test]
+    fn a_write_protected_file_is_not_opened_for_output() {
+        let mut vol = open_rw();
+        let mut mem = ram();
+        let name = put_bstr(&mut mem, 0x2000, b"readme.txt");
+        vol.execute(
+            action::SET_PROTECT,
+            args4(0, 0, name, amiga_ffs::meta::FIBF_WRITE),
+            &mut mem,
+        );
+        let bptr = put_bstr(&mut mem, 0x2400, b"readme.txt");
+        for which in [action::FINDOUTPUT, action::FINDUPDATE] {
+            assert_eq!(
+                vol.execute(which, args3(0, 0, bptr), &mut mem),
+                (DOSFALSE, err::WRITE_PROTECTED_FILE)
+            );
+        }
+        // Reading it is not affected.
+        assert_eq!(open_input(&mut vol, &mut mem, b"readme.txt").0, DOSTRUE);
+    }
+
+    #[test]
+    fn seeking_outside_the_file_is_an_error_and_leaves_the_position() {
+        let mut vol = open_ro();
+        let mut mem = ram();
+        let (_, h) = open_input(&mut vol, &mut mem, b"readme.txt");
+        let size = b"hello, pktvol".len() as u32;
+        let seek = |vol: &mut FfsVolume, mem: &mut FakeMem, off: i32, mode: i32| {
+            vol.execute(action::SEEK, args3(h, off as u32, mode as u32), mem)
+        };
+        assert_eq!(
+            seek(&mut vol, &mut mem, size as i32 + 1, -1),
+            (READ_WRITE_ERROR, err::SEEK_ERROR)
+        );
+        assert_eq!(
+            seek(&mut vol, &mut mem, -1, -1),
+            (READ_WRITE_ERROR, err::SEEK_ERROR)
+        );
+        // Both ends are inside the file, and the position was never moved.
+        assert_eq!(seek(&mut vol, &mut mem, size as i32, -1), (0, 0));
+        assert_eq!(seek(&mut vol, &mut mem, 0, 1), (size, 0));
+    }
+
+    #[test]
+    fn shrinking_a_file_does_not_leave_the_position_past_its_end() {
+        let mut vol = open_rw();
+        let mut mem = ram();
+        let bptr = put_bstr(&mut mem, 0x2400, b"readme.txt");
+        let (_, h) = vol.execute(action::FINDUPDATE, args3(0, 0, bptr), &mut mem);
+        vol.execute(action::SEEK, args3(h, 0, 1), &mut mem); // to the end
+        let (new_size, res2) =
+            vol.execute(action::SET_FILE_SIZE, args3(h, 4, -1i32 as u32), &mut mem);
+        assert_eq!((new_size, res2), (4, 0));
+        let (old, _) = vol.execute(action::SEEK, args3(h, 0, 0), &mut mem);
+        assert_eq!(old, 4, "the position was brought back to the new end");
+    }
+
+    #[test]
+    fn deleting_each_entry_while_examining_a_directory_does_not_skip_any() {
+        let mut vol = open_rw();
+        let mut mem = ram();
+        let (lock, _) = locate(&mut vol, &mut mem, 0, b"");
+        let fib = 0x3000 / 4;
+        let (r, _) = vol.execute(action::EXAMINE_OBJECT, args2(lock, fib), &mut mem);
+        assert_eq!(r, DOSTRUE);
+        let mut deleted = 0;
+        loop {
+            let (r1, r2) = vol.execute(action::EXAMINE_NEXT, args2(lock, fib), &mut mem);
+            if r1 == DOSFALSE {
+                assert_eq!(r2, err::NO_MORE_ENTRIES);
+                break;
+            }
+            let len = mem.0[0x3000 + 8] as usize;
+            let name = mem.0[0x3000 + 9..0x3000 + 9 + len].to_vec();
+            let (r1, r2) = delete(&mut vol, &mut mem, &name);
+            // The directory with a file in it is refused, as it should be;
+            // everything else goes.
+            assert!(
+                (r1, r2) == (DOSTRUE, 0) || (r1, r2) == (DOSFALSE, 216),
+                "{:?}: {r1:#x} {r2}",
+                String::from_utf8_lossy(&name)
+            );
+            deleted += 1;
+        }
+        assert_eq!(
+            deleted, 5,
+            "every entry of the root was visited, none skipped"
+        );
+    }
+
+    #[test]
+    fn disk_info_saturates_what_a_32_bit_field_cannot_hold() {
+        let mut info = [0u8; INFO_DATA_SIZE as usize];
+        fill_info_data(&mut info, 1 << 33, (1 << 32) + 5, 512, 0x444F5301, true);
+        assert_eq!(
+            u32::from_be_bytes(info[12..16].try_into().unwrap()),
+            u32::MAX
+        );
+        assert_eq!(
+            u32::from_be_bytes(info[16..20].try_into().unwrap()),
+            u32::MAX
+        );
+    }
+
     // -- the disk and memory seams --------------------------------------
 
     #[test]
@@ -2516,10 +2758,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn read_only_volume_refuses_inhibit_for_format() {
+    fn a_read_only_volume_can_be_inhibited_but_not_formatted() {
         let mut vol = open_ro();
         let mut mem = ram();
-        let (r1, r2) = vol.execute(action::INHIBIT, args1(1), &mut mem);
+        assert_eq!(
+            vol.execute(action::INHIBIT, args1(1), &mut mem),
+            (DOSTRUE, 0)
+        );
+        let name = put_bstr(&mut mem, 0x2000, b"New");
+        let (r1, r2) = vol.execute(action::FORMAT, args3(name, 0x444F5301, 0), &mut mem);
         assert_eq!((r1, r2), (DOSFALSE, err::WRITE_PROTECTED));
+        assert_eq!(
+            vol.execute(action::INHIBIT, args1(0), &mut mem),
+            (DOSTRUE, 0)
+        );
     }
 }

@@ -480,6 +480,9 @@ impl DosState {
 
     /// `Close` of a device file; whether `addr` was one.
     pub(crate) fn dev_close(&mut self, heap: &mut GuestHeap, addr: u32) -> bool {
+        if !matches!(self.handles.get(&addr), Some(HostHandle::Device { .. })) {
+            return false;
+        }
         let Some(HostHandle::Device { vol, handle, .. }) = self.handles.remove(&addr) else {
             return false;
         };
@@ -558,6 +561,42 @@ impl DosState {
             return Some(Err(res2 as i32));
         }
         Some(Ok(old as i32))
+    }
+
+    /// The whole of the file `name` names, for `LoadSeg`; `None` if `name` is
+    /// not on a device volume.
+    pub(crate) fn dev_read_file(&mut self, name: &str) -> Option<Result<Vec<u8>, i32>> {
+        let (vol, base, rest) = self.dev_target(name)?;
+        let mut s = Scratch::new(0);
+        let bptr = match s.put_name(rest.as_bytes()) {
+            Ok(b) => b,
+            Err(code) => return Some(Err(code)),
+        };
+        let (res1, res2) =
+            self.dev_call(vol, action::FINDINPUT, [0, base, bptr, 0, 0, 0, 0], &mut s);
+        if res1 != DOSTRUE {
+            return Some(Err(res2 as i32));
+        }
+        let handle = res2;
+        let mut out = Vec::new();
+        let result = loop {
+            let mut chunk = Scratch::new(1 << 20);
+            let (n, res2) = self.dev_call(
+                vol,
+                action::READ,
+                [handle, DATA_AT, 1 << 20, 0, 0, 0, 0],
+                &mut chunk,
+            );
+            if n == crate::ffsvol::READ_WRITE_ERROR {
+                break Err(res2 as i32);
+            }
+            if n == 0 {
+                break Ok(());
+            }
+            out.extend_from_slice(&chunk.0[DATA_AT as usize..DATA_AT as usize + n as usize]);
+        };
+        self.dev_call(vol, action::END, [handle, 0, 0, 0, 0, 0, 0], &mut s);
+        Some(result.map(|()| out))
     }
 
     /// `Info` for the device volume `lock_addr` is on; `None` if it is not
@@ -765,6 +804,32 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(dos.read(fh, 20).unwrap(), b"hello from filetest\n");
+    }
+
+    #[test]
+    fn a_program_on_a_device_volume_is_loaded_by_loadseg() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        let hello =
+            std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/hello")).unwrap();
+        let fh = addr_from_bptr(
+            dos.open(&mut heap, &mut mem, "DH0:hello", MODE_NEWFILE)
+                .unwrap(),
+        );
+        assert_eq!(dos.write(fh, &hello).unwrap(), hello.len());
+        assert!(dos.close(&mut heap, fh));
+        let seglist = dos
+            .load_seg(&mut heap, &mut mem, "DH0:hello")
+            .expect("a hunk executable on the volume loads");
+        assert_ne!(seglist, 0);
+        assert_eq!(
+            dos.load_seg(&mut heap, &mut mem, "DH0:readme.txt"),
+            Err(crate::dosfile::ERROR_FILE_NOT_OBJECT),
+            "a file that is not an executable is refused"
+        );
+        assert_eq!(
+            dos.load_seg(&mut heap, &mut mem, "DH0:nothing"),
+            Err(crate::dosfile::ERROR_OBJECT_NOT_FOUND)
+        );
     }
 
     #[test]
