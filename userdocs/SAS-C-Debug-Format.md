@@ -237,7 +237,12 @@ The block's range is in **source lines**, not addresses: the code of the
 block is that of the instructions with those lines in the `LINE` table, from
 the first to the one before the next line outside it, which is how volamos
 gives gdb a range for it. Two blocks may declare variables with the same
-name, and the innermost one is the one gdb shows while the pc is in it.
+name, and the innermost one is the one gdb shows while the pc is in it. The
+range is a good guess and not exact: a `for` loop's condition and increment
+can be compiled after its body, with the loop's line. A block with no code
+of its own (no instruction has any of its lines) has its variables left out,
+as they are never live, and the blocks inside it are shown in the one around
+it.
 
 ### ID, 13 bytes (plus 4 for a structure or typedef, plus CTX records for deeper pointers and arrays)
 

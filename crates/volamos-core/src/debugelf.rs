@@ -1110,7 +1110,9 @@ fn debug_info(
     types.dies.push(0);
     let dies = types.finish();
 
-    let mut body = 2u16.to_be_bytes().to_vec(); // version
+    // Version 4, for `DW_AT_data_bit_offset` of the bit-fields: the layout of
+    // the unit's header is the same as version 2's.
+    let mut body = 4u16.to_be_bytes().to_vec(); // version
     body.extend(0u32.to_be_bytes()); // abbrev offset
     body.push(4); // address size
     body.extend(dies);
@@ -1966,7 +1968,7 @@ mod tests {
         }
         let unit_end = 4 + u32::from_be_bytes(info[..4].try_into().unwrap()) as usize;
         assert_eq!(unit_end, info.len(), "the unit's length");
-        assert_eq!(&info[4..6], &[0, 2], "DWARF 2");
+        assert_eq!(&info[4..6], &[0, 4], "DWARF 4");
         assert_eq!(info[10], 4, "4-byte addresses");
         let mut at = 11;
         let mut stack: Vec<Die> = Vec::new();

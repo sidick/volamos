@@ -123,7 +123,7 @@
 //! after, so the stack pointer at the call is lower than at the caller's own
 //! frame.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// How a basic type is encoded, as DWARF's `DW_ATE_*` has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -357,8 +357,8 @@ const BLK_AUTOS: u8 = 0x10;
 const BLK_SLINK: u8 = 0x20;
 const BLK_CLINK: u8 = 0x40;
 const BLK_KNOWN: u8 = BLK_AUTOS | BLK_SLINK | BLK_CLINK;
-/// How deep blocks nest, and how many one level may have, before a damaged
-/// block's links are taken for a loop.
+/// How deep blocks nest, and how many a function may have in all, before a
+/// damaged block's links are taken for a loop.
 const MAX_BLOCK_DEPTH: usize = 32;
 const MAX_BLOCKS: usize = 4096;
 const ID_SIZE: usize = 13;
@@ -596,11 +596,21 @@ impl Types {
     fn variable(&mut self, at: usize) -> Result<(Raw, Type)> {
         let raw = self.read(at, Record::Id)?;
         let ty = self.type_of(&raw, Record::Id, (at + raw.length) as u32)?;
-        if ty == Type::Void {
+        self.check(&ty, &mut Vec::new())?;
+        if self.is_void(&ty) {
             return Err(Unsupported); // there is no variable of type void
         }
-        self.check(&ty, &mut Vec::new())?;
         Ok((raw, ty))
+    }
+
+    /// Whether `ty` is `void`, or a typedef of it: what a variable or a
+    /// member cannot be. `ty` must have been checked.
+    fn is_void(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Void => true,
+            Type::Typedef(o) => self.typedefs.get(o).is_some_and(|(_, t)| self.is_void(t)),
+            _ => false,
+        }
     }
 
     fn resolve_typedef(&mut self, offset: u32) -> Result<()> {
@@ -641,9 +651,6 @@ impl Types {
                 loop {
                     let m = self.read(at, Record::Member)?;
                     let ty = self.type_of(&m, Record::Member, 0)?;
-                    if ty == Type::Void {
-                        return Err(Unsupported);
-                    }
                     let (offset, bits) = match m.bits {
                         Some((bit_offset, size, byte)) => (
                             byte,
@@ -692,10 +699,15 @@ impl Types {
     fn check(&mut self, ty: &Type, seen: &mut Vec<Type>) -> Result<()> {
         match ty {
             Type::Base(_) | Type::Void => Ok(()),
-            Type::Array(inner, _) if **inner == Type::Void => Err(Unsupported),
-            Type::Pointer(inner) | Type::Array(inner, _) | Type::Function(inner) => {
-                self.check(inner, seen)
+            Type::Array(inner, _) => {
+                self.check(inner, seen)?;
+                // There is no array of `void`, nor of a typedef of it.
+                if self.is_void(inner) {
+                    return Err(Unsupported);
+                }
+                Ok(())
             }
+            Type::Pointer(inner) | Type::Function(inner) => self.check(inner, seen),
             Type::Tagged(offset) | Type::Typedef(offset) => {
                 if seen.contains(ty) {
                     return Ok(());
@@ -708,7 +720,14 @@ impl Types {
                         .iter()
                         .map(|m| m.ty.clone())
                         .collect();
-                    members.iter().try_for_each(|m| self.check(m, seen))
+                    members.iter().try_for_each(|m| {
+                        self.check(m, seen)?;
+                        // There is no member of type `void`, nor of a typedef of it.
+                        if self.is_void(m) {
+                            return Err(Unsupported);
+                        }
+                        Ok(())
+                    })
                 } else {
                     self.resolve_typedef(*offset)?;
                     let inner = self.typedefs[offset].1.clone();
@@ -815,11 +834,22 @@ fn skip_ids(types: &Types, at: usize) -> Option<usize> {
 /// The blocks that end with the BLK at `last`, and come before it, at one
 /// level: a block links back to the one before it, and the function, or the
 /// block around them, to the last. In source order.
-fn read_blocks(types: &mut Types, last: usize, depth: usize) -> Vec<Block> {
+fn read_blocks(
+    types: &mut Types,
+    last: usize,
+    depth: usize,
+    seen: &mut HashSet<usize>,
+) -> Vec<Block> {
     let mut out = Vec::new();
     let mut at = Some(last);
-    while let Some(a) = at.filter(|_| out.len() < MAX_BLOCKS && depth < MAX_BLOCK_DEPTH) {
-        let Some((block, previous)) = read_block(types, a, depth) else {
+    // A block is read once, and a function has no more than `MAX_BLOCKS` of
+    // them in all: links that loop, or fan out into one another, end here
+    // instead of being followed for as long as they are made to go on.
+    while let Some(a) = at.filter(|_| depth < MAX_BLOCK_DEPTH && seen.len() < MAX_BLOCKS) {
+        if !seen.insert(a) {
+            break;
+        }
+        let Some((block, previous)) = read_block(types, a, depth, seen) else {
             break;
         };
         out.push(block);
@@ -830,7 +860,12 @@ fn read_blocks(types: &mut Types, last: usize, depth: usize) -> Vec<Block> {
 }
 
 /// The BLK at `at`, and the offset of the one before it at its level.
-fn read_block(types: &mut Types, at: usize, depth: usize) -> Option<(Block, Option<usize>)> {
+fn read_block(
+    types: &mut Types,
+    at: usize,
+    depth: usize,
+    seen: &mut HashSet<usize>,
+) -> Option<(Block, Option<usize>)> {
     let area = &types.area;
     let flags = *area.get(at)?;
     if flags & !BLK_KNOWN != 0 {
@@ -856,7 +891,7 @@ fn read_block(types: &mut Types, at: usize, depth: usize) -> Option<(Block, Opti
     } else {
         Vec::new()
     };
-    let blocks = child.map_or_else(Vec::new, |c| read_blocks(types, c, depth + 1));
+    let blocks = child.map_or_else(Vec::new, |c| read_blocks(types, c, depth + 1, seen));
     Some((
         Block {
             first_line,
@@ -1019,7 +1054,7 @@ fn parse_inner(payload: &[u8]) -> Result<Option<Module>> {
             (autos, _) = read_ids(&mut types, c);
         }
         let blocks = match last_block {
-            Some(last) => read_blocks(&mut types, last, 0),
+            Some(last) => read_blocks(&mut types, last, 0, &mut HashSet::new()),
             None => Vec::new(),
         };
         let saved_mask = u16_at(func, 22)?;
@@ -1803,8 +1838,8 @@ mod tests {
         area.extend(0u32.to_be_bytes()); // the link: back to offset 0
         area.extend([0, 5, 0, 6]); // lines
         let mut types = Types::new(area, b"x\0".to_vec());
-        let blocks = read_blocks(&mut types, 0, 0);
-        assert!(blocks.len() <= MAX_BLOCKS);
+        let blocks = read_blocks(&mut types, 0, 0, &mut HashSet::new());
+        assert_eq!(blocks.len(), 1, "read once, not again through its own link");
     }
 
     #[test]
@@ -1817,5 +1852,37 @@ mod tests {
         // FP6 and FP7 (24), and a float (4).
         assert_eq!(m.functions[0].frame, 32);
         assert_eq!(m.functions[0].saved, [7]);
+    }
+
+    #[test]
+    fn blocks_that_link_into_each_other_are_read_once_each_and_end() {
+        // A block that is its own previous sibling and its own last child: the
+        // links, followed as they say, would not end.
+        let mut area = vec![BLK_AUTOS | BLK_SLINK | BLK_CLINK, 0, 0, 0, 0];
+        area.extend(0u32.to_be_bytes()); // inside: itself
+        area.extend(0u32.to_be_bytes()); // before: itself
+        area.extend([0, 5, 0, 6]);
+        let mut types = Types::new(area, b"x\0".to_vec());
+        let mut seen = HashSet::new();
+        let blocks = read_blocks(&mut types, 0, 0, &mut seen);
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].blocks.is_empty());
+        assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn a_typedef_of_void_is_not_a_variable_a_member_or_an_element() {
+        // A typedef ID of `void` at 0; a variable ID of that typedef at 13.
+        let mut area = vec![0x00, 0, 0, 0, 0, 0, 0, 0, VOID_CODE, 0, 0, 0, 0];
+        area.extend([ID_FLAGS.typedef, 0, 0, 0, 0]);
+        area.extend(0u32.to_be_bytes()); // the typedef's offset
+        area.extend([0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut types = Types::new(area.clone(), b"v\0".to_vec());
+        assert!(types.variable(13).is_err(), "`V v;` with `typedef void V;`");
+        // A pointer to it is fine: `V *p;`.
+        let mut pointer = area;
+        pointer[13] |= ID_FLAGS.pointer;
+        let mut types = Types::new(pointer, b"v\0".to_vec());
+        assert!(types.variable(13).is_ok());
     }
 }
