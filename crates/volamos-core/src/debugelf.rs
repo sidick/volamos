@@ -45,7 +45,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::loader::{HunkFile, HunkKind};
-use crate::sasc::{self, Encoding, Location, Module, Type, Var, base_type};
+use crate::sasc::{self, Encoding, Kind, Location, Module, Type, Var, base_type};
 
 const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
@@ -291,6 +291,8 @@ fn functions(code_size: u32, modules: &[Module], table: &[(String, u32)]) -> Vec
 /// A file-scope variable, placed in the linked hunks.
 struct Placed {
     module: usize,
+    /// The function it is a `static` of, if it is: `(module, function)`.
+    function: Option<(usize, usize)>,
     name: String,
     ty: Type,
     /// In the ELF's section for its hunk: the hunk's linked address plus
@@ -351,7 +353,14 @@ fn locate_globals(file: &HunkFile, modules: &[Module]) -> (Vec<Placed>, Vec<Data
                 bases.entry(g.bss).or_default().insert(base);
             }
         }
-        for g in &m.globals {
+        // The module's variables, then the `static`s of its functions: all
+        // are offsets in the module's data or BSS.
+        let statics = m
+            .functions
+            .iter()
+            .enumerate()
+            .flat_map(|(fi, f)| f.statics.iter().map(move |g| (Some((mi, fi)), g)));
+        for (function, g) in m.globals.iter().map(|g| (None, g)).chain(statics) {
             let Some(found) = bases.get(&g.bss).filter(|b| b.len() == 1) else {
                 continue;
             };
@@ -367,6 +376,7 @@ fn locate_globals(file: &HunkFile, modules: &[Module]) -> (Vec<Placed>, Vec<Data
             }
             placed.push(Placed {
                 module: mi,
+                function,
                 name: g.name.clone(),
                 ty: g.ty.clone(),
                 address: linked_at[index].saturating_add(in_hunk),
@@ -406,11 +416,15 @@ fn symbols(funcs: &[Func]) -> (Vec<u8>, Vec<u8>) {
 
 // DWARF constants for the entries written below.
 const DW_TAG_ARRAY_TYPE: u8 = 0x01;
+const DW_TAG_ENUMERATION_TYPE: u8 = 0x04;
 const DW_TAG_FORMAL_PARAMETER: u8 = 0x05;
 const DW_TAG_MEMBER: u8 = 0x0D;
 const DW_TAG_POINTER_TYPE: u8 = 0x0F;
 const DW_TAG_COMPILE_UNIT: u8 = 0x11;
 const DW_TAG_STRUCTURE_TYPE: u8 = 0x13;
+const DW_TAG_SUBROUTINE_TYPE: u8 = 0x15;
+const DW_TAG_UNION_TYPE: u8 = 0x17;
+const DW_TAG_ENUMERATOR: u8 = 0x28;
 const DW_TAG_SUBRANGE_TYPE: u8 = 0x21;
 const DW_TAG_BASE_TYPE: u8 = 0x24;
 const DW_TAG_TYPEDEF: u8 = 0x16;
@@ -418,6 +432,9 @@ const DW_TAG_SUBPROGRAM: u8 = 0x2E;
 const DW_TAG_VARIABLE: u8 = 0x34;
 const DW_AT_LOCATION: u8 = 0x02;
 const DW_AT_NAME: u8 = 0x03;
+const DW_AT_BIT_SIZE: u8 = 0x0D;
+const DW_AT_CONST_VALUE: u8 = 0x1C;
+const DW_AT_DATA_BIT_OFFSET: u8 = 0x6B;
 const DW_AT_BYTE_SIZE: u8 = 0x0B;
 const DW_AT_STMT_LIST: u8 = 0x10;
 const DW_AT_LOW_PC: u8 = 0x11;
@@ -434,6 +451,7 @@ const DW_AT_DATA_MEMBER_LOCATION: u8 = 0x38;
 const DW_FORM_ADDR: u8 = 0x01;
 const DW_FORM_BLOCK1: u8 = 0x0A;
 const DW_FORM_DATA1: u8 = 0x0B;
+const DW_FORM_SDATA: u8 = 0x0D;
 const DW_FORM_DATA4: u8 = 0x06;
 const DW_FORM_FLAG: u8 = 0x0C;
 const DW_FORM_STRING: u8 = 0x08;
@@ -460,6 +478,14 @@ const AB_SUBRANGE: u8 = 12;
 const AB_SUBRANGE_OPEN: u8 = 13;
 const AB_GLOBAL: u8 = 14;
 const AB_GLOBAL_EXTERNAL: u8 = 15;
+const AB_VOID_POINTER: u8 = 16;
+const AB_FUNCTION: u8 = 17;
+const AB_FUNCTION_VOID: u8 = 18;
+const AB_TYPEDEF_VOID: u8 = 19;
+const AB_UNION: u8 = 20;
+const AB_ENUM: u8 = 21;
+const AB_ENUMERATOR: u8 = 22;
+const AB_MEMBER_BITS: u8 = 23;
 
 /// `.debug_abbrev`: the shapes of the entries `debug_info` writes.
 fn abbreviations() -> Vec<u8> {
@@ -581,6 +607,65 @@ fn abbreviations() -> Vec<u8> {
             (DW_AT_EXTERNAL, DW_FORM_FLAG),
         ],
     );
+    abbrev(
+        AB_VOID_POINTER,
+        DW_TAG_POINTER_TYPE,
+        false,
+        &[(DW_AT_BYTE_SIZE, DW_FORM_DATA1)],
+    );
+    abbrev(
+        AB_FUNCTION,
+        DW_TAG_SUBROUTINE_TYPE,
+        false,
+        &[(DW_AT_TYPE, DW_FORM_REF4)],
+    );
+    abbrev(AB_FUNCTION_VOID, DW_TAG_SUBROUTINE_TYPE, false, &[]);
+    abbrev(
+        AB_TYPEDEF_VOID,
+        DW_TAG_TYPEDEF,
+        false,
+        &[(DW_AT_NAME, DW_FORM_STRING)],
+    );
+    abbrev(
+        AB_UNION,
+        DW_TAG_UNION_TYPE,
+        true,
+        &[
+            (DW_AT_NAME, DW_FORM_STRING),
+            (DW_AT_BYTE_SIZE, DW_FORM_DATA4),
+        ],
+    );
+    abbrev(
+        AB_ENUM,
+        DW_TAG_ENUMERATION_TYPE,
+        true,
+        &[
+            (DW_AT_NAME, DW_FORM_STRING),
+            (DW_AT_BYTE_SIZE, DW_FORM_DATA4),
+        ],
+    );
+    abbrev(
+        AB_ENUMERATOR,
+        DW_TAG_ENUMERATOR,
+        false,
+        &[
+            (DW_AT_NAME, DW_FORM_STRING),
+            (DW_AT_CONST_VALUE, DW_FORM_SDATA),
+        ],
+    );
+    // A bit-field: its place is a bit offset from the start of the
+    // structure (DWARF 4's `DW_AT_data_bit_offset`) and a width.
+    abbrev(
+        AB_MEMBER_BITS,
+        DW_TAG_MEMBER,
+        false,
+        &[
+            (DW_AT_NAME, DW_FORM_STRING),
+            (DW_AT_TYPE, DW_FORM_REF4),
+            (DW_AT_BIT_SIZE, DW_FORM_DATA1),
+            (DW_AT_DATA_BIT_OFFSET, DW_FORM_DATA4),
+        ],
+    );
     out.push(0);
     out
 }
@@ -604,19 +689,22 @@ struct TypeDies<'a> {
 const UNIT_HEADER: u32 = 11;
 
 impl TypeDies<'_> {
+    /// The types `ty`'s DIE refers to, in the order it refers to them.
     fn dependencies(&self, module: usize, ty: &Type) -> Vec<Type> {
         let types = &self.modules[module].types;
         match ty {
-            Type::Pointer(inner) | Type::Array(inner, _) => vec![(**inner).clone()],
+            Type::Pointer(inner) | Type::Array(inner, _) | Type::Function(inner) => {
+                vec![(**inner).clone()]
+            }
             Type::Typedef(o) => vec![types.typedef(*o).expect("a checked typedef").1.clone()],
-            Type::Struct(o) => types
-                .structure(*o)
+            Type::Tagged(o) => types
+                .tagged(*o)
                 .expect("a checked structure")
                 .members
                 .iter()
                 .map(|m| m.ty.clone())
                 .collect(),
-            Type::Base(_) => Vec::new(),
+            Type::Base(_) | Type::Void => Vec::new(),
         }
     }
 
@@ -638,21 +726,33 @@ impl TypeDies<'_> {
             return key;
         }
         self.building.insert(key.clone());
-        let deps: Vec<TypeKey> = self
+        // `void` has no DIE: a reference to it is an attribute left out.
+        let deps: Vec<Option<TypeKey>> = self
             .dependencies(module, ty)
             .iter()
-            .map(|d| self.build(module, d))
+            .map(|d| (*d != Type::Void).then(|| self.build(module, d)))
             .collect();
         self.building.remove(&key);
 
         let here = self.dies.len();
         let mut body: Vec<u8> = Vec::new();
         match ty {
-            Type::Pointer(_) => {
-                body.extend([AB_POINTER, 4]);
-                let r = self.reference(&deps[0], here + body.len());
-                body.extend(r);
-            }
+            Type::Pointer(_) => match &deps[0] {
+                Some(dep) => {
+                    body.extend([AB_POINTER, 4]);
+                    let r = self.reference(dep, here + body.len());
+                    body.extend(r);
+                }
+                None => body.extend([AB_VOID_POINTER, 4]),
+            },
+            Type::Function(_) => match &deps[0] {
+                Some(dep) => {
+                    body.push(AB_FUNCTION);
+                    let r = self.reference(dep, here + body.len());
+                    body.extend(r);
+                }
+                None => body.push(AB_FUNCTION_VOID),
+            },
             Type::Typedef(o) => {
                 let name = self.modules[module]
                     .types
@@ -660,35 +760,68 @@ impl TypeDies<'_> {
                     .expect("checked")
                     .0
                     .to_string();
-                body.push(AB_TYPEDEF);
-                cstr(&name, &mut body);
-                let r = self.reference(&deps[0], here + body.len());
-                body.extend(r);
+                match &deps[0] {
+                    Some(dep) => {
+                        body.push(AB_TYPEDEF);
+                        cstr(&name, &mut body);
+                        let r = self.reference(dep, here + body.len());
+                        body.extend(r);
+                    }
+                    None => {
+                        body.push(AB_TYPEDEF_VOID);
+                        cstr(&name, &mut body);
+                    }
+                }
             }
-            Type::Struct(o) => {
-                let s = self.modules[module]
+            Type::Tagged(o) => {
+                let t = self.modules[module]
                     .types
-                    .structure(*o)
+                    .tagged(*o)
                     .expect("checked")
                     .clone();
-                body.push(AB_STRUCT);
-                cstr(&s.name, &mut body);
-                body.extend(s.size.to_be_bytes());
-                for (member, dep) in s.members.iter().zip(&deps) {
-                    body.push(AB_MEMBER);
-                    cstr(&member.name, &mut body);
-                    let r = self.reference(dep, here + body.len());
-                    body.extend(r);
-                    let mut location = vec![DW_OP_PLUS_UCONST];
-                    uleb(member.offset, &mut location);
-                    body.push(location.len() as u8);
-                    body.extend(location);
+                body.push(match t.kind {
+                    Kind::Struct => AB_STRUCT,
+                    Kind::Union => AB_UNION,
+                    Kind::Enum => AB_ENUM,
+                });
+                cstr(&t.name, &mut body);
+                body.extend(t.size.to_be_bytes());
+                for (name, value) in &t.enumerators {
+                    body.push(AB_ENUMERATOR);
+                    cstr(name, &mut body);
+                    sleb(*value, &mut body);
+                }
+                for (member, dep) in t.members.iter().zip(&deps) {
+                    let dep = dep.as_ref().expect("a member has a type");
+                    match member.bits {
+                        Some(bits) => {
+                            body.push(AB_MEMBER_BITS);
+                            cstr(&member.name, &mut body);
+                            let r = self.reference(dep, here + body.len());
+                            body.extend(r);
+                            body.push(bits.size as u8);
+                            let from_start =
+                                member.offset.saturating_mul(8).saturating_add(bits.offset);
+                            body.extend(from_start.to_be_bytes());
+                        }
+                        None => {
+                            body.push(AB_MEMBER);
+                            cstr(&member.name, &mut body);
+                            let r = self.reference(dep, here + body.len());
+                            body.extend(r);
+                            let mut location = vec![DW_OP_PLUS_UCONST];
+                            uleb(member.offset, &mut location);
+                            body.push(location.len() as u8);
+                            body.extend(location);
+                        }
+                    }
                 }
                 body.push(0);
             }
             Type::Array(_, length) => {
                 body.push(AB_ARRAY);
-                let r = self.reference(&deps[0], here + body.len());
+                let dep = deps[0].as_ref().expect("an array has an element type");
+                let r = self.reference(dep, here + body.len());
                 body.extend(r);
                 match length {
                     Some(n) if *n > 0 => {
@@ -711,6 +844,7 @@ impl TypeDies<'_> {
                 body.extend([AB_BASE_TYPE, size, dwarf]);
                 cstr(name, &mut body);
             }
+            Type::Void => unreachable!("void has no DIE: a reference to it is left out"),
         }
         self.at.insert(key.clone(), UNIT_HEADER + here as u32);
         self.dies.extend(body);
@@ -746,6 +880,24 @@ fn location(var: &Var) -> Vec<u8> {
     }
 }
 
+/// The DIE of a variable at an address: a file-scope one, or a `static`
+/// in a function (which is not external).
+fn write_global(out: &mut Vec<u8>, g: &Placed, type_ref: u32) {
+    out.push(if g.external {
+        AB_GLOBAL_EXTERNAL
+    } else {
+        AB_GLOBAL
+    });
+    cstr(&g.name, out);
+    out.extend(type_ref.to_be_bytes());
+    out.push(5);
+    out.push(DW_OP_ADDR);
+    out.extend(g.address.to_be_bytes());
+    if g.external {
+        out.push(1);
+    }
+}
+
 /// `.debug_info` (DWARF 2): one compile unit with a subprogram per function,
 /// and for those that `SRC6` described, their parameters and locals with
 /// their types. The compile unit has the name, the directory it was built
@@ -775,22 +927,9 @@ fn debug_info(
         building: HashSet::new(),
     };
 
-    for g in globals {
+    for g in globals.iter().filter(|g| g.function.is_none()) {
         let r = types.type_ref(g.module, &g.ty);
-        let entry = &mut types.dies;
-        entry.push(if g.external {
-            AB_GLOBAL_EXTERNAL
-        } else {
-            AB_GLOBAL
-        });
-        cstr(&g.name, entry);
-        entry.extend(r.to_be_bytes());
-        entry.push(5);
-        entry.push(DW_OP_ADDR);
-        entry.extend(g.address.to_be_bytes());
-        if g.external {
-            entry.push(1);
-        }
+        write_global(&mut types.dies, g, r);
     }
     for f in funcs {
         let vars: Vec<(u8, &Var, usize)> = match f.src6 {
@@ -809,7 +948,11 @@ fn debug_info(
             }
             None => Vec::new(),
         };
-        if vars.is_empty() {
+        let statics: Vec<&Placed> = match f.src6 {
+            Some(key) => globals.iter().filter(|g| g.function == Some(key)).collect(),
+            None => Vec::new(),
+        };
+        if vars.is_empty() && statics.is_empty() {
             let entry = &mut types.dies;
             entry.push(AB_SUBPROGRAM);
             cstr(&f.name, entry);
@@ -822,6 +965,10 @@ fn debug_info(
         let refs: Vec<u32> = vars
             .iter()
             .map(|(_, v, mi)| types.type_ref(*mi, &v.ty))
+            .collect();
+        let static_refs: Vec<u32> = statics
+            .iter()
+            .map(|g| types.type_ref(g.module, &g.ty))
             .collect();
         let entry = &mut types.dies;
         entry.push(AB_SUBPROGRAM_VARS);
@@ -836,6 +983,9 @@ fn debug_info(
             entry.extend(r.to_be_bytes());
             entry.push(expr.len() as u8);
             entry.extend(expr);
+        }
+        for (g, r) in statics.iter().zip(&static_refs) {
+            write_global(entry, g, *r);
         }
         entry.push(0);
     }
@@ -1727,6 +1877,23 @@ mod tests {
                         at += 1;
                         Value::Num(u32::from(info[at - 1]))
                     }
+                    DW_FORM_SDATA => {
+                        // A signed LEB128, kept as the `u32` it sign-extends to.
+                        let (mut v, mut shift) = (0i64, 0);
+                        loop {
+                            let byte = info[at];
+                            at += 1;
+                            v |= i64::from(byte & 0x7F) << shift;
+                            shift += 7;
+                            if byte & 0x80 == 0 {
+                                if byte & 0x40 != 0 {
+                                    v |= -1i64 << shift;
+                                }
+                                break;
+                            }
+                        }
+                        Value::Num(v as u32)
+                    }
                     DW_FORM_DATA4 | DW_FORM_ADDR | DW_FORM_REF4 => {
                         at += 4;
                         Value::Num(u32::from_be_bytes(info[at - 4..at].try_into().unwrap()))
@@ -2399,5 +2566,187 @@ mod tests {
                 .all(|c| c.num(DW_AT_HIGH_PC) >= c.num(DW_AT_LOW_PC))
         );
         assert!(!section(&all, ".symtab").is_empty());
+    }
+
+    // --- Unions, enumerations, bit-fields, void and function types ---
+
+    /// The type DIE the variable `name` of `main`'s (or the first function's)
+    /// children has.
+    fn var_type<'a>(unit: &'a Die, function: &str, name: &str) -> &'a Die {
+        type_of(unit, child(child(unit, function), name))
+    }
+
+    fn members(die: &Die) -> Vec<&Die> {
+        die.children.iter().collect()
+    }
+
+    #[test]
+    fn a_union_is_a_union_type_with_its_members_at_offset_zero() {
+        let (unit, _) = unit_for(src6::UN, 0x100, &[]);
+        let u = var_type(&unit, "main", "b");
+        assert_eq!(
+            (u.tag, u.name(), u.num(DW_AT_BYTE_SIZE)),
+            (DW_TAG_UNION_TYPE, "u2".to_string(), 8)
+        );
+        let at = |m: &&Die| m.block(DW_AT_DATA_MEMBER_LOCATION);
+        assert!(members(u).iter().all(|m| at(m) == [DW_OP_PLUS_UCONST, 0]));
+        // A structure that contains a union is still a structure.
+        let g = var_type(&unit, "main", "g");
+        assert_eq!((g.tag, g.name()), (DW_TAG_STRUCTURE_TYPE, "s4".to_string()));
+        assert_eq!(type_of(&unit, members(g)[0]).tag, DW_TAG_UNION_TYPE);
+    }
+
+    #[test]
+    fn an_enumeration_has_its_enumerators_with_signed_values() {
+        let (unit, _) = unit_for(src6::UN, 0x100, &[]);
+        let e = var_type(&unit, "main", "h");
+        assert_eq!(
+            (e.tag, e.name(), e.num(DW_AT_BYTE_SIZE)),
+            (DW_TAG_ENUMERATION_TYPE, "e1".to_string(), 4)
+        );
+        let got: Vec<(String, u32)> = e
+            .children
+            .iter()
+            .map(|c| (c.name(), c.num(DW_AT_CONST_VALUE)))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("A".to_string(), 0),
+                ("B".to_string(), 5),
+                ("C".to_string(), -2i32 as u32)
+            ]
+        );
+        assert!(e.children.iter().all(|c| c.tag == DW_TAG_ENUMERATOR));
+    }
+
+    #[test]
+    fn a_bit_field_member_has_a_width_and_a_bit_offset_from_the_start_of_the_structure() {
+        let (unit, _) = unit_for(src6::BF, 0x100, &[]);
+        // Not every variable is in registers: `p`, `q` and `r` are the structures.
+        let b3 = var_type(&unit, "main", "r");
+        let got: Vec<(String, Option<u32>, Option<u32>)> = members(b3)
+            .iter()
+            .map(|m| {
+                let n = |code| match m.attr(code) {
+                    Some(Value::Num(n)) => Some(*n),
+                    _ => None,
+                };
+                (m.name(), n(DW_AT_BIT_SIZE), n(DW_AT_DATA_BIT_OFFSET))
+            })
+            .collect();
+        // `pad` is an ordinary member; `x:4` is at byte 2 (bit 16), `y:12` 4
+        // bits on, and `z:20` at byte 6 (bit 48).
+        assert_eq!(
+            got,
+            [
+                ("pad".to_string(), None, None),
+                ("x".to_string(), Some(4), Some(16)),
+                ("y".to_string(), Some(12), Some(20)),
+                ("z".to_string(), Some(20), Some(48)),
+            ]
+        );
+        let b2 = var_type(&unit, "main", "q");
+        let last = members(b2).into_iter().last().unwrap();
+        assert_eq!(
+            (
+                last.name(),
+                last.num(DW_AT_BIT_SIZE),
+                last.num(DW_AT_DATA_BIT_OFFSET)
+            ),
+            ("h".to_string(), 5, 23)
+        );
+    }
+
+    #[test]
+    fn void_pointers_and_function_pointers_leave_the_type_out_where_it_is_void() {
+        let (unit, _) = unit_for(src6::VD, 0x200, &[]);
+        let p = var_type(&unit, "run", "p");
+        assert_eq!(p.tag, DW_TAG_POINTER_TYPE);
+        assert!(p.attr(DW_AT_TYPE).is_none(), "void *");
+        // `void (*f)(void)`: a pointer to a function with no return type.
+        let f = var_type(&unit, "run", "f");
+        assert_eq!(f.tag, DW_TAG_POINTER_TYPE);
+        let function = type_of(&unit, f);
+        assert_eq!(function.tag, DW_TAG_SUBROUTINE_TYPE);
+        assert!(function.attr(DW_AT_TYPE).is_none());
+        // `int (*cmp)(...)` in a structure returns an `int`.
+        let n = var_type(&unit, "run", "n");
+        let node = type_of(&unit, n);
+        let cmp = members(node)
+            .into_iter()
+            .find(|m| m.name() == "cmp")
+            .unwrap();
+        let sub = type_of(&unit, type_of(&unit, cmp));
+        assert_eq!(sub.tag, DW_TAG_SUBROUTINE_TYPE);
+        assert_eq!(type_of(&unit, sub).name(), "int");
+        // A typedef of a pointer to a function.
+        let h = var_type(&unit, "run", "h");
+        assert_eq!((h.tag, h.name()), (DW_TAG_TYPEDEF, "handler".to_string()));
+    }
+
+    #[test]
+    fn every_reference_still_points_at_a_die_with_all_the_new_types() {
+        for block in [src6::TY, src6::UN, src6::VD, src6::BF] {
+            let (unit, _) = unit_for(block, 0x200, &[]);
+            let mut all = Vec::new();
+            walk(&unit, &mut all);
+            let offsets: HashSet<u32> = all.iter().map(|d| d.offset).collect();
+            for die in &all {
+                if let Some(Value::Num(target)) = die.attr(DW_AT_TYPE) {
+                    assert!(offsets.contains(target), "{die:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_function_static_is_a_variable_of_the_function_at_its_modules_data_or_bss_offset() {
+        // `exported` is at data 0 and `exp_bss` at BSS 4. The data hunk is
+        // linked after 128 bytes of code, with the module's BSS 100 bytes in.
+        let mut code = hunk(
+            HunkKind::Code,
+            128,
+            vec![
+                line_block("a.c", &[(1, 0)]),
+                crate::sasc_testdata::bytes(src6::ST2),
+            ],
+            vec![],
+        );
+        code.reserved_size = 128;
+        let mut data = hunk(
+            HunkKind::Data,
+            100,
+            vec![],
+            vec![symbol_block(&[("_exported", 0), ("_exp_bss", 104)])],
+        );
+        data.reserved_size = 200;
+        let file = HunkFile {
+            hunks: vec![code, data],
+            overlay: None,
+        };
+        let all = sections(&build(&file, &identity).unwrap());
+        let unit = parse_dies(section(&all, ".debug_abbrev"), section(&all, ".debug_info"));
+        let address = |v: &Die| {
+            let b = v.block(DW_AT_LOCATION);
+            assert_eq!(b[0], DW_OP_ADDR);
+            u32::from_be_bytes(b[1..5].try_into().unwrap())
+        };
+        let f1 = child(&unit, "f1");
+        // `counter` is in BSS at 0 and `table` in data at 4: 128 + 100 + 0 and 128 + 0 + 4.
+        assert_eq!(address(child(f1, "counter")), 128 + 100);
+        assert_eq!(address(child(f1, "table")), 128 + 4);
+        assert!(
+            child(f1, "counter").attr(DW_AT_EXTERNAL).is_none(),
+            "a static"
+        );
+        // They are in the function's scope, not the file's, with its parameter (`local`,
+        // on the stack, needs a frame table, and this code has no prologue).
+        assert!(!unit.children.iter().any(|c| c.name() == "counter"));
+        assert_eq!(child(f1, "a").tag, DW_TAG_FORMAL_PARAMETER);
+        assert_eq!(type_of(&unit, child(f1, "table")).tag, DW_TAG_ARRAY_TYPE);
+        // The exported ones are at file scope.
+        assert_eq!(address(child(&unit, "exported")), 128);
+        assert_eq!(address(child(&unit, "exp_bss")), 128 + 100 + 4);
     }
 }
