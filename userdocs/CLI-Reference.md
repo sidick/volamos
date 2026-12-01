@@ -1900,7 +1900,7 @@ Supported:
 
     Breakpoints by line and by function, `step`, `next`, `backtrace` and
     `list` work. SAS/C built with `DEBUG=SYMBOL` or `FULL` adds the
-    functions `static` ones included, their parameters and locals
+    functions (`static` ones included), their parameters and locals
     (`info args`, `info locals`, `print`, `up`, `down`, `finish`), the
     global and file-scope `static` variables (`print`, `set var`), and
     their types: the basic types, pointers, arrays, structures and

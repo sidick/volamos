@@ -212,6 +212,8 @@ struct Func {
     /// not, a variable on the stack has no place to be found from, and is
     /// left out.
     unwind_known: bool,
+    /// Whether a symbol exports it: a `static` function has none.
+    external: bool,
 }
 
 /// The functions of the code hunk: those `SRC6` names (statics too), and
@@ -228,6 +230,7 @@ fn functions(code_size: u32, modules: &[Module], table: &[(String, u32)]) -> Vec
         _ => name.to_string(),
     };
 
+    let exported: HashSet<u32> = table.iter().map(|(_, v)| *v).collect();
     let mut symbols: Vec<(u32, &str)> = table
         .iter()
         .filter(|(_, v)| *v < code_size)
@@ -256,13 +259,15 @@ fn functions(code_size: u32, modules: &[Module], table: &[(String, u32)]) -> Vec
                 .base
                 .saturating_add(f.end)
                 .min(next_start(low))
-                .min(code_size);
+                .min(code_size)
+                .max(low);
             out.push(Func {
                 name: f.name.clone(),
                 low,
                 high,
                 src6: Some((mi, fi)),
                 unwind_known: true,
+                external: exported.contains(&low),
             });
         }
     }
@@ -275,6 +280,7 @@ fn functions(code_size: u32, modules: &[Module], table: &[(String, u32)]) -> Vec
                 high: next_start(value),
                 src6: None,
                 unwind_known: true,
+                external: true,
             });
         }
     }
@@ -363,7 +369,7 @@ fn locate_globals(file: &HunkFile, modules: &[Module]) -> (Vec<Placed>, Vec<Data
                 module: mi,
                 name: g.name.clone(),
                 ty: g.ty.clone(),
-                address: linked_at[index] + in_hunk,
+                address: linked_at[index].saturating_add(in_hunk),
                 external: !g.is_static,
             });
         }
@@ -391,7 +397,7 @@ fn symbols(funcs: &[Func]) -> (Vec<u8>, Vec<u8>) {
     for f in funcs {
         symtab.extend((strtab.len() as u32).to_be_bytes());
         symtab.extend(f.low.to_be_bytes());
-        symtab.extend((f.high - f.low).to_be_bytes());
+        symtab.extend(f.high.saturating_sub(f.low).to_be_bytes());
         symtab.extend([STT_FUNC_GLOBAL, 0, 0, 1]); // info, other, section 1 (.text)
         cstr(&f.name, &mut strtab);
     }
@@ -499,6 +505,7 @@ fn abbreviations() -> Vec<u8> {
             (DW_AT_LOW_PC, DW_FORM_ADDR),
             (DW_AT_HIGH_PC, DW_FORM_ADDR),
             (DW_AT_FRAME_BASE, DW_FORM_BLOCK1),
+            (DW_AT_EXTERNAL, DW_FORM_FLAG),
         ],
     );
     let variable = [
@@ -808,7 +815,7 @@ fn debug_info(
             cstr(&f.name, entry);
             entry.extend(f.low.to_be_bytes());
             entry.extend(f.high.to_be_bytes());
-            entry.push(1); // external
+            entry.push(u8::from(f.external));
             continue;
         }
         // The types first: their DIEs can't nest in the subprogram's.
@@ -821,7 +828,7 @@ fn debug_info(
         cstr(&f.name, entry);
         entry.extend(f.low.to_be_bytes());
         entry.extend(f.high.to_be_bytes());
-        entry.extend([1, DW_OP_CALL_FRAME_CFA]);
+        entry.extend([1, DW_OP_CALL_FRAME_CFA, u8::from(f.external)]);
         for ((code, v, _), r) in vars.iter().zip(&refs) {
             let expr = location(v);
             entry.push(*code);
@@ -878,7 +885,9 @@ fn stack_change(code: &[u8], at: usize) -> Option<(u32, usize)> {
     let w = word(code, at)?;
     match w {
         0x48E7 => Some((4 * word(code, at + 2)?.count_ones(), 4)), // movem.l regs,-(sp)
-        0x9EFC => Some((u32::from(word(code, at + 2)?), 4)),       // suba.w #n,sp
+        0x9EFC => word(code, at + 2)
+            .filter(|&n| n < 0x8000)
+            .map(|n| (u32::from(n), 4)), // suba.w #n,sp
         0x9FFC => Some((long(code, at + 2)?, 6)),                  // suba.l #n,sp
         0x4FEF => {
             let disp = word(code, at + 2)? as i16; // lea -n(sp),sp
@@ -923,7 +932,15 @@ fn prologue_end(code: &[u8], low: u32, high: u32, frame: u32) -> Option<u32> {
 fn call_end(code: &[u8], at: usize) -> Option<usize> {
     let w = word(code, at)?;
     if w & 0xFF00 == 0x6100 {
-        return Some(at + if w & 0xFF == 0 { 4 } else { 2 });
+        // `bsr.s` has its displacement in the opcode, `.w` a word after it,
+        // and a 68020's `.l` (0xFF in the opcode) a longword.
+        return Some(
+            at + match w & 0xFF {
+                0 => 4,
+                0xFF => 6,
+                _ => 2,
+            },
+        );
     }
     if w == 0x4EB9 {
         return Some(at + 6);
@@ -941,9 +958,10 @@ fn cleanup(code: &[u8], at: usize) -> (u32, usize) {
         let n = u32::from((w >> 9) & 7);
         return (if n == 0 { 8 } else { n }, 2);
     }
-    match word(code, at + 2) {
-        Some(arg) if w == 0x4FEF && arg < 0x8000 => (u32::from(arg), 4),
-        Some(arg) if w == 0xDEFC => (u32::from(arg), 4),
+    // `lea` and `adda.w` sign-extend: 0x8000 and up is a negative one, a push.
+    match (word(code, at + 2), long(code, at + 2)) {
+        (Some(arg), _) if matches!(w, 0x4FEF | 0xDEFC) && arg < 0x8000 => (u32::from(arg), 4),
+        (_, Some(arg)) if w == 0xDFFC && arg < 0x8000_0000 => (arg, 6), // adda.l #n,sp
         _ => (0, 0),
     }
 }
@@ -1069,7 +1087,7 @@ fn debug_frame(code: &[u8], funcs: &[Func], modules: &[Module]) -> Vec<u8> {
         let function = &modules[mi].functions[fi];
         let mut fde = 0u32.to_be_bytes().to_vec(); // the CIE, at offset 0
         fde.extend(f.low.to_be_bytes());
-        fde.extend((f.high - f.low).to_be_bytes());
+        fde.extend(f.high.saturating_sub(f.low).to_be_bytes());
         let Some(rows) = frame_instructions(code, f.low, f.high, function.frame, &function.saved)
         else {
             continue; // no FDE: the default row would say a wrong CFA everywhere
@@ -2317,5 +2335,69 @@ mod tests {
             "still the last, as the header says"
         );
         assert_eq!(count, all.len());
+    }
+
+    #[test]
+    fn a_68020_bsr_long_is_six_bytes_and_a_negative_immediate_is_not_a_pop() {
+        assert_eq!(
+            call_end(&code_of(&[0x61FF, 0, 0x0100]), 0),
+            Some(6),
+            "bsr.l"
+        );
+        assert_eq!(call_end(&code_of(&[0x6100, 0x0010]), 0), Some(4), "bsr.w");
+        assert_eq!(call_end(&code_of(&[0x6104]), 0), Some(2), "bsr.s");
+        assert_eq!(
+            cleanup(&code_of(&[0xDEFC, 0x0010]), 0),
+            (16, 4),
+            "adda.w #16,sp"
+        );
+        assert_eq!(
+            cleanup(&code_of(&[0xDEFC, 0x8000]), 0),
+            (0, 0),
+            "adda.w #-32768,sp pushes"
+        );
+        assert_eq!(
+            cleanup(&code_of(&[0xDFFC, 0, 0x20]), 0),
+            (32, 6),
+            "adda.l #32,sp"
+        );
+        assert_eq!(cleanup(&code_of(&[0xDFFC, 0x8000, 0]), 0), (0, 0));
+        assert_eq!(
+            stack_change(&code_of(&[0x9EFC, 0x8000]), 0),
+            None,
+            "suba.w #-32768,sp pops"
+        );
+    }
+
+    #[test]
+    fn a_function_no_symbol_exports_is_not_external() {
+        let (unit, _) = unit_for(src6::D, 0x2C, &[("_main", 0x16)]);
+        // `two` is `static`: no symbol, and it has a parameter.
+        assert_eq!(
+            child(&unit, "two").attr(DW_AT_EXTERNAL),
+            Some(&Value::Num(0))
+        );
+        assert_eq!(
+            child(&unit, "main").attr(DW_AT_EXTERNAL),
+            Some(&Value::Num(1))
+        );
+    }
+
+    #[test]
+    fn a_function_that_ends_before_it_starts_has_no_negative_size() {
+        // A damaged block: `main` is said to start at 0x16 of a 0x10-byte hunk.
+        let (unit, all) = unit_with_code(src6::D, code_of(&[0x4E71; 8]), &[]);
+        let functions: Vec<&Die> = unit
+            .children
+            .iter()
+            .filter(|c| c.tag == DW_TAG_SUBPROGRAM)
+            .collect();
+        assert!(!functions.is_empty());
+        assert!(
+            functions
+                .iter()
+                .all(|c| c.num(DW_AT_HIGH_PC) >= c.num(DW_AT_LOW_PC))
+        );
+        assert!(!section(&all, ".symtab").is_empty());
     }
 }

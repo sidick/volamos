@@ -227,6 +227,8 @@ const TAG_MEMBERS: u8 = 0x10;
 const CTX_POINTER: u8 = 0x02;
 const CTX_ARRAY: u8 = 0x04;
 const CTX_NEXT: u8 = 0x08;
+/// The most pointer and array levels one declarator may have.
+const MAX_LEVELS: usize = 32;
 /// The bits of a CTX byte that say what kind of level it is.
 const CTX_KIND: u8 = CTX_POINTER | CTX_ARRAY;
 const FUNC_PARMS: u16 = 0x08;
@@ -354,6 +356,11 @@ impl Types {
         let mut levels = Vec::new();
         if kind == Record::Id && flags & ID_CONTEXT != 0 {
             loop {
+                // No real declarator is this deep: a damaged block's chain of
+                // levels would otherwise nest as many types.
+                if levels.len() >= MAX_LEVELS {
+                    return Err(Unsupported);
+                }
                 let byte = *area.get(p).ok_or(Unsupported)?;
                 p += 1;
                 match byte & CTX_KIND {
@@ -948,5 +955,29 @@ mod tests {
             parse(&data::bytes(data::A)[..30]).is_none(),
             "a truncated block"
         );
+    }
+
+    /// An ID with the context flag followed by `ctx` bytes, in a symbol area.
+    fn id_with_ctx(ctx: &[u8]) -> Types {
+        let mut area = vec![ID_CONTEXT, 0, 0, 0, 0]; // flags, u16, name at 0
+        area.extend([0, 0, 0, 0x02]); // attr: int
+        area.extend(0u32.to_be_bytes()); // where
+        area.extend(ctx);
+        Types::new(area, b"x\0".to_vec())
+    }
+
+    #[test]
+    fn a_chain_of_levels_is_followed_but_not_without_limit() {
+        // Three pointer levels: two with "next", then the last.
+        let types = id_with_ctx(&[0x0A, 0x0A, 0x02]);
+        let raw = types.read(0, Record::Id).unwrap();
+        assert_eq!(raw.levels, [Level::Pointer; 3]);
+        assert_eq!(raw.length, 13 + 3);
+        // A block that goes on and on is not decoded, so as not to build a type that deep.
+        let mut long = vec![0x0A; 100];
+        long.push(0x02);
+        assert!(id_with_ctx(&long).read(0, Record::Id).is_err());
+        // A chain that says "next" and then ends is cut short, not read past.
+        assert!(id_with_ctx(&[0x0A]).read(0, Record::Id).is_err());
     }
 }
