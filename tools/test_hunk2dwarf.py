@@ -18,6 +18,8 @@ import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import hunk2dwarf as h  # noqa: E402
+import sasc_src6 as src6  # noqa: E402
+import sasc_src6_data as src6_data  # noqa: E402
 
 FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fixtures", "linetest")
 
@@ -101,7 +103,7 @@ def padded(text):
     return data + b"\0" * (-len(data) % 4)
 
 
-def hunk_file(symbols, lines, code=b"\x4e\x75" * 16):
+def hunk_file(symbols, lines, code=b"\x4e\x75" * 16, src6_payload=None):
     """A one-hunk executable with `(name, offset)` symbols and
     `(line, offset)` pairs for `dbg.c`."""
     blob = long(h.HUNK_HEADER, 0, 1, 0, 0, len(code) // 4)
@@ -116,6 +118,8 @@ def hunk_file(symbols, lines, code=b"\x4e\x75" * 16):
     for line, offset in lines:
         payload += long(line, offset)
     blob += long(h.HUNK_DEBUG, len(payload) // 4) + payload
+    if src6_payload is not None:
+        blob += long(h.HUNK_DEBUG, len(src6_payload) // 4) + src6_payload
     return blob + long(h.HUNK_END)
 
 
@@ -278,6 +282,98 @@ class Hunk2Dwarf(unittest.TestCase):
 
     def test_map_drops_a_leading_slash_instead_of_replacing_the_directory(self):
         self.assertEqual(h.map_path("WORK:/a.c", [("WORK:", "/h")]), "/h/a.c")
+
+    # --- SRC6: named static functions, variables, frame information ---
+
+    # `two` (22 bytes: a stack check, `moveml d6-d7,-(sp)`, filler) then `main`.
+    D_CODE = (
+        bytes.fromhex("bfec02006500060a")  # cmp.l 512(a4),sp ; bcs.w
+        + bytes.fromhex("48e70300")  # movem.l d6-d7,-(sp)
+        + bytes.fromhex("4e71") * 4 + bytes.fromhex("4e75")  # nop x4 ; rts
+        + bytes.fromhex("4e71") * 10 + bytes.fromhex("4e75")  # main: nops ; rts
+    )
+
+    def test_prologue_finds_the_register_push_and_a_frame_link(self):
+        push_only = h.prologue(self.D_CODE, 0, 22)
+        self.assertEqual(push_only, (None, (12, [6, 7])))
+        linked = bytes.fromhex("4e55ffbc48e70100") + bytes(8)  # link a5,#-68 ; movem.l d7,-(sp)
+        self.assertEqual(h.prologue(linked, 0, 16), ((4, 68), (8, [7])))
+        self.assertEqual(h.prologue(bytes.fromhex("4e75") * 8, 0, 16), (None, None), "a leaf with nothing")
+
+    def test_frame_instructions_describe_where_the_registers_went(self):
+        fn = h.Fn("two", 0, 22)
+        # advance 12 bytes, CFA = sp+12, d6 at CFA-12 and d7 at CFA-8.
+        self.assertEqual(h.frame_instructions(self.D_CODE, fn), bytes([0x46, 0x0E, 12, 0x86, 3, 0x87, 2]))
+        linked = bytes.fromhex("4e55ffbc48e70100") + bytes(8)
+        # link: CFA = a5+8 with a5 at CFA-8; then d7 at CFA-8-68-4.
+        self.assertEqual(
+            h.frame_instructions(linked, h.Fn("f", 0, 16)),
+            bytes([0x42, 0x0C, 13, 8, 0x8D, 2, 0x42, 0x87, 20]),
+        )
+        self.assertEqual(h.frame_instructions(bytes.fromhex("4e75") * 8, h.Fn("leaf", 0, 16)), b"")
+
+    def test_the_debug_info_is_well_formed_and_its_type_references_resolve(self):
+        n = src6.Var("n", ("int", 4, "signed"), 7, None)
+        p = src6.Var("p", ("*", ("char", 1, "signed_char")), None, -8)
+        fns = [h.Fn("plain", 0, 4), h.Fn("two", 4, 20, [n], [p])]
+        abbrev, info = h.debug_info("a.c", ".", 20, fns)
+        (length,) = struct.unpack_from(">I", info, 0)
+        self.assertEqual(length + 4, len(info))
+        at = 11  # past the unit header
+        _, at = read_uleb(info, at)  # the compile unit's abbreviation
+        at = info.index(b"\0", at) + 1  # producer
+        at += 1  # language
+        at = info.index(b"\0", at) + 1  # name
+        at = info.index(b"\0", at) + 1  # comp_dir
+        at += 12  # low, high, stmt_list
+        types, refs, names = set(), [], []
+        depth = 0
+        while at < len(info):
+            offset = at
+            code, at = read_uleb(info, at)
+            if code == 0:
+                if depth == 0:
+                    break
+                depth -= 1
+            elif code in (2, 3):  # subprogram
+                end = info.index(b"\0", at)
+                names.append(info[at:end].decode())
+                at = end + 1 + 8 + (1 if code == 2 else 0)
+                depth += code == 3
+            elif code in (4, 5):  # variable, parameter
+                end = info.index(b"\0", at)
+                names.append(info[at:end].decode())
+                (ref,) = struct.unpack_from(">I", info, end + 1)
+                refs.append(ref)
+                at = end + 5 + 1 + info[end + 5]
+            elif code == 6:  # base type
+                types.add(offset)
+                at += 2
+                at = info.index(b"\0", at) + 1
+            elif code == 7:  # pointer type
+                types.add(offset)
+                (ref,) = struct.unpack_from(">I", info, at + 1)
+                refs.append(ref)
+                at += 5
+            else:
+                self.fail(f"unexpected abbreviation {code} at {offset}")
+        self.assertEqual(names, ["plain", "two", "n", "p"])
+        self.assertEqual(len(types), 3, "int, char and a pointer to char")
+        self.assertTrue(all(ref in types for ref in refs), f"{refs} not in {types}")
+
+    def test_a_static_function_gets_its_own_entry_and_the_script_anchors_on_main(self):
+        # A linked hunk: the module's code is at 0x20 (the payload's base word),
+        # after 0x20 bytes of startup code with one symbol.
+        code = bytes.fromhex("4e75") * 16 + self.D_CODE
+        payload = bytearray(src6_data.D)
+        payload[0:4] = struct.pack(">I", 0x20)
+        blob = hunk_file([("_start", 0), ("_main", 0x20 + 0x16)], [(3, 0x20)], code, bytes(payload))
+        c, out, elf, script = run_tool(blob)
+        self.assertIsNone(c)
+        self.assertEqual(elf_functions(LAST_ELF), {"start": (0, 0x20), "two": (0x20, 0x16), "main": (0x36, 0x16)})
+        self.assertIn("&'main' - 54", script)
+        self.assertIn("1 variables from 1 SRC6 module", out)
+        self.assertIn(b".debug_frame", LAST_ELF)
 
     def test_leb128(self):
         self.assertEqual(h.uleb(0), b"\0")

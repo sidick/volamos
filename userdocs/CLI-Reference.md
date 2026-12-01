@@ -1917,16 +1917,16 @@ first instruction.
 ### SAS/C and PhxAss programs
 
 The `m68k-amigaos-gdb` of m68k-amigaos-gcc reads gcc's stabs, not the
-`LINE` debug blocks that SAS/C (`sc DEBUG=LINE` or `DEBUG=FULL`) and
-PhxAss (`LINEDEBUG`) write, so gdb sees such a program's function symbols
-(if you link with `ADDSYM`) but no source lines. `tools/hunk2dwarf.py`
-converts those blocks (it is in the repository's `tools/` directory, and needs
-only Python 3) to an ELF file with DWARF line information that gdb
-loads as a symbol file:
+debug blocks that SAS/C (`sc DEBUG=LINE`, `SYMBOL` or `FULL`) and PhxAss
+(`LINEDEBUG`) write, so gdb sees such a program's function symbols (if you
+link with `ADDSYM`) but no source lines. `tools/hunk2dwarf.py` converts those
+blocks (it is in the repository's `tools/` directory, and needs only
+Python 3) to an ELF file with DWARF information that gdb loads as a symbol
+file:
 
 ```console
 $ tools/hunk2dwarf.py prog -o prog.elf --map WORK:=/home/me/src
-prog.elf: 70 line entries, 55 functions
+prog.elf: 70 line entries, 56 functions, 4 variables from 1 SRC6 module(s)
 gdb script prog.elf.gdb: `source` it after `target remote`
 $ volamos --gdbserver 2345 prog
 ```
@@ -1937,12 +1937,17 @@ and in another terminal, with the hunk file as the executable:
 $ m68k-amigaos-gdb prog
 (gdb) target remote :2345
 (gdb) source prog.elf.gdb
-(gdb) break prog.c:11
-Breakpoint 1 at 0x38de: file /home/me/src/prog.c, line 11.
+(gdb) break triple
+Breakpoint 1 at 0x38a4: file /home/me/src/prog.c, line 2.
 (gdb) continue
-Breakpoint 1, main () at /home/me/src/prog.c:11
-11	        total += triple(i);
-(gdb) next
+Breakpoint 1, triple (n=2) at /home/me/src/prog.c:2
+(gdb) bt
+#0  triple (n=2) at /home/me/src/prog.c:2
+#1  0x000038e2 in main () at /home/me/src/prog.c:11
+(gdb) up
+(gdb) info locals
+i = 2
+total = 3
 ```
 
 `--map VOLUME:=DIR` (repeatable) turns an Amiga volume in a recorded source
@@ -1956,18 +1961,22 @@ its first symbol, and one with no symbols at all gets the ELF and a
 message saying to run `add-symbol-file prog.elf ADDR` with the `.text`
 address from `info files`.
 
-What it gives you: breakpoints by `file:line`, `list`, and `next`/`step`
-by source line, in every source file the program was built from. What it
-doesn't:
+What you get depends on how the program was compiled:
 
-- **Static functions are not named.** They have no `HUNK_SYMBOL`, so gdb
-  shows them as the symbol before them (`@_XCEXIT` for a static function
-  in a program's first module, say), although lines and stepping are
-  right.
-- **No locals or types, and no frame information.** `print` of a local
-  and `info locals` don't work, and `backtrace` and `finish` rely on gdb's
-  own prologue analysis, which assumes gcc's A6 frame pointer; SAS/C uses A5.
-- Only the first code hunk is converted.
+- **`DEBUG=LINE` (or PhxAss `LINEDEBUG`)**: breakpoints by `file:line`,
+  `list`, and `next`/`step` by source line, in every file the program was
+  built from, and the symbol table's function names.
+- **`DEBUG=SYMBOL` and above**: also the names of `static` functions,
+  parameters and locals (`info args`, `info locals`, `print`) of the basic
+  types and pointers to them, and `backtrace`, `up`/`down` and `finish`,
+  from the function's prologue. The block this reads, `SRC6`, is
+  documented on [SAS/C Debug Information](SAS-C-Debug-Format.md).
+
+Not covered: structures, unions and arrays (a variable of such a type is
+left out), typedefs, struct members, globals and statics (gdb still has
+the symbol table's names for them), a variable that moves between registers
+in optimised code, and a program with more than one code hunk (only the
+first is converted).
 
 Line numbers are one per statement, as in
 [the sanitizer's `file:line`](#-sanitize), so a step goes statement to

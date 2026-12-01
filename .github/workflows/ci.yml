@@ -71,7 +71,9 @@ jobs:
           cache-key: compare
 
       - name: Test the SAS/C debug-info converter
-        run: python3 tools/test_hunk2dwarf.py
+        run: |
+          python3 tools/test_hunk2dwarf.py
+          python3 tools/test_sasc_src6.py
 
       - name: Build volamos (release)
         run: cargo build --release -p volamos
