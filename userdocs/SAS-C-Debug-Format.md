@@ -65,11 +65,21 @@ $1 = 2
 type = PT
 ```
 
+File-scope variables work too, those with external linkage and the `static`
+ones (which have no symbol), with their types:
+
+```console
+(gdb) print init + sinit
+$1 = 12
+(gdb) print gp
+$2 = {x = 0, y = 0}
+(gdb) set var g = 42
+```
+
 It does not yet cover unions, bit-fields, arrays inside structures, pointers
-to arrays or arrays of pointers, function types, and globals and statics
-(gdb still has the program's `HUNK_SYMBOL` names for those). A variable of a
-type it can't describe is left out. Code optimised so that a variable moves
-between registers is not tracked.
+to arrays or arrays of pointers, and function types. A variable of a type it
+can't describe is left out. Code optimised so that a variable moves between
+registers is not tracked.
 
 ## The blocks
 
@@ -212,10 +222,36 @@ reports as "the IDAGGRN bit") means the structure is the TAG immediately
 after the ID. A variable declared with the typedef has flag `0x40` and the
 typedef's offset.
 
-Not decoded: the `TAGS`, `STATS`, `EXTS` and `PPS` lists themselves (the
-GIH locates them), unions, bit-fields, and a MEM that is an array or has a
-typedef type (their flag bits aren't known). A structure containing one of
-these is left out, and so are the variables of that type.
+Not decoded: the `TAGS` and `PPS` lists themselves (the GIH locates them),
+unions, bit-fields, and a MEM that is an array or has a typedef type (their
+flag bits aren't known). A structure containing one of these is left out, and
+so are the variables of that type.
+
+### File-scope variables
+
+The GIH's `STATS` offset locates the chain of file-scope `static` variables
+and its `EXTS` offset the global ones, both of IDs like a function's. In
+these the ID's last field is **not a stack offset**: it is the variable's
+offset in the module's **data** or **BSS**, which the top byte of the attr
+says: `0x80` BSS (else data), `0x01` defined in this module, `0x02` declared
+`extern` only (not a variable of this module; skipped), `0x10` external
+linkage.
+
+These offsets stay relative to the module after linking: the executable may
+hold many modules, so the module's data and BSS start somewhere in its
+data hunk(s). SAS/C's default model merges BSS into the data hunk, so one
+hunk holds `_init` at 0 (the module's data) and `_g` at 152 (its BSS). The
+base is recovered from the `HUNK_SYMBOL` of an exported variable (`_name`):
+the symbol's value minus the variable's offset in its module. A `static`
+shares the base of its kind. A module with no exported variable of a kind
+gives no way to place that kind's variables, so they are left out.
+
+gdb is told where the hunk is loaded by the script: volamos loads the hunks
+one after another, so a data hunk is the code hunk's address plus the sizes
+of the hunks before it (the sizes in `HUNK_HEADER`, which count the BSS).
+The script cannot ask gdb where its own data symbols are: in gdb's view of
+a hunk file every section starts at 0 and the data symbols of a SAS/C
+executable come out at the code's address.
 
 ### The stack frame
 

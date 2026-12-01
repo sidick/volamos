@@ -22,10 +22,12 @@ What it converts: the `LINE` blocks (source lines), the function names (from
 `HUNK_SYMBOL`, and from SAS/C's `SRC6` block, which also names static
 functions), and from `SRC6` each function's parameters and locals, with where they
 live and their types: the basic types, pointers, arrays, structures and
-typedefs (see sasc_src6.py). It also writes call-frame information from each
+typedefs (see sasc_src6.py). The same for the file-scope variables, placed
+in the data hunks (a section in the ELF for each, which the gdb script
+loads at the code's address plus the sizes of the hunks before it). It also writes call-frame information from each
 `SRC6` function's prologue, so `backtrace`, `up` and `finish` work: SAS/C's
 small functions have no frame pointer for gdb to follow. Not converted:
-unions, bit-fields, globals; and only the first code hunk is read.
+unions, bit-fields; and only the first code hunk is read.
 
 Python 3, no dependencies. Run it with `python3 -I` on files you did not
 write yourself.
@@ -34,6 +36,7 @@ write yourself.
 import argparse
 import bisect
 import os
+import re
 import struct
 import sys
 
@@ -55,6 +58,7 @@ class Hunk:
         self.symbols = []  # (name, offset)
         self.lines = []  # (filename, line, offset)
         self.src6 = []  # the payloads of SAS/C SRC6 blocks
+        self.reserved = 0  # bytes the loader gives it: the header's size, which counts a BSS part
 
 
 def parse_hunks(blob):
@@ -76,8 +80,11 @@ def parse_hunks(blob):
         pos += 4 * names
     u32()  # table size
     first, last = u32(), u32()
-    for _ in range(last - first + 1):  # the hunks' sizes; each hunk says its own
-        if u32() >> 30 == 3:
+    reserved = []
+    for _ in range(last - first + 1):  # the hunks' sizes
+        word = u32()
+        reserved.append((word & SIZE_MASK) * 4)
+        if word >> 30 == 3:
             u32()  # both memory bits set: a longword of memory flags follows
 
     hunks = []
@@ -86,6 +93,7 @@ def parse_hunks(blob):
         kind = u32()
         if kind in (HUNK_CODE, HUNK_DATA, HUNK_BSS):
             current = Hunk(kind)
+            current.reserved = reserved[len(hunks)] if len(hunks) < len(reserved) else 0
             hunks.append(current)
             size_word = u32()
             if size_word >> 30 == 3:
@@ -258,10 +266,11 @@ def location(var):
     return bytes([0x91]) + sleb(var.offset - 4)  # DW_OP_fbreg
 
 
-def debug_info(cu_name, comp_dir, code_size, functions, line_offset=0):
+def debug_info(cu_name, comp_dir, code_size, functions, line_offset=0, variables=()):
     """`.debug_abbrev` and `.debug_info` (DWARF 2): one compile unit, a
     subprogram per function, and for those with decoded SRC6 variables the
-    parameters and locals with their types."""
+    parameters and locals with their types. `variables` are the file-scope
+    ones, `(name, type, types, address, external)`."""
     functions = [as_fn(f) for f in functions]
     abbrev = bytearray()
     abbrev += uleb(1) + uleb(0x11) + bytes([1])  # compile_unit, has children
@@ -279,6 +288,14 @@ def debug_info(cu_name, comp_dir, code_size, functions, line_offset=0):
     for code, tag in ((4, 0x34), (5, 0x05)):  # variable, formal_parameter
         abbrev += uleb(code) + uleb(tag) + bytes([0])
         for attr, form in ((0x03, 0x08), (0x49, 0x13), (0x02, 0x0A)):  # name, type (ref4), location (block1)
+            abbrev += uleb(attr) + uleb(form)
+        abbrev += b"\0\0"
+    for code, attrs in (
+        (14, ((0x03, 0x08), (0x49, 0x13), (0x02, 0x0A))),  # a variable at file scope: name, type, location
+        (15, ((0x03, 0x08), (0x49, 0x13), (0x02, 0x0A), (0x3F, 0x0C))),  # ... with external linkage
+    ):
+        abbrev += uleb(code) + uleb(0x34) + bytes([0])
+        for attr, form in attrs:
             abbrev += uleb(attr) + uleb(form)
         abbrev += b"\0\0"
     abbrev += uleb(6) + uleb(0x24) + bytes([0])  # base_type
@@ -369,6 +386,10 @@ def debug_info(cu_name, comp_dir, code_size, functions, line_offset=0):
     def type_ref(t, types):
         return type_dies[build(t, types)]
 
+    for name, t, types, address, external in variables:
+        ref = type_ref(t, types)
+        dies += uleb(15 if external else 14) + cstr(name) + struct.pack(">I", ref)
+        dies += bytes([5, 0x03]) + struct.pack(">I", address) + (bytes([1]) if external else b"")  # DW_OP_addr
     for fn in functions:
         variables = [(5, v) for v in fn.params] + [(4, v) for v in fn.autos]
         if not variables:
@@ -544,9 +565,10 @@ def debug_frame(code, functions):
     return bytes(out)
 
 
-def write_elf(code, functions, line, abbrev, info, frame=None):
+def write_elf(code, functions, line, abbrev, info, frame=None, data_sections=()):
     """An ET_EXEC m68k ELF: `.text` (the code, at address 0), the DWARF
-    sections, and a symbol table of the functions."""
+    sections, a symbol table of the functions, and a `(name, size, address)`
+    section with no contents for each data hunk that has variables."""
     strtab = b"\0"
     symbols = struct.pack(">IIIBBH", 0, 0, 0, 0, 0, 0)
     for name, low, high in ((f.name, f.low, f.high) for f in map(as_fn, functions)):
@@ -565,19 +587,26 @@ def write_elf(code, functions, line, abbrev, info, frame=None):
         sections.append((".debug_frame", 1, 0, frame, 0, 0, 0))
     shstr = b"\0"
     names = {}
-    for section in sections + [(".shstrtab",)]:
+    for section in sections + [(name,) for name, _, _ in data_sections] + [(".shstrtab",)]:
         names[section[0]] = len(shstr)
         shstr += cstr(section[0])
-    sections.append((".shstrtab", 3, 0, shstr, 0, 0, 0))
+    shstrtab = (".shstrtab", 3, 0, shstr, 0, 0, 0)
 
     out = bytearray(52)
     headers = [struct.pack(">10I", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)]
-    for name, kind, flags, content, link, info_field, entsize in sections:
+
+    def emit(name, kind, flags, content, link, info_field, entsize):
         while len(out) % 4:
             out.append(0)
         offset = len(out)
-        out += content
+        out.extend(content)
         headers.append(struct.pack(">10I", names[name], kind, flags, 0, offset, len(content), link, info_field, 1, entsize))
+
+    for section in sections:
+        emit(*section)
+    for name, size, address in data_sections:  # SHT_NOBITS, ALLOC | WRITE
+        headers.append(struct.pack(">10I", names[name], 8, 3, address, len(out), size, 0, 0, 4, 0))
+    emit(*shstrtab)  # last: the header says so
     while len(out) % 4:
         out.append(0)
     shoff = len(out)
@@ -587,13 +616,64 @@ def write_elf(code, functions, line, abbrev, info, frame=None):
     return bytes(out)
 
 
-GDB_SCRIPT = """\
-# Generated by tools/hunk2dwarf.py. Run it after `target remote`: it adds
-# {elf} as the symbol file for the program's code, anchored on `{anchor}`,
-# which gdb has already moved to wherever volamos loaded the program.
-set $hunk2dwarf_text = (unsigned long)&'{anchor}' - {offset}
-add-symbol-file "{elf}" $hunk2dwarf_text
-"""
+DATA_LINK_BASE = 0x10000000  # link-time address of the first data hunk's section
+DATA_LINK_STEP = 0x01000000  # between the sections of successive hunks
+
+
+def gdb_symbol(name):
+    """`name` as gdb's expressions want a symbol: a plain identifier as it is
+    (`'g'` would be a character constant), anything else (`@main`) quoted."""
+    return name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) else f"'{name}'"
+
+
+def gdb_script(elf, anchor, data_offsets):
+    """The gdb commands that add `elf` as the symbol file at wherever volamos
+    loaded the program: `anchor` is `(name, value)` of a symbol of the code
+    hunk, and `data_offsets` maps the index of each data hunk with variables
+    to its distance from the start of the code: volamos loads the hunks one
+    after another."""
+    text = [
+        "# Generated by tools/hunk2dwarf.py. Run it after `target remote`: it adds",
+        f"# {elf} as the symbol file for the program, anchored on a symbol of the hunk",
+        "# file's own, which gdb has already moved to wherever volamos loaded it.",
+        f"set $hunk2dwarf_text = (unsigned long)&{gdb_symbol(anchor[0])} - {anchor[1]}",
+    ]
+    sections = ""
+    for index, distance in sorted(data_offsets.items()):
+        text.append(f"set $hunk2dwarf_h{index} = $hunk2dwarf_text + {distance}")
+        sections += f" -s .hunk{index} $hunk2dwarf_h{index}"
+    text.append(f'add-symbol-file "{elf}" $hunk2dwarf_text{sections}')
+    return "\n".join(text) + "\n"
+
+
+def locate_globals(modules, hunks):
+    """Where each module's file-scope variables are in the linked hunks.
+
+    SRC6 gives a variable's offset in its module's data or BSS, which the
+    linker has placed somewhere in the executable. The base comes from the
+    HUNK_SYMBOL of any exported variable of the module (`_name`): symbol
+    value minus offset. Statics have no symbol but share that base.
+
+    Returns `[(global, types, hunk index, offset in that hunk)]`."""
+    where = {}
+    for index, hunk in enumerate(hunks):
+        if hunk.kind != HUNK_CODE:
+            for name, value in hunk.symbols:
+                where.setdefault(name, (index, value))
+    placed = []
+    for module in modules:
+        bases = {}  # in BSS? -> {(hunk index, base)}
+        for var in module.globals:
+            hit = None if var.static else where.get("_" + var.name)
+            if hit is not None:
+                bases.setdefault(var.bss, set()).add((hit[0], hit[1] - var.offset))
+        for var in module.globals:
+            found = bases.get(var.bss, set())
+            if len(found) != 1:  # none to go by, or the module's variables disagree
+                continue
+            ((index, base),) = found
+            placed.append((var, module.types, index, base + var.offset))
+    return placed
 
 
 def main():
@@ -665,12 +745,26 @@ def main():
     functions = [Fn(strip(n), v, next_start(v)) for v, n in symbols if v not in covered]
     functions = sorted(functions + src6, key=lambda f: (f.low, f.name))
 
+    placed = locate_globals(modules, hunks)
+    used = sorted({index for _, _, index, _ in placed})
+    section_address = {i: DATA_LINK_BASE + i * DATA_LINK_STEP for i in used}
+    data_offsets = {i: sum(hk.reserved for hk in hunks[:i]) for i in used}
+    file_vars = [
+        (g.name, g.type, types, section_address[index] + offset, not g.static)
+        for g, types, index, offset in placed
+        if index in section_address
+    ]
+    data_sections = []
+    for index in sorted(section_address):
+        ends = [offset for g, _, i, offset in placed if i == index]
+        data_sections.append((f".hunk{index}", max(hunks[index].size, max(ends, default=0) + 0x100), section_address[index]))
+
     cu_name = map_path(code.lines[0][0], mappings)
     comp_dir = os.path.dirname(cu_name) or "."
     line = line_program(code.lines, code.size, mappings)
-    abbrev, info = debug_info(cu_name, comp_dir, code.size, functions)
+    abbrev, info = debug_info(cu_name, comp_dir, code.size, functions, 0, file_vars)
     frame = debug_frame(code.data, src6)
-    elf = write_elf(code.data, functions, line, abbrev, info, frame)
+    elf = write_elf(code.data, functions, line, abbrev, info, frame, data_sections)
 
     output = args.output or args.hunkfile + ".elf"
     with open(output, "wb") as f:
@@ -683,7 +777,7 @@ def main():
     anchor = next(((v, n) for v, n in from_symbols if n == "main"), from_symbols[0] if from_symbols else None)
     variables = sum(len(f.params) + len(f.autos) for f in functions)
     print(f"{output}: {len(code.lines)} line entries, {len(functions)} functions, "
-          f"{variables} variables from {len(modules)} SRC6 module(s)")
+          f"{variables} local and {len(file_vars)} global variables from {len(modules)} SRC6 module(s)")
     if anchor is None:
         print("no HUNK_SYMBOL data to place the symbols by (link with ADDSYM): after "
               f"`target remote`, run `add-symbol-file {os.path.abspath(output)} ADDR`, "
@@ -691,7 +785,7 @@ def main():
         return
     script = output + ".gdb"
     with open(script, "w") as f:
-        f.write(GDB_SCRIPT.format(elf=os.path.abspath(output), anchor=anchor[1], offset=anchor[0]))
+        f.write(gdb_script(os.path.abspath(output), (anchor[1], anchor[0]), data_offsets))
     print(f"gdb script {script}: `source` it after `target remote`")
 
 

@@ -82,6 +82,23 @@ class Src6(unittest.TestCase):
         self.assertEqual(m.types.typedef(84), ("myint", ("int", 4, "signed")))
         self.assertEqual(main.frame, 44)
 
+    def test_file_scope_variables_say_which_area_they_are_in_and_where(self):
+        m = s.parse_src6(data.GLOB)
+        got = sorted((g.name, type_name(g.type, m.types), "bss" if g.bss else "data", g.offset, g.static) for g in m.globals)
+        self.assertEqual(
+            got,
+            [
+                ("buf", "char[16]", "bss", 16, False), ("ext", "int", "data", 8, False),
+                ("g", "int", "bss", 0, False), ("gp", "struct pt", "bss", 8, False),
+                ("init", "int", "data", 0, False), ("sinit", "int", "data", 4, True),
+                ("stat_", "int", "bss", 4, True),
+            ],
+        )
+
+    def test_a_declaration_without_a_definition_is_not_a_global_of_the_module(self):
+        names = sorted(g.name for g in s.parse_src6(data.GLOBX).globals)
+        self.assertEqual(names, ["buf", "g", "gp", "init", "sinit", "stat_"], "`extern int ext;` is declared, not defined")
+
     def test_frame_size_and_saved_registers_come_from_the_function_record(self):
         (main,) = s.parse_src6(data.G).functions
         self.assertEqual((main.frame, main.saved), (16, [5, 6, 7, 13]))

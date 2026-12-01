@@ -294,18 +294,18 @@ class Hunk2Dwarf(unittest.TestCase):
         blob = hunk_file([("___startup", 0), ("_main", 8)], [(2, 0), (3, 8)])
         code, out, elf, script = run_tool(blob)
         self.assertIsNone(code)
-        self.assertIn("set $hunk2dwarf_text = (unsigned long)&'main' - 8", script)
+        self.assertIn("set $hunk2dwarf_text = (unsigned long)&main - 8", script)
         self.assertIn(f'add-symbol-file "{elf}" $hunk2dwarf_text', script)
         self.assertIn("2 functions", out)
 
     def test_keep_underscore_keeps_the_symbol_names(self):
         blob = hunk_file([("_main", 8)], [(2, 8)])
         _, _, _, script = run_tool(blob, "--keep-underscore")
-        self.assertIn("&'_main' - 8", script)
+        self.assertIn("&_main - 8", script)
 
     def test_a_program_with_no_main_is_anchored_on_its_first_symbol(self):
         _, _, _, script = run_tool(hunk_file([("start", 4), ("other", 12)], [(1, 4)]))
-        self.assertIn("&'start' - 4", script)
+        self.assertIn("&start - 4", script)
 
     def test_with_no_symbols_the_elf_is_written_and_the_manual_command_said(self):
         code, out, elf, script = run_tool(hunk_file([], [(1, 0), (2, 4)]))
@@ -511,8 +511,8 @@ class Hunk2Dwarf(unittest.TestCase):
         c, out, elf, script = run_tool(blob)
         self.assertIsNone(c)
         self.assertEqual(elf_functions(LAST_ELF), {"start": (0, 0x20), "two": (0x20, 0x16), "main": (0x36, 0x16)})
-        self.assertIn("&'main' - 54", script)
-        self.assertIn("1 variables from 1 SRC6 module", out)
+        self.assertIn("&main - 54", script)
+        self.assertIn("1 local and 0 global variables from 1 SRC6 module", out)
         self.assertIn(b".debug_frame", LAST_ELF)
         self.assertIn(bytes([0x45, 0x0E, 8, 0x87, 2]), LAST_ELF, "two's frame info: d7 saved at CFA-8")
 
@@ -534,6 +534,85 @@ class Hunk2Dwarf(unittest.TestCase):
         self.assertIsNotNone(LAST_ELF, "the ELF is still written")
         self.assertIn("skipping an SRC6 block", err.getvalue())
         self.assertIn("1 line entries", out)
+
+    # --- file-scope variables ---
+
+    def linked_glob_hunks(self):
+        """`glob2` as linked: the module's code at 0, and one data hunk that holds its
+        data at 0 and its BSS from 152 (the header's size counts both)."""
+        code = h.Hunk(h.HUNK_CODE)
+        code.size, code.reserved = 44, 44
+        data = h.Hunk(h.HUNK_DATA)
+        data.size, data.reserved = 100, 224
+        data.symbols = [("_init", 0), ("_ext", 8), ("_g", 152), ("_gp", 160), ("_buf", 168)]
+        return [code, data]
+
+    def test_a_modules_data_and_bss_are_placed_from_the_symbols_of_its_exported_variables(self):
+        module = src6.parse_src6(src6_data.GLOB)
+        placed = h.locate_globals([module], self.linked_glob_hunks())
+        got = sorted((g.name, index, offset) for g, _, index, offset in placed)
+        self.assertEqual(
+            got,
+            [("buf", 1, 168), ("ext", 1, 8), ("g", 1, 152), ("gp", 1, 160),
+             ("init", 1, 0), ("sinit", 1, 4), ("stat_", 1, 156)],
+            "statics have no symbol, so they take their kind's base: stat_ is BSS offset 4 on 152",
+        )
+
+    def test_no_exported_variable_of_a_kind_means_no_base_and_so_no_address(self):
+        module = src6.parse_src6(src6_data.GLOB)
+        hunks = self.linked_glob_hunks()
+        hunks[1].symbols = [("_init", 0), ("_ext", 8)]  # the BSS variables have no symbol
+        names = sorted(g.name for g, *_ in h.locate_globals([module], hunks))
+        self.assertEqual(names, ["ext", "init", "sinit"], "the data ones only")
+        hunks[1].symbols = [("_g", 152), ("_buf", 169)]  # two symbols that disagree about the base
+        self.assertEqual([g.name for g, *_ in h.locate_globals([module], hunks) if g.bss], [])
+
+    def test_the_gdb_script_places_each_data_hunk_after_the_ones_before_it(self):
+        script = h.gdb_script("/x/prog.elf", ("main", 672), {1: 1472})
+        self.assertEqual(
+            script.splitlines()[-3:],
+            [
+                "set $hunk2dwarf_text = (unsigned long)&main - 672",
+                "set $hunk2dwarf_h1 = $hunk2dwarf_text + 1472",
+                'add-symbol-file "/x/prog.elf" $hunk2dwarf_text -s .hunk1 $hunk2dwarf_h1',
+            ],
+        )
+        self.assertIn("&'@main'", h.gdb_script("e", ("@main", 4), {}), "an odd name is quoted")
+        self.assertNotIn("'g'", h.gdb_script("e", ("g", 4), {}), "a one-letter name is not a character constant")
+
+    def test_file_scope_variables_are_emitted_with_their_addresses_and_types(self):
+        module = src6.parse_src6(src6_data.GLOB)
+        fv = [
+            ("g", ("int", 4, "signed"), module.types, 0x11000000 + 152, True),
+            ("sinit", ("int", 4, "signed"), module.types, 0x11000000 + 4, False),
+            ("gp", ("struct", 32), module.types, 0x11000000 + 160, True),
+        ]
+        abbrev, info = h.debug_info("glob.c", ".", 44, [], 0, fv)
+        (unit,) = parse_dies(abbrev, info)
+        got = [(v[0x03], v[0x02], 0x3F in v) for _, tag, v, _ in unit[3] if tag == 0x34]
+        self.assertEqual(
+            got,
+            [
+                ("g", bytes([0x03]) + (0x11000000 + 152).to_bytes(4, "big"), True),
+                ("sinit", bytes([0x03]) + (0x11000004).to_bytes(4, "big"), False),
+                ("gp", bytes([0x03]) + (0x11000000 + 160).to_bytes(4, "big"), True),
+            ],
+            "DW_OP_addr, and an external flag only for the exported ones",
+        )
+
+    def test_the_elf_has_a_section_for_each_data_hunk_and_the_names_table_last(self):
+        abbrev, info = h.debug_info("a.c", ".", 8, [])
+        elf = h.write_elf(bytes(8), [], h.line_program([("a.c", 1, 0)], 8, []), abbrev, info, None,
+                          [(".hunk1", 224, 0x11000000)])
+        (shoff,) = struct.unpack_from(">I", elf, 32)
+        shnum, shstrndx = struct.unpack_from(">HH", elf, 48)
+        headers = [struct.unpack_from(">10I", elf, shoff + 40 * i) for i in range(shnum)]
+        strings = elf[headers[shstrndx][4] : headers[shstrndx][4] + headers[shstrndx][5]]
+        names = [strings[hd[0] : strings.index(b"\0", hd[0])].decode() for hd in headers]
+        self.assertEqual(names[-1], ".shstrtab")
+        self.assertEqual(shstrndx, shnum - 1)
+        (hunk,) = [hd for hd, n in zip(headers, names) if n == ".hunk1"]
+        self.assertEqual((hunk[1], hunk[2], hunk[3], hunk[5]), (8, 3, 0x11000000, 224), "NOBITS, ALLOC|WRITE")
 
     def test_leb128(self):
         self.assertEqual(h.uleb(0), b"\0")

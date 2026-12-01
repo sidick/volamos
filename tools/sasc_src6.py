@@ -7,8 +7,9 @@ block tagged `SRC6`, alongside the `LINE` blocks, when compiled with
 this was reverse engineered from compiler output, with SAS's own
 `dumpobj -d` (V6.50) as the oracle. See userdocs/SAS-C-Debug-Format.md.
 
-What is decoded: the module header, the function list, and each function's
-parameters and locals: name, where it lives, and its type: the basic types,
+What is decoded: the module header, the function list, the file-scope
+variables (globals and statics, with where in the module's data or BSS they
+live), and each function's parameters and locals: name, where it lives, and its type: the basic types,
 pointers, arrays, structures (their members), and typedefs of these. Not
 decoded: unions, bit-fields and member arrays, globals and function types; a
 variable of a type this can't decode is left out.
@@ -59,6 +60,16 @@ structure or a typedef, plus a 5-byte CTX if it is an array:
          address is): -4 is the first longword below it, +4 the first
          parameter on the stack. SAS/C has no frame pointer for these.
 A CTX is: u8 kind (4 = array), u32 length (0xFFFFFFFF if unspecified).
+
+The STATS and EXTS lists the GIH locates are chains of IDs, like a
+function's: the file-scope `static` variables, and the global ones (those this
+module defines and those it only declares `extern`). An ID's attr tells them
+apart: top byte bit 0x01 defined here, 0x02 declared only, 0x10 external
+linkage, 0x80 in BSS (else in the data hunk). The ID's last field is the
+variable's offset in the module's data or BSS, not a stack offset. After
+linking, the module's data and BSS may sit anywhere in the executable's
+hunks, and these offsets are unchanged: the base comes from the `HUNK_SYMBOL`
+of an exported variable (symbol value minus offset).
 
 A TAG is an ID-shaped record (u8 flags, u16, u16 name, u32 attr, u32 *size*)
 for a structure, followed, if bit 0x10 of its flags is set, by its members.
@@ -127,10 +138,20 @@ class Function:
         self.end = None  # filled by Module: where the next function starts
 
 
+class Global:
+    """A variable at file scope that this module defines: `bss` says which of
+    the module's two data areas `offset` is in, `static` whether it has
+    internal linkage (so no `HUNK_SYMBOL`)."""
+
+    def __init__(self, name, type_, bss, offset, static):
+        self.name, self.type, self.bss, self.offset, self.static = name, type_, bss, offset, static
+
+
 class Module:
-    def __init__(self, base, code_size, source, functions, types=None):
+    def __init__(self, base, code_size, source, functions, types=None, globals_=()):
         self.base, self.code_size, self.source, self.functions = base, code_size, source, functions
         self.types = types  # resolves ("struct", offset) and ("typedef", offset)
+        self.globals = list(globals_)
 
 
 def _u16(b, at):
@@ -280,6 +301,33 @@ def _read_ids(types, area, at, strings):
             return out, at
 
 
+ATTR_DEFINED, ATTR_EXTERNAL, ATTR_BSS = 0x01, 0x10, 0x80  # bits of an ID's top attr byte
+GIH_STATS, GIH_EXTS = 0x08, 0x10
+
+
+def _read_globals(types, area, at, static):
+    """The file-scope variables defined by the chain of IDs at `at`."""
+    out = []
+    while True:
+        try:
+            flags, name, attr, offset, t, length = types.variable(at)
+        except (Unsupported, struct.error):
+            try:
+                flags, _, _, _, _, length, _ = types._read(at)
+            except (Unsupported, struct.error):
+                return out
+            at += length
+            if not flags & ID_NEXT:
+                return out
+            continue
+        at += length
+        top = attr >> 24
+        if top & ATTR_DEFINED:
+            out.append(Global(name, t, bool(top & ATTR_BSS), offset, static))
+        if not flags & ID_NEXT:
+            return out
+
+
 def parse_src6(payload):
     """The `Module` in a `SRC6` block's payload (from its base offset word),
     or None if it is not one or not the version this understands."""
@@ -301,7 +349,11 @@ def parse_src6(payload):
     if mask & 0x01:
         count = _u16(area, at)
         at += 2
-    at += 4 * bin(mask & 0x3E).count("1")  # the offsets of the other lists
+    lists = {}
+    for bit in (0x02, 0x04, 0x08, 0x10, 0x20):  # TAGS, TDEFS, STATS, EXTS, PPS, in this order
+        if mask & bit:
+            lists[bit] = _u32(area, at)
+            at += 4
 
     types = Types(area, strings)
     functions = []
@@ -327,4 +379,8 @@ def parse_src6(payload):
     functions.sort(key=lambda f: f.offset)
     for i, f in enumerate(functions):
         f.end = functions[i + 1].offset if i + 1 < len(functions) else code_size
-    return Module(base, code_size, source, functions, types)
+    globals_ = []
+    for bit, static in ((GIH_STATS, True), (GIH_EXTS, False)):
+        if bit in lists:
+            globals_ += _read_globals(types, area, lists[bit], static)
+    return Module(base, code_size, source, functions, types, globals_)
