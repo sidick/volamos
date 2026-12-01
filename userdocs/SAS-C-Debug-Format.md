@@ -80,8 +80,9 @@ File-scope variables, the globals and the `static`s, work too, and so do the
 [File-scope variables](#file-scope-variables) below.
 
 **Not covered:** the parameters of a function type (SAS/C does not record
-them: gdb sees `int (*)()`), programs with more than one code hunk (only the
-first is used), and variables that move between registers in optimised code. A variable of a type that is not covered is
+them: gdb sees `int (*)()`), variables that move between registers in
+optimised code, and the file-scope variables of modules that are not in the
+first code hunk. A variable of a type that is not covered is
 left out, not shown wrongly. The stack frame has one more limit, described
 under [The stack frame](#the-stack-frame).
 
