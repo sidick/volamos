@@ -20,12 +20,12 @@ whose `.debug_info` and `.symtab` name the functions, so gdb can break on
 
 What it converts: the `LINE` blocks (source lines), the function names (from
 `HUNK_SYMBOL`, and from SAS/C's `SRC6` block, which also names static
-functions), and from `SRC6` each function's parameters and locals of the basic
-types and pointers to them, with where they live (see sasc_src6.py). It also
-writes call-frame information from each `SRC6` function's prologue, so
-`backtrace`, `up` and `finish` work: SAS/C's small functions have no frame
-pointer for gdb to follow. Not converted: structures, unions and arrays,
-typedefs, globals; and only the first code hunk is read.
+functions), and from `SRC6` each function's parameters and locals, with where they
+live and their types: the basic types, pointers, arrays, structures and
+typedefs (see sasc_src6.py). It also writes call-frame information from each
+`SRC6` function's prologue, so `backtrace`, `up` and `finish` work: SAS/C's
+small functions have no frame pointer for gdb to follow. Not converted:
+unions, bit-fields, globals; and only the first code hunk is read.
 
 Python 3, no dependencies. Run it with `python3 -I` on files you did not
 write yourself.
@@ -237,8 +237,9 @@ class Fn:
     """A function for the debug info: where it is, and, when SAS/C's SRC6
     block named them, its parameters and locals (`sasc_src6.Var`s)."""
 
-    def __init__(self, name, low, high, params=(), autos=(), frame=0, saved=()):
+    def __init__(self, name, low, high, params=(), autos=(), frame=0, saved=(), types=None):
         self.name, self.low, self.high = name, low, high
+        self.types = types  # the module's `sasc_src6.Types`, to resolve structures and typedefs
         self.params, self.autos = list(params), list(autos)
         self.frame = frame  # bytes of stack below the return address (locals and saved registers)
         self.saved = list(saved)  # numbers of the registers saved, ascending
@@ -287,7 +288,20 @@ def debug_info(cu_name, comp_dir, code_size, functions, line_offset=0):
     abbrev += uleb(7) + uleb(0x0F) + bytes([0])  # pointer_type
     for attr, form in ((0x0B, 0x0B), (0x49, 0x13)):
         abbrev += uleb(attr) + uleb(form)
-    abbrev += b"\0\0\0"
+    abbrev += b"\0\0"
+    for code, tag, children, attrs in (
+        (8, 0x13, 1, ((0x03, 0x08), (0x0B, 0x06))),  # structure_type: name, byte_size (data4)
+        (9, 0x0D, 0, ((0x03, 0x08), (0x49, 0x13), (0x38, 0x0A))),  # member: name, type, location (block1)
+        (10, 0x16, 0, ((0x03, 0x08), (0x49, 0x13))),  # typedef: name, type
+        (11, 0x01, 1, ((0x49, 0x13),)),  # array_type: element type
+        (12, 0x21, 0, ((0x2F, 0x06),)),  # subrange_type: upper bound (data4)
+        (13, 0x21, 0, ()),  # subrange_type with no bound
+    ):
+        abbrev += uleb(code) + uleb(tag) + bytes([children])
+        for attr, form in attrs:
+            abbrev += uleb(attr) + uleb(form)
+        abbrev += b"\0\0"
+    abbrev += b"\0"
 
     header = 11  # a DIE's offset is counted from the start of the unit header
     dies = bytearray()
@@ -295,34 +309,80 @@ def debug_info(cu_name, comp_dir, code_size, functions, line_offset=0):
     dies += struct.pack(">II", 0, code_size) + struct.pack(">I", line_offset)
 
     encodings = {"signed_char": 6, "unsigned_char": 8, "signed": 5, "unsigned": 7, "float": 4}
-    type_dies = {}
+    type_dies = {}  # key -> the offset of its DIE
+    fixups = []  # (position in dies, key): references to a type still being built
+    building = set()
 
-    def type_ref(type_):
-        """The offset of the DIE for `type_`, adding it first if need be."""
-        if type_ in type_dies:
-            return type_dies[type_]
-        if type_[0] == "*":
-            target = type_ref(type_[1])
-            type_dies[type_] = header + len(dies)
-            dies.extend(uleb(7) + bytes([4]) + struct.pack(">I", target))
+    def dependencies(t, types):
+        if t[0] in ("*", "[]"):
+            return [t[1]]
+        if t[0] == "typedef":
+            return [types.typedef(t[1])[1]]
+        if t[0] == "struct":
+            return [member for _, member, _ in types.struct(t[1])[2]]
+        return []
+
+    def build(t, types):
+        """Emit the DIE for `t` (a type of `sasc_src6.Var`), its dependencies first."""
+        key = (id(types), t)
+        if key in type_dies or key in building:
+            return key
+        building.add(key)
+        deps = [build(d, types) for d in dependencies(t, types)]
+        building.discard(key)
+        here = len(dies)
+        body = bytearray()
+
+        def ref(dep):
+            if dep in type_dies:
+                return struct.pack(">I", type_dies[dep])
+            fixups.append((here + len(body), dep))  # a cycle: patched once it is known
+            return b"\0\0\0\0"
+
+        if t[0] == "*":
+            body += uleb(7) + bytes([4])
+            body += ref(deps[0])
+        elif t[0] == "typedef":
+            body += uleb(10) + cstr(types.typedef(t[1])[0])
+            body += ref(deps[0])
+        elif t[0] == "struct":
+            name, size, members = types.struct(t[1])
+            body += uleb(8) + cstr(name) + struct.pack(">I", size)
+            for (member_name, _, offset), dep in zip(members, deps):
+                location = bytes([0x23]) + uleb(offset)  # DW_OP_plus_uconst
+                body += uleb(9) + cstr(member_name)
+                body += ref(dep)
+                body += bytes([len(location)]) + location
+            body += b"\0"
+        elif t[0] == "[]":
+            body += uleb(11)
+            body += ref(deps[0])
+            body += uleb(13) if t[2] == 0xFFFFFFFF else uleb(12) + struct.pack(">I", t[2] - 1)
+            body += b"\0"
         else:
-            name, size, kind = type_
-            type_dies[type_] = header + len(dies)
-            dies.extend(uleb(6) + bytes([size, encodings[kind]]) + cstr(name))
-        return type_dies[type_]
+            name, size, kind = t
+            body += uleb(6) + bytes([size, encodings[kind]]) + cstr(name)
+        type_dies[key] = header + here
+        dies.extend(body)
+        return key
+
+    def type_ref(t, types):
+        return type_dies[build(t, types)]
 
     for fn in functions:
         variables = [(5, v) for v in fn.params] + [(4, v) for v in fn.autos]
         if not variables:
             dies += uleb(2) + cstr(fn.name) + struct.pack(">II", fn.low, fn.high) + bytes([1])
             continue
-        refs = [type_ref(v.type) for _, v in variables]  # types first: DIEs can't nest here
+        refs = [type_ref(v.type, fn.types) for _, v in variables]  # types first: DIEs can't nest here
         dies += uleb(3) + cstr(fn.name) + struct.pack(">II", fn.low, fn.high) + bytes([1, 0x9C])  # DW_OP_call_frame_cfa
         for (code, v), ref in zip(variables, refs):
             expr = location(v)
             dies += uleb(code) + cstr(v.name) + struct.pack(">I", ref) + bytes([len(expr)]) + expr
         dies += b"\0"
     dies += b"\0"
+    for position, key in fixups:
+        struct.pack_into(">I", dies, position, type_dies[key])
     body = struct.pack(">H", 2) + struct.pack(">I", 0) + bytes([4]) + bytes(dies)
     return bytes(abbrev), struct.pack(">I", len(body)) + body
 
@@ -600,7 +660,7 @@ def main():
     for m in modules:
         for f in m.functions:
             low = m.base + f.offset
-            src6.append(Fn(f.name, low, min(m.base + f.end, next_start(low)), f.params, f.autos, f.frame, f.saved))
+            src6.append(Fn(f.name, low, min(m.base + f.end, next_start(low)), f.params, f.autos, f.frame, f.saved, m.types))
     covered = {f.low for f in src6}
     functions = [Fn(strip(n), v, next_start(v)) for v, n in symbols if v not in covered]
     functions = sorted(functions + src6, key=lambda f: (f.low, f.name))

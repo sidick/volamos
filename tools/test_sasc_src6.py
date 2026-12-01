@@ -13,10 +13,21 @@ import sasc_src6 as s  # noqa: E402
 import sasc_src6_data as data  # noqa: E402
 
 
-def describe(var):
-    kind = var.type[0] if var.type[0] != "*" else var.type[1][0] + "*"
+def type_name(t, types):
+    if t[0] == "*":
+        return type_name(t[1], types) + "*"
+    if t[0] == "[]":
+        return f"{type_name(t[1], types)}[{t[2]}]"
+    if t[0] == "struct":
+        return "struct " + types.struct(t[1])[0]
+    if t[0] == "typedef":
+        return types.typedef(t[1])[0]
+    return t[0]
+
+
+def describe(var, types=None):
     where = f"reg{var.reg}" if var.reg is not None else f"sp{var.offset:+d}"
-    return f"{var.name}:{kind}@{where}"
+    return f"{var.name}:{type_name(var.type, types)}@{where}"
 
 
 class Src6(unittest.TestCase):
@@ -32,27 +43,44 @@ class Src6(unittest.TestCase):
         two, main = m.functions
         self.assertEqual((two.name, two.offset, two.end), ("two", 0, 0x16))
         self.assertEqual((main.name, main.offset, main.end), ("main", 0x16, 0x2C))
-        self.assertEqual([describe(v) for v in two.params], ["n:int@reg7"])
+        self.assertEqual([describe(v, m.types) for v in two.params], ["n:int@reg7"])
 
     def test_register_variables_say_which_register(self):
-        (main,) = s.parse_src6(data.G).functions
+        m = s.parse_src6(data.G)
+        (main,) = m.functions
         self.assertEqual(
-            [describe(v) for v in main.autos],
+            [describe(v, m.types) for v in main.autos],
             ["c:char@reg7", "s:short@reg6", "l:long@reg5", "p:char*@reg13"],
         )
 
-    def test_stack_variables_are_offsets_from_a5_and_every_basic_type_decodes(self):
-        (main,) = s.parse_src6(data.T).functions
+    def test_stack_variables_are_offsets_from_the_entry_sp_and_every_basic_type_decodes(self):
+        m = s.parse_src6(data.T)
+        (main,) = m.functions
         self.assertEqual(
-            [describe(v) for v in main.autos],
+            [describe(v, m.types) for v in main.autos],
             [
                 "c1:char@sp-4", "c2:unsigned char@sp-56", "s1:short@sp-60",
                 "s2:unsigned short@sp-64", "i1:int@sp-68", "i2:unsigned int@sp-8",
                 "l1:long@sp-12", "l2:unsigned long@sp-16", "f1:float@sp-20",
                 "d1:double@sp-28", "p1:int*@sp-32", "p2:char*@sp-36",
+                "arr:int[4]@sp-52",
             ],
-            "the array `arr` is located but not decoded, so it is left out",
         )
+
+    def test_structures_typedefs_pointers_and_arrays_decode(self):
+        m = s.parse_src6(data.AGG)
+        (main,) = m.functions
+        self.assertEqual(
+            [describe(v, m.types) for v in main.autos],
+            [
+                "p:struct pt@sp-8", "q:PT@sp-16", "m:myint@sp-20",
+                "arr:int[3]@sp-32", "name:char[8]@sp-40", "pp:struct pt*@reg13",
+            ],
+        )
+        self.assertEqual(m.types.struct(45), ("pt", 8, [("x", ("int", 4, "signed"), 0), ("y", ("int", 4, "signed"), 4)]))
+        self.assertEqual(m.types.typedef(32), ("PT", ("struct", 45)), "a typedef of the structure right after it")
+        self.assertEqual(m.types.typedef(84), ("myint", ("int", 4, "signed")))
+        self.assertEqual(main.frame, 44)
 
     def test_frame_size_and_saved_registers_come_from_the_function_record(self):
         (main,) = s.parse_src6(data.G).functions

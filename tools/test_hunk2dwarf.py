@@ -167,6 +167,72 @@ def run_tool(blob, *extra):
         return code, stdout.getvalue(), out, script
 
 
+FORM_SIZES = {0x01: 4, 0x0B: 1, 0x06: 4, 0x0C: 1, 0x13: 4}  # addr, data1, data4, flag, ref4
+
+
+def parse_abbrevs(blob):
+    """`{code: (tag, has_children, [(attribute, form)])}`."""
+    table, at = {}, 0
+    while at < len(blob):
+        code, at = read_uleb(blob, at)
+        if code == 0:
+            break
+        tag, at = read_uleb(blob, at)
+        children = blob[at]
+        at += 1
+        attrs = []
+        while True:
+            attr, at = read_uleb(blob, at)
+            form, at = read_uleb(blob, at)
+            if attr == 0 and form == 0:
+                break
+            attrs.append((attr, form))
+        table[code] = (tag, bool(children), attrs)
+    return table
+
+
+def parse_dies(abbrev, info):
+    """The DIE tree of a one-unit `.debug_info`: `[(offset, tag, {attribute: value}, [children])]`.
+    Every offset is counted from the start of the unit header."""
+    abbrevs = parse_abbrevs(abbrev)
+    (length,) = struct.unpack_from(">I", info, 0)
+    assert length + 4 == len(info), "the unit length"
+    at = 11
+
+    def read_siblings():
+        nonlocal at
+        out = []
+        while at < len(info):
+            offset = at
+            code, at = read_uleb(info, at)
+            if code == 0:
+                return out
+            tag, has_children, attrs = abbrevs[code]
+            values = {}
+            for attr, form in attrs:
+                if form == 0x08:  # string
+                    end = info.index(b"\0", at)
+                    values[attr] = info[at:end].decode()
+                    at = end + 1
+                elif form == 0x0A:  # block1
+                    values[attr] = info[at + 1 : at + 1 + info[at]]
+                    at += 1 + info[at]
+                else:
+                    size = FORM_SIZES[form]
+                    values[attr] = int.from_bytes(info[at : at + size], "big")
+                    at += size
+            out.append((offset, tag, values, read_siblings() if has_children else []))
+        return out
+
+    return read_siblings()
+
+
+def walk(dies):
+    for die in dies:
+        yield die
+        yield from walk(die[3])
+
+
 class Hunk2Dwarf(unittest.TestCase):
     def setUp(self):
         with open(FIXTURE, "rb") as f:
@@ -359,54 +425,81 @@ class Hunk2Dwarf(unittest.TestCase):
         out = h.frame_instructions(code, h.Fn("f", 0, 22, frame=4, saved=[7]))
         self.assertEqual(out, bytes([0x45, 0x0E, 8, 0x87, 2, 0x42, 0x0E, 12, 0x43, 0x0E, 8]))
 
+    DW_TAG = {0x11: "unit", 0x2E: "function", 0x34: "variable", 0x05: "param", 0x24: "base",
+              0x0F: "pointer", 0x13: "struct", 0x0D: "member", 0x16: "typedef", 0x01: "array", 0x21: "range"}
+
     def test_the_debug_info_is_well_formed_and_its_type_references_resolve(self):
         n = src6.Var("n", ("int", 4, "signed"), 7, None)
         p = src6.Var("p", ("*", ("char", 1, "signed_char")), None, -8)
         fns = [h.Fn("plain", 0, 4), h.Fn("two", 4, 20, [n], [p])]
         abbrev, info = h.debug_info("a.c", ".", 20, fns)
-        (length,) = struct.unpack_from(">I", info, 0)
-        self.assertEqual(length + 4, len(info))
-        at = 11  # past the unit header
-        _, at = read_uleb(info, at)  # the compile unit's abbreviation
-        at = info.index(b"\0", at) + 1  # producer
-        at += 1  # language
-        at = info.index(b"\0", at) + 1  # name
-        at = info.index(b"\0", at) + 1  # comp_dir
-        at += 12  # low, high, stmt_list
-        types, refs, names = set(), [], []
-        depth = 0
-        while at < len(info):
-            offset = at
-            code, at = read_uleb(info, at)
-            if code == 0:
-                if depth == 0:
-                    break
-                depth -= 1
-            elif code in (2, 3):  # subprogram
-                end = info.index(b"\0", at)
-                names.append(info[at:end].decode())
-                at = end + 1 + 8 + (1 if code == 2 else 2)  # the external flag, or the frame base
-                depth += code == 3
-            elif code in (4, 5):  # variable, parameter
-                end = info.index(b"\0", at)
-                names.append(info[at:end].decode())
-                (ref,) = struct.unpack_from(">I", info, end + 1)
-                refs.append(ref)
-                at = end + 5 + 1 + info[end + 5]
-            elif code == 6:  # base type
-                types.add(offset)
-                at += 2
-                at = info.index(b"\0", at) + 1
-            elif code == 7:  # pointer type
-                types.add(offset)
-                (ref,) = struct.unpack_from(">I", info, at + 1)
-                refs.append(ref)
-                at += 5
-            else:
-                self.fail(f"unexpected abbreviation {code} at {offset}")
-        self.assertEqual(names, ["plain", "two", "n", "p"])
-        self.assertEqual(len(types), 3, "int, char and a pointer to char")
-        self.assertTrue(all(ref in types for ref in refs), f"{refs} not in {types}")
+        (unit,) = parse_dies(abbrev, info)
+        tags = [(self.DW_TAG[tag], values.get(0x03)) for _, tag, values, _ in unit[3]]
+        self.assertEqual(
+            tags, [("function", "plain"), ("base", "int"), ("base", "char"), ("pointer", None), ("function", "two")]
+        )
+        offsets = {offset for offset, *_ in walk([unit])}
+        refs = [values[0x49] for _, _, values, _ in walk([unit]) if 0x49 in values]
+        self.assertEqual(len(refs), 3, "the pointer's target and the two variables' types")
+        self.assertTrue(all(ref in offsets for ref in refs))
+        two = unit[3][4]
+        self.assertEqual([(self.DW_TAG[t], v[0x03]) for _, t, v, _ in two[3]], [("param", "n"), ("variable", "p")])
+        self.assertEqual(two[2][0x40], bytes([0x9C]), "the frame base is the CFA")
+        stack_var = two[3][1][2][0x02]
+        self.assertEqual(stack_var, bytes([0x91]) + h.sleb(-8 - 4), "fbreg, from the CFA, not the entry sp")
+
+    def test_structures_typedefs_and_arrays_become_dwarf_types(self):
+        m = src6.parse_src6(src6_data.AGG)
+        (main,) = m.functions
+        fn = h.Fn("main", 0, 116, main.params, main.autos, main.frame, main.saved, m.types)
+        abbrev, info = h.debug_info("agg.c", ".", 116, [fn])
+        (unit,) = parse_dies(abbrev, info)
+        by_offset = {offset: (tag, values, kids) for offset, tag, values, kids in walk([unit])}
+
+        def describe(offset):
+            tag, values, kids = by_offset[offset]
+            kind = self.DW_TAG[tag]
+            if kind == "base":
+                return values[0x03]
+            if kind == "pointer":
+                return describe(values[0x49]) + "*"
+            if kind == "typedef":
+                return values[0x03]
+            if kind == "struct":
+                return "struct " + values[0x03]
+            if kind == "array":
+                (bound,) = [v[0x2F] for _, t, v, _ in kids if t == 0x21]
+                return f"{describe(values[0x49])}[{bound + 1}]"
+            raise AssertionError(kind)
+
+        (function,) = [d for d in unit[3] if self.DW_TAG[d[1]] == "function"]
+        got = [(v[0x03], describe(v[0x49])) for _, _, v, _ in function[3]]
+        self.assertEqual(
+            got,
+            [("p", "struct pt"), ("q", "PT"), ("m", "myint"), ("arr", "int[3]"), ("name", "char[8]"), ("pp", "struct pt*")],
+        )
+        (pt,) = [d for d in unit[3] if self.DW_TAG[d[1]] == "struct"]
+        self.assertEqual(pt[2], {0x03: "pt", 0x0B: 8})
+        self.assertEqual(
+            [(v[0x03], describe(v[0x49]), v[0x38]) for _, _, v, _ in pt[3]],
+            [("x", "int", bytes([0x23, 0])), ("y", "int", bytes([0x23, 4]))],
+        )
+
+    def test_a_structure_that_points_to_itself_resolves_after_it_is_built(self):
+        m = src6.parse_src6(src6_data.DBG)  # <stdio.h>: FILE is `struct __iobuf`, which has a `struct __iobuf *_next`
+        file_ptr = src6.Var("fp", ("*", ("typedef", 71)), 7, None)
+        abbrev, info = h.debug_info("dbg.c", ".", 90, [h.Fn("f", 0, 90, [], [file_ptr], 0, [], m.types)])
+        (unit,) = parse_dies(abbrev, info)
+        by_offset = {offset: (tag, values, kids) for offset, tag, values, kids in walk([unit])}
+        (iobuf,) = [d for d in unit[3] if self.DW_TAG[d[1]] == "struct"]
+        self.assertEqual(iobuf[2], {0x03: "__iobuf", 0x0B: 34})
+        names = [v[0x03] for _, _, v, _ in iobuf[3]]
+        self.assertEqual(names, ["_next", "_ptr", "_rcnt", "_wcnt", "_base", "_size", "_flag", "_file", "_cbuff"])
+        next_type = by_offset[iobuf[3][0][2][0x49]]
+        self.assertEqual(self.DW_TAG[next_type[0]], "pointer")
+        self.assertEqual(next_type[1][0x49], iobuf[0], "`_next` points back at the structure itself")
+        (file_typedef,) = [d for d in unit[3] if self.DW_TAG[d[1]] == "typedef"]
+        self.assertEqual((file_typedef[2][0x03], file_typedef[2][0x49]), ("FILE", iobuf[0]))
 
     def test_a_static_function_gets_its_own_entry_and_the_script_anchors_on_main(self):
         # A linked hunk: the module's code is at 0x20 (the payload's base word),

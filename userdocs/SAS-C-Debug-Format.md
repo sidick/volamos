@@ -50,10 +50,26 @@ total = 3
 That works for static functions (`triple` above is `static`, so it has no
 `HUNK_SYMBOL`), `info args` and `info locals`, `print` of parameters and
 locals, `backtrace`, `up`/`down`, `finish`, and `next`/`step` by source line.
-It does not yet cover: structures, unions and arrays (a variable of such a
-type is left out), typedefs and struct members, globals and statics
-(gdb still has the program's `HUNK_SYMBOL` names for them), or
-code optimised so that a variable moves between registers.
+The types it describes to gdb are the basic types, pointers, arrays,
+structures with their members, and typedefs of these:
+
+```console
+(gdb) info locals
+p = {x = 1, y = 2}
+arr = {4, 5, 6}
+name = "ab\000\000\000\000\000"
+pp = 0x9fff94
+(gdb) print pp->y
+$1 = 2
+(gdb) whatis q
+type = PT
+```
+
+It does not yet cover unions, bit-fields, arrays inside structures, pointers
+to arrays or arrays of pointers, function types, and globals and statics
+(gdb still has the program's `HUNK_SYMBOL` names for those). A variable of a
+type it can't describe is left out. Code optimised so that a variable moves
+between registers is not tracked.
 
 ## The blocks
 
@@ -139,17 +155,23 @@ The function map follows immediately: one **FMAP** per function.
 The parameters, then the locals, follow as **ID** records, each chain ending
 at the first ID without the "next" flag.
 
-### ID, 13 bytes
+### ID, 13 bytes (plus 4 for a structure or typedef, plus a 5-byte CTX for an array)
 
 | Offset | Size | |
 | --- | --- | --- |
-| 0 | u8 | flags: `0x02` next, `0x10` pointer to the type, `0x20` array |
+| 0 | u8 | flags: `0x02` next, `0x04` structure, `0x08` "aggrn", `0x10` pointer to the type, `0x20` array, `0x40` typedef |
 | 1 | u16 | not yet understood |
 | 3 | u16 | name |
-| 5 | u32 | attr: the **type** in the low byte, and bit `0x20` of the top byte if it **lives in a register** |
+| 5 | u32 | *only if flag `0x04` (structure) or `0x40` (typedef) is set*: the offset of the structure's TAG, or of the typedef's ID, in the symbol area |
+| 5 or 9 | u32 | attr: the **type** in the low byte, and bit `0x20` of the top byte if it **lives in a register** |
 | 9 | i32 | the register number (D0-D7 = 0-7, A0-A7 = 8-15), or a signed offset from the **stack pointer on entry** to the function, where the return address is: `-4` is the first longword below it, `+4` the first parameter on the stack |
 
-Types (the attr's low byte; `0x08` is added for unsigned):
+The type of an ID is, from the inside out: the typedef it names (`0x40`), or
+else the structure (`0x04`), or else the basic type in the attr's low byte
+(below); then a pointer to that (`0x10`) or an array of it (`0x20`). Both
+at once (an array of pointers, say) have not been worked out.
+
+Basic types (the attr's low byte; `0x08` is added for unsigned):
 
 | Code | Type | Code | Type |
 | --- | --- | --- | --- |
@@ -160,11 +182,40 @@ Types (the attr's low byte; `0x08` is added for unsigned):
 `int` and `long` are both 32 bits here but are distinct types. The `OPTS`
 block records `sizeof(int)` for the module.
 
-An ID that is an array is followed by a `CTX` record (5 bytes: a kind byte
-and a u32 length) after its chain. An ID for a structure, and a `MEM` (struct
-member), `TAG`, `PPS` and the global `ID`s have longer records (extra fields
-for the aggregate, `aggr`, and `field`); they are located by the GIH offsets
-but not decoded.
+An ID with the array flag is followed at once by a `CTX` record: 5 bytes, the
+kind `04` (array) and a u32 length, `0xFFFFFFFF` if the array has none
+(`extern int a[];`). A pointer has no CTX; the flag is enough.
+
+### TAG and MEM: structures
+
+A structure is a `TAG`, shaped like an ID: u8 flags, u16 (unknown), u16 name
+and u32 attr, then a u32 **size in bytes** where an ID has its location. If
+bit `0x10` of its flags is set its members follow immediately, one `MEM` after
+another until one without the "next" flag:
+
+| Offset | Size | |
+| --- | --- | --- |
+| 0 | u8 | flags: `0x01` the member is a structure (a u32 TAG offset follows the name), `0x04` pointer, `0x10` next |
+| 1 | u16 | not yet understood |
+| 3 | u16 | name |
+| 5 | u32 | *only if flag `0x01`*: the offset of the member's structure TAG |
+| 5 or 9 | u32 | attr: the member's basic type, as in an ID |
+| 9 or 13 | u32 | the member's byte offset in the structure |
+
+A pointer to the structure itself (`struct node *next`) is just a MEM with
+flags `0x01 | 0x04` and the offset of its own TAG, so a decoder has to keep
+track of which structures it is already inside.
+
+A **typedef** is an ID in the TDEFS list (the GIH tells where). Its attr gives
+a basic type, or it points at a structure; `0x08` ("aggrn", which `dumpobj`
+reports as "the IDAGGRN bit") means the structure is the TAG immediately
+after the ID. A variable declared with the typedef has flag `0x40` and the
+typedef's offset.
+
+Not decoded: the `TAGS`, `STATS`, `EXTS` and `PPS` lists themselves (the
+GIH locates them), unions, bit-fields, and a MEM that is an array or has a
+typedef type (their flag bits aren't known). A structure containing one of
+these is left out, and so are the variables of that type.
 
 ### The stack frame
 

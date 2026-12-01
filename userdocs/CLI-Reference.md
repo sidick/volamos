@@ -1968,15 +1968,15 @@ What you get depends on how the program was compiled:
   built from, and the symbol table's function names.
 - **`DEBUG=SYMBOL` and above**: also the names of `static` functions,
   parameters and locals (`info args`, `info locals`, `print`) of the basic
-  types and pointers to them, and `backtrace`, `up`/`down` and `finish`,
+  types, pointers, arrays, structures and typedefs, and `backtrace`, `up`/`down` and `finish`,
   from the function's prologue. The block this reads, `SRC6`, is
   documented on [SAS/C Debug Information](SAS-C-Debug-Format.md).
 
-Not covered: structures, unions and arrays (a variable of such a type is
-left out), typedefs, struct members, globals and statics (gdb still has
-the symbol table's names for them), a variable that moves between registers
-in optimised code, and a program with more than one code hunk (only the
-first is converted).
+Not covered: unions, bit-fields, arrays inside structures and a few other
+types (a variable of such a type is left out), globals and statics (gdb
+still has the symbol table's names for them), a variable that moves between
+registers in optimised code, and a program with more than one code hunk
+(only the first is converted).
 
 Line numbers are one per statement, as in
 [the sanitizer's `file:line`](#-sanitize), so a step goes statement to
