@@ -105,11 +105,13 @@ impl DiskImage {
         } else {
             file.try_lock()
         };
-        locked.map_err(|e| {
-            format!(
-                "disk image {} is in use by another process (or can't be locked: {e})",
-                path.display()
-            )
+        locked.map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => {
+                format!("disk image {} is in use by another process", path.display())
+            }
+            std::fs::TryLockError::Error(e) => {
+                format!("can't lock disk image {}: {e}", path.display())
+            }
         })?;
         let len = file
             .metadata()

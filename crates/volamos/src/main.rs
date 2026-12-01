@@ -3328,7 +3328,10 @@ fn build_runtime_with_vfs(
     let mut runtime = Runtime::new(cpu, mem, config);
     // Issue #461: a bad image path, a locked file or a taken unit number
     // fails here, before the guest runs.
-    for spec in &opts.disks {
+    // Units named with `,unit=N` first, so an image numbered in order can't
+    // take one a later option asked for.
+    let (named, numbered): (Vec<_>, Vec<_>) = opts.disks.iter().partition(|d| d.unit.is_some());
+    for spec in named.into_iter().chain(numbered) {
         runtime.add_disk_image(spec)?;
     }
     // issue #167 (second half): both of run()'s loading strategies reach
@@ -3678,6 +3681,9 @@ fn run(opts: &Options) -> Result<i32, String> {
         None => Ok(runtime.run(&mut out, Some(&mut trace))),
     };
     drop(watchdog);
+    for error in runtime.sync_disks() {
+        eprintln!("volamos: {error}");
+    }
     let mut limit_reached = false;
     let result = match run_result {
         // The debugger's own failure, already worded.

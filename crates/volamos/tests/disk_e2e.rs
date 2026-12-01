@@ -144,15 +144,31 @@ fn the_disk_config_key_gives_the_same_unit_with_its_path_next_to_the_file() {
 }
 
 #[test]
-fn a_writable_image_in_use_cannot_be_opened_a_second_time() {
-    let dir = TempDir::new("locked");
+fn the_same_image_named_twice_is_one_image_not_a_lock_fight() {
+    let dir = TempDir::new("twice");
     let image = make_image(&dir, "disk.hdf");
-    let spec = format!("{},rw", image.display());
-    // Two units on one file: the second open finds the first's lock.
+    let spec = image.to_str().unwrap();
+    let output = volamos(&dir, &["-D", spec, "-D", spec, SCSITEST, "0"]);
+    assert_eq!(output.status.code(), Some(RUNTIME_ERROR));
+    assert!(
+        stderr(&output).contains("already attached as scsi.device unit 0"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_named_unit_is_taken_before_images_are_numbered_in_order() {
+    let dir = TempDir::new("order");
+    let a = make_image(&dir, "a.hdf");
+    let b = make_image(&dir, "b.hdf");
+    // `a` has no unit of its own and comes first, but `b` asked for unit 0.
+    let b_spec = format!("{},rw,unit=0", b.display());
     let output = volamos(
         &dir,
-        &["-D", &spec, "-D", &format!("{spec},unit=1"), SCSITEST, "0"],
+        &["-D", a.to_str().unwrap(), "-D", &b_spec, SCSITEST, "0"],
     );
-    assert_eq!(output.status.code(), Some(RUNTIME_ERROR));
-    assert!(stderr(&output).contains("in use"), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(&block(&b, 2)[..4], b"VOLA", "unit 0 is b, written");
+    assert_eq!(block(&a, 2), vec![2u8; 512], "a, read-only, is unit 1");
 }

@@ -4593,8 +4593,13 @@ impl<C: Cpu + 'static> Runtime<C> {
         &mut self.table
     }
 
-    /// Mutable access to the guest heap, so handlers/tests can allocate
-    /// guest-visible structures directly.
+    /// Syncs every writable disk image, as the run ends, and returns what
+    /// failed (the units also sync as the runtime is dropped, but nothing
+    /// can report an error from there).
+    pub fn sync_disks(&mut self) -> Vec<String> {
+        self.disks.close_all()
+    }
+
     /// Gives `scsi.device` a unit backed by the disk image `spec` names
     /// (issue #461): the file is opened and locked here, so a bad path, a
     /// file already in use, or a taken unit number is an error before the
@@ -4610,6 +4615,18 @@ impl<C: Cpu + 'static> Runtime<C> {
                 "scsi.device unit {unit} is already used by another disk image"
             ));
         }
+        // The same file named twice (a global config and a project one, or
+        // a config and the command line) is one image, not a lock to fight.
+        let path = spec
+            .path
+            .canonicalize()
+            .unwrap_or_else(|_| spec.path.clone());
+        if let Some(other) = self.disks.unit_of_image(&path) {
+            return Err(format!(
+                "disk image {} is already attached as scsi.device unit {other}",
+                spec.path.display()
+            ));
+        }
         let image = crate::diskimage::DiskImage::open(&spec.path, spec.read_only)?;
         let unit_struct = self
             .heap
@@ -4623,11 +4640,13 @@ impl<C: Cpu + 'static> Runtime<C> {
             unit,
             Box::new(image),
             unit_struct,
-            spec.path.display().to_string(),
+            path.display().to_string(),
         );
         Ok(unit)
     }
 
+    /// Mutable access to the guest heap, so handlers/tests can allocate
+    /// guest-visible structures directly.
     pub fn heap_mut(&mut self) -> &mut GuestHeap {
         &mut self.heap
     }

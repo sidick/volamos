@@ -32,10 +32,10 @@
 //! # Errors
 //!
 //! A request's checks run in this order, and the first failure is the
-//! answer, with `io_Actual` 0 and nothing transferred: a 32-bit command
-//! that would cross the 4 GiB line (`IOERR_BADADDRESS`; the autodoc says
-//! such a command "can only reach data below the 4GB barrier"), an `ETD_*`
-//! count older than the unit's (`TDERR_DISKCHANGED`), a write to a
+//! answer, with `io_Actual` 0 and nothing transferred: an `ETD_*` count
+//! older than the unit's (`TDERR_DISKCHANGED`), a 32-bit command that
+//! would cross the 4 GiB line (`IOERR_BADADDRESS`; the autodoc says such
+//! a command "can only reach data below the 4GB barrier"), a write to a
 //! read-only image (`TDERR_WRITEPROT`, before the bounds so a write probe
 //! at a valid offset gets exactly that), a length that is not whole
 //! sectors (`IOERR_BADLENGTH`, as scsi.device 47.4), an offset that is not
@@ -267,6 +267,16 @@ impl ScsiDevice {
     /// The lowest unit number not yet taken.
     pub fn next_free_unit(&self) -> u32 {
         (0..).find(|n| !self.units.contains_key(n)).unwrap_or(0)
+    }
+
+    /// The unit whose image is the file named `label` (a canonical path),
+    /// if any.
+    pub fn unit_of_image(&self, label: &std::path::Path) -> Option<u32> {
+        let label = label.display().to_string();
+        self.units
+            .values()
+            .find(|unit| unit.label == label)
+            .map(|unit| unit.number)
     }
 
     pub fn has_unit(&self, number: u32) -> bool {
@@ -728,6 +738,14 @@ fn scsi_cmd<M: AddressSpace>(unit: &mut ScsiUnit, mem: &mut M, ioreq: u32) -> i8
     if cdb_ptr == 0 || cdb_len == 0 {
         return IOERR_BADADDRESS;
     }
+    // A CDB shorter than its opcode's group needs is not a command.
+    let needed: u16 = match mem.read_u8(cdb_ptr) >> 5 {
+        1 | 2 => 10,
+        4 => 16,
+        5 => 12,
+        _ => 6,
+    };
+    let short_cdb = cdb_len < needed;
     let mut cdb = [0u8; 16];
     for (i, byte) in cdb
         .iter_mut()
@@ -739,7 +757,11 @@ fn scsi_cmd<M: AddressSpace>(unit: &mut ScsiUnit, mem: &mut M, ioreq: u32) -> i8
     let data = mem.read_u32(p + SC_DATA);
     let data_len = mem.read_u32(p + SC_LENGTH);
 
-    let result = run_cdb(unit, mem, &cdb, data, data_len);
+    let result = if short_cdb {
+        Err(Sense::INVALID_FIELD)
+    } else {
+        run_cdb(unit, mem, &cdb, data, data_len)
+    };
     mem.write_u16(p + SC_CMDACTUAL, cdb_len);
     let flags = mem.read_u8(p + SC_FLAGS);
     match result {
@@ -1302,6 +1324,15 @@ mod tests {
         assert_eq!(back, [0x5A; 512]);
         // READ(6) with a count of 0 is 256 blocks: past this disk's end.
         assert_eq!(scsi(&mut u, &mut m, &[0x08, 0, 0, 0, 0, 0], 512, 1).1, 2);
+    }
+
+    #[test]
+    fn a_cdb_shorter_than_its_opcode_needs_is_invalid_field() {
+        let mut u = unit(8, true);
+        let mut m = memory();
+        let (e, status, _) = scsi(&mut u, &mut m, &[0x28, 0, 0, 0, 0, 3], 512, SCSIF_AUTOSENSE);
+        assert_eq!((e, status), (HFERR_BADSTATUS, 2), "READ(10) in 6 bytes");
+        assert_eq!(m.read_u8(SENSE + 12), 0x24, "INVALID FIELD IN CDB");
     }
 
     #[test]
