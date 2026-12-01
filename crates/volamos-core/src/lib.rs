@@ -58,6 +58,7 @@ pub mod execsem;
 pub mod execsetfunc;
 pub mod exectask;
 pub mod expansion;
+pub mod ffsvol;
 pub mod graphics;
 pub mod guestmem;
 pub mod hostterm;
