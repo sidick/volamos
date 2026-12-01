@@ -257,6 +257,15 @@ class Hunk2Dwarf(unittest.TestCase):
         code, _, _, _ = run_tool(hunk_file([("main", 0)], [(1, 0)])[:30])
         self.assertIn("truncated", str(code))
 
+    def test_the_dummy_top_byte_of_a_line_or_offset_is_not_part_of_the_number(self):
+        name = padded("WORK:dbg.c")
+        payload = long(0x100) + b"LINE" + long(len(name) // 4) + name
+        payload += long(0xAB00000B, 0xCD000004) + long(0x0000000C, 0x00000008)
+        self.assertEqual(
+            h.parse_line_block(payload),
+            [("WORK:dbg.c", 0x0B, 0x104), ("WORK:dbg.c", 0x0C, 0x108)],
+        )
+
     def test_map_needs_volume_colon_equals_dir(self):
         with contextlib.redirect_stderr(io.StringIO()):
             code, _, _, _ = run_tool(hunk_file([("main", 0)], [(1, 0)]), "--map", "WORK=/x")

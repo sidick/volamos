@@ -125,7 +125,8 @@ def parse_line_block(payload):
     """`(filename, line, offset)` entries of a `LINE` block, as
     `volamos-core`'s loader reads it: a base offset, the tag `LINE`, the
     name's length in longwords and the name, then `(line, offset)` pairs
-    with offsets relative to the base. Other debug blocks give nothing."""
+    (each word a dummy byte and a 24-bit value) with offsets relative to
+    the base. Other debug blocks give nothing."""
     if len(payload) < 12 or payload[4:8] != b"LINE":
         return []
     base, = struct.unpack_from(">I", payload, 0)
@@ -135,7 +136,10 @@ def parse_line_block(payload):
     entries = []
     for at in range(end, len(payload) - 7, 8):
         line, offset = struct.unpack_from(">II", payload, at)
-        entries.append((name, line, (base + offset) & 0xFFFFFFFF))
+        # Each is a dummy byte and a 24-bit value (RKRM: AmigaDOS, "Hunk
+        # Debug Syntax"), so whatever a producer left in the top byte is
+        # not part of the number.
+        entries.append((name, line & 0xFFFFFF, (base + (offset & 0xFFFFFF)) & 0xFFFFFFFF))
     return entries
 
 
