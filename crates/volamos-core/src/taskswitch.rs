@@ -12,13 +12,22 @@
 //! slice issue #121's design settled on, not a general preemptive
 //! scheduler:
 //!
-//! - **No preemption.** A switch only ever happens at a handler's own
-//!   request, at one of a small set of trap-dispatch points (`Wait`
-//!   blocking, `Signal` waking a blocked task, `Permit` after `Forbid`+
+//! - **No time-slicing.** A switch happens at a handler's own request,
+//!   at one of a small set of trap-dispatch points (`Wait` blocking,
+//!   `Signal` waking a blocked task, `Permit` after `Forbid`+
 //!   `SysFlags |= SFB_SAR` -- `sched_yield()`'s real implementation --
-//!   and `SetTaskPri` to a task's own current priority). A task that
-//!   makes no such call and never returns runs forever, exactly as
-//!   today.
+//!   `SetTaskPri` to a task's own current priority, and `AddTask` of a
+//!   task that outranks its creator), with one involuntary exception
+//!   (issue #461): when a pending timer request or `Delay` comes due,
+//!   the run loop stops the running task between instructions
+//!   ([`crate::cpu::StopReason::Preempted`]), fires it, and the task it
+//!   woke takes the CPU if its priority is at least the running one's
+//!   ([`TaskScheduler::preempt_if_ready_outranks_or_ties`]). Without
+//!   that, a `CreateTask` task that spins without ever calling the
+//!   system -- `DiskSpeed`'s CPU-availability counter -- kept the CPU
+//!   for good once its creator's `Delay` handed it over. A task that
+//!   makes no system call and never returns otherwise runs forever, as
+//!   before.
 //! - **`Forbid()` defers the voluntary ones** (issue #262). A per-task
 //!   nest count ([`TaskScheduler::enter_forbid`]) holds back a
 //!   `SetTaskPri` reschedule and `Permit`'s `SFB_SAR` yield until the
@@ -907,6 +916,45 @@ impl TaskScheduler {
         };
         self.switch_to_ready(cpu, mem, next);
         true
+    }
+
+    /// Issue #461's one involuntary switch: the run loop stopped the
+    /// running task at a timer deadline ([`crate::cpu::StopReason::
+    /// Preempted`]) and fired what was due. If the best ready task's
+    /// priority is at least the running task's, switch to it -- a
+    /// higher one would have preempted from real exec's timer interrupt,
+    /// an equal one at the end of the running task's quantum, which is
+    /// approximated as "now" rather than modelling a quantum. Same
+    /// calling convention as [`Self::yield_to_ready`]: `cpu` holds the
+    /// running task's live registers at an instruction boundary, its
+    /// correct resume state. Returns whether a switch was staged.
+    pub fn preempt_if_ready_outranks_or_ties<C: Cpu, M: AddressSpace>(
+        &mut self,
+        cpu: &C,
+        mem: &M,
+    ) -> bool {
+        if self.switch_hook_active {
+            return false;
+        }
+        let Some(next) = self.pick_ready(mem) else {
+            return false;
+        };
+        let next_pri = mem.read_u8(next + crate::execlist::LN_PRI) as i8;
+        let own_pri = mem.read_u8(self.current + crate::execlist::LN_PRI) as i8;
+        if next_pri < own_pri {
+            return false;
+        }
+        self.switch_to_ready(cpu, mem, next);
+        true
+    }
+
+    /// The semaphore `task` is blocked in `ObtainSemaphore*` on, if that
+    /// is its state -- for `RemTask(other)` to unlink its request.
+    pub fn blocked_on_semaphore(&self, task: u32) -> Option<u32> {
+        match self.others.get(&task)?.state {
+            TaskState::BlockedOnSemaphore { sem } => Some(sem),
+            _ => None,
+        }
     }
 
     /// `SetTaskPri` (issue #254): unlike [`Self::yield_to_ready`]

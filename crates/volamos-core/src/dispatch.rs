@@ -5040,7 +5040,17 @@ impl<C: Cpu + 'static> Runtime<C> {
             // uses it, however a switch got here.
             self.task = self.tasks.current();
             let stop = match &mut debug {
-                None => self.cpu.run(&mut self.mem),
+                None => {
+                    // Issue #461: the earliest pending timer request or
+                    // `Delay` deadline is the one event that can make a
+                    // task ready while another spins without calling
+                    // the system; stop there and look (see
+                    // `StopReason::Preempted`'s arm below). Not under
+                    // the debugger, whose single steps are its own.
+                    self.cpu
+                        .set_preempt_deadline(self.timers.earliest_deadline());
+                    self.cpu.run(&mut self.mem)
+                }
                 Some(limits) => {
                     // The trap handling below ends by setting the program
                     // counter (a library call's return, a task switch, an
@@ -5135,6 +5145,26 @@ impl<C: Cpu + 'static> Runtime<C> {
                             .to_string(),
                         pc,
                     });
+                }
+                StopReason::Preempted => {
+                    // A timer came due while the guest ran: complete it,
+                    // and if that readied a task that outranks or ties
+                    // the running one, it takes the CPU here -- real exec
+                    // would have switched from the timer interrupt (a
+                    // higher priority) or at the end of the quantum (an
+                    // equal one). A software interrupt the completion
+                    // queued (a `PA_SOFTINT` reply port) runs at the
+                    // next library call, as one queued by any other
+                    // host-side completion does.
+                    self.timers.fire_due(&mut self.mem, &mut self.tasks);
+                    if self
+                        .tasks
+                        .preempt_if_ready_outranks_or_ties(&self.cpu, &self.mem)
+                    {
+                        self.apply_pending_task_switch();
+                    }
+                    handled_trap = false;
+                    continue;
                 }
                 StopReason::LimitReached(kind) => {
                     return Err(RuntimeError::LimitReached {

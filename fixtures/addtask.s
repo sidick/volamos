@@ -120,7 +120,7 @@ fail:
 
 ; maketask -- amiga.lib CreateTask("addtask.child", 0, A2, STACKSIZE).
 ; In: A6 = ExecBase, A2 = initial PC. Out: D0 = the task, or 0.
-; Clobbers A0/A1/A3, D1.
+; Clobbers A0/A1/A3.
 maketask:
         move.l  a2,-(sp)
         lea     template,a0
@@ -140,15 +140,15 @@ maketask:
         move.l  a0,8(a0)                ;   lh_TailPred = &lh_Head
         addq.l  #4,a0
         move.l  a0,-(a0)                ;   lh_Head = &lh_Tail (lh_Tail is 0)
-        move.l  a1,d1                   ; D1 = the task, across AddHead
+        move.l  a1,-(sp)                ; the task, across AddHead (D0/D1/
+                                        ; A0/A1 are exec's scratch registers)
         lea     74(a1),a0
         move.l  a3,a1
         jsr     -240(a6)                ; AddHead(&tc_MemEntry, MemList)
-        move.l  d1,a1                   ; A1 = the task
-        move.l  (sp),a2                 ; A2 = initial PC
+        move.l  (sp)+,a1                ; A1 = the task
+        move.l  (sp)+,a2                ; A2 = initial PC
         sub.l   a3,a3                   ; A3 = NULL finalPC
         jsr     -282(a6)                ; AddTask(task, initialPC, NULL)
-        addq.l  #4,sp
         rts
 .fail:
         moveq   #0,d0

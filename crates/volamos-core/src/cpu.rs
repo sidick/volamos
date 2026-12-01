@@ -111,6 +111,12 @@ pub enum StopReason {
     /// `--timeout`'s watchdog). The CPU stopped between instructions, so
     /// [`Cpu::pc`] is the next one it would have run.
     LimitReached(LimitKind),
+    /// The deadline set with [`Cpu::set_preempt_deadline`] passed (issue
+    /// #461): a pending timer request or `Delay` is due, which may make
+    /// another task ready to take the CPU from the running one. The CPU
+    /// stopped between instructions, so [`Cpu::pc`] is the next one it
+    /// would have run, and the caller may resume or switch tasks.
+    Preempted,
     /// [`Cpu::run_watched`] reached one of the addresses it was given. The
     /// instruction there has not executed.
     WatchedPc {
@@ -217,6 +223,17 @@ pub trait Cpu {
     /// Installs [`RunLimits`] for later [`Cpu::run`] calls. A backend
     /// that can't honour them ignores them (the default).
     fn set_run_limits(&mut self, _limits: RunLimits) {}
+
+    /// Asks later [`Cpu::run`] calls to stop with [`StopReason::Preempted`]
+    /// once `deadline` has passed, checked between batches of
+    /// instructions (not after every one). `None` clears it. The
+    /// cooperative scheduler's one involuntary switch point (issue #461):
+    /// a `CreateTask` task that spins without ever calling the system --
+    /// `DiskSpeed`'s CPU-availability counter -- would otherwise hold the
+    /// CPU for good once its creator's `Delay` had handed it over. A
+    /// backend that can't honour it ignores it (the default), and then
+    /// such a guest hangs as before.
+    fn set_preempt_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
 
     /// Runs instructions until a trap or halt occurs. A naive
     /// implementation may simply loop over [`Cpu::step`]; a faster

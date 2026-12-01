@@ -312,8 +312,12 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   genuinely blocks and switches to another runnable task instead of
   always failing loudly, `Signal` wakes a blocked task, and `Permit`
   (after `Forbid`+`SysFlags |= SFB_SAR`)/same-priority `SetTaskPri`
-  voluntarily yield — no preemption, a switch only ever happens at one
-  of those explicit points. `AddTask`/`RemTask` follow the NDK
+  voluntarily yield — no time-slicing: a switch happens at one of
+  those explicit points, or when a pending timer request or `Delay`
+  comes due while the running task spins without calling the system,
+  in which case the task it wakes takes the CPU if its priority is at
+  least the running task's (real exec would switch from the timer
+  interrupt, or at the end of the quantum). `AddTask`/`RemTask` follow the NDK
   autodocs: a `struct Task` the program built itself — amiga.lib's
   `CreateTask`, the way devsoak and DiskSpeed start their helper tasks
   — is really scheduled, with `finalPC` (or, for a NULL one, exec's
@@ -327,8 +331,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `RemTask(NULL)`, and a task still alive when the program exits ends
   with it, as a `CreateNewProc` child does. Before this, `AddTask`
   returned success without scheduling anything, so DiskSpeed's
-  CPU-availability task counted nothing; it now counts whenever the
-  main task blocks or yields. The outgoing task's `tc_Switch` and the
+  CPU-availability task counted nothing and it reported "No CPU Speed
+  Rating"; the task now counts while the main task's `Delay` runs and
+  a rating is reported. The outgoing task's `tc_Switch` and the
   incoming task's `tc_Launch` (`tc_Flags`' `TF_SWITCH`/`TF_LAUNCH`) are
   called on every switch, as real guest subroutines, matching real
   `exec.library` — real thread-local storage and newlib's per-task

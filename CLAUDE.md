@@ -90,10 +90,13 @@ Program exit is the same mechanism: the initial stack's return address is
 - `vfs.rs` — host-backed volumes/assigns, Amiga `:`/`/` path semantics,
   multi-assign search order; `dosmeta.rs` — `.uaem` sidecar files for
   protection bits and comments.
-- `taskswitch.rs` — **cooperative, non-preemptive** scheduler added for
-  `CreateNewProc`. Switches happen only at specific handler-requested
+- `taskswitch.rs` — **cooperative** scheduler added for `CreateNewProc`,
+  also behind `AddTask`. Switches happen at specific handler-requested
   points (blocking `Wait`, `Signal` waking a blocked task, `Permit` after
-  `Forbid`+`SFB_SAR`, `SetTaskPri`). Deadlock is reported loudly, never
+  `Forbid`+`SFB_SAR`, `SetTaskPri`, `AddTask`), plus one involuntary one:
+  a pending timer/`Delay` deadline stops a spinning task between
+  instruction batches (`StopReason::Preempted`) so the task it wakes can
+  take over if it outranks or ties. Deadlock is reported loudly, never
   hung — that "fail loudly instead of hanging the host" posture runs
   throughout the runtime.
 - `ContinuationStack` in `dispatch.rs` — the trampoline primitive for

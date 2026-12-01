@@ -1524,6 +1524,16 @@ pub(crate) fn task_exit_stub_handler<C: Cpu + 'static>(
     // is exec's "general finalizer", which is `RemTask(NULL)` -- there
     // is no `struct Process` here to read a CLI or exit hook out of.
     if ctx.tasks.is_added_task(task) {
+        if ctx.tasks.switch_hook_in_flight() {
+            return Err(DispatchError::HandlerFailed {
+                library: "exec.library".to_string(),
+                lvo: -288,
+                handler_name: "RemTask".to_string(),
+                message: "a tc_Switch/tc_Launch hook returned into exec's task finaliser: the \
+                          hook's own stack frame is gone"
+                    .to_string(),
+            });
+        }
         return rem_current_added_task(ctx);
     }
     // The program's own `rts` left its return code in D0. A process
@@ -1561,21 +1571,54 @@ pub(crate) fn task_exit_stub_handler<C: Cpu + 'static>(
 /// switch away from the freed task then skips the hook
 /// ([`crate::taskswitch::TaskScheduler::is_exiting`]). Before issue #359
 /// the hook ran after the free, on freed memory.
-fn finish_task_exit<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+fn finish_task_exit<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    run_switch_hook_then(ctx, release_exited_task)
+}
+
+/// Runs the current task's `tc_Switch` (if `TF_SWITCH` asks for one and
+/// no hook is already in flight) through the trampoline, then `then`;
+/// or just `then`. Shared by the two ways a task ends for good --
+/// [`finish_task_exit`] for a process, [`rem_current_added_task`] for an
+/// `AddTask` task -- both of which must run the hook *before* freeing
+/// the task's memory, which `then` does.
+fn run_switch_hook_then<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+    then: fn(&mut HandlerContext<'_, C>) -> Result<(), DispatchError>,
+) -> Result<(), DispatchError> {
     let task = ctx.current_task;
     if ctx.mem.read_u8(task + TC_FLAGS) & TF_SWITCH != 0 && !ctx.tasks.switch_hook_in_flight() {
         let tc_switch = ctx.mem.read_u32(task + TC_SWITCH_OFFSET);
         if tc_switch != 0 {
             ctx.tasks.begin_switch_hook();
             ctx.continuations
-                .trampoline(ctx.cpu, ctx.mem, tc_switch, |ctx| {
+                .trampoline(ctx.cpu, ctx.mem, tc_switch, move |ctx| {
                     ctx.tasks.end_switch_hook();
-                    release_exited_task(ctx)
+                    then(ctx)
                 });
             return Ok(());
         }
     }
-    release_exited_task(ctx)
+    then(ctx)
+}
+
+/// The current task is gone (its memory already freed): hands the CPU
+/// to the next ready task. With nothing ready, a pending timer request
+/// is fired early -- a task that ends while the only other one waits on
+/// a timer (a joined thread whose joiner then does a timed condition
+/// wait) is not a deadlock; with none pending either, every remaining
+/// task is blocked for good and the run fails loudly
+/// ([`DispatchError::TaskDeadlock`]) rather than hanging.
+fn leave_ended_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    loop {
+        if ctx.tasks.terminate_current(ctx.mem).is_ok() {
+            return Ok(());
+        }
+        if !ctx.timers.fire_earliest(ctx.mem, ctx.tasks) {
+            return Err(DispatchError::TaskDeadlock);
+        }
+    }
 }
 
 /// Closes the exiting task's handles, frees what the process owned and
@@ -1671,14 +1714,7 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
         .free(task)
         .unwrap_or_else(|e| panic!("exiting task's own struct Process: {e}"));
 
-    loop {
-        if ctx.tasks.terminate_current(ctx.mem).is_ok() {
-            return Ok(());
-        }
-        if !ctx.timers.fire_earliest(ctx.mem, ctx.tasks) {
-            return Err(DispatchError::TaskDeadlock);
-        }
-    }
+    leave_ended_task(ctx)
 }
 
 /// `FindTask` (LVO -294): `A1` = task name, or `NULL` for the current
@@ -2127,11 +2163,15 @@ fn add_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
     let sp_reg = ctx.mem.read_u32(task + TC_SPREG);
     let sp_lower = ctx.mem.read_u32(task + TC_SPLOWER);
     let sp_upper = ctx.mem.read_u32(task + TC_SPUPPER);
-    if sp_lower >= sp_upper || sp_reg < sp_lower.wrapping_add(4) || sp_reg > sp_upper {
+    if sp_lower >= sp_upper
+        || sp_reg < sp_lower.wrapping_add(4)
+        || sp_reg > sp_upper
+        || !ctx.mem.is_mapped(sp_lower, sp_upper - sp_lower)
+    {
         return Err(fail(format!(
             "AddTask({task:#010x}): no usable stack -- tc_SPReg {sp_reg:#010x}, tc_SPLower \
              {sp_lower:#010x}, tc_SPUpper {sp_upper:#010x}; the TCB's stack fields must be \
-             set up before AddTask (amiga.lib's CreateTask does this)"
+             set up, inside guest memory, before AddTask (amiga.lib's CreateTask does this)"
         )));
     }
 
@@ -2203,7 +2243,9 @@ fn add_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
 /// - **A pointer this runtime never saw** (uninitialised, stale, or a task
 ///   already removed): a guest bug, refused loudly like `Signal`'s
 ///   unknown-task check.
-fn rem_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+fn rem_task_handler<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let mut task = ctx.cpu.address_register(AddressRegister(1));
     if task == 0 {
         task = ctx.current_task;
@@ -2217,6 +2259,13 @@ fn rem_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
 
     if task == ctx.current_task {
         if ctx.tasks.is_added_task(task) {
+            if ctx.tasks.switch_hook_in_flight() {
+                return Err(fail(
+                    "RemTask(NULL) from a tc_Switch/tc_Launch hook: the task is mid-switch and \
+                     cannot leave the scheduler here; remove it from its own code instead"
+                        .to_string(),
+                ));
+            }
             return rem_current_added_task(ctx);
         }
         return Err(fail(if ctx.tasks.is_main(task) {
@@ -2245,7 +2294,10 @@ fn rem_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
         )));
     }
 
-    let mem_lists = mem_entry_lists(ctx.mem, task);
+    let mem_lists = mem_entry_lists(ctx.mem, task).map_err(fail)?;
+    if let Some(sem) = ctx.tasks.blocked_on_semaphore(task) {
+        crate::execsem::remove_waiter(ctx.mem, ctx.heap, sem, task);
+    }
     ctx.tasks.remove(task);
     ctx.timers.remove_owned_by(task);
     ctx.dos.parked_procs.remove(&task);
@@ -2260,17 +2312,26 @@ fn rem_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
 /// first one (amiga.lib's `CreateTask` allocates the `struct Task` and
 /// the stack in a single `AllocEntry`), so the list can't be walked
 /// while it is being freed. A zeroed header (never `NewList`ed, as a
-/// `CreateNewProc` process's is) is an empty list.
-fn mem_entry_lists<M: AddressSpace>(mem: &M, task: u32) -> Vec<u32> {
+/// `CreateNewProc` process's is) is an empty list. A list that never
+/// reaches its tail (a TCB overwritten by a stack overflow, a `MemList`
+/// added twice) is an error message rather than a host spin, as for
+/// `ObtainSemaphoreList` (issue #361).
+fn mem_entry_lists<M: AddressSpace>(mem: &M, task: u32) -> Result<Vec<u32>, String> {
     let list = task + TC_MEMENTRY;
     let tail = list + crate::execlist::LH_TAIL;
     let mut nodes = Vec::new();
     let mut node = mem.read_u32(list + crate::execlist::LH_HEAD);
     while node != 0 && node != tail {
+        if nodes.len() >= crate::guestmem::MAX_GUEST_LIST_WALK as usize {
+            return Err(format!(
+                "RemTask({task:#010x}): its tc_MemEntry list never reaches its tail (cyclic, or \
+                 the TCB is corrupt)"
+            ));
+        }
         nodes.push(node);
         node = mem.read_u32(node + crate::execlist::LN_SUCC);
     }
-    nodes
+    Ok(nodes)
 }
 
 /// `RemTask(NULL)` on an `AddTask` task (issue #461), also exec's
@@ -2280,21 +2341,10 @@ fn mem_entry_lists<M: AddressSpace>(mem: &M, task: u32) -> Vec<u32> {
 /// the CPU, and it must still be able to read its own TCB -- then
 /// [`release_added_task`] frees what `tc_MemEntry` holds and switches
 /// to the next ready task.
-fn rem_current_added_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let task = ctx.current_task;
-    if ctx.mem.read_u8(task + TC_FLAGS) & TF_SWITCH != 0 && !ctx.tasks.switch_hook_in_flight() {
-        let tc_switch = ctx.mem.read_u32(task + TC_SWITCH_OFFSET);
-        if tc_switch != 0 {
-            ctx.tasks.begin_switch_hook();
-            ctx.continuations
-                .trampoline(ctx.cpu, ctx.mem, tc_switch, |ctx| {
-                    ctx.tasks.end_switch_hook();
-                    release_added_task(ctx)
-                });
-            return Ok(());
-        }
-    }
-    release_added_task(ctx)
+fn rem_current_added_task<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    run_switch_hook_then(ctx, release_added_task)
 }
 
 /// The rest of [`rem_current_added_task`]: frees every `MemList` on the
@@ -2303,26 +2353,22 @@ fn rem_current_added_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
 /// no guest code runs on the freed stack, since the switch below leaves
 /// it for good), abandons its pending timer requests (see
 /// [`PendingTimer::owner_task`]), then hands the CPU to the next ready
-/// task. With nothing ready, a pending timer request is fired early, as
-/// [`release_exited_task`] does; with none pending either, every
-/// remaining task is blocked for good and the run fails loudly
-/// ([`DispatchError::TaskDeadlock`]) rather than hanging.
+/// task ([`leave_ended_task`], as [`release_exited_task`] does).
 fn release_added_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let task = ctx.current_task;
-    let mem_lists = mem_entry_lists(ctx.mem, task);
+    let mem_lists =
+        mem_entry_lists(ctx.mem, task).map_err(|message| DispatchError::HandlerFailed {
+            library: "exec.library".to_string(),
+            lvo: -288,
+            handler_name: "RemTask".to_string(),
+            message,
+        })?;
     ctx.timers.remove_owned_by(task);
     ctx.tasks.forget_current();
     for list in mem_lists {
         crate::execmem::free_entry_impl(ctx, list)?;
     }
-    loop {
-        if ctx.tasks.terminate_current(ctx.mem).is_ok() {
-            return Ok(());
-        }
-        if !ctx.timers.fire_earliest(ctx.mem, ctx.tasks) {
-            return Err(DispatchError::TaskDeadlock);
-        }
-    }
+    leave_ended_task(ctx)
 }
 
 /// `exec.library`'s `StackSwap` (LVO -732): `A0` = pointer to a guest
@@ -3144,8 +3190,10 @@ impl PendingTimers {
         self.fire_earliest_impl(mem, tasks, Some(bound))
     }
 
-    /// When the earliest still-pending entry is due.
-    fn earliest_deadline(&self) -> Option<std::time::Instant> {
+    /// When the earliest still-pending entry is due -- also the run
+    /// loop's preemption deadline (issue #461, `crate::cpu::StopReason::
+    /// Preempted`).
+    pub(crate) fn earliest_deadline(&self) -> Option<std::time::Instant> {
         self.entries
             .iter()
             .filter(|e| !e.elapsed)
@@ -4409,6 +4457,96 @@ mod tests {
         assert!(
             msg.contains("RemTask") && msg.contains("own process"),
             "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_spinning_added_task_is_preempted_when_its_creators_delay_expires_461() {
+        // Code-review finding, verified against real DiskSpeed 4.2: its
+        // CPU-availability counter task never calls the system, so once
+        // the main task's Delay handed it the CPU nothing ever took it
+        // back and the run hung. The run loop now stops at the earliest
+        // timer deadline, fires it, and lets a readied task of equal or
+        // higher priority take over -- so this parent's Delay returns
+        // and the program exits even though the child spins forever.
+        let _guard = lock_host_break();
+        let (mut rt, _) = add_task_program(
+            0,
+            &|_| {
+                let mut w = movea_dos_base_to_a6().to_vec();
+                w.push(0x7202); // moveq #2,d1 -- two ticks
+                w.extend_from_slice(&jsr_disp16_a6(-198)); // Delay
+                w.push(0x7009); // moveq #9,d0
+                w.push(RTS);
+                w
+            },
+            &|_| vec![0x60FE], // bra.s *
+            None,
+        );
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(
+            code, 9,
+            "the main task got the CPU back when its Delay expired"
+        );
+    }
+
+    #[test]
+    fn rem_task_of_a_task_blocked_in_obtain_semaphore_unlinks_its_request_461() {
+        // Code-review finding: the removed task's SemaphoreRequest stayed
+        // on ss_WaitQueue, so the next ReleaseSemaphore handed the
+        // semaphore to a ghost and every later ObtainSemaphore deadlocked.
+        // Parent holds the semaphore while the child blocks on it, then
+        // removes the child, releases, and must be able to obtain again.
+        let _guard = lock_host_break();
+        let sem = TRAP_TABLE_END + 0x800 + 0x90; // 46 zeroed bytes below the stack
+        let sem_to_a0 = |w: &mut Vec<u16>| {
+            w.push(move_imm_to_a(0));
+            w.push((sem >> 16) as u16);
+            w.push(sem as u16);
+        };
+        let (mut rt, layout) = add_task_program(
+            0,
+            &|_| {
+                let mut w = Vec::new();
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-558)); // InitSemaphore
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-564)); // ObtainSemaphore
+                w.extend_from_slice(&wait_words(JOIN_SIGNAL)); // -> child runs, blocks
+                w.push(move_imm_to_a(1)); // A1 = tcb
+                w.push(((TRAP_TABLE_END + 0x800) >> 16) as u16);
+                w.push((TRAP_TABLE_END + 0x800) as u16);
+                w.extend_from_slice(&jsr_disp16_a6(-288)); // RemTask(child)
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-570)); // ReleaseSemaphore
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-564)); // ObtainSemaphore: must not block
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-570)); // ReleaseSemaphore
+                w.push(0x7000); // moveq #0,d0
+                w.push(RTS);
+                w
+            },
+            &|_| {
+                let mut w = signal_parent_words();
+                sem_to_a0(&mut w);
+                w.extend_from_slice(&jsr_disp16_a6(-564)); // ObtainSemaphore: blocks
+                w.push(RTS);
+                w
+            },
+            None,
+        );
+        assert_eq!(layout.tcb, TRAP_TABLE_END + 0x800);
+        let mut out = Vec::new();
+        let code = rt
+            .run(&mut out, None)
+            .expect("the semaphore must not be wedged");
+        assert_eq!(code, 0);
+        assert_eq!(
+            rt.memory().read_u16(sem + 44) as i16,
+            -1,
+            "ss_QueueCount: free again, with the removed waiter uncounted"
         );
     }
 
