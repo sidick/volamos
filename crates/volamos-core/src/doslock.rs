@@ -357,6 +357,9 @@ impl DosState {
         mem: &mut dyn AddressSpace,
         name: &str,
     ) -> Result<u32, i32> {
+        if let Some(made) = self.dev_create_dir(heap, mem, name) {
+            return made;
+        }
         let vfs = self
             .vfs
             .as_ref()
@@ -390,6 +393,9 @@ impl DosState {
     /// primary object is already gone by that point), so a deleted
     /// object doesn't leave an orphaned metadata file behind.
     pub fn delete_file(&mut self, name: &str) -> Result<(), i32> {
+        if let Some(done) = self.dev_delete(name) {
+            return done;
+        }
         let vfs = self
             .vfs
             .as_ref()
@@ -443,6 +449,9 @@ impl DosState {
     /// protection bits/comment or leave an orphaned metadata file under
     /// the old name.
     pub fn rename(&mut self, old_name: &str, new_name: &str) -> Result<(), i32> {
+        if let Some(done) = self.dev_rename(old_name, new_name) {
+            return done;
+        }
         let vfs = self
             .vfs
             .as_ref()

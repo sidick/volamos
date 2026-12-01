@@ -90,12 +90,15 @@ struct Scratch(Vec<u8>);
 /// Where in a [`Scratch`] each thing lives. All 4-aligned, because a BPTR is
 /// an address over 4.
 const NAME_AT: u32 = 0;
+/// A second string: the new name of a `Rename`, the comment of a `SetComment`.
+const NAME2_AT: u32 = 0x100;
 const NAME_MAX: usize = 255;
-const FIB_AT: u32 = 0x100;
+const FIB_AT: u32 = 0x200;
 const FIB_LEN: u32 = 260;
-const INFO_AT: u32 = 0x208;
+const INFO_AT: u32 = 0x308;
 const INFO_LEN: u32 = 36;
-const DATA_AT: u32 = 0x230;
+const DATE_AT: u32 = 0x330;
+const DATA_AT: u32 = 0x340;
 /// The most one `Read` or `Write` moves in one call; a short count is a
 /// legal answer to a larger request.
 const MAX_TRANSFER: usize = 16 << 20;
@@ -106,12 +109,21 @@ impl Scratch {
     }
 
     fn put_name(&mut self, name: &[u8]) -> Result<u32, i32> {
-        if name.len() > NAME_MAX {
+        self.put_bstr(NAME_AT, name)
+    }
+
+    fn put_name2(&mut self, name: &[u8]) -> Result<u32, i32> {
+        self.put_bstr(NAME2_AT, name)
+    }
+
+    /// A BSTR at `at`, as the BPTR that names it.
+    fn put_bstr(&mut self, at: u32, text: &[u8]) -> Result<u32, i32> {
+        if text.len() > NAME_MAX {
             return Err(ERROR_LINE_TOO_LONG);
         }
-        self.0[NAME_AT as usize] = name.len() as u8;
-        self.0[NAME_AT as usize + 1..NAME_AT as usize + 1 + name.len()].copy_from_slice(name);
-        Ok(NAME_AT / 4)
+        self.0[at as usize] = text.len() as u8;
+        self.0[at as usize + 1..at as usize + 1 + text.len()].copy_from_slice(text);
+        Ok(at / 4)
     }
 }
 
@@ -563,6 +575,154 @@ impl DosState {
         Some(Ok(old as i32))
     }
 
+    /// `CreateDir(name)`; `None` if `name` is not on a device volume. Locks
+    /// the new directory exclusively.
+    pub(crate) fn dev_create_dir(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+        name: &str,
+    ) -> Option<Result<u32, i32>> {
+        let (vol, base, rest) = self.dev_target(name)?;
+        let mut s = Scratch::new(0);
+        let bptr = match s.put_name(rest.as_bytes()) {
+            Ok(b) => b,
+            Err(code) => return Some(Err(code)),
+        };
+        let (res1, res2) =
+            self.dev_call(vol, action::CREATE_DIR, [base, bptr, 0, 0, 0, 0, 0], &mut s);
+        if res2 != 0 {
+            return Some(Err(res2 as i32));
+        }
+        Some(self.dev_new_lock(heap, mem, vol, res1, crate::doslock::EXCLUSIVE_LOCK))
+    }
+
+    /// `DeleteFile(name)`; `None` if `name` is not on a device volume.
+    pub(crate) fn dev_delete(&self, name: &str) -> Option<Result<(), i32>> {
+        let (vol, base, rest) = self.dev_target(name)?;
+        let mut s = Scratch::new(0);
+        let bptr = match s.put_name(rest.as_bytes()) {
+            Ok(b) => b,
+            Err(code) => return Some(Err(code)),
+        };
+        let (res1, res2) = self.dev_call(
+            vol,
+            action::DELETE_OBJECT,
+            [base, bptr, 0, 0, 0, 0, 0],
+            &mut s,
+        );
+        Some(if res1 == DOSTRUE {
+            Ok(())
+        } else {
+            Err(res2 as i32)
+        })
+    }
+
+    /// `Rename(old, new)`; `None` if neither name is on a device volume. A
+    /// rename from one volume to another is `ERROR_RENAME_ACROSS_DEVICES`.
+    pub(crate) fn dev_rename(&self, old: &str, new: &str) -> Option<Result<(), i32>> {
+        const ERROR_RENAME_ACROSS_DEVICES: i32 = 215;
+        let from = self.dev_target(old);
+        let to = self.dev_target(new);
+        let (Some((vol, base, rest)), Some((vol2, base2, rest2))) = (from, to) else {
+            // One end on a device volume and the other not.
+            return (self.dev_target(old).is_some() || self.dev_target(new).is_some())
+                .then_some(Err(ERROR_RENAME_ACROSS_DEVICES));
+        };
+        if vol != vol2 {
+            return Some(Err(ERROR_RENAME_ACROSS_DEVICES));
+        }
+        let mut s = Scratch::new(0);
+        let (from_name, to_name) =
+            match (s.put_name(rest.as_bytes()), s.put_name2(rest2.as_bytes())) {
+                (Ok(a), Ok(b)) => (a, b),
+                (Err(code), _) | (_, Err(code)) => return Some(Err(code)),
+            };
+        let (res1, res2) = self.dev_call(
+            vol,
+            action::RENAME_OBJECT,
+            [base, from_name, base2, to_name, 0, 0, 0],
+            &mut s,
+        );
+        Some(if res1 == DOSTRUE {
+            Ok(())
+        } else {
+            Err(res2 as i32)
+        })
+    }
+
+    /// `SetProtection(name, mask)`; `None` if `name` is not on a device volume.
+    pub(crate) fn dev_set_protection(&self, name: &str, mask: u32) -> Option<Result<(), i32>> {
+        let (vol, base, rest) = self.dev_target(name)?;
+        let mut s = Scratch::new(0);
+        let bptr = match s.put_name(rest.as_bytes()) {
+            Ok(b) => b,
+            Err(code) => return Some(Err(code)),
+        };
+        let (res1, res2) = self.dev_call(
+            vol,
+            action::SET_PROTECT,
+            [0, base, bptr, mask, 0, 0, 0],
+            &mut s,
+        );
+        Some(if res1 == DOSTRUE {
+            Ok(())
+        } else {
+            Err(res2 as i32)
+        })
+    }
+
+    /// `SetComment(name, comment)`; `None` if `name` is not on a device volume.
+    pub(crate) fn dev_set_comment(&self, name: &str, comment: &[u8]) -> Option<Result<(), i32>> {
+        let (vol, base, rest) = self.dev_target(name)?;
+        let mut s = Scratch::new(0);
+        let (name_bptr, comment_bptr) = match (s.put_name(rest.as_bytes()), s.put_name2(comment)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(code), _) | (_, Err(code)) => return Some(Err(code)),
+        };
+        let (res1, res2) = self.dev_call(
+            vol,
+            action::SET_COMMENT,
+            [0, base, name_bptr, comment_bptr, 0, 0, 0],
+            &mut s,
+        );
+        Some(if res1 == DOSTRUE {
+            Ok(())
+        } else {
+            Err(res2 as i32)
+        })
+    }
+
+    /// `SetFileDate(name, date)`, with the `struct DateStamp` at `date_ptr`;
+    /// `None` if `name` is not on a device volume.
+    pub(crate) fn dev_set_date(
+        &self,
+        mem: &dyn AddressSpace,
+        name: &str,
+        date_ptr: u32,
+    ) -> Option<Result<(), i32>> {
+        let (vol, base, rest) = self.dev_target(name)?;
+        let mut s = Scratch::new(0);
+        let bptr = match s.put_name(rest.as_bytes()) {
+            Ok(b) => b,
+            Err(code) => return Some(Err(code)),
+        };
+        for i in 0..12 {
+            s.0[DATE_AT as usize + i as usize] = mem.read_u8(date_ptr.wrapping_add(i));
+        }
+        let (res1, res2) = self.dev_call(
+            vol,
+            action::SET_DATE,
+            [0, base, bptr, DATE_AT, 0, 0, 0],
+            &mut s,
+        );
+        Some(if res1 == DOSTRUE {
+            Ok(())
+        } else {
+            Err(res2 as i32)
+        })
+    }
+
     /// The whole of the file `name` names, for `LoadSeg`; `None` if `name` is
     /// not on a device volume.
     pub(crate) fn dev_read_file(&mut self, name: &str) -> Option<Result<Vec<u8>, i32>> {
@@ -829,6 +989,91 @@ mod tests {
         assert_eq!(
             dos.load_seg(&mut heap, &mut mem, "DH0:nothing"),
             Err(crate::dosfile::ERROR_OBJECT_NOT_FOUND)
+        );
+    }
+
+    fn examined(dos: &mut DosState, heap: &mut GuestHeap, mem: &mut FlatMemory, name: &str) {
+        let lock = dos.lock(heap, mem, name, SHARED_LOCK).unwrap();
+        dos.examine(mem, addr_from_bptr(lock), FIB).unwrap();
+        dos.unlock(heap, addr_from_bptr(lock));
+    }
+
+    #[test]
+    fn a_directory_is_created_renamed_and_deleted_by_name() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        let lock = dos.create_dir(&mut heap, &mut mem, "DH0:made").unwrap();
+        assert_eq!(
+            dos.name_from_lock(addr_from_bptr(lock)).unwrap(),
+            "DH0:made"
+        );
+        dos.unlock(&mut heap, addr_from_bptr(lock));
+        assert_eq!(
+            dos.create_dir(&mut heap, &mut mem, "DH0:made"),
+            Err(crate::dosfile::ERROR_OBJECT_EXISTS)
+        );
+
+        dos.rename("DH0:made", "DH0:sub/moved").unwrap();
+        assert!(
+            dos.lock(&mut heap, &mut mem, "DH0:made", SHARED_LOCK)
+                .is_err()
+        );
+        assert!(
+            dos.lock(&mut heap, &mut mem, "DH0:sub/moved", SHARED_LOCK)
+                .is_ok()
+        );
+
+        // `sub` is not empty any more, and `moved` is held by the lock above.
+        assert_eq!(dos.delete_file("DH0:sub"), Err(216));
+        assert_eq!(dos.delete_file("DH0:sub/moved"), Err(202));
+    }
+
+    #[test]
+    fn deleting_a_released_file_removes_it() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        dos.delete_file("DH0:readme.txt").unwrap();
+        assert_eq!(
+            dos.lock(&mut heap, &mut mem, "DH0:readme.txt", SHARED_LOCK),
+            Err(crate::dosfile::ERROR_OBJECT_NOT_FOUND)
+        );
+    }
+
+    #[test]
+    fn a_rename_between_a_device_volume_and_a_host_one_is_refused() {
+        let (mut dos, _, _, _) = mounted(true);
+        assert_eq!(dos.rename("DH0:readme.txt", "SYS:readme.txt"), Err(215));
+        assert_eq!(dos.rename("SYS:readme.txt", "DH0:readme.txt"), Err(215));
+    }
+
+    #[test]
+    fn protection_comment_and_date_are_set_and_read_back_through_examine() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        crate::dosprotect::set_protection(&dos, "DH0:readme.txt", 0x10).unwrap();
+        dos.dev_set_comment("DH0:readme.txt", b"a note")
+            .unwrap()
+            .unwrap();
+        // days, minutes, ticks of a DateStamp at 0x1_7000.
+        for (i, v) in [9000u32, 600, 100].iter().enumerate() {
+            mem.write_u32(0x1_7000 + 4 * i as u32, *v);
+        }
+        crate::dossetfiledate::set_file_date(&dos, &mem, "DH0:readme.txt", 0x1_7000).unwrap();
+
+        examined(&mut dos, &mut heap, &mut mem, "DH0:readme.txt");
+        assert_eq!(mem.read_u32(FIB + 116), 0x10, "fib_Protection");
+        assert_eq!(cstr(&mem, FIB + 144), "a note", "fib_Comment is a C string");
+        assert_eq!(mem.read_u32(FIB + 132), 9000, "fib_Date days");
+        assert_eq!(mem.read_u32(FIB + 136), 600);
+        assert_eq!(mem.read_u32(FIB + 140), 100);
+    }
+
+    #[test]
+    fn a_read_only_volume_refuses_to_change_anything() {
+        let (mut dos, mut heap, mut mem, _) = mounted(false);
+        assert_eq!(dos.create_dir(&mut heap, &mut mem, "DH0:x"), Err(214));
+        assert_eq!(dos.delete_file("DH0:readme.txt"), Err(214));
+        assert_eq!(dos.rename("DH0:readme.txt", "DH0:y"), Err(214));
+        assert_eq!(
+            crate::dosprotect::set_protection(&dos, "DH0:readme.txt", 0),
+            Err(214)
         );
     }
 

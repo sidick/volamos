@@ -6362,14 +6362,14 @@ mod tests {
             false,
             &InstrumentationOptions::default(),
             None,
-            false, // cache
-            None,  // mem_wait
-            false, // fpsp_emulate
-            false, // stack_report
-            false, // net
-            false, // libs_dir_override
-            None,  // cpu_library
-            &[],   // no disks
+            false,                                            // cache
+            None,                                             // mem_wait
+            false,                                            // fpsp_emulate
+            false,                                            // stack_report
+            false,                                            // net
+            false,                                            // libs_dir_override
+            None,                                             // cpu_library
+            &volamos_core::dispatch::SharedMounts::default(), // no disks
         );
         let mut runtime = runtime.expect("build_nested_runtime should succeed");
 

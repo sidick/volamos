@@ -12,6 +12,10 @@
 //! handler process answer the same packets, as the override of this
 //! default (see issue #115).
 //!
+//! Comments below that cite a `§` number refer to sections of the
+//! `m68k-machine` protocol document this was written against, which is not
+//! part of this repository; each says what the rule is where it matters.
+//!
 //! # Mounting
 //!
 //! [`FfsVolume::open`] takes a shared [`BlockDevice`] (the whole image, as
@@ -121,20 +125,20 @@ pub trait PacketBackend {
 
 pub(crate) mod action {
     pub const LOCATE_OBJECT: u32 = 8;
-    // 15 per NDK dos/dosextens.h -- 9 is ACTION_RENAME_DISK. The
-    // protocol doc originally said 9; the 68k stub caught it against
-    // real dos.library 47.30.
+    // 15 per NDK dos/dosextens.h -- 9 is ACTION_RENAME_DISK (an earlier
+    // draft of the protocol this came from said 9; a guest stub checked
+    // against real dos.library 47.30 caught it).
     pub const FREE_LOCK: u32 = 15;
     pub const COPY_DIR: u32 = 19;
     pub const PARENT: u32 = 29;
     pub const SAME_LOCK: u32 = 40;
     /// `dos/dosextens.h` -- Arg1: `BOOL` (nonzero = inhibit). Flushes and
     /// invalidates every open handle when inhibiting; remounts from the
-    /// medium when un-inhibiting (docs/pktport-protocol.md §5).
+    /// medium when un-inhibiting.
     pub const INHIBIT: u32 = 31;
     /// `dos/dosextens.h` -- Arg1: volume-name BSTR, Arg2: dostype. Legal
     /// only while `INHIBIT`ed; re-initializes the medium via
-    /// `amiga-ffs::format` (QUICK format only -- see §5).
+    /// `amiga-ffs::format` (QUICK format only).
     pub const FORMAT: u32 = 1020;
     pub const EXAMINE_OBJECT: u32 = 23;
     pub const EXAMINE_NEXT: u32 = 24;
@@ -491,7 +495,7 @@ impl<'a> AnyVolume<'a> {
 }
 
 impl FfsVolume {
-    /// Open `path` as a `pktport` volume.
+    /// Mounts a volume of the disk `dev`.
     ///
     /// `partition_name` selects a drive by `pb_DriveName` when the image
     /// has more than one filesystem partition; `None` takes the first
@@ -979,7 +983,8 @@ fn fill_fib(
 /// `id_VolumeNode`(28), `id_InUse`(32). `id_UnitNumber` and
 /// `id_VolumeNode` are left 0: this backend serves one volume with no
 /// unit numbering of its own, and it has no address for the guest-side
-/// `DeviceList` node DOS itself owns (the stub's job, not the host's).
+/// `DeviceList` node `dos.library` owns; [`crate::dosdev`] sets
+/// `id_VolumeNode` itself after this fills the rest.
 fn fill_info_data(
     info: &mut [u8],
     num_blocks: u64,
@@ -1887,9 +1892,8 @@ pub(crate) mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    // -- a minimal fake GuestMemory over a Vec<u8>, mirroring the shape
-    // machine-core's own hostblk tests use for exactly the same reason:
-    // driving the backend without standing up a whole MachineBus. ------
+    // -- a minimal fake GuestMemory over a Vec<u8>, to drive the backend
+    // without a whole runtime. ------
 
     struct FakeMem(Vec<u8>);
 
@@ -2125,10 +2129,10 @@ pub(crate) mod tests {
         let mut mem = ram();
         let name_bptr = put_bstr(&mut mem, 0x2000, b"big.dat");
         let (res1, handle) = vol.execute(action::FINDINPUT, args3(0, 0, name_bptr), &mut mem);
-        // RES1 is the FIND* success discriminator (protocol doc §5's
-        // dagger note) -- pinned here because the first revision left it
-        // 0 on success, forcing the stub to classify RES2 by
-        // error-table membership, which collides with handle 205.
+        // RES1 is the FIND* success discriminator -- pinned here because
+        // the first revision left it 0 on success, which forced a caller to
+        // tell a handle from an error by its value, and handle 205 is also
+        // an error code.
         assert_eq!(res1, DOSTRUE);
         assert_ne!(handle, 0);
 
@@ -2376,11 +2380,6 @@ pub(crate) mod tests {
         vol.execute(action::END, args1(handle), &mut mem);
     }
 
-    /// `nondistribution/aros/aros.hdf` regression: every name
-    /// `EXAMINE_NEXT` returns must be non-empty (the bug this whole
-    /// backend exists to not have -- a `DOS\7` volume read at the
-    /// classic offset comes back with every name empty). Gated on the
-    /// file existing; not part of a plain `cargo test` run otherwise.
     // -- path syntax and the root lock -------------------------------------
 
     fn locate(vol: &mut FfsVolume, mem: &mut FakeMem, dir: u32, name: &[u8]) -> (u32, u32) {
