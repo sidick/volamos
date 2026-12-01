@@ -459,6 +459,10 @@ impl Types {
             // The last word is the bit offset and the width; the byte offset
             // follows it as a `u16`.
             let word = last as u32;
+            // A width of no bits, or of more than a longword, is not a field.
+            if !(1..=32).contains(&((word >> 16) & 0xFF)) {
+                return Err(Unsupported);
+            }
             bits = Some((word >> 24, (word >> 16) & 0xFF, u32::from(u16_at(area, p)?)));
             p += 2;
         }
@@ -576,13 +580,16 @@ impl Types {
         let mut enumerators = Vec::new();
         let kind = if (tag.attr >> 24) & TAG_AGGREGATE == 0 {
             // An enumeration: its enumerators follow as IDs, the value in
-            // the place of the stack offset.
-            loop {
-                let e = self.read(at, Record::Id)?;
-                enumerators.push((e.name, e.last));
-                at += e.length;
-                if e.flags & ID_NEXT == 0 {
-                    break;
+            // the place of the stack offset. One that is declared and not
+            // defined has none, and what follows is not its.
+            if tag.flags & TAG_MEMBERS != 0 {
+                loop {
+                    let e = self.read(at, Record::Id)?;
+                    enumerators.push((e.name, e.last));
+                    at += e.length;
+                    if e.flags & ID_NEXT == 0 {
+                        break;
+                    }
                 }
             }
             Kind::Enum
@@ -744,7 +751,9 @@ fn read_global_chain(
         let (flags, length) = match types.variable(at) {
             Ok((raw, ty)) => {
                 let top = (raw.attr >> 24) as u8;
-                if top & ATTR_DEFINED != 0 && !raw.name.starts_with('?') {
+                // A function is not a variable, nor is the compiler's own.
+                let is_function = matches!(ty, Type::Function(_));
+                if top & ATTR_DEFINED != 0 && !is_function && !raw.name.starts_with('?') {
                     out.push(Global {
                         name: raw.name,
                         ty,
@@ -1458,5 +1467,42 @@ mod tests {
             main.statics.is_empty(),
             "the templates are not statics of the program"
         );
+    }
+
+    #[test]
+    fn an_enumeration_declared_and_not_defined_has_no_enumerators_and_takes_nothing_after_it() {
+        // A TAG for an enum, without the members flag, then a record that is
+        // not an enumerator of it: an ID of a variable.
+        let mut area = vec![0x20, 0, 0, 0, 0, 0, 0, 0, 0x02, 0, 0, 0, 0x04];
+        area.extend([0x00, 0, 0, 0, 0, 0, 0, 0, 0x02, 0, 0, 0, 0x07]);
+        let mut types = Types::new(area, b"e\0".to_vec());
+        types.resolve_tagged(0).unwrap();
+        let t = types.tagged(0).unwrap();
+        assert_eq!((t.kind, t.size), (Kind::Enum, 4));
+        assert!(t.enumerators.is_empty());
+    }
+
+    #[test]
+    fn a_function_is_not_a_global_variable() {
+        // A defined ID that is a function returning int: context flag, a FUNC level.
+        let mut area = vec![ID_FLAGS.context, 0, 0, 0, 0, 0x01, 0, 0, 0x02, 0, 0, 0, 0];
+        area.push(CTX_FUNCTION);
+        let mut types = Types::new(area, b"f\0".to_vec());
+        let (globals, end) = read_global_chain(&mut types, 0, false);
+        assert!(globals.is_empty());
+        assert_eq!(end, Some(14), "the chain is still followed past it");
+    }
+
+    #[test]
+    fn a_bit_field_of_no_width_or_more_than_a_longword_is_not_a_field() {
+        let record = |width: u8| {
+            // flags: bit-field; attr: unsigned, unit class 2; last: bit offset 0, the width.
+            let mut area = vec![MEM_BITFIELD, 0, 0, 0, 0, 0, 0, 0, 0x0A, 0, width, 0, 0];
+            area.extend([0, 0]); // the byte offset
+            Types::new(area, b"b\0".to_vec())
+        };
+        assert!(record(5).read(0, Record::Member).is_ok());
+        assert!(record(0).read(0, Record::Member).is_err());
+        assert!(record(40).read(0, Record::Member).is_err());
     }
 }

@@ -318,6 +318,9 @@ two, 2 for four), `0x08` means unsigned and `0x40` signed, and `0x80` means
 the field reaches past the first byte. A plain `int`, `char` or `short`
 bit-field is **unsigned** in SAS/C (`int a:3` set to -2 reads back as 6), and
 only `signed int` is signed, so a field is signed if and only if `0x40` is set.
+Its declared type is not recorded either, so gdb is given the type of the unit,
+`unsigned int` for a field declared `unsigned long` or `unsigned char`, and
+`ptype` shows that.
 
 A **typedef** is an ID in the TDEFS list (the GIH tells where). Its attr gives
 a basic type, or it points at a structure; `0x08` ("aggrn", which `dumpobj`
