@@ -10,8 +10,8 @@
 //! What is decoded: the module header, the function list, and each
 //! function's parameters and locals: name, where it lives, and its type
 //! (the basic types, pointers, arrays, structures with their members, and
-//! typedefs of these). Not decoded: unions, bit-fields and member arrays,
-//! arrays of pointers and function types. A variable of a type this can't
+//! typedefs of these, to any depth of pointers and arrays). Not decoded:
+//! unions, bit-fields, arrays in structures and function types. A variable of a type this can't
 //! describe is left out, and so is a chain of variables that stops at a
 //! record of a kind whose length is not known.
 //!
@@ -45,16 +45,23 @@
 //! flag.
 //!
 //! An ID is 13 bytes, plus 4 if it names a structure or a typedef, plus a
-//! 5-byte CTX if it is an array: `u8` flags (0x02 next, 0x04 structure: the
-//! offset of its TAG follows the name; 0x08 "aggrn": a typedef of the TAG
-//! that follows it; 0x10 pointer to the type; 0x20 array: a CTX follows; 0x40
-//! typedef: the offset of the typedef's ID follows the name), `u16`, `u16`
-//! name, `u32` attr (low byte the type, bit 0x20 of the top byte "in a
-//! register"), `i32` where: a register number, or an offset from the stack
-//! pointer *as it was on entry* (where the return address is): -4 is the
-//! first longword below it, +4 the first parameter on the stack. SAS/C has
-//! no frame pointer for these. A CTX is a `u8` kind (4 = array) and a `u32`
-//! length (0xFFFFFFFF if unspecified).
+//! chain of CTX records if it has more than one level of pointer or array:
+//! `u8` flags (0x02 next, 0x04 structure: the offset of its TAG follows the
+//! name; 0x08 "aggrn": a typedef of the TAG that follows it; 0x10 pointer;
+//! 0x20 context: CTX records follow; 0x40 typedef: the offset of the
+//! typedef's ID follows the name), `u16`, `u16` name, `u32` attr (low byte
+//! the type, bit 0x20 of the top byte "in a register"), `i32` where: a
+//! register number, or an offset from the stack pointer *as it was on entry*
+//! (where the return address is): -4 is the first longword below it, +4 the
+//! first parameter on the stack. SAS/C has no frame pointer for these.
+//!
+//! The declarator is the list of the pointer and array levels from the
+//! outside in: `char *a[3]` is array, pointer; `char (*pa)[3]` is pointer,
+//! array; `int m[2][3]` is array, array. If the outermost level is a
+//! pointer it is the 0x10 flag, and the other levels are CTX records, one
+//! byte each, or five for an array: a `u8` of kind (0x02 pointer, 0x04
+//! array) plus 0x08 if another CTX follows, and for an array a `u32` length
+//! (0xFFFFFFFF if unspecified).
 //!
 //! A TAG is an ID-shaped record (`u8` flags, `u16`, `u16` name, `u32` attr,
 //! `u32` *size*) for a structure, followed, if bit 0x10 of its flags is set,
@@ -183,15 +190,18 @@ const ID_NEXT: u8 = 0x02;
 const ID_AGGR: u8 = 0x04;
 const ID_AGGRN: u8 = 0x08;
 const ID_POINTER: u8 = 0x10;
-const ID_ARRAY: u8 = 0x20;
+const ID_CONTEXT: u8 = 0x20;
 const ID_TDEF: u8 = 0x40;
-const ID_KNOWN: u8 = ID_NEXT | ID_AGGR | ID_AGGRN | ID_POINTER | ID_ARRAY | ID_TDEF;
+const ID_KNOWN: u8 = ID_NEXT | ID_AGGR | ID_AGGRN | ID_POINTER | ID_CONTEXT | ID_TDEF;
 const MEM_AGGR: u8 = 0x01;
 const MEM_POINTER: u8 = 0x04;
 const MEM_NEXT: u8 = 0x10;
 const TAG_MEMBERS: u8 = 0x10;
-const CTX_ARRAY: u8 = 4;
-const CTX_SIZE: usize = 5;
+const CTX_POINTER: u8 = 0x02;
+const CTX_ARRAY: u8 = 0x04;
+const CTX_NEXT: u8 = 0x08;
+/// The bits of a CTX byte that say what kind of level it is.
+const CTX_KIND: u8 = CTX_POINTER | CTX_ARRAY;
 const FUNC_PARMS: u16 = 0x08;
 const FUNC_AUTOS: u16 = 0x80;
 const FUNC_SIZE: usize = 26;
@@ -236,9 +246,18 @@ struct Raw {
     attr: u32,
     /// The last field: where, a member's offset, or a TAG's size.
     last: i32,
-    /// The record's size, including a following CTX.
+    /// The record's size, including the CTX records that follow it.
     length: usize,
-    count: Option<u32>,
+    /// The levels the CTX records give, outermost first.
+    levels: Vec<Level>,
+}
+
+/// A level of pointer or array in a declarator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Pointer,
+    /// An array; the length is `None` if unspecified.
+    Array(Option<u32>),
 }
 
 /// The structures and typedefs of one module, read from the symbol area as
@@ -305,14 +324,24 @@ impl Types {
         let attr = u32_at(area, p)?;
         let last = u32_at(area, p + 4)? as i32;
         p += 8;
-        let mut count = None;
-        if kind == Record::Id && flags & ID_ARRAY != 0 {
-            if p + CTX_SIZE > area.len() || area[p] != CTX_ARRAY {
-                return Err(Unsupported);
+        let mut levels = Vec::new();
+        if kind == Record::Id && flags & ID_CONTEXT != 0 {
+            loop {
+                let byte = *area.get(p).ok_or(Unsupported)?;
+                p += 1;
+                match byte & CTX_KIND {
+                    CTX_POINTER => levels.push(Level::Pointer),
+                    CTX_ARRAY => {
+                        let length = u32_at(area, p)?;
+                        p += 4;
+                        levels.push(Level::Array((length != 0xFFFF_FFFF).then_some(length)));
+                    }
+                    _ => return Err(Unsupported),
+                }
+                if byte & CTX_NEXT == 0 {
+                    break;
+                }
             }
-            let length = u32_at(area, p + 1)?;
-            count = (length != 0xFFFF_FFFF).then_some(length);
-            p += CTX_SIZE;
         }
         Ok(Raw {
             flags,
@@ -321,7 +350,7 @@ impl Types {
             attr,
             last,
             length: p - at,
-            count,
+            levels,
         })
     }
 
@@ -348,14 +377,14 @@ impl Types {
                     .ok_or(Unsupported)?,
             )
         };
-        if !member && flags & pointer != 0 && flags & ID_ARRAY != 0 {
-            return Err(Unsupported); // an array of pointers
-        }
-        if flags & pointer != 0 {
-            ty = Type::Pointer(Box::new(ty));
-        }
-        if !member && flags & ID_ARRAY != 0 {
-            ty = Type::Array(Box::new(ty), raw.count);
+        // The levels from the outside in: the pointer flag, then the CTX
+        // records. They apply to the base type from the last to the first.
+        let outer = (flags & pointer != 0).then_some(Level::Pointer);
+        for level in outer.iter().chain(&raw.levels).rev() {
+            ty = match *level {
+                Level::Pointer => Type::Pointer(Box::new(ty)),
+                Level::Array(length) => Type::Array(Box::new(ty), length),
+            };
         }
         Ok(ty)
     }
@@ -454,16 +483,23 @@ fn read_ids(types: &mut Types, at: usize) -> (Vec<Var>, Option<usize>) {
             Ok((raw, ty)) => {
                 at += raw.length;
                 let top = (raw.attr >> 24) as u8;
+                // A register number outside D0-A7 is not a register: leave
+                // the variable out.
                 let location = if top & ATTR_IN_REGISTER != 0 {
-                    Location::Register(raw.last as u8)
+                    u8::try_from(raw.last)
+                        .ok()
+                        .filter(|&r| r < 16)
+                        .map(Location::Register)
                 } else {
-                    Location::Stack(raw.last)
+                    Some(Location::Stack(raw.last))
                 };
-                out.push(Var {
-                    name: raw.name,
-                    ty,
-                    location,
-                });
+                if let Some(location) = location {
+                    out.push(Var {
+                        name: raw.name,
+                        ty,
+                        location,
+                    });
+                }
                 if raw.flags & ID_NEXT == 0 {
                     return (out, Some(at));
                 }

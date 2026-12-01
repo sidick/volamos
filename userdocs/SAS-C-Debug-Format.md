@@ -72,7 +72,7 @@ pp = 0x9fff94
 ```
 
 **Not covered:** file-scope variables (globals and `static`s), unions,
-bit-fields, arrays inside structures, arrays of pointers, programs with more
+bit-fields, arrays inside structures, programs with more
 than one code hunk (only the first is used), and variables that move between
 registers in optimised code. A variable of a type that is not covered is
 left out, not shown wrongly. The stack frame has one more limit, described
@@ -168,11 +168,11 @@ The function map follows immediately: one **FMAP** per function.
 The parameters, then the locals, follow as **ID** records, each chain ending
 at the first ID without the "next" flag.
 
-### ID, 13 bytes (plus 4 for a structure or typedef, plus a 5-byte CTX for an array)
+### ID, 13 bytes (plus 4 for a structure or typedef, plus CTX records for deeper pointers and arrays)
 
 | Offset | Size | |
 | --- | --- | --- |
-| 0 | u8 | flags: `0x02` next, `0x04` structure, `0x08` "aggrn", `0x10` pointer to the type, `0x20` array, `0x40` typedef |
+| 0 | u8 | flags: `0x02` next, `0x04` structure, `0x08` "aggrn", `0x10` pointer, `0x20` context (CTX records follow), `0x40` typedef |
 | 1 | u16 | not yet understood |
 | 3 | u16 | name |
 | 5 | u32 | *only if flag `0x04` (structure) or `0x40` (typedef) is set*: the offset of the structure's TAG, or of the typedef's ID, in the symbol area |
@@ -181,8 +181,8 @@ at the first ID without the "next" flag.
 
 The type of an ID is, from the inside out: the typedef it names (`0x40`), or
 else the structure (`0x04`), or else the basic type in the attr's low byte
-(below); then a pointer to that (`0x10`) or an array of it (`0x20`). Both
-at once (an array of pointers, say) have not been worked out.
+(below); then the pointer and array levels of the declarator, described
+under the CTX records below.
 
 Basic types (the attr's low byte; `0x08` is added for unsigned):
 
@@ -195,9 +195,24 @@ Basic types (the attr's low byte; `0x08` is added for unsigned):
 `int` and `long` are both 32 bits here but are distinct types. The `OPTS`
 block records `sizeof(int)` for the module.
 
-An ID with the array flag is followed at once by a `CTX` record: 5 bytes, the
-kind `04` (array) and a u32 length, `0xFFFFFFFF` if the array has none
-(`extern int a[];`). A pointer has no CTX; the flag is enough.
+An ID with the context flag (`0x20`) is followed at once by a chain of `CTX`
+records. The declarator's levels are listed **from the outside in**, and if
+the outermost is a pointer it is the ID's `0x10` flag instead of a CTX:
+
+| C | `0x10` | CTX records |
+| --- | --- | --- |
+| `char *p` | yes | none |
+| `char **argv` | yes | PTR |
+| `int a[4]` | | ARRAY 4 |
+| `char *a[3]` | | ARRAY 3, PTR |
+| `char (*pa)[3]` | yes | ARRAY 3 |
+| `int m[2][3]` | | ARRAY 2, ARRAY 3 |
+| `int *ip[2][4]` | | ARRAY 2, ARRAY 4, PTR |
+
+A CTX is one byte, `02` for a pointer or `04` for an array, plus `08` if
+another CTX follows it; an array is followed by a u32 length, `0xFFFFFFFF` if
+it has none (`extern int a[];`). `dumpobj -d` shows them as `CTX : PTR` and
+`CTX : ARRAY length3 next`.
 
 ### TAG and MEM: structures
 
