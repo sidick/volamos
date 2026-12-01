@@ -129,7 +129,8 @@ const UAELIB_SLOT: u16 = MAX_LIBRARY_SLOTS - 4;
 /// The slot index reserved for the task-exit stub at
 /// [`TASK_EXIT_STUB_ADDR`] (issue #121): like [`CONTINUATION_SLOT`],
 /// one fixed address shared by every `CreateNewProc` child task's
-/// initial stack, bound once via `register_fixed_slot`. Not available
+/// initial stack (and every `AddTask` task's whose `finalPC` is NULL,
+/// issue #461), bound once via `register_fixed_slot`. Not available
 /// to [`LibraryTable::register`].
 const TASK_EXIT_SLOT: u16 = MAX_LIBRARY_SLOTS - 5;
 
@@ -846,7 +847,10 @@ pub const CONTINUATION_STUB_ADDR: u32 = 0x0104;
 /// task's initial stack has this pushed as its return address, so a
 /// child that falls off the end of its `NP_Entry` without calling
 /// anything terminal itself traps here instead of resuming into
-/// whatever garbage happens to sit below its stack.
+/// whatever garbage happens to sit below its stack. An `AddTask` task
+/// whose `finalPC` is NULL gets it too (issue #461): there it is exec's
+/// "general finalizer", `RemTask(NULL)`, and the handler tells the two
+/// kinds of task apart.
 pub const TASK_EXIT_STUB_ADDR: u32 = 0x0106;
 
 // None of the runtime's own cells may sit in the exception vector table: a
@@ -3701,6 +3705,13 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// docs.
     pub fn current_task(&self) -> u32 {
         self.task
+    }
+
+    /// The cooperative scheduler's view of every task but the running one
+    /// -- for tests that check what `AddTask`/`RemTask` left behind.
+    #[cfg(test)]
+    pub(crate) fn tasks(&self) -> &TaskScheduler {
+        &self.tasks
     }
 
     /// Installs (or replaces) the [`Vfs`] used by `dos.library` path-based

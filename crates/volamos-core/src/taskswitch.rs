@@ -323,6 +323,16 @@ pub struct TaskScheduler {
     retries: Vec<(u32, u32)>,
     /// Whether a debugger is running the guest.
     debugged: bool,
+    /// The tasks `exec.library/AddTask` registered (issue #461): plain
+    /// `struct Task`s the guest built itself, as opposed to the `struct
+    /// Process`es `CreateNewProc`/`Runtime::new` build. The two end
+    /// differently -- a process is released by `crate::exectask`'s DOS
+    /// exit path (its handles, `struct Process` and stack), an added
+    /// task by exec's own finaliser, `RemTask(NULL)` (its `tc_MemEntry`
+    /// lists) -- and the shared task-exit stub tells them apart with
+    /// [`Self::is_added_task`]. Kept here rather than in a per-task
+    /// [`TaskRecord`] because the *running* task has no record.
+    added_tasks: std::collections::BTreeSet<u32>,
 }
 
 impl TaskScheduler {
@@ -373,7 +383,33 @@ impl TaskScheduler {
             softints: crate::execint::SoftInts::default(),
             retries: Vec::new(),
             debugged: false,
+            added_tasks: std::collections::BTreeSet::new(),
         }
+    }
+
+    /// Records that `task` was registered by `exec.library/AddTask`
+    /// (issue #461) -- see [`Self::added_tasks`]. Called right after
+    /// [`Self::spawn_ready`] for such a task.
+    pub fn mark_added_task(&mut self, task: u32) {
+        self.added_tasks.insert(task);
+    }
+
+    /// Whether `task` (running or not) was registered by `AddTask`
+    /// rather than created as a process -- see [`Self::added_tasks`].
+    pub fn is_added_task(&self, task: u32) -> bool {
+        self.added_tasks.contains(&task)
+    }
+
+    /// Forgets everything recorded about the *running* task, which is
+    /// about to leave the scheduler for good through
+    /// [`Self::terminate_current`] (`RemTask(NULL)` on an added task):
+    /// its [`Self::added_tasks`] entry, debugger retries and semaphore
+    /// grants. The non-running counterpart is [`Self::remove`].
+    pub fn forget_current(&mut self) {
+        let task = self.current;
+        self.added_tasks.remove(&task);
+        self.retries.retain(|&(owner, _)| owner != task);
+        self.semaphore_grants.retain(|&(owner, _)| owner != task);
     }
 
     /// The next [`TaskRecord::ready_since`] ticket -- one per
@@ -559,10 +595,12 @@ impl TaskScheduler {
     }
 
     /// Registers a freshly-created task (`dos.library/CreateNewProc`,
-    /// issue #121) as `Ready` with `snapshot` as its initial register
-    /// state. Never switches -- a newly created task doesn't run until
-    /// some later switch point picks it, exactly like real hardware
-    /// (`CreateNewProc` itself doesn't yield).
+    /// issue #121, or `exec.library/AddTask`, issue #461) as `Ready`
+    /// with `snapshot` as its initial register state. Never switches --
+    /// a newly created task doesn't run until some later switch point
+    /// picks it (`CreateNewProc` itself doesn't yield; `AddTask`'s
+    /// handler requests a reschedule when the new task outranks the
+    /// caller, as real exec's does).
     pub fn spawn_ready(
         &mut self,
         task: u32,
@@ -585,15 +623,17 @@ impl TaskScheduler {
         );
     }
 
-    /// Removes a task that has run to completion (fallen off the end of
-    /// its `NP_Entry`, via the task-exit stub) from tracking entirely --
-    /// it is neither `current` nor eligible to be switched to again.
-    /// The caller is responsible for freeing its stack/`struct Process`
-    /// back to the guest heap; this only stops the scheduler itself
-    /// from knowing about it.
+    /// Removes a known *non-running* task from tracking entirely,
+    /// whatever its state -- `exec.library/RemTask(other)` (issue #461):
+    /// it is neither `current` nor eligible to be switched to or woken
+    /// again. The caller is responsible for whatever guest memory the
+    /// task owned; this only stops the scheduler itself from knowing
+    /// about it. A no-op for an unknown task.
     pub fn remove(&mut self, task: u32) {
         self.others.remove(&task);
+        self.added_tasks.remove(&task);
         self.retries.retain(|&(owner, _)| owner != task);
+        self.semaphore_grants.retain(|&(owner, _)| owner != task);
     }
 
     /// The stack bounds [`Self::spawn_ready`] recorded for `task`, if
