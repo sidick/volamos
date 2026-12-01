@@ -3433,6 +3433,12 @@ impl<C: Cpu + 'static> Runtime<C> {
             DOS_TIMEREQ_ADDR + DOS_TIMEREQ_IO_DEVICE_OFFSET,
             TIMER_DEVICE_BASE,
         );
+        // Marked replied, as OpenDevice leaves a fresh request, so
+        // `CheckIO` reports it done rather than in progress forever.
+        mem.write_u8(
+            DOS_TIMEREQ_ADDR + crate::execlist::LN_TYPE,
+            crate::execlist::NT_REPLYMSG,
+        );
         mem.write_u32(DOS_LIBRARY_BASE + DOS_DL_TIMEREQ_OFFSET, DOS_TIMEREQ_ADDR);
 
         // Real struct ExecBase (NDK exec/execbase.h) extends well past

@@ -118,12 +118,15 @@
 //! when the task runs again (`crate::taskswitch`'s re-trap model). A
 //! driver's `begin_io` may block the caller that way for a request it
 //! completes quickly but not instantly (`timer.device`'s `TR_ADDREQUEST`
-//! sent with `IOF_QUICK`), returning [`BeginIo::Blocked`]; re-entering it
-//! must be idempotent, which `crate::dosdate::block_current_for`'s
-//! remembered deadline makes it. `DoIO` and `WaitIO` record the task as a
-//! waiter on the request (`crate::exectask::PendingTimers::set_waiter`)
-//! before blocking, so their re-trap finishes the wait instead of
-//! sending the request again.
+//! sent with `IOF_QUICK`), returning [`BeginIo::Blocked`]. Its re-trap
+//! goes through `begin_io` again from the top, so the driver's
+//! `begin_io` must be idempotent for a request it blocked on:
+//! `timer.device`'s is, because `crate::dosdate::block_current_for`
+//! remembers the deadline. For a request the driver kept instead
+//! ([`BeginIo::Pending`]), `DoIO` and `WaitIO` record the task as a
+//! waiter on it (`crate::exectask::PendingTimers::set_waiter`) before
+//! blocking, so their re-trap finishes the wait instead of sending the
+//! request again.
 //!
 //! A driver's `wait_io` decides how a task waits for one of its kept
 //! requests. [`wait_for_reply`] is the generic one, real `WaitIO`'s
@@ -204,6 +207,9 @@ pub(crate) struct IoCall {
     pub library: &'static str,
     pub lvo: i32,
     pub name: &'static str,
+    /// Set for exec's `DoIO` only, which waits for the request whatever
+    /// the device does, so a device may complete it synchronously.
+    pub waits: bool,
 }
 
 impl IoCall {
@@ -212,13 +218,13 @@ impl IoCall {
             library: "exec.library",
             lvo,
             name,
+            waits: false,
         }
     }
 
-    /// Whether this is exec's `DoIO`, which waits for the request whatever
-    /// the device does, so a device may complete it synchronously.
+    /// Whether this is exec's `DoIO` -- see [`Self::waits`].
     pub(crate) fn is_do_io(&self) -> bool {
-        self.library == "exec.library" && self.lvo == -456
+        self.waits
     }
 
     /// A [`DispatchError::HandlerFailed`] naming this call.
@@ -375,6 +381,7 @@ pub(crate) fn register_device<C: Cpu + 'static>(
                 library: name,
                 lvo: LVO_BEGINIO,
                 name: "BeginIO",
+                waits: false,
             };
             begin_io(ctx, ioreq, call).map(|_| ())
         },
@@ -426,7 +433,8 @@ pub(crate) fn begin_io<C: Cpu>(
     let flags = ctx.mem.read_u8(ioreq + IO_FLAGS_OFFSET);
     match outcome {
         BeginIo::Done if flags & IOF_QUICK == 0 => reply_io_request(ctx.mem, ctx.tasks, ioreq),
-        // A kept request is not quick, whatever the driver forgot.
+        // A kept request is not quick: clearing it is this call's job,
+        // not the driver's.
         BeginIo::Pending => ctx
             .mem
             .write_u8(ioreq + IO_FLAGS_OFFSET, flags & !IOF_QUICK),
@@ -531,7 +539,10 @@ fn close_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
 /// the module doc). A re-trap after this call blocked in its `WaitIO`
 /// finishes that wait instead of sending the request again.
 fn do_io_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    const CALL: IoCall = IoCall::exec(-456, "DoIO");
+    const CALL: IoCall = IoCall {
+        waits: true,
+        ..IoCall::exec(-456, "DoIO")
+    };
     let ioreq = ctx.cpu.address_register(AddressRegister(1));
     if ctx.timers.is_waiting(ctx.current_task, ioreq) {
         return wait_io(ctx, ioreq, CALL);

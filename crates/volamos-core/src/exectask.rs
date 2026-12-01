@@ -3307,8 +3307,7 @@ fn timer_begin_io<C: Cpu + 'static>(
     let duration = timer_request_duration(&*ctx.cpu, ctx.mem, ioreq);
     let flags = ctx.mem.read_u8(ioreq + IO_FLAGS_OFFSET);
     if flags & IOF_QUICK == 0 || !call.is_do_io() {
-        ctx.mem
-            .write_u8(ioreq + IO_FLAGS_OFFSET, flags & !IOF_QUICK);
+        // `begin_io` clears `IOF_QUICK` for the kept request.
         ctx.timers.push(
             ioreq,
             std::time::Instant::now() + duration,
@@ -8031,6 +8030,43 @@ mod tests {
             700_000,
             "SubTime tv_micro (borrow path)"
         );
+    }
+
+    /// `CheckIO` of dos.library's `dl_TimeReq` reports it done, as a
+    /// request fresh from `OpenDevice` is: it starts marked replied, not
+    /// zeroed, or a guest polling `CheckIO` before reusing it would spin
+    /// forever (issue #461).
+    #[test]
+    fn check_io_of_dl_timereq_reports_it_done_461() {
+        let _guard = lock_host_break();
+        let entry = TRAP_TABLE_END;
+        let mut words = movea_dos_base_to_a6().to_vec();
+        words.push(0x226E); // movea.l (58,a6),a1 -- A1 = dl_TimeReq
+        words.push(0x003A);
+        words.extend_from_slice(&movea_exec_base_to_a6());
+        words.push(0x4EAE); // jsr -468(a6) -- CheckIO
+        words.push((-468i16) as u16);
+        words.push(RTS);
+
+        let mut mem = FlatMemory::new(0x2_0000);
+        load_words(&mut mem, entry, &words);
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end: entry + (words.len() as u32) * 2,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        let timereq = rt
+            .memory()
+            .read_u32(crate::dispatch::DOS_LIBRARY_BASE + crate::dispatch::DOS_DL_TIMEREQ_OFFSET);
+        assert_ne!(timereq, 0);
+        assert_eq!(code as u32, timereq, "CheckIO returns the request: done");
     }
 
     #[test]
