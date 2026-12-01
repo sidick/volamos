@@ -991,8 +991,20 @@ impl DosState {
         if let Some(entered) = self.dev_current_dir(addr) {
             return entered;
         }
-        // Going to a host directory (or back to the start) leaves a device one.
-        self.dev_leave_cwd();
+        // Going to a host directory (or back to the start) leaves a device
+        // one, but only once that has worked: a refused `CurrentDir` leaves
+        // the process where it was.
+        let device_cwd = self.dev.cwd.take();
+        let result = self.current_dir_host(addr);
+        match (&result, device_cwd) {
+            (Ok(_), Some(cwd)) => self.dev_release_lock(cwd),
+            (Err(_), cwd) => self.dev.cwd = cwd,
+            _ => {}
+        }
+        result
+    }
+
+    fn current_dir_host(&mut self, addr: u32) -> Result<u32, i32> {
         if self.vfs.is_none() {
             return Err(crate::dosfile::ERROR_OBJECT_NOT_FOUND);
         }

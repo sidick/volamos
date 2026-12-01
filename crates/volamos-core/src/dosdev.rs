@@ -101,7 +101,7 @@ const DATE_AT: u32 = 0x330;
 const DATA_AT: u32 = 0x340;
 /// The most one `Read` or `Write` moves in one call; a short count is a
 /// legal answer to a larger request.
-const MAX_TRANSFER: usize = 16 << 20;
+const MAX_TRANSFER: usize = 1 << 20;
 
 impl Scratch {
     fn new(data_len: usize) -> Self {
@@ -197,6 +197,11 @@ impl DosState {
     /// (`0`, the root, for a `NAME:` name) and the part the service reads.
     fn dev_target(&self, name: &str) -> Option<(usize, u32, String)> {
         if let Some((vol, rest)) = name.split_once(':') {
+            // `:name` is the root of the current volume.
+            if vol.is_empty() {
+                let cwd = self.dev.cwd?;
+                return Some((cwd.vol, 0, rest.to_string()));
+            }
             let idx = self
                 .dev
                 .volumes
@@ -405,13 +410,34 @@ impl DosState {
     /// Drops the device current directory, if there is one.
     pub(crate) fn dev_leave_cwd(&mut self) {
         if let Some(cwd) = self.dev.cwd.take() {
-            let mut s = Scratch::new(0);
-            self.dev_call(
-                cwd.vol,
-                action::FREE_LOCK,
-                [cwd.handle, 0, 0, 0, 0, 0, 0],
-                &mut s,
-            );
+            self.dev_release_lock(cwd);
+        }
+    }
+
+    /// Frees a lock the runtime itself holds on the filesystem service.
+    pub(crate) fn dev_release_lock(&self, lock: DevLock) {
+        let mut s = Scratch::new(0);
+        self.dev_call(
+            lock.vol,
+            action::FREE_LOCK,
+            [lock.handle, 0, 0, 0, 0, 0, 0],
+            &mut s,
+        );
+    }
+
+    /// The device current directory as a volume index and service lock, for
+    /// a child runtime to be given a copy of ([`Self::dev_adopt_cwd`]).
+    pub(crate) fn dev_cwd(&self) -> Option<(usize, u32)> {
+        self.dev.cwd.map(|c| (c.vol, c.handle))
+    }
+
+    /// Makes the current directory a copy of the parent runtime's lock, which
+    /// a `System()`/`Execute()` child inherits as it would on an Amiga.
+    pub(crate) fn dev_adopt_cwd(&mut self, vol: usize, handle: u32) {
+        let mut s = Scratch::new(0);
+        let (copy, res2) = self.dev_call(vol, action::COPY_DIR, [handle, 0, 0, 0, 0, 0, 0], &mut s);
+        if res2 == 0 {
+            self.dev.cwd = Some(DevLock { vol, handle: copy });
         }
     }
 
@@ -551,6 +577,27 @@ impl DosState {
             }
         }
         Some(Ok(done))
+    }
+
+    /// `SetFileSize` of a device file; `None` if `addr` is not one.
+    pub(crate) fn dev_set_file_size(
+        &mut self,
+        addr: u32,
+        offset: i32,
+        offset_mode: i32,
+    ) -> Option<Result<i32, i32>> {
+        let (vol, handle) = self.dev_file(addr)?;
+        let mut s = Scratch::new(0);
+        let (size, res2) = self.dev_call(
+            vol,
+            action::SET_FILE_SIZE,
+            [handle, offset as u32, offset_mode as u32, 0, 0, 0, 0],
+            &mut s,
+        );
+        if size == crate::ffsvol::READ_WRITE_ERROR {
+            return Some(Err(res2 as i32));
+        }
+        Some(Ok(size as i32))
     }
 
     /// `Seek` of a device file; `None` if `addr` is not one. Returns the old
@@ -771,7 +818,12 @@ impl DosState {
         info: u32,
     ) -> Option<Result<(), i32>> {
         const ID_VOLUMENODE_OFFSET: u32 = 28;
-        let vol = self.dev.locks.get(&lock_addr)?.vol;
+        let vol = match self.dev.locks.get(&lock_addr) {
+            Some(lock) => lock.vol,
+            // No lock means the current directory's volume.
+            None if lock_addr == 0 => self.dev.cwd?.vol,
+            None => return None,
+        };
         let mut s = Scratch::new(0);
         let (res1, res2) = self.dev_call(
             vol,
@@ -1063,6 +1115,109 @@ mod tests {
         assert_eq!(mem.read_u32(FIB + 132), 9000, "fib_Date days");
         assert_eq!(mem.read_u32(FIB + 136), 600);
         assert_eq!(mem.read_u32(FIB + 140), 100);
+    }
+
+    #[test]
+    fn a_refused_current_dir_leaves_the_device_current_directory_alone() {
+        let (mut dos, mut heap, mut mem, _) = mounted(false);
+        let sub = dos
+            .lock(&mut heap, &mut mem, "DH0:sub", SHARED_LOCK)
+            .unwrap();
+        dos.current_dir(addr_from_bptr(sub)).unwrap();
+        // A host lock on a volume that does not exist can't be entered.
+        dos.locks.insert(
+            0xDEAD0,
+            crate::doslock::LockEntry {
+                host_path: std::path::PathBuf::new(),
+                amiga_path: "NOSUCH:".to_string(),
+                access: SHARED_LOCK,
+            },
+        );
+        assert!(dos.current_dir(0xDEAD0).is_err());
+        assert!(dos.dev.cwd.is_some(), "the process stayed where it was");
+        assert!(
+            dos.lock(&mut heap, &mut mem, "nested.txt", SHARED_LOCK)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_bare_colon_is_the_root_of_the_device_volume_the_process_is_on() {
+        let (mut dos, mut heap, mut mem, _) = mounted(false);
+        let sub = dos
+            .lock(&mut heap, &mut mem, "DH0:sub", SHARED_LOCK)
+            .unwrap();
+        dos.current_dir(addr_from_bptr(sub)).unwrap();
+        let lock = dos
+            .lock(&mut heap, &mut mem, ":readme.txt", SHARED_LOCK)
+            .unwrap();
+        assert_eq!(
+            dos.name_from_lock(addr_from_bptr(lock)).unwrap(),
+            "DH0:readme.txt"
+        );
+    }
+
+    #[test]
+    fn info_with_no_lock_describes_the_device_volume_the_process_is_on() {
+        let (mut dos, mut heap, mut mem, _) = mounted(false);
+        assert!(dos.dev_info(&mut heap, &mut mem, 0, 0x1_7000).is_none());
+        let sub = dos
+            .lock(&mut heap, &mut mem, "DH0:sub", SHARED_LOCK)
+            .unwrap();
+        dos.current_dir(addr_from_bptr(sub)).unwrap();
+        dos.dev_info(&mut heap, &mut mem, 0, 0x1_7000)
+            .expect("the cwd is on a device volume")
+            .unwrap();
+        assert_eq!(mem.read_u32(0x1_7000 + 12), 2000, "id_NumBlocks");
+    }
+
+    #[test]
+    fn set_file_size_on_a_device_file_shrinks_it() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        let fh = addr_from_bptr(
+            dos.open(&mut heap, &mut mem, "DH0:readme.txt", MODE_READWRITE)
+                .unwrap(),
+        );
+        assert_eq!(dos.set_file_size(fh, 5, -1).unwrap(), 5);
+        assert!(dos.close(&mut heap, fh));
+        let fh = addr_from_bptr(
+            dos.open(&mut heap, &mut mem, "DH0:readme.txt", MODE_OLDFILE)
+                .unwrap(),
+        );
+        assert_eq!(dos.read(fh, 100).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn opening_an_open_file_for_output_is_refused() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        let _held = dos
+            .open(&mut heap, &mut mem, "DH0:readme.txt", MODE_OLDFILE)
+            .unwrap();
+        assert_eq!(
+            dos.open(&mut heap, &mut mem, "DH0:readme.txt", MODE_NEWFILE),
+            Err(202)
+        );
+    }
+
+    #[test]
+    fn a_child_runtime_starts_in_the_parents_device_directory() {
+        let (mut dos, mut heap, mut mem, vol) = mounted(false);
+        let sub = dos
+            .lock(&mut heap, &mut mem, "DH0:sub", SHARED_LOCK)
+            .unwrap();
+        dos.current_dir(addr_from_bptr(sub)).unwrap();
+        let (vol_index, handle) = dos.dev_cwd().unwrap();
+
+        let mut child = DosState::new(None);
+        child.mount_device_volume("DH0", vol).unwrap();
+        child.dev_adopt_cwd(vol_index, handle);
+        let mut child_heap = GuestHeap::new(0x1000, 0x1_0000);
+        let mut child_mem = FlatMemory::new(0x2_0000);
+        assert!(
+            child
+                .lock(&mut child_heap, &mut child_mem, "nested.txt", SHARED_LOCK)
+                .is_ok()
+        );
     }
 
     #[test]

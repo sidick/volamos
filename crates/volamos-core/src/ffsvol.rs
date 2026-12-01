@@ -1349,6 +1349,9 @@ impl FfsVolume {
             Some(entry) if entry.protection & amiga_ffs::meta::FIBF_WRITE != 0 => {
                 (DOSFALSE, err::WRITE_PROTECTED_FILE)
             }
+            // Truncating a file someone has open would leave their position
+            // beyond its end.
+            Some(entry) if self.in_use(entry.lba) => (DOSFALSE, err::OBJECT_IN_USE),
             Some(entry) => {
                 let mutator = self.mutator_mut().expect("writable checked above");
                 match mutator.truncate(parent_lba, &leaf, 0) {

@@ -2759,6 +2759,9 @@ impl Default for StartConfig {
 pub struct SharedMounts {
     pub disks: Vec<crate::scsidev::SharedDisk>,
     pub volumes: Vec<crate::dosdev::DeviceVolume>,
+    /// The volume (an index into `volumes`) and service lock of the current
+    /// directory, when it is on one: a child starts there.
+    pub cwd: Option<(usize, u32)>,
 }
 
 /// Ties a [`Cpu`] backend, its guest memory, and a [`LibraryTable`]
@@ -4738,6 +4741,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         SharedMounts {
             disks: self.shared_disks(),
             volumes: self.dos.device_volumes(),
+            cwd: self.dos.dev_cwd(),
         }
     }
 
@@ -4747,6 +4751,9 @@ impl<C: Cpu + 'static> Runtime<C> {
         self.attach_shared_disks(&mounts.disks)?;
         for v in &mounts.volumes {
             self.dos.mount_device_volume(&v.name, v.vol.clone())?;
+        }
+        if let Some((vol, handle)) = mounts.cwd {
+            self.dos.dev_adopt_cwd(vol, handle);
         }
         Ok(())
     }

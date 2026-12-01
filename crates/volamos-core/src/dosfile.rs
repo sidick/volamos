@@ -1370,6 +1370,9 @@ impl DosState {
     /// handle, [`ERROR_INVALID_LOCK`] for an unknown one, or a mapped
     /// [`std::io::Error`] if the host `set_len` call itself fails).
     pub fn set_file_size(&mut self, addr: u32, offset: i32, offset_mode: i32) -> Result<i32, i32> {
+        if let Some(done) = self.dev_set_file_size(addr, offset, offset_mode) {
+            return done;
+        }
         match self.handles.get_mut(&addr) {
             Some(HostHandle::HostFile(f, _, host_path)) => {
                 let old_pos = f.stream_position().map_err(|_| ERROR_SEEK_ERROR)? as i64;

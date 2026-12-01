@@ -39,7 +39,14 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   writing blocks that way while it is mounted isn't coordinated with the volume,
   so don't both mount a disk `,rw` and write to it raw.
 - `Rename` from one volume to another is error 215, as it is for any two.
-- Not here yet: links, `ExAll`, notification, `Format` and `Inhibit` of the
+- **Wildcards don't work on it yet**: `MatchFirst`/`MatchNext` (so `List`,
+  `Dir` and `Delete ALL` on a mounted volume) and `ExAll` aren't routed there,
+  nor are `ExamineFH`, `ParentOfFH` and `DupLockFromFH`. A guest that walks a
+  directory with `Examine`/`ExNext` itself works.
+- A `System()`/`Execute()` child shares the mounted volume and starts in its
+  parent's directory on it, but handles it leaves open stay open for the rest
+  of the run (and so keep the object from being deleted or renamed).
+- Not here yet: links, notification, `Format` and `Inhibit` of the
   volume from `dos.library` (the filesystem service has the last two; no
   `dos.library` call reaches them), a volume on a `DosList` of its own (so
   `Info` with no arguments doesn't list it), and several partitions of one disk
