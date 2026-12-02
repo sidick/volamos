@@ -86,8 +86,9 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   can use either, as on an Amiga, so after `Relabel("DH0:", "Work")` the volume
   is `DH0:` and `Work:`. (A host volume or an assign of the same name comes
   first, and a path the guest is given back, like `NameFromLock`'s, uses the
-  device name.) A label is
-  1 to 30 bytes with no `:` or `/` (error 210 otherwise). Locks taken before a
+  device name. Two disks with the same label are reached by the first one
+  mounted; use the mount names to tell them apart.) A label is 1 to 30 bytes
+  with no `:` or `/` (error 210 otherwise). Locks taken before a
   `Format` are on the old filesystem and fail afterwards. On a host volume these
   calls fail with error 209, and on a name nothing answers to with 218.
 - Links work. A hard link is the object it names, so `Lock`, `Open` and the

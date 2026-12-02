@@ -157,6 +157,20 @@ fn device_lock_host_path() -> std::path::PathBuf {
     std::path::PathBuf::from("\0volamos-device-volume")
 }
 
+/// Whether two Latin-1 names are the same ignoring case, as AmigaDOS compares
+/// them: the international rules fold the accented letters too (`0xC0..=0xDE`
+/// but `0xD7`, to the letter 32 above it).
+fn latin1_eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
+    fn fold(c: u8) -> u8 {
+        match c {
+            b'A'..=b'Z' => c + 32,
+            0xC0..=0xDE if c != 0xD7 => c + 32,
+            _ => c,
+        }
+    }
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| fold(x) == fold(y))
+}
+
 /// The result of a packet that answers `DOSTRUE` or fails with `res2`.
 fn done((res1, res2): (u32, u32)) -> Result<(), i32> {
     if res1 == DOSTRUE {
@@ -315,7 +329,23 @@ impl DosState {
     /// not come here". Called whenever either changes, and when the `Vfs`
     /// itself is replaced.
     pub(crate) fn dev_sync_vfs(&mut self) {
-        let names = self.dev.volumes.iter().map(|v| v.name.clone()).collect();
+        let mut names: Vec<String> = self.dev.volumes.iter().map(|v| v.name.clone()).collect();
+        // The labels the disks carry are names too (see `dev_volume_named`),
+        // unless the host has the name.
+        if let Some(vfs) = self.vfs.as_ref() {
+            for v in &self.dev.volumes {
+                let Ok(mut vol) = v.vol.try_borrow_mut() else {
+                    continue;
+                };
+                let label = latin1_string(&vol.name());
+                if !label.is_empty()
+                    && !names.iter().any(|n| n.eq_ignore_ascii_case(&label))
+                    && !vfs.claims_name(&label)
+                {
+                    names.push(label);
+                }
+            }
+        }
         let cwd_on_device = self.dev.cwd.is_some();
         if let Some(vfs) = self.vfs.as_mut() {
             vfs.set_device_volumes(names, cwd_on_device);
@@ -370,7 +400,7 @@ impl DosState {
         self.dev.volumes.iter().position(|v| {
             v.vol
                 .try_borrow_mut()
-                .is_ok_and(|mut vol| vol.name().eq_ignore_ascii_case(&wanted))
+                .is_ok_and(|mut vol| latin1_eq_ignore_case(&vol.name(), &wanted))
         })
     }
 
@@ -2369,8 +2399,8 @@ mod tests {
             dos.name_from_lock(addr_from_bptr(by_label)).unwrap(),
             "DH0:readme.txt"
         );
-        // After `Relabel` the new label is the name too, and the old one and
-        // the mount name are not (the old one) and still are (the mount name).
+        // After `Relabel` the new label is the name, the old label is not, and
+        // the mount name still is.
         assert_eq!(dos.dev_relabel("DH0:", "Work"), Some(Ok(())));
         assert!(
             dos.lock(&mut heap, &mut mem, "Work:readme.txt", SHARED_LOCK)
@@ -2399,5 +2429,41 @@ mod tests {
             .unwrap()
             .set_assign("Mine", vec!["SYS:".to_string()]);
         assert!(!dos.names_device_volume("Mine:"), "an assign wins");
+    }
+
+    #[test]
+    fn a_label_is_refused_by_the_host_resolver_like_a_mount_name() {
+        let (mut dos, _, _, _) = mounted(true);
+        let probe = |dos: &DosState, name: &str| {
+            dos.vfs
+                .as_ref()
+                .unwrap()
+                .resolve_with_amiga_path(name, crate::vfs::ResolveMode::MustExist)
+        };
+        assert!(matches!(
+            probe(&dos, "TestVol:x"),
+            Err(crate::vfs::VfsError::DeviceVolume { .. })
+        ));
+        // Relabel moves the name.
+        assert_eq!(dos.dev_relabel("DH0:", "Work"), Some(Ok(())));
+        dos.dev_sync_vfs();
+        assert!(matches!(
+            probe(&dos, "Work:x"),
+            Err(crate::vfs::VfsError::DeviceVolume { .. })
+        ));
+        assert!(!matches!(
+            probe(&dos, "TestVol:x"),
+            Err(crate::vfs::VfsError::DeviceVolume { .. })
+        ));
+    }
+
+    #[test]
+    fn labels_compare_with_the_international_case_rules() {
+        assert!(latin1_eq_ignore_case(b"\xC4pfel", b"\xE4PFEL"));
+        assert!(
+            !latin1_eq_ignore_case(b"\xD7", b"\xF7"),
+            "x and division stay apart"
+        );
+        assert!(!latin1_eq_ignore_case(b"abc", b"abcd"));
     }
 }
