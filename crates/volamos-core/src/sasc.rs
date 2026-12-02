@@ -367,16 +367,16 @@ const VOID_CODE: u8 = 0x07;
 /// an enumeration has not.
 const TAG_AGGREGATE: u32 = 0x10;
 /// Whether a TAG's attr is of a structure or a union and not an enumeration.
-fn is_aggregate(attr: u32) -> bool {
-    (attr >> 24) & TAG_AGGREGATE != 0 || (is_incomplete(attr) && attr & 0xFF < 2)
+fn is_aggregate(attr: u32, size: i32) -> bool {
+    (attr >> 24) & TAG_AGGREGATE != 0 || (is_incomplete(attr, size) && attr & 0xFF < 2)
 }
 
 /// Whether a TAG's attr says it is declared and not defined (`struct node;`,
 /// then `struct node *p;`): 0x00500000 plus 0, 1 or 2 for a structure, a union
 /// or an enumeration, and a size of 0. It has the members flag all the same, but
 /// nothing follows it that is its members. A defined enumeration has 2 alone.
-fn is_incomplete(attr: u32) -> bool {
-    (attr >> 16) & 0xFF == 0x50 && (attr >> 24) == 0 && attr & 0xFF < 3
+fn is_incomplete(attr: u32, size: i32) -> bool {
+    (attr >> 16) & 0xFF == 0x50 && (attr >> 24) == 0 && attr & 0xFF < 3 && size == 0
 }
 /// In a bit-field's attr: signed, and unsigned. Neither is also unsigned:
 /// SAS/C treats a plain `int` bit-field as unsigned.
@@ -681,11 +681,11 @@ impl Types {
         let mut at = offset as usize + tag.length;
         let mut members = Vec::new();
         let mut enumerators = Vec::new();
-        let kind = if !is_aggregate(tag.attr) {
+        let kind = if !is_aggregate(tag.attr, tag.last) {
             // An enumeration: its enumerators follow as IDs, the value in
             // the place of the stack offset. One that is declared and not
             // defined has none, and what follows is not its.
-            if tag.flags & TAG_MEMBERS != 0 && !is_incomplete(tag.attr) {
+            if tag.flags & TAG_MEMBERS != 0 && !is_incomplete(tag.attr, tag.last) {
                 loop {
                     let e = self.read(at, Record::Id)?;
                     enumerators.push((e.name, e.last));
@@ -697,7 +697,7 @@ impl Types {
             }
             Kind::Enum
         } else {
-            if tag.flags & TAG_MEMBERS != 0 && !is_incomplete(tag.attr) {
+            if tag.flags & TAG_MEMBERS != 0 && !is_incomplete(tag.attr, tag.last) {
                 loop {
                     let m = self.read(at, Record::Member)?;
                     // A tagless type follows its member.
@@ -742,7 +742,7 @@ impl Types {
                 size: tag.last as u32,
                 members,
                 enumerators,
-                incomplete: is_incomplete(tag.attr),
+                incomplete: is_incomplete(tag.attr, tag.last),
             },
         );
         Ok(())
@@ -756,10 +756,10 @@ impl Types {
         }
         let tag = self.read(at, Record::Tag)?;
         let mut at = at + tag.length;
-        if tag.flags & TAG_MEMBERS == 0 || is_incomplete(tag.attr) {
+        if tag.flags & TAG_MEMBERS == 0 || is_incomplete(tag.attr, tag.last) {
             return Ok(at);
         }
-        let aggregate = is_aggregate(tag.attr);
+        let aggregate = is_aggregate(tag.attr, tag.last);
         loop {
             if aggregate {
                 let m = self.read(at, Record::Member)?;
