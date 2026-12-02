@@ -2010,28 +2010,6 @@ mod layout_heap_tests {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_guest_name_keeps_utf8_and_reads_anything_else_as_latin1() {
-        assert_eq!(guest_name(b"plain.txt"), "plain.txt");
-        assert_eq!(
-            guest_name("caf\u{e9}".as_bytes()),
-            "caf\u{e9}",
-            "valid UTF-8 as it is"
-        );
-        assert_eq!(
-            guest_name(b"caf\xE9"),
-            "caf\u{e9}",
-            "a lone 0xE9 is e-acute"
-        );
-        assert_eq!(
-            guest_name(b"\xC3"),
-            "\u{c3}",
-            "a truncated UTF-8 sequence is Latin-1"
-        );
-        assert_eq!(guest_name(b"a\xFFb"), "a\u{ff}b");
-        assert_eq!(guest_name(b""), "");
-        assert!(!guest_name(b"\x80\x81\xFE").contains('\u{fffd}'));
-    }
     use crate::memory::FlatMemory;
     use crate::sanitize::{PoisonReason, ShadowState};
 
@@ -2595,5 +2573,28 @@ mod tests {
         assert!(!guest_range_mapped(&mem, 0x10, 0x1000));
         assert!(!guest_range_mapped(&mem, 0x10, u64::from(u32::MAX)));
         assert!(!guest_range_mapped(&mem, 0, 1 << 32), "wider than u32");
+    }
+
+    #[test]
+    fn a_guest_name_keeps_utf8_and_reads_anything_else_as_latin1() {
+        assert_eq!(guest_name(b"plain.txt"), "plain.txt");
+        assert_eq!(
+            guest_name("caf\u{e9}".as_bytes()),
+            "caf\u{e9}",
+            "valid UTF-8 as it is"
+        );
+        assert_eq!(
+            guest_name(b"caf\xE9"),
+            "caf\u{e9}",
+            "a lone 0xE9 is e-acute"
+        );
+        assert_eq!(
+            guest_name(b"\xC3"),
+            "\u{c3}",
+            "a truncated UTF-8 sequence is Latin-1"
+        );
+        assert_eq!(guest_name(b"a\xFFb"), "a\u{ff}b");
+        assert_eq!(guest_name(b""), "");
+        assert!(!guest_name(b"\x80\x81\xFE").contains('\u{fffd}'));
     }
 }

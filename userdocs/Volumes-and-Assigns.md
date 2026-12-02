@@ -80,6 +80,13 @@ so a file found by listing can be opened, locked or matched by the same bytes,
 and a pattern like `\xE9#?` matches it. A name the host layer shows the guest
 (a directory listing of a host volume) is still given as UTF-8, as it was.
 
+Three limits. A name that happens to be valid UTF-8 is taken as UTF-8 even on a
+disk image, so the two Latin-1 bytes `0xC3 0xA9` (`Ã©` on an Amiga) are read as
+`é` and reach the disk as `0xE9`. The text of a command line given to
+`System()` or `Execute()` is carried to the command as text, so a Latin-1
+argument reaches it as UTF-8. And a host volume lists names to the guest as
+UTF-8, so a Latin-1 name made there comes back as its UTF-8 spelling.
+
 ## Amiga path syntax
 
 An Amiga path is `[Vol:]component[/component...]`:
