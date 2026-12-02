@@ -189,6 +189,30 @@ impl GuestMemory for Scratch {
     }
 }
 
+/// A name from the disk as text. Names on an Amiga disk are Latin-1: each
+/// byte is the character of that number, which a lossy UTF-8 reading would
+/// turn into U+FFFD (and the name could not be looked up again).
+pub(crate) fn latin1_string(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| char::from(b)).collect()
+}
+
+/// A name as the disk spells it. Text with a character beyond Latin-1 can't
+/// be a name on the disk, and is passed as UTF-8 so that the lookup fails
+/// cleanly rather than finding the wrong file.
+pub(crate) fn latin1_bytes(text: &str) -> Vec<u8> {
+    text.chars()
+        .map(|c| u8::try_from(u32::from(c)).ok())
+        .collect::<Option<Vec<u8>>>()
+        .unwrap_or_else(|| text.as_bytes().to_vec())
+}
+
+/// `fib_DirEntryType` of the `FileInfoBlock` a call left in `s`: above zero
+/// for a directory.
+fn fib_entry_type(s: &Scratch) -> i32 {
+    let at = FIB_AT as usize + 4;
+    i32::from_be_bytes(s.0[at..at + 4].try_into().expect("four bytes"))
+}
+
 /// Copies the service's `FileInfoBlock` out to the guest, turning the two
 /// BSTRs (`fib_FileName` at 8, `fib_Comment` at 144) into C strings.
 fn fib_out(mem: &mut dyn AddressSpace, fib_addr: u32, scratch: &Scratch) {
@@ -286,14 +310,10 @@ impl DosState {
         Some((cwd.vol, cwd.handle, name.to_string()))
     }
 
-    fn dev_amiga_path(&mut self, vol: usize, handle: u32) -> String {
+    fn dev_amiga_path(&self, vol: usize, handle: u32) -> String {
         let v = self.dev.volumes[vol].vol.clone();
         let rel = v.borrow_mut().lock_path(handle).unwrap_or_default();
-        format!(
-            "{}:{}",
-            self.dev.volumes[vol].name,
-            String::from_utf8_lossy(&rel)
-        )
+        format!("{}:{}", self.dev.volumes[vol].name, latin1_string(&rel))
     }
 
     /// Makes the guest `FileLock` for service lock `handle`.
@@ -331,7 +351,7 @@ impl DosState {
     ) -> Option<Result<u32, i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
         let mut s = Scratch::new(0);
-        let bptr = match s.put_name(rest.as_bytes()) {
+        let bptr = match s.put_name(&latin1_bytes(&rest)) {
             Ok(b) => b,
             Err(code) => return Some(Err(code)),
         };
@@ -559,7 +579,7 @@ impl DosState {
             _ => return Some(Err(crate::dosfile::ERROR_ACTION_NOT_KNOWN)),
         };
         let mut s = Scratch::new(0);
-        let bptr = match s.put_name(rest.as_bytes()) {
+        let bptr = match s.put_name(&latin1_bytes(&rest)) {
             Ok(b) => b,
             Err(code) => return Some(Err(code)),
         };
@@ -720,7 +740,7 @@ impl DosState {
     ) -> Option<Result<u32, i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
         let mut s = Scratch::new(0);
-        let bptr = match s.put_name(rest.as_bytes()) {
+        let bptr = match s.put_name(&latin1_bytes(&rest)) {
             Ok(b) => b,
             Err(code) => return Some(Err(code)),
         };
@@ -736,7 +756,7 @@ impl DosState {
     pub(crate) fn dev_delete(&self, name: &str) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
         let mut s = Scratch::new(0);
-        Some(s.put_name(rest.as_bytes()).and_then(|bptr| {
+        Some(s.put_name(&latin1_bytes(&rest)).and_then(|bptr| {
             done(self.dev_call(
                 vol,
                 action::DELETE_OBJECT,
@@ -760,8 +780,8 @@ impl DosState {
         };
         let mut s = Scratch::new(0);
         let names = s
-            .put_name(rest.as_bytes())
-            .and_then(|a| Ok((a, s.put_name2(rest2.as_bytes())?)));
+            .put_name(&latin1_bytes(&rest))
+            .and_then(|a| Ok((a, s.put_name2(&latin1_bytes(&rest2))?)));
         Some(names.and_then(|(from_name, to_name)| {
             done(self.dev_call(
                 vol,
@@ -776,7 +796,7 @@ impl DosState {
     pub(crate) fn dev_set_protection(&self, name: &str, mask: u32) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
         let mut s = Scratch::new(0);
-        Some(s.put_name(rest.as_bytes()).and_then(|bptr| {
+        Some(s.put_name(&latin1_bytes(&rest)).and_then(|bptr| {
             done(self.dev_call(
                 vol,
                 action::SET_PROTECT,
@@ -791,7 +811,7 @@ impl DosState {
         let (vol, base, rest) = self.dev_target(name)?;
         let mut s = Scratch::new(0);
         let names = s
-            .put_name(rest.as_bytes())
+            .put_name(&latin1_bytes(&rest))
             .and_then(|a| Ok((a, s.put_name2(comment)?)));
         Some(names.and_then(|(name_bptr, comment_bptr)| {
             done(self.dev_call(
@@ -813,7 +833,7 @@ impl DosState {
     ) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
         let mut s = Scratch::new(0);
-        let bptr = match s.put_name(rest.as_bytes()) {
+        let bptr = match s.put_name(&latin1_bytes(&rest)) {
             Ok(b) => b,
             Err(code) => return Some(Err(code)),
         };
@@ -828,12 +848,131 @@ impl DosState {
         )))
     }
 
+    /// Whether `addr` is a lock on a device volume.
+    pub(crate) fn is_device_lock(&self, addr: u32) -> bool {
+        self.dev.locks.contains_key(&addr)
+    }
+
+    /// The current directory's Amiga path (`DH0:sub`), when it is on a device
+    /// volume.
+    pub(crate) fn dev_cwd_path(&self) -> Option<String> {
+        let cwd = self.dev.cwd?;
+        Some(self.dev_amiga_path(cwd.vol, cwd.handle))
+    }
+
+    /// Whether the device lock `addr` is a directory; `None` if it is not a
+    /// device lock.
+    pub(crate) fn dev_lock_is_dir(&self, addr: u32) -> Option<bool> {
+        let lock = *self.dev.locks.get(&addr)?;
+        let mut s = Scratch::new(0);
+        let (res1, _) = self.dev_call(
+            lock.vol,
+            action::EXAMINE_OBJECT,
+            [lock.handle, FIB_AT / 4, 0, 0, 0, 0, 0],
+            &mut s,
+        );
+        (res1 == DOSTRUE).then(|| fib_entry_type(&s) > 0)
+    }
+
+    /// The names in the directory the device lock `addr` is, each with
+    /// whether it is a directory itself, in the order the directory holds
+    /// them; `None` if `addr` is not a device lock.
+    pub(crate) fn dev_list_dir(&self, addr: u32) -> Option<Result<Vec<(String, bool)>, i32>> {
+        let lock = *self.dev.locks.get(&addr)?;
+        let mut s = Scratch::new(0);
+        let args = [lock.handle, FIB_AT / 4, 0, 0, 0, 0, 0];
+        let (res1, res2) = self.dev_call(lock.vol, action::EXAMINE_OBJECT, args, &mut s);
+        if res1 != DOSTRUE {
+            return Some(Err(res2 as i32));
+        }
+        if fib_entry_type(&s) <= 0 {
+            return Some(Err(crate::dosfile::ERROR_OBJECT_WRONG_TYPE));
+        }
+        let mut out = Vec::new();
+        loop {
+            // fib_DiskKey, which the service wrote, is where it resumes.
+            let (res1, res2) = self.dev_call(lock.vol, action::EXAMINE_NEXT, args, &mut s);
+            if res1 != DOSTRUE {
+                return Some(if res2 == err::NO_MORE_ENTRIES {
+                    Ok(out)
+                } else {
+                    Err(res2 as i32)
+                });
+            }
+            let at = FIB_AT as usize + 8;
+            let len = (s.0[at] as usize).min(107);
+            let name = latin1_string(&s.0[at + 1..at + 1 + len]);
+            out.push((name, fib_entry_type(&s) > 0));
+        }
+    }
+
+    /// Fills the `FileInfoBlock` at `fib_addr` for the entry `entry` of the
+    /// directory the device lock `dir_addr` is, or for the lock's own object
+    /// when `entry` is `None`, and sets `fib_FileName` to `display_name` (an
+    /// `AnchorPath` reports a volume root's name as blank, as a lock
+    /// reports it as the volume's). `None` if `dir_addr` is not a device lock.
+    pub(crate) fn dev_anchor_fib(
+        &self,
+        mem: &mut dyn AddressSpace,
+        dir_addr: u32,
+        entry: Option<&str>,
+        fib_addr: u32,
+        display_name: &str,
+    ) -> Option<Result<(), i32>> {
+        let lock = *self.dev.locks.get(&dir_addr)?;
+        let mut s = Scratch::new(0);
+        let mut target = lock.handle;
+        let mut found = None;
+        if let Some(entry) = entry {
+            let bptr = match s.put_name(&latin1_bytes(&entry)) {
+                Ok(b) => b,
+                Err(code) => return Some(Err(code)),
+            };
+            let (res1, res2) = self.dev_call(
+                lock.vol,
+                action::LOCATE_OBJECT,
+                [lock.handle, bptr, 0, 0, 0, 0, 0],
+                &mut s,
+            );
+            if res2 != 0 {
+                return Some(Err(res2 as i32));
+            }
+            target = res1;
+            found = Some(res1);
+        }
+        let (res1, res2) = self.dev_call(
+            lock.vol,
+            action::EXAMINE_OBJECT,
+            [target, FIB_AT / 4, 0, 0, 0, 0, 0],
+            &mut s,
+        );
+        if let Some(handle) = found {
+            self.dev_call(
+                lock.vol,
+                action::FREE_LOCK,
+                [handle, 0, 0, 0, 0, 0, 0],
+                &mut s,
+            );
+        }
+        if res1 != DOSTRUE {
+            return Some(Err(res2 as i32));
+        }
+        fib_out(mem, fib_addr, &s);
+        let name = latin1_bytes(display_name);
+        let n = name.len().min(107);
+        for (i, b) in name[..n].iter().enumerate() {
+            mem.write_u8(fib_addr.wrapping_add(8 + i as u32), *b);
+        }
+        mem.write_u8(fib_addr.wrapping_add(8 + n as u32), 0);
+        Some(Ok(()))
+    }
+
     /// The whole of the file `name` names, for `LoadSeg`; `None` if `name` is
     /// not on a device volume.
     pub(crate) fn dev_read_file(&mut self, name: &str) -> Option<Result<Vec<u8>, i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
         let mut s = Scratch::new(0);
-        let bptr = match s.put_name(rest.as_bytes()) {
+        let bptr = match s.put_name(&latin1_bytes(&rest)) {
             Ok(b) => b,
             Err(code) => return Some(Err(code)),
         };
