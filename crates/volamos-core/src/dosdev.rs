@@ -368,15 +368,24 @@ impl DosState {
     /// target leads, through any further assigns, onto a volume held in a
     /// disk image: the same path spelled on that volume (`C:foo` with `C:`
     /// assigned to `DH0:C` is `DH0:C/foo`). `None` otherwise, which is every
-    /// assign onto a host directory. Only an assign's first target is
-    /// followed: a multi-assign that mixes host and disk-image directories
-    /// searches the host ones, as before.
+    /// assign onto a host directory. Only an assign with a single target is
+    /// followed: a multi-assign is left to the host search, as before.
     fn dev_through_assign(&self, name: &str, rest: &str) -> Option<String> {
         const MAX_DEPTH: usize = 8;
+        if self.dev.volumes.is_empty() {
+            return None;
+        }
         let vfs = self.vfs.as_ref()?;
         let (mut name, mut rest) = (name.to_string(), rest.to_string());
         for _ in 0..MAX_DEPTH {
             if vfs.find_volume(&name).is_some() {
+                return None;
+            }
+            // A multi-assign searches several directories in order, and one
+            // that has a directory on a disk image as well as host ones is
+            // left to the host search: only an assign with a single target
+            // is followed onto a volume.
+            if vfs.assign_target_count(&name)? != 1 {
                 return None;
             }
             let target = vfs.assign_target(&name)?;
@@ -1974,6 +1983,11 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(dos.read(fh, 64).unwrap(), b"nested content");
+        // A multi-assign keeps searching the host directories, as before,
+        // even when its first target is on the image.
+        let vfs = dos.vfs.as_mut().unwrap();
+        vfs.set_assign("MULTI", vec!["DH0:sub".to_string(), "SYS:".to_string()]);
+        assert!(dos.dev_canonical_name("MULTI:nested.txt").is_none());
         assert!(dos.dev_canonical_name("HOSTCOPY:x").is_none());
         assert!(dos.dev_canonical_name("NOSUCH:x").is_none());
     }
