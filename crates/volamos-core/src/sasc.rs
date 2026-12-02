@@ -341,6 +341,8 @@ const MEM_AGGRN: u8 = 0x02;
 /// another's members (and has not the `TAG_PRESENT` bit a TAG has).
 const TAG_SYMBOLIC: u8 = 0x04;
 const TAG_PRESENT: u8 = 0x08;
+/// A TAG's, and a `SymbolicTag`'s, "another follows in the chain".
+const TAG_NEXT: u8 = 0x02;
 /// The length of a `SymbolicTag` record.
 const SYMBOLIC_SIZE: usize = 5;
 /// The most tags one inside another: no real declaration is this deep, and a
@@ -509,6 +511,14 @@ impl Types {
             if flags & !known != 0 {
                 return Err(Unsupported);
             }
+        }
+        // A tagless type follows the member: it has no TAG or typedef of its
+        // own named, and is not a bit-field.
+        if kind == Record::Member
+            && flags & MEM_AGGRN != 0
+            && flags & (MEM_FLAGS.aggr | MEM_FLAGS.typedef | MEM_BITFIELD) != 0
+        {
+            return Err(Unsupported);
         }
         let has = |bit: fn(&Flags) -> u8| fb.is_some_and(|f| flags & bit(f) != 0);
         let name = string_at(&self.strings, usize::from(u16_at(area, at + 3)?));
@@ -856,7 +866,11 @@ fn skip_tags(types: &Types, at: usize) -> Option<usize> {
     loop {
         let flags = *types.area.get(at)?;
         if flags & TAG_SYMBOLIC != 0 && flags & TAG_PRESENT == 0 {
-            // A pointer to a tagless tag nested in another's members.
+            // A pointer to a tagless tag nested in another's members. Nothing
+            // else is known to be set in one.
+            if flags & !(TAG_SYMBOLIC | TAG_NEXT) != 0 {
+                return None;
+            }
             at = at.checked_add(SYMBOLIC_SIZE)?;
             if at > types.area.len() {
                 return None;
@@ -864,7 +878,7 @@ fn skip_tags(types: &Types, at: usize) -> Option<usize> {
         } else {
             at = types.tag_end(at, 0).ok()?;
         }
-        if flags & ID_NEXT == 0 {
+        if flags & TAG_NEXT == 0 {
             return Some(at);
         }
     }
@@ -1654,6 +1668,32 @@ mod tests {
                 "last:int@reg6"
             ]
         );
+    }
+
+    #[test]
+    fn a_member_cannot_be_tagless_and_name_a_tag_a_typedef_or_be_a_bit_field() {
+        let record = |flags: u8| {
+            let mut area = vec![flags, 0, 0, 0, 0, 0, 0, 0, 0x02, 0, 0, 0, 0];
+            area.extend([0; 6]);
+            Types::new(area, b"m\0".to_vec())
+        };
+        assert!(record(MEM_AGGRN).read(0, Record::Member).is_ok());
+        for other in [MEM_FLAGS.aggr, MEM_FLAGS.typedef, MEM_BITFIELD] {
+            assert!(
+                record(MEM_AGGRN | other).read(0, Record::Member).is_err(),
+                "{other:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_in_a_chain_of_tags_with_unknown_flags_ends_the_walk() {
+        // A SymbolicTag with a flag nothing knows: not skipped by guessing.
+        let types = Types::new(vec![0x24, 0, 0, 0, 0x20], b"\0".to_vec());
+        assert_eq!(skip_tags(&types, 0), None);
+        // A plain one ends the chain after its 5 bytes.
+        let types = Types::new(vec![0x04, 0, 0, 0, 0x20], b"\0".to_vec());
+        assert_eq!(skip_tags(&types, 0), Some(5));
     }
 
     #[test]
