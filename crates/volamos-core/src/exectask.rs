@@ -1710,6 +1710,22 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     // that too.
     let cli = crate::guestmem::addr_from_bptr(ctx.mem.read_u32(task + PR_CLI_OFFSET));
     if cli != 0 {
+        // Its command path (`cli_CommandDir`) goes with it: the lock and the
+        // node of each directory (`seed_command_dirs`, or a `Path ADD`).
+        let mut node = ctx.mem.read_u32(cli + CLI_COMMAND_DIR_OFFSET);
+        for _ in 0..1024 {
+            if node == 0 {
+                break;
+            }
+            let at = crate::guestmem::addr_from_bptr(node);
+            let (next, lock) = (ctx.mem.read_u32(at), ctx.mem.read_u32(at + 4));
+            if lock != 0 {
+                ctx.dos
+                    .unlock(ctx.heap, crate::guestmem::addr_from_bptr(lock));
+            }
+            let _ = ctx.heap.free(at);
+            node = next;
+        }
         let name_bstr =
             crate::guestmem::addr_from_bptr(ctx.mem.read_u32(cli + CLI_COMMAND_NAME_OFFSET));
         ctx.heap

@@ -537,11 +537,12 @@ fn parse_max_instructions_arg(s: &str) -> Result<u64, String> {
     config::parse_instruction_count("--max-instructions", s)
 }
 
-/// Parses a `--read-only NAME` argument.
-fn parse_path_arg(s: &str) -> Result<Vec<String>, String> {
-    config::path_dirs(s).map_err(|e| e.replace("PATH", "--path"))
+/// Parses a `--path DIR` argument.
+fn parse_path_arg(s: &str) -> Result<String, String> {
+    config::path_dir(s).map_err(|e| e.replace("PATH", "--path"))
 }
 
+/// Parses a `--read-only NAME` argument.
 fn parse_read_only_arg(s: &str) -> Result<String, String> {
     config::read_only_name(s).map_err(|e| e.replace("READ_ONLY", "--read-only"))
 }
@@ -753,16 +754,15 @@ struct Cli {
     /// Add a directory to the command search path (repeatable)
     #[arg(
         long = "path",
-        value_name = "DIR[+DIR...]",
+        value_name = "DIR",
         value_parser = parse_path_arg,
         help_heading = "Filesystem",
-        long_help = "Add Amiga directories to the command search path (repeatable; join \
-                      several with '+'). A bare command name given to System(), Execute() or \
+        long_help = "Add Amiga directories to the command search path (repeatable). A bare command name given to System(), Execute() or \
                       Run is looked for in the current directory, then in these directories \
                       in the order given, then in C:, as a Shell does with the list the Path \
                       command builds. A guest's own Path ADD/RESET edits the same list."
     )]
-    path: Vec<Vec<String>>,
+    path: Vec<String>,
 
     /// Stop the run after SECONDS of host time (exit 97)
     #[arg(
@@ -1656,7 +1656,7 @@ fn cli_to_raw(cli: Cli) -> RawParsedArgs {
         assigns: cli.assign,
         vars: cli.var,
         read_only: cli.read_only,
-        path: cli.path.into_iter().flatten().collect(),
+        path: cli.path,
         timeout: cli.timeout,
         max_instructions: cli.max_instructions,
         cwd: cli.cwd,

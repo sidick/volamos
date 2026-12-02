@@ -1275,8 +1275,9 @@ impl DosState {
                 }
             }
         }
+        // An entry that can't be read is skipped, as a shell does.
         for dir in self.command_dirs.clone() {
-            if let Some(source) = self.find_in_dir(&dir, program)? {
+            if let Ok(Some(source)) = self.find_in_dir(&dir, program) {
                 return Ok(source);
             }
         }
@@ -1342,8 +1343,9 @@ impl DosState {
     /// Reads the command path (`cli_CommandDir`) of the process `task` into
     /// [`DosState::command_dirs`], so a `Path ADD` or `Path RESET` the guest
     /// has done is what the next command is looked for in. A task without a
-    /// CLI leaves what was there.
+    /// CLI has no command path.
     pub(crate) fn refresh_command_dirs(&mut self, mem: &dyn AddressSpace, task: u32) {
+        self.command_dirs.clear();
         if mem.read_u8(task + 8) != crate::exectask::NT_PROCESS {
             return;
         }
@@ -1381,22 +1383,25 @@ impl DosState {
         task: u32,
         dirs: &[String],
     ) -> Vec<String> {
-        self.command_dirs = dirs.to_vec();
+        self.command_dirs.clear();
         if mem.read_u8(task + 8) != crate::exectask::NT_PROCESS {
-            return Vec::new();
+            return dirs.to_vec();
         }
         let cli = mem.read_u32(task + crate::exectask::PR_CLI_OFFSET);
         if cli == 0 {
-            return Vec::new();
+            return dirs.to_vec();
         }
         let mut failed = Vec::new();
         // Built from the last directory back, each node pointing at the one
         // after it.
         let mut next = 0;
         for dir in dirs.iter().rev() {
-            let lock = self.lock(heap, mem, dir, crate::doslock::SHARED_LOCK);
-            let node = heap.alloc(mem, 8).ok();
-            let (Ok(lock), Some(node)) = (lock, node) else {
+            let Ok(lock) = self.lock(heap, mem, dir, crate::doslock::SHARED_LOCK) else {
+                failed.push(dir.clone());
+                continue;
+            };
+            let Ok(node) = heap.alloc(mem, 8) else {
+                self.unlock(heap, addr_from_bptr(lock));
                 failed.push(dir.clone());
                 continue;
             };
@@ -1409,11 +1414,9 @@ impl DosState {
             addr_from_bptr(cli) + crate::exectask::CLI_COMMAND_DIR_OFFSET,
             next,
         );
-        self.command_dirs = dirs
-            .iter()
-            .filter(|d| !failed.contains(d))
-            .cloned()
-            .collect();
+        // As the guest now has them: by the names the locks give, which a
+        // relative directory takes from where it was when it was locked.
+        self.refresh_command_dirs(mem, task);
         failed
     }
 
@@ -2799,10 +2802,10 @@ mod tests {
         dos.refresh_command_dirs(&mem, task);
         assert_eq!(dos.command_dirs, ["DH0:sub"]);
 
-        // A plain task (no CLI) leaves the list alone.
+        // A plain task (no CLI) has no command path, not the last one's.
         mem.write_u8(0x6000 + 8, 1);
         dos.refresh_command_dirs(&mem, task);
-        assert_eq!(dos.command_dirs, ["DH0:sub"]);
+        assert!(dos.command_dirs.is_empty());
     }
 
     #[test]

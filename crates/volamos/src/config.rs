@@ -230,7 +230,7 @@ pub(crate) fn parse(source: &str) -> Result<Overrides, String> {
                 overrides.read_only.push(name);
             }
             "PATH" => {
-                overrides.path.extend(path_dirs(value).map_err(with_line)?);
+                overrides.path.push(path_dir(value).map_err(with_line)?);
             }
             "VAR" => {
                 // Trimmed like the outer `KEY = VALUE`, so `VAR = A = 1`
@@ -712,18 +712,14 @@ pub(crate) fn parse_instruction_count(key: &str, value: &str) -> Result<u64, Str
     }
 }
 
-/// A `PATH`/`--path` value: one or more Amiga directory paths joined with
-/// `+` (`SYS:Tools+WORK:bin`), in search order.
-pub(crate) fn path_dirs(value: &str) -> Result<Vec<String>, String> {
-    let dirs: Vec<String> = value
-        .split('+')
-        .map(|d| d.trim().to_string())
-        .filter(|d| !d.is_empty())
-        .collect();
-    if dirs.is_empty() {
-        return Err(format!("PATH expects directory paths, got {value:?}"));
+/// A `PATH`/`--path` value: one Amiga directory path. (Not split on `+`:
+/// it is a legal character in an Amiga name, and the key is repeatable.)
+pub(crate) fn path_dir(value: &str) -> Result<String, String> {
+    let dir = value.trim();
+    if dir.is_empty() {
+        return Err(format!("PATH expects a directory path, got {value:?}"));
     }
-    Ok(dirs)
+    Ok(dir.to_string())
 }
 
 /// A `READ_ONLY`/`--read-only` value: a volume or assign name, with or
@@ -790,17 +786,17 @@ mod tests {
 
     #[test]
     fn path_lines_add_command_directories_in_order_and_higher_sources_come_first() {
-        let file = parse("PATH=SYS:Tools+WORK:bin\nPATH = SC:C\n").unwrap();
-        assert_eq!(file.path, ["SYS:Tools", "WORK:bin", "SC:C"]);
+        let file = parse("PATH=SYS:Tools\nPATH=WORK:C++/bin\nPATH = SC:C\n").unwrap();
+        assert_eq!(file.path, ["SYS:Tools", "WORK:C++/bin", "SC:C"]);
         let cli = parse("PATH=T:mine\n").unwrap();
         // The CLI is the higher source: its directories are searched first.
         assert_eq!(
             merge(cli, file).path,
-            ["T:mine", "SYS:Tools", "WORK:bin", "SC:C"]
+            ["T:mine", "SYS:Tools", "WORK:C++/bin", "SC:C"]
         );
-        let err = parse("PATH=+ +\n").unwrap_err();
+        let err = parse("PATH=  \n").unwrap_err();
         assert!(
-            err.to_string().contains("PATH expects directory paths"),
+            err.to_string().contains("PATH expects a directory path"),
             "{err}"
         );
     }

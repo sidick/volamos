@@ -2,7 +2,7 @@
 
 ```
 volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target...]]...
-        [--read-only NAME]... [--path DIR[+DIR...]]... [--var NAME=VALUE]... [--term-escapes auto|on|off] [--term-charset auto|on|off]
+        [--read-only NAME]... [--path DIR]... [--var NAME=VALUE]... [--term-escapes auto|on|off] [--term-charset auto|on|off]
         [--key HOSTKEY=AMIGAKEY]...
         [--cwd AMIGAPATH] [--auto-assign HOSTDIR] [--defaults|--no-defaults]
         [--volumes-dir HOSTDIR] [--stack SIZE] [--ram SIZE] [--chip SIZE] [--fast SIZE]
@@ -157,7 +157,7 @@ A name that isn't a volume or assign is an error (exit `98`), and one
 with a path in it (`WORK:sub`) a usage error (exit `2`). The `.volamos`
 key is `READ_ONLY`.
 
-## `--path DIR[+DIR...]`
+## `--path DIR`
 
 Adds directories to the command search path. A bare command name given to
 `System()`, `Execute()` or `Run` (so what a tool such as `smake` runs,
@@ -166,11 +166,12 @@ directory, then in these directories in the order given, then in `C:`, as a
 Shell does with the list the `Path` command builds. Each directory is an
 Amiga path (`SYS:Tools`, `WORK:bin`, a directory on a
 [mounted disk image](Volumes-and-Assigns.md#disk-image-volumes)), and
-`--path` can be repeated or join several with `+`. A directory that can't
-be locked is a warning (it is left out), not an error.
+`--path` can be repeated for several. A directory that can't be locked is a
+warning (it is left out), not an error, and one that can't be read when a
+command is looked for is skipped.
 
 ```sh
-volamos -V SC:/home/me/sasc --path SC:c+SC:bin smake
+volamos -V SC:/home/me/sasc --path SC:c --path SC:bin smake
 ```
 
 The list is the initial process's `cli_CommandDir`, so the real `Path`
