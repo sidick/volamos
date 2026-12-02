@@ -1250,6 +1250,32 @@ impl DosState {
                 Err(code) => return Err(code),
             }
         }
+        // C: a multi-assign with a directory on such a volume among its
+        // others: each is tried in turn, as the host's are.
+        if !program.contains(':')
+            && let Some(targets) = self.vfs.as_ref().and_then(|v| v.assign_target_list("C"))
+            && targets.len() > 1
+            && targets.iter().any(|t| self.names_device_volume(t))
+        {
+            for target in targets {
+                let path = if target.ends_with([':', '/']) {
+                    format!("{target}{program}")
+                } else {
+                    format!("{target}/{program}")
+                };
+                if let Some(found) = self.read_device_command(&path) {
+                    match found {
+                        Ok(source) => return Ok(source),
+                        Err(code) if is_missing(code) => {}
+                        Err(code) => return Err(code),
+                    }
+                } else if let Some(vfs) = self.vfs.as_ref()
+                    && let Ok(host) = vfs.resolve(&path, ResolveMode::MustExist)
+                {
+                    return Ok(ProgramSource::Host(host));
+                }
+            }
+        }
         // C: may itself be an assign onto such a volume.
         if !program.contains(':')
             && let Some(found) = self.read_device_command(&format!("C:{program}"))
@@ -2467,6 +2493,31 @@ mod tests {
             assert_eq!(program.device_dir().as_deref(), Some("DH0:sub/"));
         }
         assert_eq!(seen.len(), 2);
+    }
+
+    #[test]
+    fn a_multi_assign_c_is_searched_across_the_host_and_an_image_in_order() {
+        let (mut dos, seen) = device_system();
+        let host = format!("volamos-multi-c-{}", std::process::id());
+        let host_path = std::env::temp_dir().join(&host);
+        fs::write(&host_path, tiny_single_hunk_file()).unwrap();
+        dos.vfs
+            .as_mut()
+            .unwrap()
+            .set_assign("C", vec!["SYS:".to_string(), "DH0:sub".to_string()]);
+        // On the host (the first target)...
+        assert_eq!(dos.system(&host, true), 7);
+        // ...and, not being there, on the image (the second).
+        assert_eq!(dos.system("nested.txt", true), 7);
+        // Nowhere.
+        assert_eq!(dos.system("nowhere-at-all", true), -1);
+        fs::remove_file(&host_path).unwrap();
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 2);
+        assert!(matches!(&seen[0].0, ProgramSource::Host(p) if p.ends_with(&host)));
+        assert!(
+            matches!(&seen[1].0, ProgramSource::Device { name, .. } if name == "DH0:sub/nested.txt")
+        );
     }
 
     #[test]
