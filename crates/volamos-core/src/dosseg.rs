@@ -1253,8 +1253,8 @@ impl DosState {
         // C: a multi-assign with a directory on such a volume among its
         // others: each is tried in turn, as the host's are.
         if !program.contains(':')
+            && self.vfs.as_ref().and_then(|v| v.assign_target_count("C")) > Some(1)
             && let Some(targets) = self.vfs.as_ref().and_then(|v| v.assign_target_list("C"))
-            && targets.len() > 1
             && targets.iter().any(|t| self.names_device_volume(t))
         {
             for target in targets {
@@ -1263,7 +1263,13 @@ impl DosState {
                 } else {
                     format!("{target}/{program}")
                 };
-                if let Some(found) = self.read_device_command(&path) {
+                // A target on a volume held in a disk image has to name it:
+                // a relative one is the host's, not the device current
+                // directory's.
+                if target.contains(':')
+                    && self.names_device_volume(&target)
+                    && let Some(found) = self.read_device_command(&path)
+                {
                     match found {
                         Ok(source) => return Ok(source),
                         Err(code) if is_missing(code) => {}
@@ -1271,10 +1277,13 @@ impl DosState {
                     }
                 } else if let Some(vfs) = self.vfs.as_ref()
                     && let Ok(host) = vfs.resolve(&path, ResolveMode::MustExist)
+                    && host.is_file()
                 {
                     return Ok(ProgramSource::Host(host));
                 }
             }
+            // Every directory was tried.
+            return Err(ERROR_OBJECT_NOT_FOUND);
         }
         // C: may itself be an assign onto such a volume.
         if !program.contains(':')
@@ -2515,6 +2524,36 @@ mod tests {
         let seen = seen.borrow();
         assert_eq!(seen.len(), 2);
         assert!(matches!(&seen[0].0, ProgramSource::Host(p) if p.ends_with(&host)));
+        assert!(
+            matches!(&seen[1].0, ProgramSource::Device { name, .. } if name == "DH0:sub/nested.txt")
+        );
+    }
+
+    #[test]
+    fn a_multi_assign_c_skips_a_directory_and_can_start_on_the_image() {
+        let (mut dos, seen) = device_system();
+        let dir = std::env::temp_dir().join(format!("volamos-multi-dir-{}", std::process::id()));
+        fs::create_dir_all(dir.join("readme.txt")).unwrap();
+        let sys_dir = format!("SYS:{}", dir.file_name().unwrap().to_string_lossy());
+        // The host's `readme.txt` is a directory: not a program, so on to the
+        // image, which has one.
+        dos.vfs
+            .as_mut()
+            .unwrap()
+            .set_assign("C", vec![sys_dir, "DH0:".to_string()]);
+        let first = dos.system("readme.txt", true);
+        // Image first: its program is found before the host is looked at.
+        dos.vfs
+            .as_mut()
+            .unwrap()
+            .set_assign("C", vec!["DH0:sub".to_string(), "SYS:".to_string()]);
+        let second = dos.system("nested.txt", true);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((first, second), (7, 7));
+        let seen = seen.borrow();
+        assert!(
+            matches!(&seen[0].0, ProgramSource::Device { name, .. } if name == "DH0:readme.txt")
+        );
         assert!(
             matches!(&seen[1].0, ProgramSource::Device { name, .. } if name == "DH0:sub/nested.txt")
         );
