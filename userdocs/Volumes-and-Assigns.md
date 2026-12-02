@@ -92,7 +92,8 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   soft link is followed from its own directory, from the volume root
   (`:path`), or if it spells out the volume's own name or label
   (`DH0:Tools/x`, whichever case); one that names another volume or an assign
-  is "object not found", and a chain of more than 16 soft links is error 217.
+  is "object not found" (an assign onto the volume counts as another name, so
+  `TOOLS:x` in a link on `DH0:` isn't followed), and a chain of more than 16 soft links is error 217.
   `MakeLink` creates both kinds on a writable image (a hard link needs both
   ends on the one volume, error 212 otherwise), `ReadLink` gives the stored
   path, and `DeleteFile` and `Rename` act on the link itself.

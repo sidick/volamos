@@ -1056,19 +1056,12 @@ fn map_format_error<E>(e: &FormatError<E>) -> u32 {
 // Guest memory helpers (§7)
 // ---------------------------------------------------------------------------
 
-/// Decode a BSTR (BCPL string: length byte, then that many Latin-1
-/// bytes) reached through a BPTR (`addr = bptr << 2`). `None` if even
-/// the length byte is unreadable.
-///
-/// If the declared length runs past what the containing span can supply
-/// -- a hostile length byte, or a string that runs off the end of mapped
-/// RAM -- this clips to what is actually there rather than failing the
-/// whole read, per §7's "BSTR length bytes clipped to what the
-/// containing guest RAM span can actually supply".
-/// A NUL-terminated string at the byte address `addr`, at most 512 bytes.
+/// A NUL-terminated string at the byte address `addr`, at most 16 KiB (more
+/// than any soft link holds, so the filesystem's own length limit answers a
+/// long path).
 fn read_cstr(mem: &dyn GuestMemory, addr: u32) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    for i in 0..512u32 {
+    for i in 0..16384u32 {
         let b = *mem.read_bytes(addr.wrapping_add(i), 1)?.first()?;
         if b == 0 {
             return Some(out);
@@ -1078,6 +1071,15 @@ fn read_cstr(mem: &dyn GuestMemory, addr: u32) -> Option<Vec<u8>> {
     None
 }
 
+/// Decode a BSTR (BCPL string: length byte, then that many Latin-1
+/// bytes) reached through a BPTR (`addr = bptr << 2`). `None` if even
+/// the length byte is unreadable.
+///
+/// If the declared length runs past what the containing span can supply
+/// -- a hostile length byte, or a string that runs off the end of mapped
+/// RAM -- this clips to what is actually there rather than failing the
+/// whole read, per §7's "BSTR length bytes clipped to what the
+/// containing guest RAM span can actually supply".
 fn read_bstr(mem: &dyn GuestMemory, bptr: u32) -> Option<Vec<u8>> {
     let addr = bptr.wrapping_mul(4);
     let len = *mem.read_bytes(addr, 1)?.first()? as u32;
@@ -3446,5 +3448,51 @@ pub(crate) mod tests {
         let n = put_bstr(&mut mem, 0x2000, b"toroot");
         let (r1, r2) = vol.execute(action::MAKE_LINK, [0, n, 0, 0, 0, 0, 0], &mut mem);
         assert_eq!((r1, r2), (DOSFALSE, err::OBJECT_WRONG_TYPE));
+    }
+
+    #[test]
+    fn a_hard_link_to_a_directory_and_a_chain_of_sixteen_soft_links() {
+        let mut vol = open_rw();
+        let mut mem = ram();
+        let sub = put_bstr(&mut mem, 0x2300, b"sub");
+        let (lock, _) = vol.execute(action::LOCATE_OBJECT, args3(0, sub, 0), &mut mem);
+        let n = put_bstr(&mut mem, 0x2000, b"dirlink");
+        assert_eq!(
+            vol.execute(action::MAKE_LINK, [0, n, lock, 0, 0, 0, 0], &mut mem),
+            (DOSTRUE, 0)
+        );
+        assert_eq!(
+            contents(&mut vol, &mut mem, b"dirlink/nested.txt").unwrap(),
+            b"nested content"
+        );
+        // l1 -> readme.txt, l2 -> l1, ...: sixteen links resolve, seventeen don't.
+        soft_link(&mut vol, &mut mem, b"l1", b"readme.txt");
+        for i in 2..=17 {
+            let name = format!("l{i}");
+            let target = format!("l{}", i - 1);
+            soft_link(&mut vol, &mut mem, name.as_bytes(), target.as_bytes());
+        }
+        assert_eq!(
+            contents(&mut vol, &mut mem, b"l16").unwrap(),
+            b"hello, pktvol"
+        );
+        assert_eq!(
+            contents(&mut vol, &mut mem, b"l17"),
+            Err(err::TOO_MANY_LEVELS)
+        );
+        let n = put_bstr(&mut mem, 0x2400, b"l17");
+        let (r1, r2) = vol.execute(action::LOCATE_OBJECT, args3(0, n, 0), &mut mem);
+        assert_eq!((r1, r2), (DOSFALSE, err::TOO_MANY_LEVELS));
+    }
+
+    #[test]
+    fn a_soft_link_path_too_long_for_the_disk_is_line_too_long() {
+        let mut vol = open_rw();
+        let mut mem = ram();
+        let long = vec![b'a'; 700];
+        let n = put_bstr(&mut mem, 0x2000, b"long");
+        mem.0[0x4000..0x4000 + 700].copy_from_slice(&long);
+        let (r1, r2) = vol.execute(action::MAKE_LINK, [0, n, 0x4000, 1, 0, 0, 0], &mut mem);
+        assert_eq!((r1, r2), (DOSFALSE, err::LINE_TOO_LONG));
     }
 }
