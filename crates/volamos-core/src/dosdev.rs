@@ -346,6 +346,34 @@ impl DosState {
         v.borrow_mut().execute(action, args, scratch)
     }
 
+    /// The device volume a volume name (no colon) reaches: the name it was
+    /// mounted under, or failing that the label the disk carries (what
+    /// `Relabel` changes), as `DH0:` and `Work:` both name a hard disk on an
+    /// Amiga. A host volume or an assign of that name comes first, so a disk
+    /// can't take a name the user has given something else.
+    fn dev_volume_named(&self, name: &str) -> Option<usize> {
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(idx) = self
+            .dev
+            .volumes
+            .iter()
+            .position(|v| v.name.eq_ignore_ascii_case(name))
+        {
+            return Some(idx);
+        }
+        if self.vfs.as_ref().is_some_and(|vfs| vfs.claims_name(name)) {
+            return None;
+        }
+        let wanted = latin1_bytes(name);
+        self.dev.volumes.iter().position(|v| {
+            v.vol
+                .try_borrow_mut()
+                .is_ok_and(|mut vol| vol.name().eq_ignore_ascii_case(&wanted))
+        })
+    }
+
     /// Which device volume `name` is on, the service lock it is relative to
     /// (`0`, the root, for a `NAME:` name) and the part the service reads.
     fn dev_target(&self, name: &str) -> Option<(usize, u32, String)> {
@@ -362,12 +390,7 @@ impl DosState {
                 let cwd = self.dev.cwd?;
                 return Some((cwd.vol, 0, rest.to_string()));
             }
-            let Some(idx) = self
-                .dev
-                .volumes
-                .iter()
-                .position(|v| v.name.eq_ignore_ascii_case(vol))
-            else {
+            let Some(idx) = self.dev_volume_named(vol) else {
                 // An assign onto a volume held in a disk image (`C:` for
                 // `DH0:C`) goes where its target does.
                 let through = self.dev_through_assign(vol, rest)?;
@@ -410,12 +433,7 @@ impl DosState {
                 format!("{target}/{rest}")
             };
             let (next, next_rest) = joined.split_once(':')?;
-            if self
-                .dev
-                .volumes
-                .iter()
-                .any(|v| v.name.eq_ignore_ascii_case(next))
-            {
+            if self.dev_volume_named(next).is_some() {
                 return Some(joined);
             }
             (name, rest) = (next.to_string(), next_rest.to_string());
@@ -1134,10 +1152,7 @@ impl DosState {
     /// does. A name with no colon names no device here.
     fn dev_volume_index(&self, name: &str) -> Option<usize> {
         let (volume, _) = name.split_once(':')?;
-        self.dev
-            .volumes
-            .iter()
-            .position(|v| v.name.eq_ignore_ascii_case(volume))
+        self.dev_volume_named(volume)
     }
 
     /// A whole-volume packet action: `Ok(())` or the `IoErr()` code.
@@ -2340,5 +2355,49 @@ mod tests {
             dos.make_link_soft("DH0:l", "readme.txt"),
             Err(err::WRITE_PROTECTED as i32)
         );
+    }
+
+    #[test]
+    fn a_volume_is_reached_by_its_label_as_well_as_its_mount_name() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        // The disk is labelled `TestVol`.
+        let by_label = dos
+            .lock(&mut heap, &mut mem, "testvol:readme.txt", SHARED_LOCK)
+            .expect("the label names the volume, in either case");
+        // The canonical name is still the mount name.
+        assert_eq!(
+            dos.name_from_lock(addr_from_bptr(by_label)).unwrap(),
+            "DH0:readme.txt"
+        );
+        // After `Relabel` the new label is the name too, and the old one and
+        // the mount name are not (the old one) and still are (the mount name).
+        assert_eq!(dos.dev_relabel("DH0:", "Work"), Some(Ok(())));
+        assert!(
+            dos.lock(&mut heap, &mut mem, "Work:readme.txt", SHARED_LOCK)
+                .is_ok()
+        );
+        assert!(
+            dos.lock(&mut heap, &mut mem, "DH0:readme.txt", SHARED_LOCK)
+                .is_ok()
+        );
+        assert!(!dos.names_device_volume("TestVol:readme.txt"));
+        assert!(dos.names_device_volume("Work:"));
+    }
+
+    #[test]
+    fn a_host_volume_or_assign_keeps_a_name_a_label_would_take() {
+        let (mut dos, _, _, _) = mounted(true);
+        // `SYS:` is a host volume.
+        assert_eq!(dos.dev_relabel("DH0:", "SYS"), Some(Ok(())));
+        assert!(!dos.names_device_volume("SYS:"), "the host's SYS: wins");
+        assert!(dos.names_device_volume("DH0:"));
+        // And a guest's assign of that name.
+        assert_eq!(dos.dev_relabel("DH0:", "Mine"), Some(Ok(())));
+        assert!(dos.names_device_volume("Mine:"));
+        dos.vfs
+            .as_mut()
+            .unwrap()
+            .set_assign("Mine", vec!["SYS:".to_string()]);
+        assert!(!dos.names_device_volume("Mine:"), "an assign wins");
     }
 }
