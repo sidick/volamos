@@ -1032,6 +1032,15 @@ pub enum Start {
     AtOnce,
 }
 
+/// The program as it was loaded, for the symbols gdb is given.
+pub struct LoadedProgram<'a> {
+    pub file: &'a HunkFile,
+    pub load: &'a LoadResult,
+    /// The link map written beside the program, if it has one: where each
+    /// module's data and BSS are, for variables no symbol places.
+    pub link_map: Option<&'a volamos_core::linkmap::LinkMap>,
+}
+
 /// Runs the guest program under gdb's control, listening on `listen` (port
 /// `0` picks a free one). `limits` are the run's limits, which stay in
 /// effect.
@@ -1053,8 +1062,10 @@ pub fn serve(
     listen: SocketAddr,
     start: Start,
     limits: &RunLimits,
-    program: Option<(&HunkFile, &LoadResult)>,
+    program: Option<LoadedProgram<'_>>,
 ) -> Result<Result<i32, RuntimeError>, String> {
+    let link_map = program.as_ref().and_then(|p| p.link_map);
+    let program = program.map(|p| (p.file, p.load));
     let listener = TcpListener::bind(listen)
         .map_err(|e| format!("--gdbserver: couldn't listen on {listen}: {e}"))?;
     let addr = listener
@@ -1067,11 +1078,15 @@ pub fn serve(
             .unwrap_or_default(),
         symbols: program
             .map(|(file, load)| {
-                debugelf::build_all(file, &|name| {
-                    runtime
-                        .host_path_for(name)
-                        .map_or_else(|| name.to_string(), |p| p.to_string_lossy().into_owned())
-                })
+                debugelf::build_all(
+                    file,
+                    &|name| {
+                        runtime
+                            .host_path_for(name)
+                            .map_or_else(|| name.to_string(), |p| p.to_string_lossy().into_owned())
+                    },
+                    link_map,
+                )
                 .into_iter()
                 // A hunk with no load address was not loaded, and has no
                 // symbols to give gdb.

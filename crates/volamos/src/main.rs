@@ -3383,6 +3383,22 @@ fn run_nested_program(
     result
 }
 
+/// The map file `slink` wrote for `program` (`MAP prog.map H`, or `sc ... MAP`):
+/// `prog.map` beside it, or `prog` with its extension replaced by `.map`. It
+/// tells `--gdbserver` where each module's data and BSS are, for the
+/// variables that no exported symbol places. `None` without one, or when the
+/// file is not a link map.
+fn read_link_map(program: &Path) -> Option<volamos_core::linkmap::LinkMap> {
+    let mut appended = program.as_os_str().to_owned();
+    appended.push(".map");
+    [PathBuf::from(appended), program.with_extension("map")]
+        .iter()
+        .find_map(|path| {
+            let bytes = std::fs::read(path).ok()?;
+            volamos_core::linkmap::LinkMap::parse(&String::from_utf8_lossy(&bytes))
+        })
+}
+
 /// Builds a [`Runtime`] and installs its `Vfs`/`PROGDIR:` from `opts`
 /// (shared by both of [`run`]'s loading strategies, see that function's
 /// doc). `mem`/`config` are already fully built by the caller -- this
@@ -3738,7 +3754,12 @@ fn run(opts: &Options) -> Result<i32, String> {
         Some(listen) => {
             // The overlay path has no `LoadResult`: gdb then gets no
             // offsets, and its symbols keep the hunk file's own addresses.
-            let program = loaded.as_ref().map(|load| (&hunk_file, load));
+            let link_map = read_link_map(Path::new(&opts.program));
+            let program = loaded.as_ref().map(|load| gdbserver::LoadedProgram {
+                file: &hunk_file,
+                load,
+                link_map: link_map.as_ref(),
+            });
             let start = if opts.gdbserver_nowait {
                 gdbserver::Start::AtOnce
             } else {
