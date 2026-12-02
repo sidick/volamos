@@ -158,6 +158,9 @@ pub(crate) mod action {
     pub const SET_PROTECT: u32 = 21;
     pub const SET_COMMENT: u32 = 28;
     pub const SET_DATE: u32 = 34;
+    /// `dos/dosextens.h`'s `ACTION_RENAME_DISK`: Arg1 is the new volume name
+    /// (a BSTR), what `Relabel()` sends.
+    pub const RENAME_DISK: u32 = 9;
     pub const IS_FILESYSTEM: u32 = 1027;
     pub const FLUSH: u32 = 27;
 }
@@ -1075,6 +1078,7 @@ impl FfsVolume {
             action::SET_PROTECT => self.set_protect(args, mem),
             action::SET_COMMENT => self.set_comment(args, mem),
             action::SET_DATE => self.set_date(args, mem),
+            action::RENAME_DISK => self.rename_disk(args, mem),
             action::FLUSH => self.flush(),
             _ => (DOSFALSE, err::ACTION_NOT_KNOWN),
         }
@@ -1746,6 +1750,24 @@ impl FfsVolume {
         };
         let mutator = self.mutator_mut().expect("writable checked above");
         match mutator.set_metadata(target, &MetaUpdate::new().comment(&comment)) {
+            Ok(()) => (DOSTRUE, 0),
+            Err(e) => (DOSFALSE, map_mutate_error(&e)),
+        }
+    }
+
+    /// `ACTION_RENAME_DISK`: the volume gets a new name, written to its root
+    /// block. Needs a writable volume; refused while inhibited like any
+    /// ordinary action.
+    fn rename_disk(&mut self, args: [u32; 7], mem: &mut dyn GuestMemory) -> (u32, u32) {
+        if !self.writable {
+            return (DOSFALSE, err::WRITE_PROTECTED);
+        }
+        let name = match read_bstr(mem, args[0]) {
+            Some(n) if !n.is_empty() => n,
+            _ => return (DOSFALSE, err::INVALID_COMPONENT_NAME),
+        };
+        let mutator = self.mutator_mut().expect("writable checked above");
+        match mutator.relabel(&name) {
             Ok(()) => (DOSTRUE, 0),
             Err(e) => (DOSFALSE, map_mutate_error(&e)),
         }
@@ -2619,6 +2641,43 @@ pub(crate) mod tests {
         assert_eq!(
             u32::from_be_bytes(info[16..20].try_into().unwrap()),
             u32::MAX
+        );
+    }
+
+    // -- ACTION_RENAME_DISK -----------------------------------------------
+
+    #[test]
+    fn rename_disk_changes_the_volume_name_the_root_reports() {
+        let mut vol = open_rw();
+        let mut mem = ram();
+        let name = put_bstr(&mut mem, 0x2000, b"Renamed");
+        assert_eq!(
+            vol.execute(action::RENAME_DISK, args1(name), &mut mem),
+            (DOSTRUE, 0)
+        );
+        assert_eq!(vol.name(), b"Renamed");
+        let (root, _) = locate(&mut vol, &mut mem, 0, b"");
+        assert_eq!(examined_name(&mut vol, &mut mem, root), b"Renamed");
+    }
+
+    #[test]
+    fn rename_disk_is_refused_on_a_read_only_or_inhibited_volume_or_with_no_name() {
+        let mut mem = ram();
+        let name = put_bstr(&mut mem, 0x2000, b"Renamed");
+        assert_eq!(
+            open_ro().execute(action::RENAME_DISK, args1(name), &mut mem),
+            (DOSFALSE, err::WRITE_PROTECTED)
+        );
+        let mut vol = open_rw();
+        let empty = put_bstr(&mut mem, 0x2100, b"");
+        assert_eq!(
+            vol.execute(action::RENAME_DISK, args1(empty), &mut mem),
+            (DOSFALSE, err::INVALID_COMPONENT_NAME)
+        );
+        vol.execute(action::INHIBIT, args1(1), &mut mem);
+        assert_eq!(
+            vol.execute(action::RENAME_DISK, args1(name), &mut mem),
+            (DOSFALSE, err::NOT_A_DOS_DISK)
         );
     }
 
