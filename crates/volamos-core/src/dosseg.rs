@@ -1182,6 +1182,12 @@ impl DosState {
             match read {
                 Ok(bytes) => {
                     let name = match program.contains(':') {
+                        // `:prog` is the root of the current volume.
+                        true if program.starts_with(':') => {
+                            let cwd = self.dev_cwd_path().unwrap_or_default();
+                            let volume = cwd.split_once(':').map_or(cwd.as_str(), |(v, _)| v);
+                            format!("{volume}{program}")
+                        }
                         true => program.to_string(),
                         false => {
                             let dir = self.dev_cwd_path().unwrap_or_default();
@@ -1196,7 +1202,12 @@ impl DosState {
                     return Ok(ProgramSource::Device { name, bytes });
                 }
                 Err(code) if program.contains(':') => return Err(code),
-                Err(_) => {}
+                // A bare name that isn't in the device directory goes on
+                // to C:, but a real error reading it does not.
+                Err(code)
+                    if code == ERROR_OBJECT_NOT_FOUND
+                        || code == crate::dosfile::ERROR_OBJECT_WRONG_TYPE => {}
+                Err(code) => return Err(code),
             }
         }
         let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;

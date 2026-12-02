@@ -3229,8 +3229,15 @@ fn build_nested_runtime(
         }
         // On a volume held in a disk image: PROGDIR: is its directory there.
         volamos_core::dosseg::ProgramSource::Device { .. } => {
-            if let Some(dir) = program.device_dir() {
-                runtime.set_program_dir_device(&dir);
+            if let Some(dir) = program.device_dir()
+                && let Err(code) = runtime.set_program_dir_device(&dir)
+            {
+                // The program still runs, but anything it opens through
+                // PROGDIR: would not be found.
+                eprintln!(
+                    "volamos: warning: PROGDIR: for {} could not be set (error {code})",
+                    program.display()
+                );
             }
         }
     }

@@ -4037,26 +4037,23 @@ impl<C: Cpu + 'static> Runtime<C> {
 
     /// [`Self::set_program_dir`] for a program on a volume held in a disk
     /// image (issue #461): `dir` is its directory as an Amiga path
-    /// (`DH0:C/`). Locks it into `pr_HomeDir` and makes `PROGDIR:` mean it. A
-    /// no-op if `dir` isn't on such a volume.
-    pub fn set_program_dir_device(&mut self, dir: &str) {
-        let Ok(bptr) = self.dos.lock(
+    /// (`DH0:C/`). Locks it into `pr_HomeDir` and makes `PROGDIR:` mean it;
+    /// the `IoErr()` code if it can't.
+    pub fn set_program_dir_device(&mut self, dir: &str) -> Result<(), i32> {
+        let bptr = self.dos.lock(
             &mut self.heap,
             &mut self.mem,
             dir,
             crate::doslock::SHARED_LOCK,
-        ) else {
-            return;
-        };
-        if self
-            .dos
-            .dev_set_progdir(crate::guestmem::addr_from_bptr(bptr))
-        {
+        )?;
+        let addr = crate::guestmem::addr_from_bptr(bptr);
+        if self.dos.dev_set_progdir(addr) {
             self.mem
                 .write_u32(self.task + exectask::PR_HOMEDIR_OFFSET, bptr);
+            Ok(())
         } else {
-            self.dos
-                .unlock(&mut self.heap, crate::guestmem::addr_from_bptr(bptr));
+            self.dos.unlock(&mut self.heap, addr);
+            Err(crate::dosfile::ERROR_OBJECT_NOT_FOUND)
         }
     }
 

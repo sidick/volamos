@@ -90,7 +90,7 @@ pub struct DeviceVolume {
 }
 
 /// The service's lock behind a guest `FileLock`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DevLock {
     pub vol: usize,
     pub handle: u32,
@@ -546,6 +546,55 @@ impl DosState {
         let old = self.current_dir_lock.map(crate::guestmem::bptr_from_addr);
         self.current_dir_lock = Some(addr);
         Some(Ok(old.unwrap_or(0)))
+    }
+
+    /// A new service lock on the object the guest lock `addr` is on, for a
+    /// process to hold as its own; `None` if `addr` isn't a device lock.
+    pub(crate) fn dev_copy_lock_of(&self, addr: u32) -> Option<DevLock> {
+        let lock = *self.dev.locks.get(&addr)?;
+        let mut s = Scratch::new(0);
+        let (copy, res2) = self.dev_call(
+            lock.vol,
+            action::COPY_DIR,
+            [lock.handle, 0, 0, 0, 0, 0, 0],
+            &mut s,
+        );
+        (res2 == 0).then_some(DevLock {
+            vol: lock.vol,
+            handle: copy,
+        })
+    }
+
+    /// The running process's device current directory and `PROGDIR:`, taken
+    /// out of the runtime for [`crate::dosproc`] to park (they belong to one
+    /// process, as the host ones do).
+    pub(crate) fn dev_take_process_dirs(&mut self) -> (Option<DevLock>, Option<DevLock>) {
+        (self.dev.cwd.take(), self.dev.progdir.take())
+    }
+
+    /// Makes `cwd` and `progdir` the running process's device directories.
+    pub(crate) fn dev_load_process_dirs(&mut self, cwd: Option<DevLock>, progdir: Option<DevLock>) {
+        self.dev.cwd = cwd;
+        self.dev.progdir = progdir;
+    }
+
+    /// Makes the current directory a copy of the device lock `lock_addr`, as
+    /// `CurrentDir` does; whether it is one.
+    #[cfg(test)]
+    pub(crate) fn dev_adopt_cwd_of(&mut self, lock_addr: u32) -> bool {
+        let Some(copy) = self.dev_copy_lock_of(lock_addr) else {
+            return false;
+        };
+        self.dev_leave_cwd();
+        self.dev.cwd = Some(copy);
+        true
+    }
+
+    /// `PROGDIR:` no longer on a device volume.
+    pub(crate) fn dev_clear_progdir(&mut self) {
+        if let Some(old) = self.dev.progdir.take() {
+            self.dev_release_lock(old);
+        }
     }
 
     /// Makes `PROGDIR:` a copy of the device lock `lock_addr`; whether it is
