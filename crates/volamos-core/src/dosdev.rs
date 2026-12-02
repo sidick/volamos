@@ -106,6 +106,9 @@ pub struct DeviceState {
     /// the runtime's own copy, so the guest unlocking the lock it passed to
     /// `CurrentDir` does not pull it out from under the process.
     pub(crate) cwd: Option<DevLock>,
+    /// `PROGDIR:`, when the running program is on a device volume: the
+    /// runtime's own lock on its directory.
+    pub(crate) progdir: Option<DevLock>,
 }
 
 /// The one-call memory a packet is built in; see the module docs.
@@ -332,6 +335,13 @@ impl DosState {
     /// (`0`, the root, for a `NAME:` name) and the part the service reads.
     fn dev_target(&self, name: &str) -> Option<(usize, u32, String)> {
         if let Some((vol, rest)) = name.split_once(':') {
+            // `PROGDIR:` is the directory of a program run from a volume
+            // held in a disk image.
+            if vol.eq_ignore_ascii_case("PROGDIR")
+                && let Some(dir) = self.dev.progdir
+            {
+                return Some((dir.vol, dir.handle, rest.to_string()));
+            }
             // `:name` is the root of the current volume.
             if vol.is_empty() {
                 let cwd = self.dev.cwd?;
@@ -536,6 +546,31 @@ impl DosState {
         let old = self.current_dir_lock.map(crate::guestmem::bptr_from_addr);
         self.current_dir_lock = Some(addr);
         Some(Ok(old.unwrap_or(0)))
+    }
+
+    /// Makes `PROGDIR:` a copy of the device lock `lock_addr`; whether it is
+    /// one.
+    pub(crate) fn dev_set_progdir(&mut self, lock_addr: u32) -> bool {
+        let Some(lock) = self.dev.locks.get(&lock_addr).copied() else {
+            return false;
+        };
+        let mut s = Scratch::new(0);
+        let (copy, res2) = self.dev_call(
+            lock.vol,
+            action::COPY_DIR,
+            [lock.handle, 0, 0, 0, 0, 0, 0],
+            &mut s,
+        );
+        if res2 != 0 {
+            return false;
+        }
+        if let Some(old) = self.dev.progdir.replace(DevLock {
+            vol: lock.vol,
+            handle: copy,
+        }) {
+            self.dev_release_lock(old);
+        }
+        true
     }
 
     /// Drops the device current directory, if there is one.
@@ -1621,6 +1656,29 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(dos.read(fh, 64).unwrap(), b"accented name");
+    }
+
+    #[test]
+    fn progdir_on_a_device_volume_is_the_programs_directory() {
+        let (mut dos, mut heap, mut mem, _) = mounted(false);
+        assert!(
+            dos.lock(&mut heap, &mut mem, "PROGDIR:nested.txt", SHARED_LOCK)
+                .is_err(),
+            "no program directory yet"
+        );
+        let sub = dos
+            .lock(&mut heap, &mut mem, "DH0:sub", SHARED_LOCK)
+            .unwrap();
+        assert!(dos.dev_set_progdir(addr_from_bptr(sub)));
+        let lock = dos
+            .lock(&mut heap, &mut mem, "PROGDIR:nested.txt", SHARED_LOCK)
+            .unwrap();
+        assert_eq!(
+            dos.name_from_lock(addr_from_bptr(lock)).unwrap(),
+            "DH0:sub/nested.txt"
+        );
+        // A host lock is not a device directory.
+        assert!(!dos.dev_set_progdir(0xBEEF0));
     }
 
     #[test]
