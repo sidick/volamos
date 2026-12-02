@@ -128,7 +128,9 @@ finds the file there.
 
 Three limits. A name that happens to be valid UTF-8 is taken as UTF-8 even on a
 disk image, so the two Latin-1 bytes `0xC3 0xA9` (`Ã©` on an Amiga) are read as
-`é` and reach the disk as `0xE9`. The text of a command line given to
+`é` and reach the disk as `0xE9`; likewise a letter followed by the two bytes
+of a combining mark (`c 0xCC 0xA7`, `cÌ§` on an Amiga) is read as the accented
+letter, `ç`. The text of a command line given to
 `System()` or `Execute()` is carried to the command as text, so a Latin-1
 argument reaches it as UTF-8. And a host volume lists names to the guest as
 UTF-8, so a Latin-1 name made there comes back as its UTF-8 spelling.

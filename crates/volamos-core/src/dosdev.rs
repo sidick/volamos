@@ -266,30 +266,42 @@ fn latin1_composed(base: char, mark: char) -> Option<char> {
     composed.chars().nth(bases.chars().position(|b| b == base)?)
 }
 
-/// A name as the disk spells it. A letter the text has as a base letter and a
-/// combining mark is the one Latin-1 character the two make: a macOS host
-/// commonly lists its names decomposed, `n` and U+0303 for `\u{f1}`, and a
-/// name copied from a host volume reaches here spelled that way (issue #529).
-/// Text with a character beyond Latin-1 can't be a name on the disk, and is
-/// passed as UTF-8 so that the lookup fails cleanly rather than finding the
-/// wrong file.
-pub(crate) fn latin1_bytes(text: &str) -> Vec<u8> {
-    let mut bytes: Vec<u8> = Vec::with_capacity(text.len());
+/// `text` with each base letter and combining mark that make a Latin-1 letter
+/// as that letter: a macOS host commonly lists its names decomposed, `n` and
+/// U+0303 for `\u{f1}`, and a name copied from a host volume reaches a device
+/// volume spelled that way (issue #529). A mark joins the one letter before
+/// it; anything else is left as it is. Text with no mark in it, which is every
+/// name read off a disk, is returned untouched.
+pub(crate) fn compose_latin1(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(|c| LATIN1_COMPOSITIONS.iter().any(|(m, _, _)| *m == c)) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
     // The last character, while a mark after it could still join it.
     let mut base: Option<char> = None;
     for c in text.chars() {
         if let Some(composed) = base.and_then(|b| latin1_composed(b, c)) {
-            *bytes.last_mut().expect("the base letter") = composed as u8;
+            out.pop();
+            out.push(composed);
             base = None;
-            continue;
+        } else {
+            out.push(c);
+            base = Some(c);
         }
-        let Ok(byte) = u8::try_from(u32::from(c)) else {
-            return text.as_bytes().to_vec();
-        };
-        bytes.push(byte);
-        base = Some(c);
     }
-    bytes
+    std::borrow::Cow::Owned(out)
+}
+
+/// A name as the disk spells it, a decomposed letter as its one Latin-1
+/// character ([`compose_latin1`]). Text with a character beyond Latin-1 can't
+/// be a name on the disk, and is passed as UTF-8 so that the lookup fails
+/// cleanly rather than finding the wrong file.
+pub(crate) fn latin1_bytes(text: &str) -> Vec<u8> {
+    compose_latin1(text)
+        .chars()
+        .map(|c| u8::try_from(u32::from(c)).ok())
+        .collect::<Option<Vec<u8>>>()
+        .unwrap_or_else(|| text.as_bytes().to_vec())
 }
 
 /// One entry of a directory on a device volume, from its `FileInfoBlock`.
@@ -539,7 +551,8 @@ impl DosState {
         } else {
             "/"
         };
-        Some(format!("{dir}{sep}{rest}"))
+        // The disk's spelling, as `dev_amiga_path` gives for a lock on it.
+        Some(format!("{dir}{sep}{}", compose_latin1(&rest)))
     }
 
     fn dev_amiga_path(&self, vol: usize, handle: u32) -> String {
@@ -2072,6 +2085,11 @@ mod tests {
         let (mut dos, mut heap, mut mem, _) = mounted(false);
         let found = dos.lock(&mut heap, &mut mem, "DH0:e\u{301}dit.txt", SHARED_LOCK);
         assert!(found.is_ok(), "{found:?}");
+        // The path recorded for it is the disk's spelling, not the caller's.
+        assert_eq!(
+            dos.dev_canonical_name("DH0:e\u{301}dit.txt").as_deref(),
+            Some("DH0:\u{e9}dit.txt")
+        );
         // A new file made under a decomposed name is listed precomposed.
         let (mut dos, mut heap, mut mem, _) = mounted(true);
         let made = dos.open(
