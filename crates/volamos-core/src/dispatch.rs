@@ -4093,6 +4093,18 @@ impl<C: Cpu + 'static> Runtime<C> {
         Ok(())
     }
 
+    /// [`Self::load_top_level_program`] for a program on a volume held in a
+    /// disk image (issue #461), by its Amiga name (`DH0:C/prog`). The volume
+    /// has to be mounted ([`Self::attach_shared_mounts`]) first.
+    pub fn load_top_level_device_program(&mut self, name: &str) -> Result<(), i32> {
+        let bptr = self.dos.load_seg(&mut self.heap, &mut self.mem, name)?;
+        let entry =
+            crate::guestmem::addr_from_bptr(bptr).wrapping_add(crate::dosseg::NEXT_SEG_OFFSET);
+        self.cpu.set_pc(entry);
+        self.top_seglist = bptr;
+        Ok(())
+    }
+
     /// Starts the loaded program as an AmigaDOS Shell (`L:Shell-Seg`) --
     /// issue #20 -- instead of as an ordinary command.
     ///
