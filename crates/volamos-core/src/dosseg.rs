@@ -514,7 +514,7 @@ mod overlay_header {
 
 /// Where an overlay root's file is read from when the manager asks for
 /// another node.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum OverlaySource {
     /// A host file, read again each time.
     Host(PathBuf),
@@ -853,7 +853,11 @@ impl DosState {
                     heap,
                     mem,
                 )
-                .map_err(|e| e.dos_error())?;
+                .map_err(|e| {
+                    // The root is not coming; don't leave its file open.
+                    self.close(heap, addr_from_bptr(file_handle_bptr));
+                    e.dos_error()
+                })?;
                 let segments_bptr = bptr_from_addr(state.segments_array_addr);
                 self.overlay_roots.insert(segments_bptr, state);
                 self.overlay_root_tables
@@ -888,7 +892,11 @@ impl DosState {
                 heap,
                 mem,
             )
-            .map_err(|e| e.dos_error())?;
+            .map_err(|e| {
+                // The root is not coming; don't leave its file open.
+                self.close(heap, addr_from_bptr(file_handle_bptr));
+                e.dos_error()
+            })?;
             let segments_bptr = bptr_from_addr(state.segments_array_addr);
             self.overlay_roots.insert(segments_bptr, state);
             self.overlay_root_tables
@@ -931,7 +939,11 @@ impl DosState {
                 heap,
                 mem,
             )
-            .map_err(|e| e.dos_error())?;
+            .map_err(|e| {
+                // The root is not coming; don't leave its file open.
+                self.close(heap, addr_from_bptr(file_handle_bptr));
+                e.dos_error()
+            })?;
             let segments_bptr = bptr_from_addr(state.segments_array_addr);
             self.overlay_roots.insert(segments_bptr, state);
             self.overlay_root_tables
@@ -977,10 +989,7 @@ impl DosState {
             .overlay_roots
             .get(&table_bptr)
             .ok_or(ERROR_OBJECT_NOT_FOUND)?;
-        let source = match &state.source {
-            OverlaySource::Host(path) => OverlaySource::Host(path.clone()),
-            OverlaySource::Image(bytes) => OverlaySource::Image(bytes.clone()),
-        };
+        let source = state.source.clone();
 
         let fh_addr = addr_from_bptr(fh_bptr);
         // A zero-delta OFFSET_CURRENT Seek reports (without moving) the
@@ -2301,6 +2310,25 @@ mod tests {
         // Unloading the root closes the manager's handle on the image.
         dos.unload_seg(&mut heap, &mut mem, root_bptr).unwrap();
         assert!(dos.read(fh_addr, 1).is_err(), "oh_FileHandle was closed");
+    }
+
+    #[test]
+    fn a_refused_overlay_root_on_an_image_leaves_no_file_open() {
+        let (mut bytes, _) = overlay_root_and_one_node_file();
+        // Spoil oh_Magic so the root is refused after its file was opened.
+        let at = bytes
+            .windows(4)
+            .position(|w| w == [0, 0, 0xAB, 0xCD])
+            .unwrap();
+        bytes[at..at + 4].copy_from_slice(&[0, 0, 0, 0]);
+        let mut heap = GuestHeap::new(0x1000, 0x8000);
+        let mut mem = FlatMemory::new(0x1_0000);
+        let mut dos = dos_with_program_on_image(&bytes, &mut heap, &mut mem);
+        assert_eq!(
+            dos.load_seg(&mut heap, &mut mem, "DH0:prog"),
+            Err(ERROR_FILE_NOT_OBJECT)
+        );
+        assert!(dos.handles.is_empty(), "the root's file handle was closed");
     }
 
     #[test]

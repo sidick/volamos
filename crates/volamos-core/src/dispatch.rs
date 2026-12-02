@@ -4086,11 +4086,17 @@ impl<C: Cpu + 'static> Runtime<C> {
         let bptr = self
             .dos
             .load_seg_from_host_path(&mut self.heap, &mut self.mem, host_path)?;
+        self.start_at_seglist(bptr);
+        Ok(())
+    }
+
+    /// Makes the seglist `bptr` this runtime's program: execution starts at
+    /// its first segment's code.
+    fn start_at_seglist(&mut self, bptr: u32) {
         let entry =
             crate::guestmem::addr_from_bptr(bptr).wrapping_add(crate::dosseg::NEXT_SEG_OFFSET);
         self.cpu.set_pc(entry);
         self.top_seglist = bptr;
-        Ok(())
     }
 
     /// [`Self::load_top_level_program`] for a program on a volume held in a
@@ -4098,10 +4104,7 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// has to be mounted ([`Self::attach_shared_mounts`]) first.
     pub fn load_top_level_device_program(&mut self, name: &str) -> Result<(), i32> {
         let bptr = self.dos.load_seg(&mut self.heap, &mut self.mem, name)?;
-        let entry =
-            crate::guestmem::addr_from_bptr(bptr).wrapping_add(crate::dosseg::NEXT_SEG_OFFSET);
-        self.cpu.set_pc(entry);
-        self.top_seglist = bptr;
+        self.start_at_seglist(bptr);
         Ok(())
     }
 
