@@ -3,6 +3,8 @@
 # a linked worktree of it, from the repo's own directory (the "session").
 set -uo pipefail
 HOOK=${1:?path to the hook}
+# The test changes directory, so the hook's path has to be absolute.
+HOOK=$(cd "$(dirname "$HOOK")" && pwd)/$(basename "$HOOK")
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 
