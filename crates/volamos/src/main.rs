@@ -3301,7 +3301,7 @@ fn build_nested_runtime(
 /// the program is level 1, one it starts is level 2, and so on. Past this a
 /// `System()` fails with `-1`, so a program that runs itself can't use up the
 /// host's stack.
-const MAX_NESTED_COMMANDS: u32 = 16;
+const MAX_NESTED_COMMANDS: u32 = 8;
 
 #[allow(clippy::too_many_arguments)] // internal helper; one param per thing a nested run inherits from its parent
 fn run_nested_program(
@@ -3329,13 +3329,15 @@ fn run_nested_program(
 ) -> i32 {
     // What a command this one starts is built from: the same as this run's
     // own, so the copies are taken before they are handed to its builder.
-    let for_children = (
-        vfs_config.clone(),
-        layout.clone(),
-        sanitize.clone(),
-        cpu_library.clone(),
-        run_limits.clone(),
-    );
+    let for_children = (depth < MAX_NESTED_COMMANDS).then(|| {
+        (
+            vfs_config.clone(),
+            layout.clone(),
+            sanitize.clone(),
+            cpu_library.clone(),
+            run_limits.clone(),
+        )
+    });
     let Some(mut runtime) = build_nested_runtime(
         program,
         args,
@@ -3371,8 +3373,7 @@ fn run_nested_program(
     // A command can start commands of its own (`sc` runs `slink`), as the
     // program that started it does. Bounded, so a program that runs itself
     // ends in a failed System() rather than in the host's stack.
-    if depth < MAX_NESTED_COMMANDS {
-        let (vfs_config, layout, sanitize, cpu_library, run_limits) = for_children;
+    if let Some((vfs_config, layout, sanitize, cpu_library, run_limits)) = for_children {
         let own_mounts = runtime.shared_mounts();
         runtime.set_system_runner(move |req| {
             run_nested_program(

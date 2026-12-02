@@ -104,7 +104,7 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   synchronous `SystemTagList` still runs the command in a separate
   nested run, with `SYS_Input`/`SYS_Output` read but not acted on. A command
   started that way can start commands of its own (`sc` runs `slink`, under
-  `smake`), up to 16 levels deep; past that `System()` fails with `-1`, so a
+  `smake`), up to 8 levels deep; past that `System()` fails with `-1`, so a
   program that runs itself ends rather than overflowing the host's stack. The
   command path ([`--path`](CLI-Reference.md#-path-dir)) is passed down each level.
 - Locks and directory traversal: `Lock`/`UnLock`/`DupLock`/
