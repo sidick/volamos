@@ -33,6 +33,8 @@
 //! variable's offset in the module are where the variable is.
 
 /// What kind of section a map row is.
+use crate::loader::{HunkFile, HunkKind};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Code,
@@ -93,7 +95,7 @@ impl LinkMap {
             // From the right: type, base, alv, size.
             let n = tokens.len();
             if n < 5 {
-                break;
+                continue;
             }
             let (Some(kind), Some(base), Some(_alv), Some(size)) = (
                 kind_of(tokens[n - 4]),
@@ -105,8 +107,11 @@ impl LinkMap {
             };
             let mut rest = &tokens[..n - 4];
             // A row that starts a hunk: number, name and size, then the rest.
+            // The hunks are numbered from 0 in order, which a module's file
+            // name that happens to look like a number is not.
             if rest.len() >= 4
                 && rest[0].bytes().all(|b| b.is_ascii_digit())
+                && rest[0].parse() == Ok(hunk_sizes.len())
                 && hex(rest[2]).is_some()
             {
                 hunk = rest[0].parse().ok();
@@ -153,18 +158,17 @@ impl LinkMap {
             })
     }
 
-    pub fn entries(&self) -> &[Entry] {
-        &self.entries
-    }
-
-    /// Where the module whose code is at `code_base` has its data and BSS.
-    /// `None` if no module's code is there, or more than one is (modules of
-    /// several code hunks): then the map doesn't say which is meant.
-    pub fn module_bases(&self, code_base: u32) -> Option<ModuleBases> {
-        let mut code = self
-            .entries
-            .iter()
-            .filter(|e| e.kind == Kind::Code && e.base == code_base && e.size > 0);
+    /// Where the module whose code is at `code_base`, `code_size` bytes (as the
+    /// `SRC6` block gives it, before the linker pads it), has its data and BSS. `None` if no module's code is there and of that size
+    /// (a map of another link of the program), or more than one is (modules of
+    /// several code hunks, or names cut off at the column's width to the same):
+    /// then the map doesn't say which is meant.
+    pub fn module_bases(&self, code_base: u32, code_size: u32) -> Option<ModuleBases> {
+        // The linker pads a module's code to a longword.
+        let padded = code_size.saturating_add(3) & !3;
+        let mut code = self.entries.iter().filter(|e| {
+            e.kind == Kind::Code && e.base == code_base && e.size == padded && e.size > 0
+        });
         let module = code.next()?;
         if code.next().is_some() {
             return None;
@@ -183,8 +187,6 @@ impl LinkMap {
         })
     }
 }
-
-use crate::loader::{HunkFile, HunkKind};
 
 fn kind_of(token: &str) -> Option<Kind> {
     match token {
@@ -230,14 +232,14 @@ symbol     offset:hunk symbol     offset:hunk symbol     offset:hunk
     fn a_modules_data_and_bss_are_found_from_where_its_code_is() {
         let map = LinkMap::parse(MAP).unwrap();
         assert_eq!(
-            map.module_bases(0x2a0),
+            map.module_bases(0x2a0, 0x68),
             Some(ModuleBases {
                 data: Some((1, 0)),
                 bss: Some((1, 0x32c)),
             })
         );
         assert_eq!(
-            map.module_bases(0x308),
+            map.module_bases(0x308, 0x24),
             Some(ModuleBases {
                 data: Some((1, 0x30)),
                 bss: Some((1, 0x334)),
@@ -245,21 +247,23 @@ symbol     offset:hunk symbol     offset:hunk symbol     offset:hunk
         );
         // The startup module has a BSS and no data.
         assert_eq!(
-            map.module_bases(0),
+            map.module_bases(0, 0x2a0),
             Some(ModuleBases {
                 data: None,
                 bss: Some((1, 0x2f8)),
             })
         );
         // No module's code is at 0x2a1; the symbol section is not read.
-        assert_eq!(map.module_bases(0x2a1), None);
-        assert_eq!(map.entries().len(), 10);
+        assert_eq!(map.module_bases(0x2a1, 0x68), None);
+        assert_eq!(map.entries.len(), 10);
+        // The module's code is there, but not of that size: another link.
+        assert_eq!(map.module_bases(0x2a0, 0x70), None);
     }
 
     #[test]
     fn a_hunk_starts_with_its_number_and_the_rows_after_it_are_in_it() {
         let map = LinkMap::parse(MAP).unwrap();
-        let hunks: Vec<usize> = map.entries().iter().map(|e| e.hunk).collect();
+        let hunks: Vec<usize> = map.entries.iter().map(|e| e.hunk).collect();
         assert_eq!(hunks, [0, 0, 0, 0, 1, 1, 1, 1, 1, 1]);
     }
 
@@ -275,7 +279,7 @@ symbol     offset:hunk symbol     offset:hunk symbol     offset:hunk
         )
         .unwrap();
         assert_eq!(
-            map.module_bases(0),
+            map.module_bases(0, 0x40),
             Some(ModuleBases {
                 data: Some((1, 0)),
                 bss: Some((2, 0)),
@@ -299,20 +303,20 @@ symbol     offset:hunk symbol     offset:hunk symbol     offset:hunk
    0 text          100 a.o              a.c      code            0    0       40
    1 data           20 a.o              a.c      data            0    0       10
                        a.o              a.c      data           10    0       10
-                       b.o              b.c      code           40    0       40
+                       b.o              b.c      code           40    0       10
    2 text           10 c.o              c.c      code           40    0       10
 ",
         )
         .unwrap();
         // `a.c`'s data is in the map twice: not placed, but the rest are.
         assert_eq!(
-            map.module_bases(0),
+            map.module_bases(0, 0x40),
             Some(ModuleBases {
                 data: None,
                 bss: None
             })
         );
         // Two modules' code at 0x40, in two hunks.
-        assert_eq!(map.module_bases(0x40), None);
+        assert_eq!(map.module_bases(0x40, 0x10), None);
     }
 }

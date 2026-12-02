@@ -452,27 +452,23 @@ fn locate_globals(
     let mut used: Vec<usize> = Vec::new();
     for (mi, m) in modules.iter().enumerate() {
         let mut bases: HashMap<bool, HashSet<(usize, u32)>> = HashMap::new();
-        // The link map says where the module's data and BSS are, whether or
-        // not it exports a variable of the kind: the map's number is the
-        // linker's own, so it is used in place of the symbols'.
-        let mapped = link_map.and_then(|map| map.module_bases(m.base));
-        if let Some(mapped) = mapped {
-            for (bss, found) in [(false, mapped.data), (true, mapped.bss)] {
-                if let Some(base) = found {
-                    bases.entry(bss).or_default().insert(base);
-                }
-            }
-        }
-        for g in m
-            .globals
-            .iter()
-            .filter(|g| !g.is_static && mapped.is_none())
-        {
+        for g in m.globals.iter().filter(|g| !g.is_static) {
             let found = symbol
                 .get(&format!("_{}", g.name))
                 .and_then(|&(index, value)| Some((index, value.checked_sub(g.offset)?)));
             if let Some(base) = found {
                 bases.entry(g.bss).or_default().insert(base);
+            }
+        }
+        // The link map says where the module's data and BSS are, whether or
+        // not it exports a variable of the kind: the map's number is the
+        // linker's own, so for a kind it gives, it is used in place of the
+        // symbols'. A kind it doesn't give keeps the symbols'.
+        if let Some(mapped) = link_map.and_then(|map| map.module_bases(m.base, m.code_size)) {
+            for (bss, found) in [(false, mapped.data), (true, mapped.bss)] {
+                if let Some(base) = found {
+                    bases.insert(bss, HashSet::from([base]));
+                }
             }
         }
         // The module's variables, then the `static`s of its functions: all
@@ -3335,6 +3331,51 @@ mod tests {
             statics_placed(Some(&statics_map())),
             [
                 row("d1", 1492),
+                row("d2", 1492 + 4),
+                row("e1", 1492 + 148),
+                row("z1", 1492 + 148 + 4),
+                row("z2", 1492 + 156),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_kind_the_map_does_not_give_keeps_its_symbols_base() {
+        // The map has no BSS row for `sasc_statics.o`: its BSS is placed from
+        // `e1`'s symbol as without a map, and the rest is from the map.
+        let map: String = statics_map()
+            .lines()
+            .filter(|l| !(l.contains("sasc_statics.o") && l.contains(" bss ")))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let row = |n: &str, a| (n.to_string(), a);
+        assert_eq!(
+            statics_placed(Some(&map)),
+            [
+                row("d1", 1492),
+                row("d2", 1492 + 4),
+                row("e1", 1492 + 148),
+                row("z1", 1492 + 148 + 4),
+                row("z2", 1492 + 156),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_module_the_map_lists_with_another_code_size_is_left_to_its_symbols() {
+        // `sasc_statics.o`'s code is 0x28 bytes in this link. A map that says
+        // 0x30 is of another link of it: its row is not the module, which
+        // goes back to the symbols (here `e1` and `z1`), while the module
+        // the map is right about is still placed from it.
+        let map = statics_map().replace(
+            "code          2a0    0       28",
+            "code          2a0    0       30",
+        );
+        assert_ne!(map, statics_map());
+        let row = |n: &str, a| (n.to_string(), a);
+        assert_eq!(
+            statics_placed(Some(&map)),
+            [
                 row("d2", 1492 + 4),
                 row("e1", 1492 + 148),
                 row("z1", 1492 + 148 + 4),

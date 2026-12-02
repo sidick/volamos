@@ -1986,10 +1986,15 @@ Supported:
       sections (`S` symbols, `X` cross-reference) can be added or left out.
 
     The map is used only if it is the map of this very program: the size of
-    each hunk in it must be the executable's, so one left from an earlier link
-    is ignored (and `--gdbserver` falls back to the symbols). Link the program
-    again, and the map again, together. Modules the map does not list, or lists
-    twice, are placed from their symbols as before.
+    each hunk in it must be the executable's, and a module's row must have the
+    module's code size, so one left from an earlier link is ignored and
+    `--gdbserver` falls back to the symbols. It says which on stderr, after the
+    line with the address (`volamos: gdbserver: using the link map prog.map`, or
+    `ignoring prog.map: ...`). Link the program again, and the map again,
+    together. A module the map does not list, lists twice (two long file names
+    that are cut off alike in the map's columns) or lists with another size is
+    placed from its symbols as before, and so is a kind (data or BSS) of a
+    module that the map gives no row for.
 
     **More than one code hunk** (several `SECTION`s, or a link that does not
     merge its code) works: gdb is given the first hunk's symbols as the program's
