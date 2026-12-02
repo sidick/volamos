@@ -436,7 +436,11 @@ fn match_first(
         let entry = dos.locks.get(&addr).expect("just locked").clone();
         let device = dos.is_device_lock(addr);
         let is_dir = match dos.dev_lock_is_dir(addr) {
-            Some(is_dir) => is_dir,
+            Some(Ok(is_dir)) => is_dir,
+            Some(Err(code)) => {
+                dos.unlock(heap, addr);
+                return Err(code);
+            }
             None => entry.host_path.is_dir(),
         };
         let size = if is_dir || device {

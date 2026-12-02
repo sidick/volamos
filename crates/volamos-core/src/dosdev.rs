@@ -127,6 +127,8 @@ const DATA_AT: u32 = 0x340;
 /// them, so the [`Scratch`] for one stays a bounded size. Small under test,
 /// so that a file the test volume has room for takes several.
 const MAX_TRANSFER: usize = if cfg!(test) { 4096 } else { 1 << 20 };
+/// The most entries one directory listing takes.
+const MAX_DIR_ENTRIES: usize = 1 << 20;
 
 /// The host path of a device lock. A device volume's objects have no host
 /// path, and code that takes a lock's and goes to the host with it must
@@ -930,7 +932,9 @@ impl DosState {
         fh_addr: u32,
     ) -> Option<u32> {
         let path = self.dev_fh_path(fh_addr)?;
-        let (vol, rest) = path.split_once(':')?;
+        let Some((vol, rest)) = path.split_once(':') else {
+            return Some(0);
+        };
         let mut parts: Vec<&str> = rest.split('/').filter(|c| !c.is_empty()).collect();
         if parts.pop().is_none() {
             return Some(0);
@@ -983,16 +987,20 @@ impl DosState {
 
     /// Whether the device lock `addr` is a directory; `None` if it is not a
     /// device lock.
-    pub(crate) fn dev_lock_is_dir(&self, addr: u32) -> Option<bool> {
+    pub(crate) fn dev_lock_is_dir(&self, addr: u32) -> Option<Result<bool, i32>> {
         let lock = *self.dev.locks.get(&addr)?;
         let mut s = Scratch::new(0);
-        let (res1, _) = self.dev_call(
+        let (res1, res2) = self.dev_call(
             lock.vol,
             action::EXAMINE_OBJECT,
             [lock.handle, FIB_AT / 4, 0, 0, 0, 0, 0],
             &mut s,
         );
-        (res1 == DOSTRUE).then(|| fib_entry_type(&s) > 0)
+        Some(if res1 == DOSTRUE {
+            Ok(fib_entry_type(&s) > 0)
+        } else {
+            Err(res2 as i32)
+        })
     }
 
     /// The entries of the directory the device lock `addr` is, in the order
@@ -1010,6 +1018,11 @@ impl DosState {
         }
         let mut out = Vec::new();
         loop {
+            // A directory this large, or one whose hash chain loops, is a
+            // damaged disk: fail rather than grow without end.
+            if out.len() >= MAX_DIR_ENTRIES {
+                return Some(Err(crate::dosfile::ERROR_NO_FREE_STORE));
+            }
             // fib_DiskKey, which the service wrote, is where it resumes.
             let (res1, res2) = self.dev_call(lock.vol, action::EXAMINE_NEXT, args, &mut s);
             if res1 != DOSTRUE {

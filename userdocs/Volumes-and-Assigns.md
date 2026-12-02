@@ -48,7 +48,10 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
 - Wildcards work: `MatchFirst`/`MatchNext` (so `List`, `Dir` and `Delete ALL`
   scan a mounted volume, `APF_DODIR` descent included) and `ExAll` list it, and
   `ExamineFH`, `ParentOfFH` and `DupLockFromFH` follow a file opened there.
-  Names on a disk are Latin-1, and the guest is given them byte for byte.
+  Names on a disk are Latin-1, and the guest is given them byte for byte. A
+  name the guest passes in with a byte above `0x7F` is read as UTF-8 by
+  `dos.library`'s handlers before it gets here, so such a file can be listed but
+  not yet opened or locked by that name.
 - A call that isn't routed there fails when it is given a name on the
   volume, a relative name while the current directory is on it, or a lock on
   it; for a name the error is 209 (`ERROR_ACTION_NOT_KNOWN`). It never falls
