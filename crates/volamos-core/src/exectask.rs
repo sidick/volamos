@@ -510,6 +510,10 @@ pub const PR_EXITDATA_OFFSET: u32 = 200;
 /// `cli_CommandDir` 8): the return code of the last command the CLI ran.
 /// A process with its own CLI has it set to its return code as it ends.
 pub(crate) const CLI_RETURN_CODE_OFFSET: u32 = 12;
+/// `cli_CommandDir`: `BPTR`, offset 8 within `struct CommandLineInterface`:
+/// the head of the command search path, a chain of two-longword nodes
+/// (`BPTR` next, `BPTR` lock on a directory) that the `Path` command edits.
+pub(crate) const CLI_COMMAND_DIR_OFFSET: u32 = 8;
 /// `pr_Arguments`: `STRPTR`, offset 204 (`pr_HomeDir` 188 + 4, `pr_Flags`
 /// 192, `pr_ExitCode` 196, `pr_ExitData` 200, `pr_Arguments` 204). Per
 /// `<dos/dosextens.h>`: "Arguments passed to the process at start".
