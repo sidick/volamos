@@ -976,13 +976,12 @@ impl DosState {
         self.dev_target(name).is_some()
     }
 
-    /// The index of the device volume `name` (`DH0:`, nothing after the
-    /// colon) is, for the calls that act on a whole volume.
+    /// The index of the device volume `name` (`DH0:`) names, for the calls
+    /// that act on a whole volume. Anything after the colon is ignored: they
+    /// act on the device a path is on, as a handler found by `DeviceProc`
+    /// does. A name with no colon names no device here.
     fn dev_volume_index(&self, name: &str) -> Option<usize> {
-        let (volume, rest) = name.split_once(':')?;
-        if !rest.is_empty() {
-            return None;
-        }
+        let (volume, _) = name.split_once(':')?;
         self.dev
             .volumes
             .iter()
@@ -1811,9 +1810,11 @@ mod tests {
             "not a device volume"
         );
         assert!(
-            dos.dev_inhibit("DH0:sub", true).is_none(),
-            "a volume, not a path"
+            dos.dev_inhibit("DH0", true).is_none(),
+            "the colon is part of the name"
         );
+        // Anything after the colon is ignored: it acts on the device.
+        assert_eq!(dos.dev_inhibit("DH0:sub", false), Some(Ok(())));
 
         // Format has to be inhibited, as the autodoc says.
         assert_eq!(dos.dev_format("DH0:", "Fresh", 0x444F_5301), Some(Err(202)));
@@ -1844,6 +1845,30 @@ mod tests {
             dos.ex_next(&mut mem, addr_from_bptr(root), FIB).is_err(),
             "empty"
         );
+    }
+
+    #[test]
+    fn a_lock_from_before_a_format_fails_cleanly_and_can_still_be_released() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        let old = addr_from_bptr(
+            dos.lock(&mut heap, &mut mem, "DH0:sub", SHARED_LOCK)
+                .unwrap(),
+        );
+        assert_eq!(dos.dev_inhibit("DH0:", true), Some(Ok(())));
+        assert_eq!(dos.dev_format("DH0:", "Fresh", 0x444F_5301), Some(Ok(())));
+        assert_eq!(dos.dev_inhibit("DH0:", false), Some(Ok(())));
+
+        // The lock was on a directory of the old filesystem: it answers with
+        // an error, and a new lock is not mistaken for it.
+        assert!(dos.examine(&mut mem, old, FIB).is_err());
+        let fresh = addr_from_bptr(dos.lock(&mut heap, &mut mem, "DH0:", SHARED_LOCK).unwrap());
+        assert!(dos.examine(&mut mem, fresh, FIB).is_ok());
+        assert!(
+            dos.examine(&mut mem, old, FIB).is_err(),
+            "still the old one"
+        );
+        dos.unlock(&mut heap, old);
+        assert!(dos.dev.locks.contains_key(&fresh) && !dos.dev.locks.contains_key(&old));
     }
 
     #[test]

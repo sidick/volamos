@@ -163,17 +163,25 @@ mod tests {
     /// in a runtime with the FFS test volume mounted as `DH0:` (writable if
     /// `writable`) and a host `SYS:`; returns `(D0, IoErr())`.
     fn call(lvo: i32, args: &[Arg<'_>], writable: bool) -> (u32, i32) {
+        calls(&[(lvo, args)], writable)
+    }
+
+    /// Runs the calls one after another in one program; returns the last
+    /// call's `(D0, IoErr())`.
+    fn calls(sequence: &[(i32, &[Arg<'_>])], writable: bool) -> (u32, i32) {
         let mut words: Vec<u16> = Vec::new();
         let mut patches = Vec::new();
-        for (i, arg) in args.iter().enumerate() {
-            let at = words.len();
-            words.push(0x203C | ((i as u16 + 1) << 9)); // move.l #imm,Dn
-            words.push(0);
-            words.push(0);
-            patches.push((at, arg));
+        for (lvo, args) in sequence {
+            for (i, arg) in args.iter().enumerate() {
+                let at = words.len();
+                words.push(0x203C | ((i as u16 + 1) << 9)); // move.l #imm,Dn
+                words.push(0);
+                words.push(0);
+                patches.push((at, arg));
+            }
+            words.push(0x4EA8 | 6); // jsr disp(a6)
+            words.push(*lvo as u16);
         }
-        words.push(0x4EA8 | 6); // jsr disp(a6)
-        words.push(lvo as u16);
         words.push(RTS);
 
         let mut strings_at = TRAP_TABLE_END + words.len() as u32 * 2;
@@ -245,6 +253,47 @@ mod tests {
             let (d0, err) = call(INHIBIT, &[Arg::Text(b"DH0:"), Arg::Value(flag)], true);
             assert_eq!((d0, err), (DOSTRUE, 0), "flag {flag:#x}");
         }
+    }
+
+    #[test]
+    fn inhibit_then_format_through_dos_library_writes_the_volume_and_reports_success() {
+        let inhibit = [Arg::Text(b"DH0:"), Arg::Value(DOSTRUE)];
+        let format = [
+            Arg::Text(b"DH0:"),
+            Arg::Text(b"Fresh"),
+            Arg::Value(0x444F_5301),
+        ];
+        let uninhibit = [Arg::Text(b"DH0:"), Arg::Value(0)];
+        assert_eq!(
+            calls(&[(INHIBIT, &inhibit), (FORMAT, &format)], true),
+            (DOSTRUE, 0),
+            "label in D2 and dostype in D3 reach the filesystem"
+        );
+        assert_eq!(
+            calls(
+                &[
+                    (INHIBIT, &inhibit),
+                    (FORMAT, &format),
+                    (INHIBIT, &uninhibit)
+                ],
+                true
+            ),
+            (DOSTRUE, 0)
+        );
+    }
+
+    #[test]
+    fn a_volume_name_that_cannot_be_one_is_an_invalid_component_name() {
+        for label in [&b"a:b"[..], b"a/b", &[b'x'; 31]] {
+            let relabel = [Arg::Text(b"DH0:"), Arg::Text(label)];
+            assert_eq!(call(RELABEL, &relabel, true), (DOSFALSE, 210), "{label:?}");
+        }
+        let thirty = [b'x'; 30];
+        assert_eq!(
+            call(RELABEL, &[Arg::Text(b"DH0:"), Arg::Text(&thirty)], true),
+            (DOSTRUE, 0),
+            "30 bytes is the most the root block holds"
+        );
     }
 
     #[test]

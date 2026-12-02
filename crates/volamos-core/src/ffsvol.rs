@@ -807,6 +807,12 @@ impl FfsVolume {
     }
 }
 
+/// A volume name the disk can carry: 1 to 30 bytes (the root block's name
+/// field), and no `:` or `/`, which would make `Name:` ambiguous as a path.
+fn valid_volume_name(name: &[u8]) -> bool {
+    (1..=30).contains(&name.len()) && !name.iter().any(|&b| b == b':' || b == b'/')
+}
+
 // ---------------------------------------------------------------------------
 // Error mapping (§6)
 // ---------------------------------------------------------------------------
@@ -1763,7 +1769,7 @@ impl FfsVolume {
             return (DOSFALSE, err::WRITE_PROTECTED);
         }
         let name = match read_bstr(mem, args[0]) {
-            Some(n) if !n.is_empty() => n,
+            Some(n) if valid_volume_name(&n) => n,
             _ => return (DOSFALSE, err::INVALID_COMPONENT_NAME),
         };
         let mutator = self.mutator_mut().expect("writable checked above");
@@ -1827,11 +1833,10 @@ impl FfsVolume {
     /// Inhibiting: flushes to durable storage, drops every open handle
     /// (they name structures about to be invalidated by the `FORMAT`
     /// this is almost always in service of), and enters the inhibited
-    /// state. Refused with `ERROR_WRITE_PROTECTED` (214) on a read-only
-    /// volume -- there is no format this backend could perform after
-    /// inhibiting it anyway, and refusing here is the "sensible" refusal
-    /// the read-only INHIBIT-for-format flow needs, before a caller ever
-    /// reaches `ACTION_FORMAT`'s own (redundant, defence-in-depth) check.
+    /// state. Allowed on a read-only volume too (`Inhibit` stops activity
+    /// and does not need to write; a tool may inhibit a write-protected disk
+    /// to swap or verify it): it is the `FORMAT` after it that is refused
+    /// there, with `ERROR_WRITE_PROTECTED` (214).
     /// Idempotent: inhibiting an already-inhibited volume just succeeds.
     ///
     /// Un-inhibiting: remounts (see [`Self::remount`]) and leaves the
@@ -1886,7 +1891,7 @@ impl FfsVolume {
             return (DOSFALSE, err::WRITE_PROTECTED);
         }
         let name = match read_bstr(mem, args[0]) {
-            Some(n) if !n.is_empty() => n,
+            Some(n) if valid_volume_name(&n) => n,
             _ => return (DOSFALSE, err::INVALID_COMPONENT_NAME),
         };
         let dostype = args[1];

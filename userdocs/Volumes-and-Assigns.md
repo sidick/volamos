@@ -73,9 +73,11 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   needs it inhibited (error 202 if not) and a writable image (214), writes an
   empty `DOS\0` to `DOS\7` filesystem with a quick format, and gives it the
   volume name; `Relabel` renames it. The device name (`DH0:`) is what the guest
-  reaches the volume by, and the label is the name the disk carries. On a host
-  volume these calls fail with error 209, and on a name nothing answers to with
-  218.
+  reaches the volume by, and the label is the name the disk carries: after
+  `Relabel("DH0:", "Work")` the volume is still `DH0:`, not `Work:`. A label is
+  1 to 30 bytes with no `:` or `/` (error 210 otherwise). Locks taken before a
+  `Format` are on the old filesystem and fail afterwards. On a host volume these
+  calls fail with error 209, and on a name nothing answers to with 218.
 - Not here yet: links, `eac_MatchFunc` and notification.
 
 ## Names with accents
