@@ -119,6 +119,13 @@ so a file found by listing can be opened, locked or matched by the same bytes,
 and a pattern like `\xE9#?` matches it. A name the host layer shows the guest
 (a directory listing of a host volume) is still given as UTF-8, as it was.
 
+A host can spell an accented letter as two characters, the letter and a
+combining mark: macOS commonly lists `ñ` as `n` followed by U+0303. On its way
+to a disk image such a pair becomes the one Latin-1 character it stands for,
+so `Copy` from a host volume to a mounted image writes `españa.country` with
+the byte `0xF1` whichever way the host has it, and a name given either way
+finds the file there.
+
 Three limits. A name that happens to be valid UTF-8 is taken as UTF-8 even on a
 disk image, so the two Latin-1 bytes `0xC3 0xA9` (`Ã©` on an Amiga) are read as
 `é` and reach the disk as `0xE9`. The text of a command line given to
