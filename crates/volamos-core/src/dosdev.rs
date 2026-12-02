@@ -206,6 +206,42 @@ pub(crate) fn latin1_bytes(text: &str) -> Vec<u8> {
         .unwrap_or_else(|| text.as_bytes().to_vec())
 }
 
+/// One entry of a directory on a device volume, from its `FileInfoBlock`.
+#[derive(Debug, Clone)]
+pub(crate) struct DevEntry {
+    /// The name as text (Latin-1, see [`latin1_string`]).
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u32,
+    pub protection: u32,
+    /// Days, minutes and ticks since 1-Jan-1978.
+    pub date: (u32, u32, u32),
+    pub comment: Vec<u8>,
+}
+
+fn fib_u32(s: &Scratch, at: usize) -> u32 {
+    let at = FIB_AT as usize + at;
+    u32::from_be_bytes(s.0[at..at + 4].try_into().expect("four bytes"))
+}
+
+/// A BSTR in the `FileInfoBlock` at `at`, capped at `cap` bytes.
+fn fib_bstr(s: &Scratch, at: usize, cap: usize) -> &[u8] {
+    let at = FIB_AT as usize + at;
+    let len = (s.0[at] as usize).min(cap);
+    &s.0[at + 1..at + 1 + len]
+}
+
+fn dev_entry_of(s: &Scratch) -> DevEntry {
+    DevEntry {
+        name: latin1_string(fib_bstr(s, 8, 107)),
+        is_dir: fib_entry_type(s) > 0,
+        size: fib_u32(s, 124),
+        protection: fib_u32(s, 116),
+        date: (fib_u32(s, 132), fib_u32(s, 136), fib_u32(s, 140)),
+        comment: fib_bstr(s, 144, 79).to_vec(),
+    }
+}
+
 /// `fib_DirEntryType` of the `FileInfoBlock` a call left in `s`: above zero
 /// for a directory.
 fn fib_entry_type(s: &Scratch) -> i32 {
@@ -860,6 +896,91 @@ impl DosState {
         Some(self.dev_amiga_path(cwd.vol, cwd.handle))
     }
 
+    /// The Amiga path an open device file was opened by; `None` if `fh_addr`
+    /// is not one.
+    fn dev_fh_path(&self, fh_addr: u32) -> Option<String> {
+        match self.handles.get(&fh_addr) {
+            Some(HostHandle::Device { path, .. }) => Some(path.clone()),
+            _ => None,
+        }
+    }
+
+    /// `DupLockFromFH`; `None` if `fh_addr` is not a device file. `0` on
+    /// failure, as the call answers.
+    pub(crate) fn dev_dup_lock_from_fh(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+        fh_addr: u32,
+    ) -> Option<u32> {
+        let path = self.dev_fh_path(fh_addr)?;
+        Some(
+            self.dev_lock(heap, mem, &path, SHARED_LOCK)
+                .and_then(Result::ok)
+                .unwrap_or(0),
+        )
+    }
+
+    /// `ParentOfFH`; `None` if `fh_addr` is not a device file. `0` for a
+    /// file with no parent to name, or on failure.
+    pub(crate) fn dev_parent_of_fh(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+        fh_addr: u32,
+    ) -> Option<u32> {
+        let path = self.dev_fh_path(fh_addr)?;
+        let (vol, rest) = path.split_once(':')?;
+        let mut parts: Vec<&str> = rest.split('/').filter(|c| !c.is_empty()).collect();
+        if parts.pop().is_none() {
+            return Some(0);
+        }
+        let parent = format!("{vol}:{}", parts.join("/"));
+        Some(
+            self.dev_lock(heap, mem, &parent, SHARED_LOCK)
+                .and_then(Result::ok)
+                .unwrap_or(0),
+        )
+    }
+
+    /// `ExamineFH`; `None` if `fh_addr` is not a device file. The object is
+    /// found by the path the file was opened by.
+    pub(crate) fn dev_examine_fh(
+        &self,
+        mem: &mut dyn AddressSpace,
+        fh_addr: u32,
+        fib_addr: u32,
+    ) -> Option<Result<(), i32>> {
+        let path = self.dev_fh_path(fh_addr)?;
+        let (vol, base, rest) = self.dev_target(&path)?;
+        let mut s = Scratch::new(0);
+        let bptr = match s.put_name(&latin1_bytes(&rest)) {
+            Ok(b) => b,
+            Err(code) => return Some(Err(code)),
+        };
+        let (lock, res2) = self.dev_call(
+            vol,
+            action::LOCATE_OBJECT,
+            [base, bptr, 0, 0, 0, 0, 0],
+            &mut s,
+        );
+        if res2 != 0 {
+            return Some(Err(res2 as i32));
+        }
+        let (res1, res2) = self.dev_call(
+            vol,
+            action::EXAMINE_OBJECT,
+            [lock, FIB_AT / 4, 0, 0, 0, 0, 0],
+            &mut s,
+        );
+        self.dev_call(vol, action::FREE_LOCK, [lock, 0, 0, 0, 0, 0, 0], &mut s);
+        if res1 != DOSTRUE {
+            return Some(Err(res2 as i32));
+        }
+        fib_out(mem, fib_addr, &s);
+        Some(Ok(()))
+    }
+
     /// Whether the device lock `addr` is a directory; `None` if it is not a
     /// device lock.
     pub(crate) fn dev_lock_is_dir(&self, addr: u32) -> Option<bool> {
@@ -874,10 +995,9 @@ impl DosState {
         (res1 == DOSTRUE).then(|| fib_entry_type(&s) > 0)
     }
 
-    /// The names in the directory the device lock `addr` is, each with
-    /// whether it is a directory itself, in the order the directory holds
-    /// them; `None` if `addr` is not a device lock.
-    pub(crate) fn dev_list_dir(&self, addr: u32) -> Option<Result<Vec<(String, bool)>, i32>> {
+    /// The entries of the directory the device lock `addr` is, in the order
+    /// the directory holds them; `None` if `addr` is not a device lock.
+    pub(crate) fn dev_list_dir(&self, addr: u32) -> Option<Result<Vec<DevEntry>, i32>> {
         let lock = *self.dev.locks.get(&addr)?;
         let mut s = Scratch::new(0);
         let args = [lock.handle, FIB_AT / 4, 0, 0, 0, 0, 0];
@@ -899,10 +1019,7 @@ impl DosState {
                     Err(res2 as i32)
                 });
             }
-            let at = FIB_AT as usize + 8;
-            let len = (s.0[at] as usize).min(107);
-            let name = latin1_string(&s.0[at + 1..at + 1 + len]);
-            out.push((name, fib_entry_type(&s) > 0));
+            out.push(dev_entry_of(&s));
         }
     }
 
@@ -924,7 +1041,7 @@ impl DosState {
         let mut target = lock.handle;
         let mut found = None;
         if let Some(entry) = entry {
-            let bptr = match s.put_name(&latin1_bytes(&entry)) {
+            let bptr = match s.put_name(&latin1_bytes(entry)) {
                 Ok(b) => b,
                 Err(code) => return Some(Err(code)),
             };
@@ -1399,6 +1516,39 @@ mod tests {
                 .lock(&mut child_heap, &mut child_mem, "nested.txt", SHARED_LOCK)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn an_open_device_file_is_examined_locked_and_followed_to_its_parent() {
+        let (mut dos, mut heap, mut mem, _) = mounted(false);
+        let fh = addr_from_bptr(
+            dos.open(&mut heap, &mut mem, "DH0:sub/nested.txt", MODE_OLDFILE)
+                .unwrap(),
+        );
+        dos.examine_fh(&mut mem, fh, FIB).unwrap();
+        assert_eq!(cstr(&mem, FIB + 8), "nested.txt");
+        assert_eq!(mem.read_u32(FIB + 124), 14, "fib_Size");
+
+        let dup = dos.dup_lock_from_fh(&mut heap, &mut mem, fh);
+        assert_ne!(dup, 0);
+        assert_eq!(
+            dos.name_from_lock(addr_from_bptr(dup)).unwrap(),
+            "DH0:sub/nested.txt"
+        );
+        let parent = dos.parent_of_fh(&mut heap, &mut mem, fh);
+        assert_eq!(
+            dos.name_from_lock(addr_from_bptr(parent)).unwrap(),
+            "DH0:sub"
+        );
+
+        // A file in the root has the root for its parent; the root's own
+        // handle has none.
+        let top = addr_from_bptr(
+            dos.open(&mut heap, &mut mem, "DH0:readme.txt", MODE_OLDFILE)
+                .unwrap(),
+        );
+        let root = dos.parent_of_fh(&mut heap, &mut mem, top);
+        assert_eq!(dos.name_from_lock(addr_from_bptr(root)).unwrap(), "DH0:");
     }
 
     #[test]

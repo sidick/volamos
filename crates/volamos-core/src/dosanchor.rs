@@ -351,7 +351,8 @@ fn list_entries(
     };
     let mut out: Vec<(String, bool)> = listed?
         .into_iter()
-        .filter(|(name, _)| dospattern::full_match(pattern, name.as_bytes(), true))
+        .filter(|e| dospattern::full_match(pattern, &crate::dosdev::latin1_bytes(&e.name), true))
+        .map(|e| (e.name, e.is_dir))
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
