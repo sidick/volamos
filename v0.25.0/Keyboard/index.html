@@ -1,0 +1,1427 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="A Rust-native, Wine-style runtime for classic AmigaOS m68k CLI binaries">
+      
+      
+      
+        <link rel="canonical" href="https://sidick.github.io/volamos/v0.25.0/Keyboard/">
+      
+      
+        <link rel="prev" href="../Configuration/">
+      
+      
+        <link rel="next" href="../Volumes-and-Assigns/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>Keyboard and Terminal Input - volamos</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#keyboard-and-terminal-input" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="volamos" class="md-header__button md-logo" aria-label="volamos" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            volamos
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Keyboard and Terminal Input
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/sidick/volamos" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    sidick/volamos
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="volamos" class="md-nav__button md-logo" aria-label="volamos" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    volamos
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/sidick/volamos" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    sidick/volamos
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Getting going
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Getting going
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Installation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Installation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Getting-Started/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Getting Started
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Using volamos
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Using volamos
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../CLI-Reference/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    CLI Reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration Files
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Keyboard and Terminal Input
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Keyboard and Terminal Input
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#when-keys-are-translated" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        When keys are translated
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-default-key-map" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The default key map
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#mapping-a-key-key" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Mapping a key: --key
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Mapping a key: --key">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#why-help-has-no-default" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Why Help has no default
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#typed-characters" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Typed characters
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#answers-from-the-console" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Answers from the console
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Volumes-and-Assigns/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Volumes and Assigns
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Supported-Libraries/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Supported Libraries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Differences-from-vamos/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Differences from vamos
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../SAS-C-Debug-Format/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    SAS/C Debug Information
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Examples/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Examples
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Help
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Help
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Building-from-Source/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Building from Source
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Changelog/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Changelog
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#when-keys-are-translated" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        When keys are translated
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-default-key-map" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The default key map
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#mapping-a-key-key" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Mapping a key: --key
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Mapping a key: --key">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#why-help-has-no-default" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Why Help has no default
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#typed-characters" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Typed characters
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#answers-from-the-console" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Answers from the console
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+    <a href="https://github.com/sidick/volamos/edit/main/userdocs/Keyboard.md" title="Edit this page" class="md-content__button md-icon" rel="edit">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10 20H6V4h7v5h5v3.1l2-2V8l-6-6H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h4zm10.2-7c.1 0 .3.1.4.2l1.3 1.3c.2.2.2.6 0 .8l-1 1-2.1-2.1 1-1c.1-.1.2-.2.4-.2m0 3.9L14.1 23H12v-2.1l6.1-6.1z"/></svg>
+    </a>
+  
+  
+
+
+<h1 id="keyboard-and-terminal-input">Keyboard and Terminal Input<a class="headerlink" href="#keyboard-and-terminal-input" title="Permanent link">&para;</a></h1>
+<p>An interactive Amiga program, such as a text editor or a game that
+switches its console to raw mode with <code>SetMode</code>, reads keys as the Amiga
+console reports them. Cursor up is <code>$9B A</code>, F1 is <code>$9B 0~</code>, Help is
+<code>$9B ?~</code>. A host terminal sends the same keys in its own forms: cursor up
+is <code>ESC [ A</code>, F1 is <code>ESC O P</code>. volamos translates between the two, so
+the program sees the keys an Amiga keyboard would give.</p>
+<p>This page covers which keys are translated, how to give the Amiga keys a
+PC keyboard lacks (Help above all) a host key of their own, and what
+happens to typed characters. The output direction is covered under
+<a href="../CLI-Reference/#-term-escapes-autoonoff"><code>--term-escapes</code></a> and
+<a href="../CLI-Reference/#-term-charset-autoonoff"><code>--term-charset</code></a>.</p>
+<h2 id="when-keys-are-translated">When keys are translated<a class="headerlink" href="#when-keys-are-translated" title="Permanent link">&para;</a></h2>
+<p>Keys are translated when <code>--term-escapes</code> is on and the program has put
+its console in raw mode. Under the default, <code>auto</code>, that means stdin is a
+terminal. In ordinary line-by-line (cooked) input, the host terminal's
+own line editing has already used the keys it knows, and the line is
+delivered as typed.</p>
+<h2 id="the-default-key-map">The default key map<a class="headerlink" href="#the-default-key-map" title="Permanent link">&para;</a></h2>
+<p>The Amiga bytes are those Kickstart 3.1's default keymap gives, measured
+on the real ROM. The host side follows xterm's conventions, which most
+terminals share, and each key is recognized in all the forms listed.</p>
+<table>
+<thead>
+<tr>
+<th>Host key</th>
+<th>Host terminal sends</th>
+<th>Amiga key</th>
+<th>Program reads</th>
+<th>With Shift</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Cursor up</td>
+<td><code>ESC [ A</code>, <code>ESC O A</code></td>
+<td>cursor up</td>
+<td><code>$9B A</code></td>
+<td><code>$9B T</code></td>
+</tr>
+<tr>
+<td>Cursor down</td>
+<td><code>ESC [ B</code>, <code>ESC O B</code></td>
+<td>cursor down</td>
+<td><code>$9B B</code></td>
+<td><code>$9B S</code></td>
+</tr>
+<tr>
+<td>Cursor right</td>
+<td><code>ESC [ C</code>, <code>ESC O C</code></td>
+<td>cursor right</td>
+<td><code>$9B C</code></td>
+<td><code>$9B SP @</code></td>
+</tr>
+<tr>
+<td>Cursor left</td>
+<td><code>ESC [ D</code>, <code>ESC O D</code></td>
+<td>cursor left</td>
+<td><code>$9B D</code></td>
+<td><code>$9B SP A</code></td>
+</tr>
+<tr>
+<td>F1–F4</td>
+<td><code>ESC O P</code>–<code>S</code>, <code>ESC [ 11~</code>–<code>14~</code></td>
+<td>F1–F4</td>
+<td><code>$9B 0~</code>–<code>$9B 3~</code></td>
+<td><code>$9B 10~</code>–<code>$9B 13~</code></td>
+</tr>
+<tr>
+<td>F5–F10</td>
+<td><code>ESC [ 15~</code>, <code>17~</code>–<code>21~</code></td>
+<td>F5–F10</td>
+<td><code>$9B 4~</code>–<code>$9B 9~</code></td>
+<td><code>$9B 14~</code>–<code>$9B 19~</code></td>
+</tr>
+<tr>
+<td>F11</td>
+<td><code>ESC [ 23~</code></td>
+<td>F11</td>
+<td><code>$9B 20~</code></td>
+<td><code>$9B 30~</code></td>
+</tr>
+<tr>
+<td>F12</td>
+<td><code>ESC [ 24~</code></td>
+<td>F12</td>
+<td><code>$9B 21~</code></td>
+<td><code>$9B 31~</code></td>
+</tr>
+<tr>
+<td>Insert</td>
+<td><code>ESC [ 2~</code></td>
+<td>Insert</td>
+<td><code>$9B 40~</code></td>
+<td><code>$9B 50~</code></td>
+</tr>
+<tr>
+<td>Delete</td>
+<td><code>ESC [ 3~</code></td>
+<td>Del</td>
+<td><code>$7F</code></td>
+<td><code>$7F</code></td>
+</tr>
+<tr>
+<td>Home</td>
+<td><code>ESC [ H</code>, <code>ESC O H</code>, <code>ESC [ 1~</code>, <code>ESC [ 7~</code></td>
+<td>Home</td>
+<td><code>$9B 44~</code></td>
+<td><code>$9B 54~</code></td>
+</tr>
+<tr>
+<td>End</td>
+<td><code>ESC [ F</code>, <code>ESC O F</code>, <code>ESC [ 4~</code>, <code>ESC [ 8~</code></td>
+<td>End</td>
+<td><code>$9B 45~</code></td>
+<td><code>$9B 55~</code></td>
+</tr>
+<tr>
+<td>Page Up</td>
+<td><code>ESC [ 5~</code></td>
+<td>Page Up</td>
+<td><code>$9B 41~</code></td>
+<td><code>$9B 51~</code></td>
+</tr>
+<tr>
+<td>Page Down</td>
+<td><code>ESC [ 6~</code></td>
+<td>Page Down</td>
+<td><code>$9B 42~</code></td>
+<td><code>$9B 52~</code></td>
+</tr>
+<tr>
+<td>Backspace</td>
+<td><code>$7F</code></td>
+<td>Backspace</td>
+<td><code>$08</code></td>
+<td><code>$08</code></td>
+</tr>
+<tr>
+<td>Tab, Shift+Tab</td>
+<td><code>$09</code>, <code>ESC [ Z</code></td>
+<td>Tab</td>
+<td><code>$09</code></td>
+<td><code>$9B Z</code></td>
+</tr>
+<tr>
+<td>Esc</td>
+<td><code>ESC</code></td>
+<td>Esc</td>
+<td><code>$1B</code></td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<p>Insert, Page Up, Page Down, Home, End, F11 and F12 aren't on classic
+Amiga keyboards, but Kickstart 3.1's keymap already defines them, so
+software that knows them gets them.</p>
+<p>Shift is the only modifier passed on. The terminal reports it with
+xterm's modifier parameter: Shift+Up is <code>ESC [ 1;2 A</code>, and Shift+F1 is
+<code>ESC [ 1;2 P</code> or <code>ESC O 2 P</code>. A key with Ctrl
+or Alt, F13 and above, and any sequence volamos doesn't recognize is
+dropped, since no Amiga key would produce it.</p>
+<p>A lone Esc is held for a moment, in case it starts a key's sequence, and
+then delivered as <code>$1B</code>. Esc followed at once by an ordinary character,
+which is how many terminals send Alt+key, arrives as both bytes.</p>
+<h2 id="mapping-a-key-key">Mapping a key: <code>--key</code><a class="headerlink" href="#mapping-a-key-key" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code>volamos<span class="w"> </span>--key<span class="w"> </span><span class="nv">F12</span><span class="o">=</span>HELP<span class="w"> </span>myeditor
+</code></pre></div>
+<p><code>--key HOSTKEY=AMIGAKEY</code> makes a host key type an Amiga key. Give it
+more than once to map several keys; later settings override earlier
+ones. Names are case-insensitive, and either side can have a <code>Shift+</code>
+prefix:</p>
+<div class="highlight"><pre><span></span><code>volamos<span class="w"> </span>--key<span class="w"> </span><span class="nv">F12</span><span class="o">=</span>HELP<span class="w"> </span>--key<span class="w"> </span>Shift+F12<span class="o">=</span>BREAK<span class="w"> </span>myeditor
+</code></pre></div>
+<p>Mapping a key without <code>Shift+</code> also maps its Shift form to the Amiga
+key with Shift, unless you map that separately. The setting is checked
+when volamos starts, and a name it doesn't know is an error that lists
+the valid ones.</p>
+<p><strong>Host keys:</strong> <code>Up</code>, <code>Down</code>, <code>Right</code>, <code>Left</code>, <code>Home</code>, <code>End</code>, <code>Insert</code>,
+<code>Delete</code>, <code>PageUp</code>, <code>PageDown</code>, <code>Tab</code>, <code>Backspace</code>, <code>F1</code>–<code>F20</code>.
+F13–F20 have no default, so they are free to map, if your keyboard or
+terminal can send them.</p>
+<p><strong>Amiga keys:</strong> the NDK's <code>RAWKEY_</code> names without the prefix:</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Key</th>
+<th>Name</th>
+<th>Key</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>HELP</code></td>
+<td>Help (<code>$9B ?~</code>)</td>
+<td><code>ESC</code></td>
+<td>Esc</td>
+</tr>
+<tr>
+<td><code>F1</code>–<code>F10</code></td>
+<td>function keys</td>
+<td><code>TAB</code></td>
+<td>Tab</td>
+</tr>
+<tr>
+<td><code>F11</code>, <code>F12</code></td>
+<td>extended function keys</td>
+<td><code>SPACE</code></td>
+<td>Space</td>
+</tr>
+<tr>
+<td><code>CRSRUP</code>, <code>CRSRDOWN</code></td>
+<td>cursor up, down</td>
+<td><code>BACKSPACE</code></td>
+<td>Backspace</td>
+</tr>
+<tr>
+<td><code>CRSRLEFT</code>, <code>CRSRRIGHT</code></td>
+<td>cursor left, right</td>
+<td><code>DEL</code></td>
+<td>Del</td>
+</tr>
+<tr>
+<td><code>HOME</code>, <code>END</code></td>
+<td>Home, End</td>
+<td><code>RETURN</code></td>
+<td>Return</td>
+</tr>
+<tr>
+<td><code>PAGEUP</code>, <code>PAGEDOWN</code></td>
+<td>Page Up, Page Down</td>
+<td><code>ENTER</code></td>
+<td>keypad Enter</td>
+</tr>
+<tr>
+<td><code>INSERT</code></td>
+<td>Insert</td>
+<td><code>BREAK</code></td>
+<td>Break (<code>$9B 43~</code>)</td>
+</tr>
+</tbody>
+</table>
+<p>In a <code>.volamos</code> file, use one <code>KEY</code> line per mapping (see
+<a href="../Configuration/">Configuration Files</a>). Mappings from every config file
+and the command line all apply, in precedence order, so a command-line
+<code>--key</code> overrides a config file's mapping of the same key.</p>
+<div class="highlight"><pre><span></span><code><span class="na">KEY</span><span class="o">=</span><span class="s">F12=HELP</span>
+</code></pre></div>
+<h3 id="why-help-has-no-default">Why Help has no default<a class="headerlink" href="#why-help-has-no-default" title="Permanent link">&para;</a></h3>
+<p>Help is the Amiga key that a PC keyboard lacks and Amiga software most
+often wants. volamos doesn't pick a host key for it, because every
+common one already stands for an Amiga key that Kickstart 3.1 defines.
+F1 is F1, F12 is F12, and Insert is Insert. Choose the key you can spare:
+<code>F12=HELP</code> suits programs that only know the classic ten function keys,
+and <code>F13=HELP</code> suits a keyboard that has one.</p>
+<h2 id="typed-characters">Typed characters<a class="headerlink" href="#typed-characters" title="Permanent link">&para;</a></h2>
+<p>Amiga text is ISO-8859-1 (Latin-1). With <code>--term-charset</code> on (by
+default, <code>auto</code>: stdin is a terminal and the locale is UTF-8), characters
+typed as UTF-8 are converted. An <code>é</code> arrives as the single byte <code>$E9</code>,
+and a character Latin-1 doesn't have, such as <code>€</code>, arrives as <code>?</code>. Bytes
+that aren't UTF-8 pass through unchanged, so a terminal already set to
+Latin-1 still works. This applies in raw and cooked mode alike.</p>
+<p>A piped stdin isn't converted by default. <code>--term-charset on</code> converts
+it too.</p>
+<p>The program's arguments are converted the same way. Under <code>auto</code>, this
+happens whenever the locale is UTF-8, because that is how your shell
+encoded them, terminal or not. <code>volamos echoargs café</code> gives the program
+<code>caf</code> followed by <code>$E9</code>. An argument that isn't valid UTF-8 is passed as
+it is.</p>
+<h2 id="answers-from-the-console">Answers from the console<a class="headerlink" href="#answers-from-the-console" title="Permanent link">&para;</a></h2>
+<p>Some programs ask the console a question and read the answer from their
+input:</p>
+<ul>
+<li><strong>Window size</strong> (<code>CSI SP q</code>): volamos answers with the Amiga's window
+  bounds report, <code>$9B 1;1;rows;columns SP r</code>, made from the terminal's
+  current size. It answers only when stdin is a terminal.</li>
+<li><strong>Cursor position</strong> (<code>CSI 6 n</code>): passed to the terminal, whose answer
+  <code>ESC [ row;column R</code> arrives as the Amiga's <code>$9B row;column R</code>. This
+  needs raw mode and <code>--term-escapes</code>. Otherwise the request is dropped,
+  since the answer would be stuck in a cooked line or arrive in a form
+  the program doesn't expect.</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../Configuration/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Configuration Files">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Configuration Files
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../Volumes-and-Assigns/" class="md-footer__link md-footer__link--next" aria-label="Next: Volumes and Assigns">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Volumes and Assigns
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11v2h12l-5.5 5.5 1.42 1.42L19.84 12l-7.92-7.92L10.5 5.5 16 11z"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      volamos — a Rust-native runtime for classic AmigaOS m68k CLI binaries. MIT OR Apache-2.0.
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.sections", "navigation.footer", "content.action.edit", "content.code.copy"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

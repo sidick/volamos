@@ -1,0 +1,2324 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="A Rust-native, Wine-style runtime for classic AmigaOS m68k CLI binaries">
+      
+      
+      
+        <link rel="canonical" href="https://sidick.github.io/volamos/v0.25.0/SAS-C-Debug-Format/">
+      
+      
+        <link rel="prev" href="../Differences-from-vamos/">
+      
+      
+        <link rel="next" href="../Examples/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>SAS/C Debug Information - volamos</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#sasc-debug-information" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="volamos" class="md-header__button md-logo" aria-label="volamos" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            volamos
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              SAS/C Debug Information
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/sidick/volamos" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    sidick/volamos
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="volamos" class="md-nav__button md-logo" aria-label="volamos" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    volamos
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/sidick/volamos" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    sidick/volamos
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Getting going
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Getting going
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Installation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Installation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Getting-Started/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Getting Started
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Using volamos
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Using volamos
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../CLI-Reference/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    CLI Reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration Files
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Keyboard/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Keyboard and Terminal Input
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Volumes-and-Assigns/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Volumes and Assigns
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Supported-Libraries/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Supported Libraries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Differences-from-vamos/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Differences from vamos
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    SAS/C Debug Information
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    SAS/C Debug Information
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#debugging-a-sasc-program-in-gdb" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Debugging a SAS/C program in gdb
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-blocks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The blocks
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-src6-block" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The SRC6 block
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="The SRC6 block">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#header-20-bytes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Header, 20 bytes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#gih-global-info-header" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        GIH (global info header)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#fmap-7-bytes-11-for-a-function-with-blocks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        FMAP, 7 bytes (11 for a function with blocks)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#func-26-bytes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        FUNC, 26 bytes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#blk-blocks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        BLK: blocks
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#id-13-bytes-plus-4-for-a-structure-or-typedef-plus-ctx-records-for-deeper-pointers-and-arrays" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ID, 13 bytes (plus 4 for a structure or typedef, plus CTX records for deeper pointers and arrays)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#tag-and-mem-structures-unions-and-enumerations" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        TAG and MEM: structures, unions and enumerations
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="TAG and MEM: structures, unions and enumerations">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#types-with-no-tag-inside-others" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Types with no tag inside others
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#bit-fields" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bit-fields
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#file-scope-variables" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        File-scope variables
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-stack-frame" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The stack frame
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#checking-a-build-with-dumpobj" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Checking a build with dumpobj
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#sources-and-tests" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Sources and tests
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Examples/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Examples
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Help
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Help
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Building-from-Source/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Building from Source
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Changelog/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Changelog
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#debugging-a-sasc-program-in-gdb" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Debugging a SAS/C program in gdb
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-blocks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The blocks
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-src6-block" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The SRC6 block
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="The SRC6 block">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#header-20-bytes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Header, 20 bytes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#gih-global-info-header" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        GIH (global info header)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#fmap-7-bytes-11-for-a-function-with-blocks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        FMAP, 7 bytes (11 for a function with blocks)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#func-26-bytes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        FUNC, 26 bytes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#blk-blocks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        BLK: blocks
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#id-13-bytes-plus-4-for-a-structure-or-typedef-plus-ctx-records-for-deeper-pointers-and-arrays" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        ID, 13 bytes (plus 4 for a structure or typedef, plus CTX records for deeper pointers and arrays)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#tag-and-mem-structures-unions-and-enumerations" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        TAG and MEM: structures, unions and enumerations
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="TAG and MEM: structures, unions and enumerations">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#types-with-no-tag-inside-others" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Types with no tag inside others
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#bit-fields" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Bit-fields
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#file-scope-variables" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        File-scope variables
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-stack-frame" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The stack frame
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#checking-a-build-with-dumpobj" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Checking a build with dumpobj
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#sources-and-tests" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Sources and tests
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+    <a href="https://github.com/sidick/volamos/edit/main/userdocs/SAS-C-Debug-Format.md" title="Edit this page" class="md-content__button md-icon" rel="edit">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10 20H6V4h7v5h5v3.1l2-2V8l-6-6H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h4zm10.2-7c.1 0 .3.1.4.2l1.3 1.3c.2.2.2.6 0 .8l-1 1-2.1-2.1 1-1c.1-.1.2-.2.4-.2m0 3.9L14.1 23H12v-2.1l6.1-6.1z"/></svg>
+    </a>
+  
+  
+
+
+<h1 id="sasc-debug-information">SAS/C Debug Information<a class="headerlink" href="#sasc-debug-information" title="Permanent link">&para;</a></h1>
+<p>What SAS/C 6.x writes into an executable's <code>HUNK_DEBUG</code> blocks, how volamos
+uses it, and how to debug a SAS/C program with source lines under
+<a href="../CLI-Reference/#-gdbserver-addrport"><code>--gdbserver</code></a>.</p>
+<p>The <code>LINE</code> block is documented in the RKRM (AmigaDOS, <em>Hunk Debug
+Syntax</em>). The <code>SRC6</code> block, which carries the functions, parameters and
+locals, <strong>is not documented anywhere public that we could find</strong>. What is
+below was reverse engineered from SAS/C 6.58's output, with SAS's own
+<code>dumpobj -d</code> (V6.50) as the oracle, and is the work of this project: if you
+know a primary source, please say so in
+<a href="https://github.com/sidick/volamos/issues/493">issue #493</a>.</p>
+<h2 id="debugging-a-sasc-program-in-gdb">Debugging a SAS/C program in gdb<a class="headerlink" href="#debugging-a-sasc-program-in-gdb" title="Permanent link">&para;</a></h2>
+<p>The <code>m68k-amigaos-gdb</code> of m68k-amigaos-gcc reads gcc's stabs and not these
+blocks, so volamos gives gdb what it needs itself: <code>--gdbserver</code> builds an
+ELF with DWARF line numbers from the <code>LINE</code> blocks and serves it over the
+debugging connection, and gdb needs no file and no script. Compile with
+<code>DEBUG=LINE</code> or more, link with <code>ADDSYM</code> and without <code>NODEBUG</code>, and give
+volamos the volume the source was built on, which gdb opens from the host:</p>
+<div class="highlight"><pre><span></span><code><span class="gp">$ </span>sc<span class="w"> </span>prog.c<span class="w"> </span><span class="nv">DEBUG</span><span class="o">=</span>LINE
+<span class="gp">$ </span>slink<span class="w"> </span>LIB:c.o<span class="w"> </span>prog.o<span class="w"> </span>TO<span class="w"> </span>prog<span class="w"> </span>LIB<span class="w"> </span>LIB:sc.lib<span class="w"> </span>LIB:amiga.lib<span class="w"> </span>ADDSYM
+<span class="gp">$ </span>volamos<span class="w"> </span>-V<span class="w"> </span>WORK:/home/me/src<span class="w"> </span>--gdbserver<span class="w"> </span><span class="m">2345</span><span class="w"> </span>prog
+</code></pre></div>
+<div class="highlight"><pre><span></span><code><span class="gp">$ </span>m68k-amigaos-gdb
+<span class="gp gp-VirtualEnv">(gdb)</span> <span class="go">target remote :2345</span>
+<span class="go">Reading symbols from target:/volamos/program.elf...</span>
+<span class="gp gp-VirtualEnv">(gdb)</span> <span class="go">break prog.c:11</span>
+<span class="gp gp-VirtualEnv">(gdb)</span> <span class="go">continue</span>
+<span class="gp gp-VirtualEnv">(gdb)</span> <span class="go">next</span>
+<span class="gp gp-VirtualEnv">(gdb)</span> <span class="go">list</span>
+</code></pre></div>
+<p>Breakpoints by line and by function (SAS/C's <code>_main</code> is <code>main</code> to gdb),
+<code>step</code>, <code>next</code>, <code>backtrace</code> and <code>list</code> work. Compiled with <code>DEBUG=SYMBOL</code> or
+<code>FULL</code> the <code>SRC6</code> block adds more, and the functions that block describes,
+static ones too (<code>triple</code> below is <code>static</code>, so it has no <code>HUNK_SYMBOL</code>),
+come with their parameters and locals:</p>
+<div class="highlight"><pre><span></span><code><span class="gp gp-VirtualEnv">(gdb)</span> <span class="go">break triple</span>
+<span class="go">Breakpoint 1 at 0x3ca4: file prog.c, line 2.</span>
+<span class="gp gp-VirtualEnv">(gdb)</span> <span class="go">continue</span>
+<span class="go">Breakpoint 1, triple (n=0) at prog.c:2</span>
+<span class="gp gp-VirtualEnv">(gdb)</span> <span class="go">info locals</span>
+<span class="go">r = 0</span>
+<span class="gp gp-VirtualEnv">(gdb)</span> <span class="go">bt</span>
+<span class="gp">#</span><span class="m">0</span><span class="w">  </span>triple<span class="w"> </span><span class="o">(</span><span class="nv">n</span><span class="o">=</span><span class="m">0</span><span class="o">)</span><span class="w"> </span>at<span class="w"> </span>prog.c:2
+<span class="gp">#</span><span class="m">1</span><span class="w">  </span>0x00003ce2<span class="w"> </span><span class="k">in</span><span class="w"> </span>main<span class="w"> </span><span class="o">()</span><span class="w"> </span>at<span class="w"> </span>prog.c:11
+<span class="gp gp-VirtualEnv">(gdb)</span> <span class="go">up</span>
+<span class="gp gp-VirtualEnv">(gdb)</span> <span class="go">info locals</span>
+<span class="go">i = 0</span>
+<span class="go">total = 0</span>
+</code></pre></div>
+<p><code>print</code>, <code>info args</code>, <code>info locals</code>, <code>up</code>/<code>down</code> and <code>finish</code> work, with the
+basic types, <code>void</code> pointers, pointers and arrays to any depth (<code>char **argv</code>,
+<code>char *a[3]</code>, <code>int m[2][3]</code>), pointers to functions, structures, unions,
+bit-fields and enumerations, with their members, and typedefs of all of
+these. A member may itself be any of them, an array or a union, say:</p>
+<div class="highlight"><pre><span></span><code><span class="gp gp-VirtualEnv">(gdb)</span> <span class="go">print *r</span>
+<span class="gp">$</span><span class="nv">1</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">{</span><span class="nv">arr</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">{</span><span class="m">4</span>,<span class="w"> </span><span class="m">5</span>,<span class="w"> </span><span class="m">6</span>,<span class="w"> </span><span class="m">7</span><span class="o">}</span>,<span class="w"> </span><span class="nv">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"ab\000\000\000\000\000"</span>,<span class="w"> </span><span class="nv">m</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="m">7</span>,
+<span class="go">  un = {i = 16909060, c = "\001\002\003\004"}, bf = {a = 5, b = 17, c = -3},</span>
+<span class="go">  col = GREEN, fn = 0x3cd0 &lt;bump&gt;, data = 0x9fff98, words = 0x9fff90}</span>
+<span class="gp gp-VirtualEnv">(gdb)</span> <span class="go">print *r-&gt;words@2</span>
+<span class="gp">$</span><span class="nv">2</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="o">{</span>0x4fb8<span class="w"> </span><span class="s2">"ab"</span>,<span class="w"> </span>0x4fbc<span class="w"> </span><span class="s2">"cd"</span><span class="o">}</span>
+</code></pre></div>
+<p>File-scope variables, the globals and the <code>static</code>s, work too, and so do the
+<code>static</code>s declared in a function (<code>print initialized</code>, <code>set var calls = 7</code>,
+<code>info locals</code> in a function with a <code>static seen</code>): see
+<a href="#file-scope-variables">File-scope variables</a> below.</p>
+<p><strong>Not covered:</strong> the parameters of a function type (SAS/C does not record
+them: gdb sees <code>int (*)()</code>), variables that move between registers in
+optimised code, and the <code>static</code>s declared in the functions of a code hunk after
+the first. A variable of a type that is not covered is
+left out, not shown wrongly. The stack frame has one more limit, described
+under <a href="#the-stack-frame">The stack frame</a>.</p>
+<p>The format below was reverse engineered with <code>dumpobj -d</code> as the oracle, and
+the real SAS/C 6.58 blocks in the decoder's tests are the evidence for the
+layouts. The first working prototype, a Python converter with a gdb script,
+is in the draft <a href="https://github.com/sidick/volamos/pull/494">pull request #494</a>.</p>
+<h2 id="the-blocks">The blocks<a class="headerlink" href="#the-blocks" title="Permanent link">&para;</a></h2>
+<p>A <code>HUNK_DEBUG</code> is <code>$000003F1</code>, a size in longwords and a payload whose first
+longword is a base offset (added by the linker to the module's offsets). SAS/C
+puts a four-letter tag next; the ones it writes:</p>
+<table>
+<thead>
+<tr>
+<th>Tag</th>
+<th>Content</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>LINE</code></td>
+<td>file name, then <code>(line, offset)</code> pairs: see below</td>
+</tr>
+<tr>
+<td><code>SRC6</code></td>
+<td>symbolic information, <code>DEBUG=SYMBOL</code> and above: see below</td>
+</tr>
+<tr>
+<td><code>HEAD</code></td>
+<td>a directory of the module's other debug blocks (<code>HEADDBGV01</code>)</td>
+</tr>
+<tr>
+<td><code>OPTS</code></td>
+<td>the compiler options (<code>sizeof(int)</code>, library code, math)</td>
+</tr>
+</tbody>
+</table>
+<p>A <code>LINE</code> block is the tag, the file name's length in longwords and the name,
+then pairs of longwords. Each word is <strong>a dummy byte and a 24-bit value</strong>
+(RKRM): mask the top byte. A SAS/C 6.50+ module can also carry a <code>LINE</code>
+block with a zero base and zero first offsets (for a file named <code>c</code>, say),
+which tools skip (FindHit does).</p>
+<h2 id="the-src6-block">The SRC6 block<a class="headerlink" href="#the-src6-block" title="Permanent link">&para;</a></h2>
+<p>All values are big-endian. After the base offset and the tag <code>SRC6</code>:</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Size</th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>code size</td>
+<td>u32</td>
+<td>of the module</td>
+</tr>
+<tr>
+<td>symbol area size</td>
+<td>u32</td>
+<td></td>
+</tr>
+<tr>
+<td>name length</td>
+<td>u32</td>
+<td>of the source file name, padded to a longword</td>
+</tr>
+<tr>
+<td>name</td>
+<td></td>
+<td>the file name as the compiler saw it</td>
+</tr>
+<tr>
+<td>symbol area</td>
+<td></td>
+<td><code>symbol area size</code> bytes: the rest</td>
+</tr>
+</tbody>
+</table>
+<p>All the offsets below are <strong>relative to the start of the symbol area</strong>.</p>
+<h3 id="header-20-bytes">Header, 20 bytes<a class="headerlink" href="#header-20-bytes" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Offset</th>
+<th>Size</th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td>u32</td>
+<td>offset of the GIH</td>
+</tr>
+<tr>
+<td>4</td>
+<td>u32</td>
+<td>offset of the string table</td>
+</tr>
+<tr>
+<td>8</td>
+<td>u32</td>
+<td>length of the string table</td>
+</tr>
+<tr>
+<td>12</td>
+<td>8</td>
+<td><code>ver6.00</code> and a NUL</td>
+</tr>
+</tbody>
+</table>
+<p>The string table is NUL-terminated names, starting with an empty one, so an
+offset of 0 means "no name". It holds every name in the module in order of
+appearance: typedefs, struct tags and members, globals, then the functions,
+parameters and locals.</p>
+<h3 id="gih-global-info-header">GIH (global info header)<a class="headerlink" href="#gih-global-info-header" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Size</th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>u8</td>
+<td>mask: bit 0 FUNC, 1 TAGS, 2 TDEFS, 3 STATS, 4 EXTS, 5 PPS</td>
+</tr>
+<tr>
+<td>u16</td>
+<td>the number of functions, if bit 0 is set</td>
+</tr>
+<tr>
+<td>u32 each</td>
+<td>the offset of that list, for each of bits 1 to 5 that is set, in bit order</td>
+</tr>
+</tbody>
+</table>
+<p>The function map follows immediately: one <strong>FMAP</strong> per function.</p>
+<h3 id="fmap-7-bytes-11-for-a-function-with-blocks">FMAP, 7 bytes (11 for a function with blocks)<a class="headerlink" href="#fmap-7-bytes-11-for-a-function-with-blocks" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Size</th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>u8</td>
+<td>bit <code>0x80</code>: the function has blocks; the other seven bits: last line − first line</td>
+</tr>
+<tr>
+<td>u32</td>
+<td>offset of the function's FUNC record</td>
+</tr>
+<tr>
+<td>u32</td>
+<td><em>only if the first byte has <code>0x80</code></em>: the offset of the function's <strong>last</strong> BLK (see <a href="#blk-blocks">BLK</a>)</td>
+</tr>
+<tr>
+<td>u16</td>
+<td>first line</td>
+</tr>
+</tbody>
+</table>
+<p>The FMAPs follow one another, so a reader that steps through them 7 bytes at a
+time is lost at the first function that has a block, and finds the next
+functions at the wrong places.</p>
+<h3 id="func-26-bytes">FUNC, 26 bytes<a class="headerlink" href="#func-26-bytes" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Offset</th>
+<th>Size</th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td>u16</td>
+<td>what follows the record, each a chain of records, in this order: <code>0x08</code> parameters, <code>0x10</code> TAGs, <code>0x20</code> typedefs, <code>0x40</code> <code>static</code>s, <code>0x80</code> locals</td>
+</tr>
+<tr>
+<td>2</td>
+<td>u16</td>
+<td>not yet understood (0 in every sample, see below)</td>
+</tr>
+<tr>
+<td>4</td>
+<td>u16</td>
+<td>name (offset into the string table)</td>
+</tr>
+<tr>
+<td>6</td>
+<td>u32</td>
+<td>attr: the low byte is the type the function <strong>returns</strong> (<code>02</code> for <code>int</code>, <code>05</code> for <code>double</code>, <code>07</code> for <code>void</code>); the rest are flags, below</td>
+</tr>
+<tr>
+<td>10</td>
+<td>u32</td>
+<td>the function's code offset in the module</td>
+</tr>
+<tr>
+<td>14</td>
+<td>u16</td>
+<td>not yet understood (0 in every sample)</td>
+</tr>
+<tr>
+<td>16</td>
+<td>u16</td>
+<td><code>afstrt</code> (dumpobj's name): the bytes of stack the function uses below its return address, the stack locals and the saved registers together (16 for four saved registers, 68 for 68 bytes of locals, 16 for 8 of each). Saved FP registers count 12 bytes each</td>
+</tr>
+<tr>
+<td>18</td>
+<td>u16</td>
+<td>not yet understood (0 in every sample)</td>
+</tr>
+<tr>
+<td>20</td>
+<td>u16</td>
+<td><code>prmsiz</code>: bytes of parameters, 4 for each (<code>int f(int a, char **v)</code> has 8)</td>
+</tr>
+<tr>
+<td>22</td>
+<td>u16</td>
+<td>registers saved: bit <em>n</em> is D0-D7, A0-A7 as 0-15</td>
+</tr>
+<tr>
+<td>24</td>
+<td>u16</td>
+<td>FP registers saved: bit <em>n</em> is FP<em>n</em> (<code>0x00c0</code> for FP6 and FP7, with <code>CPU=68030 MATH=68881</code>)</td>
+</tr>
+</tbody>
+</table>
+<p>The flags of the attr (above the return type in the low byte):</p>
+<table>
+<thead>
+<tr>
+<th>attr</th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>0x10000000</code></td>
+<td>external (<code>0x11200002</code>); a <code>static</code> function has <code>0x01200002</code></td>
+</tr>
+<tr>
+<td><code>0x00200000</code></td>
+<td>always set</td>
+</tr>
+<tr>
+<td><code>0x00080000</code></td>
+<td><code>__stdargs</code> (and <code>...</code>)</td>
+</tr>
+<tr>
+<td><code>0x00400000</code></td>
+<td><code>__regargs</code> (together with <code>0x00080000</code>)</td>
+</tr>
+<tr>
+<td><code>0x00000800</code></td>
+<td><code>__saveds</code></td>
+</tr>
+<tr>
+<td><code>0x00000100</code></td>
+<td><code>__interrupt</code></td>
+</tr>
+<tr>
+<td><code>0x00000010</code></td>
+<td><code>__asm</code> (parameters in the registers the declaration names)</td>
+</tr>
+</tbody>
+</table>
+<p>None of these was needed to read the variables, but they mean what they say:
+the compiler's <code>scdebug.library</code> (the debug generator) builds them from the
+function's declaration. The three fields marked "not yet understood" were
+<strong>zero in every function compiled</strong>, with <code>__saveds</code>, <code>__interrupt</code>,
+<code>__asm</code>, <code>__regargs</code>, <code>...</code>, FP code, local typedefs and structures, nested
+blocks, <code>static</code>s, and a prototype with <code>void</code>, and are most likely reserved.</p>
+<p>The chains follow as <strong>ID</strong> records (and TAGs and their members), each ending
+at the first record without the "next" flag. Read them in that order: a
+function with a <code>static</code>, or with a structure, union, enumeration or typedef of
+its own, has chains between the parameters and the locals, and taking the first
+chain after the parameters for the locals shows the wrong variables. The TAGs
+are followed by their members or enumerators, as in the global list, and the
+typedefs are IDs. A variable that uses one of them refers to it by offset, as
+usual, so what matters is knowing how long each chain is.</p>
+<p>The <code>static</code>s are IDs like the file-scope ones (see
+<a href="#file-scope-variables">File-scope variables</a>): their last field is an offset in
+the module's data or BSS, not on the stack. The compiler also adds a <code>static</code>
+for each local aggregate that is initialised (<code>struct pt p = { 1, 2 };</code>): a
+template, named <code>?_s_p</code>, that <code>p</code> is copied from. It is not a variable of the
+program, and is left out.</p>
+<h3 id="blk-blocks">BLK: blocks<a class="headerlink" href="#blk-blocks" title="Permanent link">&para;</a></h3>
+<p>A block (<code>{ ... }</code> with variables of its own, declared inside a function) is
+a <code>BLK</code>. It is not in the function's chains: the FMAP gives the function's
+<strong>last</strong> block, and each block links back to the one before it at its level,
+so a reader finds the blocks from the last to the first.</p>
+<table>
+<thead>
+<tr>
+<th>Size</th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>u8</td>
+<td>flags: <code>0x10</code> the block has variables, <code>0x20</code> a link to the block before it follows, <code>0x40</code> a link to the last block inside it follows</td>
+</tr>
+<tr>
+<td>u32</td>
+<td>the offset of the block's variables: a chain of IDs, as the function's locals (like every offset in the area, a <code>u32</code>: the first two of its bytes looked like a separate field of zeros while the area was small)</td>
+</tr>
+<tr>
+<td>u32</td>
+<td><em>if <code>0x40</code></em>: the offset of the last block inside this one</td>
+</tr>
+<tr>
+<td>u32</td>
+<td><em>if <code>0x20</code></em>: the offset of the block before this one, at the same level</td>
+</tr>
+<tr>
+<td>u16</td>
+<td>first line</td>
+</tr>
+<tr>
+<td>u16</td>
+<td>last line</td>
+</tr>
+</tbody>
+</table>
+<p>The record is 9, 13 or 17 bytes. The link to the block inside comes first and
+the one to the block before second, although <code>dumpobj</code> prints them the other
+way (the bytes are the authority: its output also leaves a block out,
+one of the blocks it names as inside another).</p>
+<p>The block's range is in <strong>source lines</strong>, not addresses: the code of the
+block is that of the instructions with those lines in the <code>LINE</code> table, from
+the first to the one before the next line outside it, which is how volamos
+gives gdb a range for it. Two blocks may declare variables with the same
+name, and the innermost one is the one gdb shows while the pc is in it. The
+range is a good guess and not exact: a <code>for</code> loop's condition and increment
+can be compiled after its body, with the loop's line. A block with no code
+of its own (no instruction has any of its lines) has its variables left out,
+as they are never live, and the blocks inside it are shown in the one around
+it.</p>
+<h3 id="id-13-bytes-plus-4-for-a-structure-or-typedef-plus-ctx-records-for-deeper-pointers-and-arrays">ID, 13 bytes (plus 4 for a structure or typedef, plus CTX records for deeper pointers and arrays)<a class="headerlink" href="#id-13-bytes-plus-4-for-a-structure-or-typedef-plus-ctx-records-for-deeper-pointers-and-arrays" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Offset</th>
+<th>Size</th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td>u8</td>
+<td>flags: <code>0x02</code> next, <code>0x04</code> structure, <code>0x08</code> "aggrn", <code>0x10</code> pointer, <code>0x20</code> context (CTX records follow), <code>0x40</code> typedef</td>
+</tr>
+<tr>
+<td>1</td>
+<td>u16</td>
+<td>not yet understood</td>
+</tr>
+<tr>
+<td>3</td>
+<td>u16</td>
+<td>name</td>
+</tr>
+<tr>
+<td>5</td>
+<td>u32</td>
+<td><em>only if flag <code>0x04</code> (structure) or <code>0x40</code> (typedef) is set</em>: the offset of the structure's TAG, or of the typedef's ID, in the symbol area</td>
+</tr>
+<tr>
+<td>5 or 9</td>
+<td>u32</td>
+<td>attr: the <strong>type</strong> in the low byte, and bit <code>0x20</code> of the top byte if it <strong>lives in a register</strong></td>
+</tr>
+<tr>
+<td>9</td>
+<td>i32</td>
+<td>the register number (D0-D7 = 0-7, A0-A7 = 8-15), or a signed offset from the <strong>stack pointer on entry</strong> to the function, where the return address is: <code>-4</code> is the first longword below it, <code>+4</code> the first parameter on the stack</td>
+</tr>
+</tbody>
+</table>
+<p>The type of an ID is, from the inside out: the typedef it names (<code>0x40</code>), or
+else the structure (<code>0x04</code>), or else the basic type in the attr's low byte
+(below); then the pointer and array levels of the declarator, described
+under the CTX records below.</p>
+<p>Basic types (the attr's low byte; <code>0x08</code> is added for unsigned):</p>
+<table>
+<thead>
+<tr>
+<th>Code</th>
+<th>Type</th>
+<th>Code</th>
+<th>Type</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>0x00</code></td>
+<td>char</td>
+<td><code>0x02</code></td>
+<td>int (32 bits)</td>
+</tr>
+<tr>
+<td><code>0x81</code></td>
+<td>short</td>
+<td><code>0x82</code></td>
+<td>long</td>
+</tr>
+<tr>
+<td><code>0x04</code></td>
+<td>float</td>
+<td><code>0x05</code></td>
+<td>double</td>
+</tr>
+<tr>
+<td><code>0x07</code></td>
+<td>void</td>
+<td></td>
+<td></td>
+</tr>
+</tbody>
+</table>
+<p><code>int</code> and <code>long</code> are both 32 bits here but are distinct types. The <code>OPTS</code>
+block records <code>sizeof(int)</code> for the module. <code>void</code> appears only behind a
+pointer (<code>void *</code>) or as what a function returns; there is no variable of
+type <code>void</code>. <code>long double</code> is a <code>double</code>, and <code>long long</code> a <code>long</code>.</p>
+<p>An ID with the context flag (<code>0x20</code>) is followed at once by a chain of <code>CTX</code>
+records. The declarator's levels are listed <strong>from the outside in</strong>, and if
+the outermost is a pointer it is the ID's <code>0x10</code> flag instead of a CTX:</p>
+<table>
+<thead>
+<tr>
+<th>C</th>
+<th><code>0x10</code></th>
+<th>CTX records</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>char *p</code></td>
+<td>yes</td>
+<td>none</td>
+</tr>
+<tr>
+<td><code>char **argv</code></td>
+<td>yes</td>
+<td>PTR</td>
+</tr>
+<tr>
+<td><code>int a[4]</code></td>
+<td></td>
+<td>ARRAY 4</td>
+</tr>
+<tr>
+<td><code>char *a[3]</code></td>
+<td></td>
+<td>ARRAY 3, PTR</td>
+</tr>
+<tr>
+<td><code>char (*pa)[3]</code></td>
+<td>yes</td>
+<td>ARRAY 3</td>
+</tr>
+<tr>
+<td><code>int m[2][3]</code></td>
+<td></td>
+<td>ARRAY 2, ARRAY 3</td>
+</tr>
+<tr>
+<td><code>int *ip[2][4]</code></td>
+<td></td>
+<td>ARRAY 2, ARRAY 4, PTR</td>
+</tr>
+<tr>
+<td><code>int (*fn)(void *)</code></td>
+<td>yes</td>
+<td>FUNC</td>
+</tr>
+<tr>
+<td><code>void (**ff)(void)</code></td>
+<td>yes</td>
+<td>PTR, FUNC</td>
+</tr>
+</tbody>
+</table>
+<p>A CTX is one byte, <code>02</code> for a pointer, <code>04</code> for an array or <code>01</code> for a function
+(that returns the type), plus <code>08</code> if another CTX follows it; an array is
+followed by a u32 length, <code>0xFFFFFFFF</code> if it has none (<code>extern int a[];</code>).
+<code>dumpobj -d</code> shows them as <code>CTX : PTR</code>, <code>CTX : FUNC</code> and
+<code>CTX : ARRAY length3 next</code>. The parameters of a function are not recorded.
+The attr's low byte is the type that the whole declarator is made of (what a
+function returns, what a pointer points to, the elements of an array).</p>
+<h3 id="tag-and-mem-structures-unions-and-enumerations">TAG and MEM: structures, unions and enumerations<a class="headerlink" href="#tag-and-mem-structures-unions-and-enumerations" title="Permanent link">&para;</a></h3>
+<p>A <code>TAG</code> is shaped like an ID: u8 flags, u16 (unknown), u16 name and u32 attr,
+then a u32 <strong>size in bytes</strong> where an ID has its location. What it declares
+is in the attr:</p>
+<table>
+<thead>
+<tr>
+<th>attr</th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>top byte has <code>0x10</code> (<code>0x10000090</code>, <code>0x10200090</code>)</td>
+<td>a structure</td>
+</tr>
+<tr>
+<td>the same, with bit <code>0x01</code> of the low byte (<code>0x10000091</code>)</td>
+<td>a <strong>union</strong></td>
+</tr>
+<tr>
+<td>no <code>0x10</code> in the top byte, low byte <code>02</code> (<code>0x00000002</code>)</td>
+<td>an <strong>enumeration</strong></td>
+</tr>
+<tr>
+<td><code>0x00500000</code> plus <code>00</code>, <code>01</code> or <code>02</code> in the low byte, and a size of 0</td>
+<td>a structure, union or enumeration that is <strong>declared and not defined</strong> (<code>struct node;</code> and then <code>struct node *p;</code>)</td>
+</tr>
+</tbody>
+</table>
+<p>A tag that is declared and not defined has the members flag (<code>0x10</code>) like a
+defined one, and <strong>nothing follows it</strong>: what comes next is another record, not
+its members, and it is told by its attr. A tag declared first and defined later
+is one TAG, the defined one. gdb is given a declaration for it, so <code>print *p</code>
+says <code>&lt;incomplete type&gt;</code>.</p>
+<p>A structure or a union is followed, if bit <code>0x10</code> of its flags is set, by its
+members, one <code>MEM</code> after another until one without the "next" flag. The members
+of a union are all at offset 0.</p>
+<p>An <strong>enumeration</strong> is followed by its enumerators, as IDs, one for each,
+until one without the "next" flag. The enumerator's value is where an ID has
+its location (<code>-2</code> is stored as such). A variable of the type refers to the TAG
+as to a structure (flag <code>0x04</code>, the TAG's offset), with the attr <code>02</code>.</p>
+<p>A <code>MEM</code> is like an ID, but its flag bits are <strong>not</strong> the same:</p>
+<table>
+<thead>
+<tr>
+<th>Flag</th>
+<th>ID</th>
+<th>MEM</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>0x01</code></td>
+<td></td>
+<td>a structure, union or enumeration: its TAG's offset follows the name</td>
+</tr>
+<tr>
+<td><code>0x02</code></td>
+<td>next</td>
+<td>"aggrn": a type with no tag, which follows (below)</td>
+</tr>
+<tr>
+<td><code>0x04</code></td>
+<td>a structure, union or enumeration (offset follows)</td>
+<td>pointer</td>
+</tr>
+<tr>
+<td><code>0x08</code></td>
+<td>"aggrn"</td>
+<td>context: CTX records follow</td>
+</tr>
+<tr>
+<td><code>0x10</code></td>
+<td>pointer</td>
+<td>next</td>
+</tr>
+<tr>
+<td><code>0x20</code></td>
+<td>context: CTX records follow</td>
+<td>typedef: the typedef's offset follows the name</td>
+</tr>
+<tr>
+<td><code>0x40</code></td>
+<td>typedef (offset follows)</td>
+<td>bit-field</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th>Offset</th>
+<th>Size</th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td>u8</td>
+<td>flags, as above</td>
+</tr>
+<tr>
+<td>1</td>
+<td>u16</td>
+<td>not yet understood</td>
+</tr>
+<tr>
+<td>3</td>
+<td>u16</td>
+<td>name</td>
+</tr>
+<tr>
+<td>5</td>
+<td>u32</td>
+<td><em>only with flag <code>0x01</code> or <code>0x20</code></em>: the offset of the member's TAG or typedef</td>
+</tr>
+<tr>
+<td>5 or 9</td>
+<td>u32</td>
+<td>attr: the member's basic type, as in an ID</td>
+</tr>
+<tr>
+<td>9 or 13</td>
+<td>u32</td>
+<td>the member's byte offset in the structure; for a bit-field see below</td>
+</tr>
+</tbody>
+</table>
+<p>The pointer and array levels of a member are written as in an ID, with the
+flag <code>0x04</code> for an outermost pointer and CTX records after the MEM, so a
+member can be <code>char name[8]</code>, <code>int *ips[2]</code>, <code>char **words</code> or
+<code>int (*fn)(void *)</code>, and a member can have a typedef type.</p>
+<h4 id="types-with-no-tag-inside-others">Types with no tag inside others<a class="headerlink" href="#types-with-no-tag-inside-others" title="Permanent link">&para;</a></h4>
+<p>A member whose type is a structure, union or enumeration that has no tag
+(<code>struct { int x; int y; } pt;</code>, <code>union { long l; short w; } v;</code>,
+<code>enum { OFF, ON } state;</code>) has the flag <code>0x02</code> ("aggrn") and no offset of a
+TAG: its type is the <strong>TAG that follows the member</strong> (and its CTX records, for
+<code>struct { char c; } arr[2];</code> or <code>struct { int p; } *ptr;</code>), written <em>inside the
+chain of members</em>:</p>
+<div class="highlight"><pre><span></span><code>  32--TAG : se  next  attr0x10000000  size12
+  45--MEM : t  next  attr0x2  field1660  offset0
+  58--MEM : pt  aggrn  attr0x0  field1660  offset4
+  71--TAG :   attr0x10000090  size8
+  84--MEM : x  next  attr0x2  field1660  offset0
+  97--MEM : y  attr0x2  field1660  offset4
+ 110--TAG : SymbolicTag  stag71
+</code></pre></div>
+<p>The nameless TAG is followed by its own members, which may nest the same way,
+and only then comes the next member of the enclosing structure, if the member
+that has the tag also has the "next" flag (<code>first</code> and <code>second</code> in <code>struct {
+int t; struct {...} first; union {...} second; int tail; }</code>). A reader that
+goes from member to member by their lengths is lost at the first one. A
+function's own tags nest the same way, so what follows them (its typedefs,
+<code>static</code>s and locals) is further on than the end of the last member.</p>
+<p>A chain of TAGs holds, besides TAGs, <strong>5-byte <code>SymbolicTag</code> records</strong>: a u8 of
+flags (<code>0x04</code>, and <code>0x02</code> "next"), then the u32 offset of a nameless TAG that
+is nested in another's members, one after the TAG that has it (or, for a
+typedef, after its structure's). They are told apart from a TAG by not having
+flag <code>0x08</code>, which every TAG has (<code>0x18</code>, <code>0x1a</code>). Nothing needs them to find a
+type.</p>
+<p>A C11 nameless member (<code>struct { short c; short d; };</code> in a union, with no
+declarator) is <strong>not</strong> a member for SAS/C 6.58 at all: the compiler drops it, and
+leaves its tag in the debug information with nothing that refers to it, so
+<code>sizeof</code> and gdb agree that the union does not have those fields.</p>
+<p>A pointer to the structure itself (<code>struct node *next</code>) is just a MEM with
+the pointer and structure flags and the offset of its own TAG, so a decoder
+has to keep track of which structures it is already inside.</p>
+<h4 id="bit-fields">Bit-fields<a class="headerlink" href="#bit-fields" title="Permanent link">&para;</a></h4>
+<p>A bit-field MEM has flag <code>0x40</code> and is <strong>15 bytes</strong> long: the last u32 is not
+a byte offset but</p>
+<table>
+<thead>
+<tr>
+<th>Offset</th>
+<th>Size</th>
+<th></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td>u8</td>
+<td>the bit offset of the field</td>
+</tr>
+<tr>
+<td>1</td>
+<td>u8</td>
+<td>its width in bits</td>
+</tr>
+<tr>
+<td>2</td>
+<td>u16</td>
+<td>not yet understood (0)</td>
+</tr>
+</tbody>
+</table>
+<p>and a u16 follows it, the <strong>byte offset</strong> of the position the bit offset is
+counted from. The bits are numbered from the <strong>most significant</strong> bit of the
+byte: the first field of <code>struct { unsigned a:3; unsigned b:5; int c:8; }</code> has
+bit offset 0 and, set to 5, is the top three bits of the first byte (<code>101</code>),
+and the fields go on in that order (<code>0xB1 0xFD</code> for 5, 17 and -3). A field
+may run on past the type it is declared as: in a structure with <code>unsigned
+a:3; int b:3; unsigned char c:2; char d:2; unsigned short e:4; short f:4</code>,
+the bit offsets are 0, 3, 6, 8, 10, 14. A field that does not fit in the
+rest of its unit starts at the next boundary of its type, which a bit offset
+cannot say (<code>char pad; unsigned x:4;</code> has <code>x</code> at byte 2, bit offset 0), so
+each field has the byte offset too.</p>
+<p>The <strong>attr</strong> of a bit-field does not say what it was declared as. Its low three
+bits are the size class of the structure's storage unit (0 for one byte, 1 for
+two, 2 for four), <code>0x08</code> means unsigned and <code>0x40</code> signed, and <code>0x80</code> means
+the field reaches past the first byte. A plain <code>int</code>, <code>char</code> or <code>short</code>
+bit-field is <strong>unsigned</strong> in SAS/C (<code>int a:3</code> set to -2 reads back as 6), and
+only <code>signed int</code> is signed, so a field is signed if and only if <code>0x40</code> is set.
+Its declared type is not recorded either, so gdb is given the type of the unit,
+<code>unsigned int</code> for a field declared <code>unsigned long</code> or <code>unsigned char</code>, and
+<code>ptype</code> shows that.</p>
+<p>A <strong>typedef</strong> is an ID in the TDEFS list (the GIH tells where). Its attr gives
+a basic type, or it points at a structure; <code>0x08</code> ("aggrn", which <code>dumpobj</code>
+reports as "the IDAGGRN bit") means the structure is the TAG immediately
+after the ID. A variable declared with the typedef has flag <code>0x40</code> and the
+typedef's offset. A typedef can be of a pointer or a function pointer, with CTX
+records after it (<code>typedef void (*handler)(int);</code>).</p>
+<p>Not decoded: the <code>TAGS</code> and <code>PPS</code> lists themselves (the GIH locates them).
+A variable whose type contains something not decoded is left out, and so is
+a structure that does.</p>
+<h3 id="file-scope-variables">File-scope variables<a class="headerlink" href="#file-scope-variables" title="Permanent link">&para;</a></h3>
+<p>The GIH's <code>STATS</code> offset locates the chain of file-scope <code>static</code> variables
+and its <code>EXTS</code> offset the global ones, both of IDs like a function's. In
+these the ID's last field is <strong>not a stack offset</strong>: it is the variable's
+offset in the module's <strong>data</strong> or <strong>BSS</strong>, which the top byte of the attr
+says: <code>0x80</code> BSS (else data), <code>0x01</code> defined in this module, <code>0x02</code> declared
+<code>extern</code> only (not a variable of this module; skipped), <code>0x10</code> external
+linkage.</p>
+<p>These offsets stay relative to the module after linking: the executable may
+hold many modules, so the module's data and BSS start somewhere in its
+data hunk(s). SAS/C's default model merges BSS into the data hunk, so one
+hunk holds <code>_init</code> at 0 (the module's data) and <code>_g</code> at 152 (its BSS). The
+base is recovered from the <code>HUNK_SYMBOL</code> of an exported variable (<code>_name</code>):
+the symbol's value minus the variable's offset in its module. A <code>static</code>
+shares the base of its kind. A module with no exported variable of a kind
+gives no way to place that kind's variables, so they are left out, unless the
+link also wrote a map file.</p>
+<p><strong>The link map</strong> (<code>slink ... MAP prog.map H</code>, or <code>sc ... LINK ADDSYM MAP</code>,
+which writes <code>MAP prog.map,h</code> into the link file) has a <em>hunk section</em> that
+lists every module's code, data and BSS with the offset of each in its hunk.
+The module is found by where its code is (the <code>SRC6</code> block's base offset), and
+its file and compilation unit give its data and BSS rows; the offset there is
+the base, whether or not the module exports anything. Checked by running
+programs that print the addresses of their own <code>static</code>s: a module's offset in
+the map plus a variable's offset in its module is where the variable is, for
+<code>static</code>s in data and in BSS, in a module that exports nothing and in several
+modules of one program. The default model's data hunk holds the BSS after the
+data and the map lists both under the one hunk; a link with a hunk of its own
+for the BSS lists it as such. Each hunk's size in the map must be the
+executable's (the map's size for a merged data hunk is without its BSS, as the
+file has it); otherwise it is a map of another link and is not used.</p>
+<div class="highlight"><pre><span></span><code> num hunk         size filename         punit    type         base  alv     size
+   0 text          5d4 LIB:c.o          c        code            0    0      2a0
+                       sasc_statics.o   sasc_sta code          2a0    0       28
+   1 __MERGED       60 sasc_statics.o   sasc_sta data            0    0        4
+                       sasc_statics2.o  sasc_sta data            4    0        4
+                       LIB:c.o          c        bss            60    0       34
+                       sasc_statics.o   sasc_sta bss            94    0        8
+                       sasc_statics2.o  sasc_sta bss            9c    0        4
+</code></pre></div>
+<p>volamos gives gdb the variables at the hunks' <strong>linked</strong> addresses, the
+layout the linker made: the hunks one after another from 0, each of the size
+<code>HUNK_HEADER</code> gives it (which counts the BSS). The ELF has a <code>.data</code> section
+(no contents) at the first data hunk's linked address and a <code>.bss</code> at the
+first BSS hunk's, and gdb moves them by the <code>qOffsets</code> the gdbserver reports,
+the same that places the code. gdb moves only the first hunk of each kind, so
+a variable in any other data hunk is left out. (gdb cannot be asked where its
+own data symbols of a hunk file are: it puts every section of one at 0, and
+the data symbols of a SAS/C executable come out at the code's address. Giving
+it a section at the right linked address avoids asking.)</p>
+<p>The <code>static</code>s declared in a function are the same: IDs in the function's own
+chain (see <a href="#func-26-bytes">FUNC</a>), with module data or BSS offsets and the
+same attr bits. They are placed like the file-scope ones, from the same base,
+and are in scope in their function only (<code>info locals</code> shows them).</p>
+<h3 id="the-stack-frame">The stack frame<a class="headerlink" href="#the-stack-frame" title="Permanent link">&para;</a></h3>
+<p>SAS/C code has <strong>no frame pointer</strong>: it does not use <code>link a5</code> (checked on
+functions with stack locals and stack parameters). A frame, from the stack
+pointer at entry downwards, is:</p>
+<table>
+<thead>
+<tr>
+<th>Where</th>
+<th>What</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>entry sp + 8, +12, ...</td>
+<td>the second and later parameters pushed by the caller (the first is at +4; arguments are pushed right to left)</td>
+</tr>
+<tr>
+<td>entry sp + 4</td>
+<td>the first parameter, if it is passed on the stack</td>
+</tr>
+<tr>
+<td>entry sp</td>
+<td>the return address</td>
+</tr>
+<tr>
+<td>entry sp - 4, -8, ...</td>
+<td>the stack locals (<code>offset</code> in an ID)</td>
+</tr>
+<tr>
+<td>below the locals</td>
+<td>the saved FP registers, 12 bytes each (<code>fmovem.x fp6-fp7,-(sp)</code>), then the saved registers, the lowest register at the lowest address (<code>movem.l regs,-(sp)</code> or <code>move.l reg,-(sp)</code>)</td>
+</tr>
+</tbody>
+</table>
+<p>A prologue is a stack check, then room for the locals (<code>subq</code>/<code>suba #n,sp</code>),
+then the register save. <code>afstrt</code> is the size of locals and saved registers
+together. The first parameters are copied into registers in the prologue, and
+the ID says which; a parameter's ID with a positive offset is where the
+caller put it on the stack.</p>
+<p>The caller pushes a call's arguments (<code>move.l d7,-(sp)</code>, <code>pea ...</code>) and pops
+them after the call, sometimes a few instructions later, so inside a call the
+stack pointer is lower than the frame says. That is what makes unwinding
+need care, and why volamos writes call-frame information from the
+frame size and the register mask, and a row for each call that has a pop
+after it (it gives up on a call followed by another before any pop).</p>
+<p><strong>The limits of that:</strong> the frame information describes a function after its
+prologue and around calls. At an <code>rts</code> or while registers are being restored
+it is not exact, so stepping into the last instructions of a function can show
+a wrong caller until the return.</p>
+<p>SAS/C also sometimes pushes the arguments of several calls in a row and pops
+them all once, at the end:</p>
+<div class="highlight"><pre><span></span><code>pea  sp@(36)       ; push, call
+bsr  sink
+pea  sp@(32)       ; push again before the first is popped
+bsr  sink
+...
+lea  sp@(20),sp    ; one pop for all five
+</code></pre></div>
+<p>The amount to pop is not known per call, so only the last call before the
+pop gets a row, and in the earlier calls <code>up</code> shows the caller's variables
+4 bytes (one pushed argument) off for each push still pending. Following
+that exactly needs the length of every instruction, which volamos does not
+decode here.</p>
+<h2 id="checking-a-build-with-dumpobj">Checking a build with dumpobj<a class="headerlink" href="#checking-a-build-with-dumpobj" title="Permanent link">&para;</a></h2>
+<p>SAS's own <code>dumpobj -d</code> prints all of this in readable form, and runs under
+volamos:</p>
+<div class="highlight"><pre><span></span><code><span class="gp">$ </span>volamos<span class="w"> </span>-V<span class="w"> </span>WORK:.<span class="w"> </span>SC:c/dumpobj<span class="w"> </span>-d<span class="w"> </span>WORK:prog.o
+<span class="go">H_DEBUG record   size = 104</span>
+<span class="go">Offset:0 Type: SRC6    Name: WORK:prog.c</span>
+<span class="go">Codesize:44  Symsize:128</span>
+<span class="go">   0--HEADER-- ver6.00  gih97  strtab114 strlen12</span>
+
+<span class="go">  97--GIH : FUNC:2</span>
+<span class="go">-FUNCTION LIST-</span>
+<span class="go"> 100--FMAP: off32  flno3 llno4</span>
+<span class="go">  32--FUNC: two  parms attr0x1200002</span>
+<span class="go">          : afstrt4 prmsiz4 reg0x80 freg0x0</span>
+<span class="go">  58--ID  : n   attr0x28000002 offset7</span>
+<span class="go"> 107--FMAP: off71  flno7 llno8</span>
+<span class="go">  71--FUNC: main attr0x11200002</span>
+<span class="go">          : afstrt0 prmsiz0 reg0x0 freg0x0</span>
+</code></pre></div>
+<p>The numbers before each record are the offsets used above. Without <code>-d</code> it
+lists only that a debug record exists.</p>
+<h2 id="sources-and-tests">Sources and tests<a class="headerlink" href="#sources-and-tests" title="Permanent link">&para;</a></h2>
+<ul>
+<li>RKRM: AmigaDOS, <em>Hunk Debug Syntax</em> (the <code>LINE</code> block and the 24-bit
+  words). Michael Sinz's <code>findhit.c</code> (Enforcer) reads <code>LINE</code> and the older SAS/C
+  5.x <code>SRC</code> block, and confirms the 24-bit masking and the 6.50 quirk.</li>
+<li>The <code>SRC6</code> layout: reverse engineered here, with <code>dumpobj -d</code> as the
+  oracle. <code>crates/volamos-core/src/sasc.rs</code> is the decoder, and its tests
+  (<code>sasc_testdata.rs</code>) use real SAS/C 6.58 blocks and the values
+  <code>dumpobj</code> printed for them.</li>
+<li>Not found anywhere public: a description of <code>SRC6</code>, <code>HEAD</code> or the
+  symbolic records. amitools, vasm, vlink and the gcc tools handle <code>LINE</code> only.</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../Differences-from-vamos/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Differences from vamos">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Differences from vamos
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../Examples/" class="md-footer__link md-footer__link--next" aria-label="Next: Examples">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Examples
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11v2h12l-5.5 5.5 1.42 1.42L19.84 12l-7.92-7.92L10.5 5.5 16 11z"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      volamos — a Rust-native runtime for classic AmigaOS m68k CLI binaries. MIT OR Apache-2.0.
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.sections", "navigation.footer", "content.action.edit", "content.code.copy"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
