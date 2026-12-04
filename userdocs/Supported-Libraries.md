@@ -289,7 +289,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   clib2's Workbench startup makes its console window the console
   task this way and then opens `CONSOLE:`. There is one console, so
   `CONSOLE:` is always the process's `Output()` handle, whatever
-  `pr_ConsoleTask` holds.
+  `pr_ConsoleTask` holds. (Real DOS opens the console of `pr_ConsoleTask`, which stays the
+  terminal when `Output()` is redirected; here a program run with `>file`
+  that opens `CONSOLE:` writes to the file.)
 
 ## exec.library
 

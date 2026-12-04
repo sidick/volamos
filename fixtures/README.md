@@ -1419,11 +1419,12 @@ docstring for the Copperline setup). Used by
 ## Console-task fixture: `consoletask`
 
 The calls clib2's Workbench startup makes for its console (issue #345):
-`GetConsoleTask()`, open a `CON:` window, `SetConsoleTask()` with its
-`fh_Type` (which must return the old port), open `CONSOLE:` and write to
-it, then `SetConsoleTask()` with the old port (which must return the
-window's) and `GetConsoleTask()` again. Prints `console ok`; the exit code
-is the number of checks that failed (0). Source of truth:
+`GetConsoleTask()`, `SetConsoleTask()` with a sentinel (which must return
+the old port, and `GetConsoleTask()` must then return the sentinel), open a
+`CON:` window and `CONSOLE:` and write to it, then `SetConsoleTask()` with
+the old port (which must return the sentinel) and `GetConsoleTask()` again.
+Prints `console ok`; the exit code is the number of checks that failed (0).
+Source of truth:
 `gen_consoletask.py` (no vasm). Used by `crates/volamos/tests/workbench_e2e.rs`.
 
 ## `ExAll` hook fixture: `exalltest`
