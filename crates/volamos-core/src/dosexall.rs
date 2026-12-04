@@ -63,7 +63,9 @@
 //! each entry that gets past the pattern, after the entry is filled in
 //! (NDK 3.2 `dos.library/ExAll`): `BOOL = MatchFunc(hook, data, typeptr)`
 //! in `A0`/`A1`/`A2`, `A1` the filled-in `ExAllData` and `A2` a pointer to
-//! a longword holding the `ED_*` type. A `FALSE` drops the entry, which is
+//! a longword holding the `ED_*` type (register order checked on real
+//! Kickstart 3.1 with a probe hook, and the keep/drop behaviour with
+//! `fixtures/exalltest`). A `FALSE` drops the entry, which is
 //! consumed as a pattern's rejects are. The answer is `D0`'s low word: a
 //! `BOOL` is a `WORD` in the dos/exec types, and a compiler sets only
 //! that. (Whether real DOS tests the word or the long is not settled by

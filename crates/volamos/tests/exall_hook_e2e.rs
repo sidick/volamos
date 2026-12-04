@@ -1,6 +1,8 @@
 //! End-to-end test of `ExAll`'s `eac_MatchFunc` (issue #522) with
 //! `fixtures/exalltest`: a hook that keeps files and drops directories and
-//! names starting with `b`, over a scan that takes more than one call.
+//! names starting with `b`. (A scan that takes several calls is covered by
+//! the unit tests in `dosexall.rs`; real FFS does not cope with the tiny
+//! buffer that would take.)
 
 use std::fs;
 use std::path::PathBuf;
@@ -9,7 +11,7 @@ use std::process::Command;
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
 
 #[test]
-fn a_guest_hook_filters_an_exall_scan_across_calls() {
+fn a_guest_hook_filters_an_exall_scan() {
     let dir: PathBuf =
         std::env::temp_dir().join(format!("volamos-exall-hook-e2e-{}", std::process::id()));
     let scanned = dir.join("d");
@@ -34,7 +36,7 @@ fn a_guest_hook_filters_an_exall_scan_across_calls() {
         String::from_utf8_lossy(&output.stderr)
     );
     // The two files the hook keeps, in listing order, and four calls: one
-    // per entry, though the 28-byte buffer made it two ExAll calls.
+    // per entry.
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "a.txt\nc.txt\ncalls=4\n"

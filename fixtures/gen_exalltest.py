@@ -2,8 +2,7 @@
 """Generates fixtures/exalltest: `ExAll()` with an `eac_MatchFunc` hook
 (issue #522).
 
-Scans the directory `d` of the volume `TEST:` (type `ED_TYPE`, a 28-byte buffer, so
-a scan of a few entries takes more than one call) with a hook that keeps
+Scans the directory `d` of the volume `TEST:` (type `ED_TYPE`, a 256-byte buffer) with a hook that keeps
 a file and drops a directory, and drops any entry whose name starts with
 `b`. It prints the names kept, one per line, then `calls=N` with the number
 of times the hook was called (a single digit). For a `d` holding
@@ -18,6 +17,14 @@ MatchFunc(hook, data, typeptr)` in `A0`/`A1`/`A2` (NDK 3.2): `A1` is the
 filled-in `ExAllData`, and `A2` points at a longword holding the type. It
 rejects every entry if `*A2` is not `ED_TYPE`, so a wrong convention shows
 as an empty listing and `calls=4` anyway. Exit 0.
+
+Hardware-verified: the same output (the two names in hash order if the
+ROM lists that way) on real Kickstart 3.1 (40.63, A1200 profile, 68020,
+via Copperline), with `TEST:` a copperhf OFS directory mount -- the ROM's
+own filesystem handler -- and the program's output redirected to a live
+`OUT:` mount. Copperline's own `[[filesys]]` host-directory handler does
+not call the hook, and real FFS did not cope with a tiny buffer, which is
+why the buffer is 256 bytes.
 
 Run directly to (re)write fixtures/exalltest:
 
@@ -46,7 +53,7 @@ ACCESS_READ = -2  # SHARED_LOCK
 DOS_EXALLCONTROL = 1
 ED_TYPE = 2
 ST_FILE = 0xFFFFFFFD  # -3
-BUF_SIZE = 28  # one 20-byte entry ("a.txt", ED_TYPE) at a time, with room
+BUF_SIZE = 256  # room for the whole directory: real FFS loops on a tiny buffer
 
 EAC_ENTRIES = 0
 EAC_MATCHFUNC = 12
@@ -98,7 +105,7 @@ def build_program() -> bytes:
     code.label("scan")
     code.move_l_a_to_d(D1, A4)
     code.move_l_label_to_d(D2, "buf")
-    code.moveq(D3, BUF_SIZE)
+    code.move_l_imm_to_d(D3, BUF_SIZE)
     code.moveq(D4, ED_TYPE)
     code.move_l_a_to_d(D5, A3)
     code.jsr_disp16_a(A6, LVO_EXALL)

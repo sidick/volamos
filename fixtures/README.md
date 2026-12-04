@@ -1418,8 +1418,7 @@ docstring for the Copperline setup). Used by
 
 ## `ExAll` hook fixture: `exalltest`
 
-`ExAll` on `TEST:d` with an `eac_MatchFunc` hook (issue #522), a 28-byte
-buffer so the scan takes more than one call. The hook keeps files and drops
+`ExAll` on `TEST:d` with an `eac_MatchFunc` hook (issue #522). The hook keeps files and drops
 directories and any name starting with `b`; the program prints the names
 kept, then `calls=N`, the number of times the hook ran. It checks the
 registers the autodoc gives (`A1` the filled-in `ExAllData`, `A2` a pointer
