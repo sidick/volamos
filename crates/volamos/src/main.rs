@@ -531,7 +531,7 @@ fn parse_key_arg(s: &str) -> Result<String, String> {
     Ok(s.to_string())
 }
 
-/// Parses a `--timeout SECONDS` argument.
+/// Parses a `--date WHEN` argument.
 fn parse_date_arg(s: &str) -> Result<i64, String> {
     config::parse_date("--date", s)
 }
@@ -3581,14 +3581,18 @@ fn wall_clock(
         (Some(secs), _) => Some(secs),
         // An empty variable is not set, as reproducible-build tools treat it.
         (None, Some(value)) if !value.trim().is_empty() => {
-            let secs = config::parse_date("SOURCE_DATE_EPOCH", value)?;
-            // Only seconds: the variable's own definition.
-            if !value.trim().bytes().all(|b| b.is_ascii_digit()) {
+            // Seconds only: the variable's own definition. Clamped to what
+            // an Amiga clock holds rather than refused: it is often set
+            // ambient, by tools that use 0 or 1, for the whole environment.
+            let value = value.trim();
+            if !value.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(format!(
                     "SOURCE_DATE_EPOCH expects Unix seconds, got {value:?}"
                 ));
             }
-            Some(secs)
+            let first = config::AMIGA_EPOCH_UNIX_SECS;
+            let secs = value.parse::<i64>().unwrap_or(i64::MAX);
+            Some(secs.clamp(first, first + i64::from(u32::MAX)))
         }
         _ => None,
     };
@@ -5717,6 +5721,15 @@ mod tests {
         // The variable holds seconds, not an ISO date; --date-advance needs a date.
         assert!(wall_clock(None, false, Some("2023-11-14")).is_err());
         assert!(wall_clock(None, false, Some("soon")).is_err());
+        // Ambient 0 or 1 (common) is clamped to the epoch, not refused.
+        assert_eq!(
+            wall_clock(None, false, Some("0")),
+            Ok(WallClock::Frozen(252_460_800))
+        );
+        assert_eq!(
+            wall_clock(None, false, Some("1")),
+            Ok(WallClock::Frozen(252_460_800))
+        );
         assert!(
             wall_clock(None, true, None)
                 .unwrap_err()

@@ -835,13 +835,14 @@ SOURCE_DATE_EPOCH=1769862645 volamos smake      # the same, as reproducible-buil
   a trailing `Z` is allowed). From 1978 to early 2114, which is what an
   Amiga clock can hold.
 - **When `--date` is not given, `SOURCE_DATE_EPOCH` does the same** (Unix
-  seconds; an empty variable is ignored). `--date` wins over it.
+  seconds; an empty variable is ignored, and a value before 1978, such as
+  the `0` some tools export, is taken as 1978-01-01). `--date` wins over it.
 - **The clock stands still.** Every read of it gives `WHEN`:
   `DateStamp`, `GetSysTime`/`TR_GETSYSTIME`, `battclock.resource`,
   Intuition's `CurrentTime`, and the "Today" and "Tomorrow" that
   `DateToStr` substitutes. `Delay` and the timers still wait their time; a
-  program that waits for the date to change, or times an interval with
-  `DateStamp`, sees none pass.
+  program that waits for the date to change, or times out by polling
+  `DateStamp` or `GetSysTime`, sees none pass and waits forever.
 - **`--date-advance` lets it run on** from `WHEN` with the host's elapsed
   time, for a program that compares dates across a `Delay`. The run is then
   no longer byte-reproducible. It is an error without `--date` or

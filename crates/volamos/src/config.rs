@@ -16,8 +16,8 @@
 //! `VOLUME`/`ASSIGN` (repeatable, same `NAME:value` grammar as `-V`/
 //! `-a`), `VAR` (repeatable, `NAME=VALUE` like `--var`, whitespace
 //! around its own `=` trimmed too), `CWD`, `AUTO_ASSIGN`, `STACK`/`RAM`
-//! (same `K`/`M`-suffixed syntax as the flags), `CPU`, `DATE` (Unix seconds or an ISO date-time, issue #454), `FPU`/`JIT`/`VERBOSE`/`SNOOP`/
-//! `DATE_ADVANCE` (`true`/`false`), `TERM_ESCAPES`/`TERM_CHARSET` (`auto`/`on`/`off`), `KEY`
+//! (same `K`/`M`-suffixed syntax as the flags), `CPU`, `FPU`/`JIT`/`VERBOSE`/`SNOOP`/`DATE_ADVANCE`
+//! (`true`/`false`), `DATE` (Unix seconds or an ISO date-time, issue #454), `TERM_ESCAPES`/`TERM_CHARSET` (`auto`/`on`/`off`), `KEY`
 //! (repeatable, `HOSTKEY=AMIGAKEY` like `--key`). A repeated *singular* key within one file follows the same
 //! "last one wins" rule repeating a CLI flag already has. Relative
 //! `VOLUME`/`AUTO_ASSIGN` host directories resolve against **the
@@ -698,6 +698,9 @@ pub(crate) fn parse_timeout(key: &str, value: &str) -> Result<f64, String> {
     }
 }
 
+/// 1978-01-01T00:00:00Z as Unix seconds.
+pub(crate) const AMIGA_EPOCH_UNIX_SECS: i64 = (8 * 365 + 2) * 86_400;
+
 /// Parses a `DATE`/`--date` value (`key` names it in errors) to Unix
 /// seconds: a plain number of seconds since 1970-01-01 UTC (what
 /// `SOURCE_DATE_EPOCH` holds), or an ISO date and time, `2026-01-31`,
@@ -757,8 +760,8 @@ pub(crate) fn parse_date(key: &str, value: &str) -> Result<i64, String> {
         days_from_civil(y, mo, da) * 86_400 + h * 3600 + mi * 60 + s
     };
     // 1978-01-01 and a ULONG of seconds after it (to February 2114).
-    const FIRST: i64 = 8 * 365 + 2;
-    if !(FIRST * 86_400..=FIRST * 86_400 + u32::MAX as i64).contains(&secs) {
+    let first = AMIGA_EPOCH_UNIX_SECS;
+    if !(first..=first + i64::from(u32::MAX)).contains(&secs) {
         return Err(format!(
             "{key} is outside what an Amiga clock holds (1978 to 2114), got {value:?}"
         ));
