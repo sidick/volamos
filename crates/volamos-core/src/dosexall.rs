@@ -68,7 +68,12 @@
 //! `BOOL` is a `WORD` in the dos/exec types, and a compiler sets only
 //! that. (Whether real DOS tests the word or the long is not settled by
 //! the autodoc; a hook that returns a clean `0` or `-1` is right either
-//! way.)
+//! way.) An entry is filled in before the hook sees it, so one too big for
+//! the room left in the buffer ends the call before the hook is asked, even
+//! if the hook would have dropped it. A hook with no `h_Entry` fails the
+//! call (`ERROR_BAD_NUMBER`). A scan abandoned from inside its hook (the
+//! guest exits there) leaves its 4-byte scratch block to the heap, as any
+//! pending continuation is left.
 //!
 //! The call is made as the handler's own guest-code call, not by stepping
 //! the CPU: the scan ([`Scan`]) is held by value in a
@@ -328,7 +333,7 @@ impl Scan {
             data_type,
             fixed_size: ED_DATA_SIZES[data_type as usize],
             control,
-            hook: mem.read_u32(control.wrapping_add(EAC_MATCHFUNC_OFFSET)),
+            hook: 0,
             index: mem.read_u32(control.wrapping_add(EAC_LASTKEY_OFFSET)) as usize,
             entries: 0,
             pos: u64::from(buffer),
@@ -337,6 +342,11 @@ impl Scan {
             more: false,
             candidate: None,
         })
+    }
+
+    /// Has the scan ask `control`'s `eac_MatchFunc`, if it has one.
+    fn ask_hook(&mut self, mem: &dyn AddressSpace) {
+        self.hook = mem.read_u32(self.control.wrapping_add(EAC_MATCHFUNC_OFFSET));
     }
 
     /// Fills entries from the listing until the buffer is full, the
@@ -419,6 +429,8 @@ impl Scan {
             // autodoc's order); a rejected one is overwritten by the next.
             self.candidate = Some((ead, need));
             if self.hook != 0 {
+                // A hook that counts what has been kept reads this.
+                mem.write_u32(self.control.wrapping_add(EAC_ENTRIES_OFFSET), self.entries);
                 return Step::AskHook(ead);
             }
             self.resume(mem, true);
@@ -473,10 +485,10 @@ impl DosState {
         control: u32,
     ) -> Result<bool, i32> {
         let mut scan = Scan::begin(self, mem, lock_addr, buffer, size, data_type, control)?;
-        scan.hook = 0;
         match scan.run(mem) {
             Step::Done(result) => result,
-            Step::AskHook(_) => unreachable!("no hook to ask"),
+            // `begin` was told to ask no hook.
+            Step::AskHook(_) => Err(ERROR_BAD_NUMBER),
         }
     }
 
@@ -501,6 +513,9 @@ const HOOK_ENTRY_OFFSET: u32 = 8;
 /// call), and the registers `ExAll` has to give back unchanged.
 struct Parked {
     scan: Scan,
+    /// Set once the hook has been entered, so `A2`/`A6` are to be given
+    /// back.
+    hooked: bool,
     type_addr: u32,
     a2: u32,
     a6: u32,
@@ -517,7 +532,7 @@ fn ex_all_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(
     let size = ctx.cpu.data_register(DataRegister(3));
     let data_type = ctx.cpu.data_register(DataRegister(4));
     let control = ctx.cpu.data_register(DataRegister(5));
-    let scan = match Scan::begin(
+    let mut scan = match Scan::begin(
         ctx.dos, ctx.mem, lock_addr, buffer, size, data_type, control,
     ) {
         Ok(scan) => scan,
@@ -526,8 +541,10 @@ fn ex_all_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(
             return Ok(());
         }
     };
+    scan.ask_hook(ctx.mem);
     let parked = Parked {
         scan,
+        hooked: false,
         type_addr: 0,
         a2: ctx.cpu.address_register(AddressRegister(2)),
         a6: ctx.cpu.address_register(AddressRegister(6)),
@@ -544,46 +561,46 @@ fn drive<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
     mut parked: Parked,
 ) -> Result<(), DispatchError> {
-    loop {
-        let ead = match parked.scan.run(ctx.mem) {
-            Step::Done(result) => {
-                finish(ctx, parked, result);
-                return Ok(());
-            }
-            Step::AskHook(ead) => ead,
-        };
-        let hook = parked.scan.hook;
-        let entry = ctx.mem.read_u32(hook.wrapping_add(HOOK_ENTRY_OFFSET));
-        if entry == 0 {
-            // A hook with no code can't be called; keep the entry, as if
-            // there were none (real DOS would jump to 0).
-            parked.scan.resume(ctx.mem, true);
-            continue;
+    let ead = match parked.scan.run(ctx.mem) {
+        Step::Done(result) => {
+            finish(ctx, parked, result);
+            return Ok(());
         }
-        if parked.type_addr == 0 {
-            match ctx.heap.alloc(ctx.mem, 4) {
-                Ok(addr) => parked.type_addr = addr,
-                Err(_) => {
-                    finish(ctx, parked, Err(ERROR_NO_FREE_STORE));
-                    return Ok(());
-                }
-            }
-            ctx.mem.write_u32(parked.type_addr, parked.scan.data_type);
-        }
-        ctx.cpu.set_address_register(AddressRegister(0), hook);
-        ctx.cpu.set_address_register(AddressRegister(1), ead);
-        ctx.cpu
-            .set_address_register(AddressRegister(2), parked.type_addr);
-        ctx.continuations
-            .trampoline(ctx.cpu, ctx.mem, entry, move |ctx| {
-                // A BOOL is a WORD in dos/exec types, and a compiler sets
-                // only `D0.W` for one: the high word isn't the answer.
-                let accepted = ctx.cpu.data_register(DataRegister(0)) as u16 != 0;
-                parked.scan.resume(ctx.mem, accepted);
-                drive(ctx, parked)
-            });
+        Step::AskHook(ead) => ead,
+    };
+    let hook = parked.scan.hook;
+    let entry = ctx.mem.read_u32(hook.wrapping_add(HOOK_ENTRY_OFFSET));
+    if entry == 0 {
+        // A hook with no code can't be called (real DOS would jump to
+        // 0): an error, not an unfiltered listing.
+        finish(ctx, parked, Err(ERROR_BAD_NUMBER));
         return Ok(());
     }
+    if parked.type_addr == 0 {
+        match ctx.heap.alloc(ctx.mem, 4) {
+            Ok(addr) => parked.type_addr = addr,
+            Err(_) => {
+                finish(ctx, parked, Err(ERROR_NO_FREE_STORE));
+                return Ok(());
+            }
+        }
+    }
+    // Written for every call: the longword is the hook's to write to.
+    ctx.mem.write_u32(parked.type_addr, parked.scan.data_type);
+    parked.hooked = true;
+    ctx.cpu.set_address_register(AddressRegister(0), hook);
+    ctx.cpu.set_address_register(AddressRegister(1), ead);
+    ctx.cpu
+        .set_address_register(AddressRegister(2), parked.type_addr);
+    ctx.continuations
+        .trampoline(ctx.cpu, ctx.mem, entry, move |ctx| {
+            // A BOOL is a WORD in dos/exec types, and a compiler sets
+            // only `D0.W` for one: the high word isn't the answer.
+            let accepted = ctx.cpu.data_register(DataRegister(0)) as u16 != 0;
+            parked.scan.resume(ctx.mem, accepted);
+            drive(ctx, parked)
+        });
+    Ok(())
 }
 
 /// Ends an `ExAll` call: gives back the registers, frees the hook's
@@ -591,6 +608,8 @@ fn drive<C: Cpu + 'static>(
 fn finish<C: Cpu>(ctx: &mut HandlerContext<'_, C>, parked: Parked, result: Result<bool, i32>) {
     if parked.type_addr != 0 {
         let _ = ctx.heap.free(parked.type_addr);
+    }
+    if parked.hooked {
         ctx.cpu.set_address_register(AddressRegister(2), parked.a2);
         ctx.cpu.set_address_register(AddressRegister(6), parked.a6);
     }
@@ -1319,6 +1338,7 @@ mod tests {
         mem.write_u32(CONTROL_ADDR + EAC_MATCHFUNC_OFFSET, 0xDEAD_0000);
         let mut scan =
             Scan::begin(dos, mem, lock, BUFFER_ADDR, size, ED_NAME, CONTROL_ADDR).expect("begin");
+        scan.ask_hook(mem);
         let mut asked = Vec::new();
         loop {
             match scan.run(mem) {
