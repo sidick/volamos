@@ -8,13 +8,16 @@ of `pr_ConsoleTask`: a second handle on the same window), and at exit calls
 `SetConsoleTask()` again with the old port. This does the same:
 
 1. `old = GetConsoleTask()`.
-2. `SetConsoleTask(sentinel)` must return `old`, and `GetConsoleTask()`
-   must then return `sentinel` (a value the console never has, so a call
-   that ignores or fakes its argument is caught).
-3. `Open("CON:0/0/200/100/test/AUTO", MODE_NEWFILE)` must succeed, then
-   `Open("CONSOLE:", MODE_NEWFILE)` and `Write` "console ok\n" to it.
-4. `SetConsoleTask(old)` must return `sentinel`, and `GetConsoleTask()`
-   must be `old` again.
+2. A round trip with a sentinel (a value the console never has, so a call
+   that ignores or fakes its argument is caught): `SetConsoleTask(sentinel)`
+   must return `old`, `GetConsoleTask()` must then return `sentinel`,
+   `SetConsoleTask(old)` must return `sentinel`, and `GetConsoleTask()`
+   must be `old` again. Nothing opens `CONSOLE:` while the sentinel is
+   set: real DOS sends that open's packet to `pr_ConsoleTask`.
+3. clib2's own sequence: `Open("CON:0/0/200/100/test/AUTO")` must succeed,
+   `SetConsoleTask(its fh_Type)` must return `old`, `Open("CONSOLE:")` and
+   `Write` "console ok\n" to it, then `SetConsoleTask(old)` must return the
+   window's port and `GetConsoleTask()` must be `old`.
 
 Exit code: the number of checks that failed (0), and `console ok` on
 stdout. Run directly to (re)write fixtures/consoletask:
@@ -39,6 +42,7 @@ LVO_GETCONSOLETASK = -510
 LVO_SETCONSOLETASK = -516
 
 MODE_NEWFILE = 1006
+FH_TYPE = 8  # struct FileHandle: fh_Link, fh_Interact, fh_Type
 
 A6 = 6
 D0, D1, D2, D3, D4, D5, D6, D7 = 0, 1, 2, 3, 4, 5, 6, 7
@@ -73,6 +77,7 @@ def build_program() -> bytes:
     code.jsr_disp16_a(A6, LVO_GETCONSOLETASK)
     code.move_l_d_to_d(D7, D0)  # D7 = old console task
 
+    # 2. The sentinel round trip.
     code.move_l_label_to_d(D5, "msg")  # D5 = the sentinel port
     code.move_l_d_to_d(D1, D5)
     code.jsr_disp16_a(A6, LVO_SETCONSOLETASK)
@@ -81,7 +86,15 @@ def build_program() -> bytes:
     code.jsr_disp16_a(A6, LVO_GETCONSOLETASK)
     code.move_l_d_to_d(D3, D5)
     check_equal(code, D0, D3, "c2")  # and Get sees the new one
+    code.move_l_d_to_d(D1, D7)
+    code.jsr_disp16_a(A6, LVO_SETCONSOLETASK)
+    code.move_l_d_to_d(D3, D5)
+    check_equal(code, D0, D3, "c3")  # returned the sentinel
+    code.jsr_disp16_a(A6, LVO_GETCONSOLETASK)
+    code.move_l_d_to_d(D3, D7)
+    check_equal(code, D0, D3, "c4")  # and the old one is back
 
+    # 3. clib2's sequence, with the window's own port.
     code.move_l_label_to_d(D1, "conname")
     code.move_l_imm_to_d(D2, MODE_NEWFILE)
     code.jsr_disp16_a(A6, LVO_OPEN)
@@ -90,6 +103,15 @@ def build_program() -> bytes:
     code.moveq(D1, 1)
     code.add_l_d_to_d(D6, D1)
     code.label("opened")
+    code.add_l_d_to_d(D0, D0)
+    code.add_l_d_to_d(D0, D0)  # BPTR -> address
+    code.move_l_d_to_a(1, D0)
+    code.move_l_disp_a_to_d(1, FH_TYPE, D5)  # D5 = the window's fh_Type
+
+    code.move_l_d_to_d(D1, D5)
+    code.jsr_disp16_a(A6, LVO_SETCONSOLETASK)
+    code.move_l_d_to_d(D3, D7)
+    check_equal(code, D0, D3, "c5")  # returned the old one
 
     code.move_l_label_to_d(D1, "console")
     code.move_l_imm_to_d(D2, MODE_NEWFILE)
@@ -102,10 +124,10 @@ def build_program() -> bytes:
     code.move_l_d_to_d(D1, D7)
     code.jsr_disp16_a(A6, LVO_SETCONSOLETASK)
     code.move_l_d_to_d(D3, D5)
-    check_equal(code, D0, D3, "c3")  # returned the sentinel
+    check_equal(code, D0, D3, "c6")  # returned the window's port
     code.jsr_disp16_a(A6, LVO_GETCONSOLETASK)
     code.move_l_d_to_d(D3, D7)
-    check_equal(code, D0, D3, "c4")  # and the old one is back
+    check_equal(code, D0, D3, "c7")  # and the old one is back
 
     code.move_l_d_to_d(D0, D6)
     code.rts()
