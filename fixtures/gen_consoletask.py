@@ -20,7 +20,14 @@ of `pr_ConsoleTask`: a second handle on the same window), and at exit calls
    window's port and `GetConsoleTask()` must be `old`.
 
 Exit code: the number of checks that failed (0), and `console ok` on
-stdout. Run directly to (re)write fixtures/consoletask:
+stdout.
+
+Hardware-verified: exit code 0 on real Kickstart 3.1 (A1200 profile, 68020, via
+Copperline), started from the Startup-Sequence with the boot Shell's `CON:` as
+the console (the console output goes to the window, so the exit code is what
+the run shows).
+
+Run directly to (re)write fixtures/consoletask:
 
     python3 fixtures/gen_consoletask.py
 """

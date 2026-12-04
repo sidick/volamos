@@ -2532,7 +2532,8 @@ fn is_process<C: Cpu>(ctx: &HandlerContext<'_, C>) -> bool {
 /// opening its window, and the old port back at exit), and the
 /// register convention (`SetConsoleTask`'s `D1`, the old port in `D0`)
 /// is the LVO table's (`gen_lvos.py`, from the AROS interface
-/// description). Doesn't touch `IoErr()`.
+/// description). Checked on real Kickstart 3.1 with `fixtures/consoletask`:
+/// a sentinel round trip, then clib2's sequence. Doesn't touch `IoErr()`.
 fn get_console_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let port = if is_process(ctx) {
         ctx.mem
