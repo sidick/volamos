@@ -3,6 +3,21 @@
 This page tracks major milestones during development, following the
 version scheme in `Cargo.toml`.
 
+## [0.26.0](https://github.com/sidick/volamos/compare/v0.25.0...v0.26.0) (2026-12-05)
+
+
+### Features
+
+* **cli:** reproducible wall clock with --date and SOURCE_DATE_EPOCH ([#533](https://github.com/sidick/volamos/issues/533)) ([dc22fae](https://github.com/sidick/volamos/commit/dc22fae082e4ab8af9080409fe28694d2ca81cfc))
+* **dos:** call the guest hook in ExAll's eac_MatchFunc ([#535](https://github.com/sidick/volamos/issues/535)) ([2acc571](https://github.com/sidick/volamos/commit/2acc571d6224e7e32787c8f79736e62483c419e9))
+
+
+### Bug Fixes
+
+* **dispatch:** name the function in an unhandled-call error ([#540](https://github.com/sidick/volamos/issues/540)) ([62ea63a](https://github.com/sidick/volamos/commit/62ea63a39dca2c553f053b54a59cfb5638a6e5c7))
+* **dos:** add AttemptLockDosList ([#539](https://github.com/sidick/volamos/issues/539)) ([0d60cf3](https://github.com/sidick/volamos/commit/0d60cf394fcb52ec8f092b55b920c3d916589ea4))
+* **dos:** add GetConsoleTask and SetConsoleTask ([#536](https://github.com/sidick/volamos/issues/536)) ([d9ea2de](https://github.com/sidick/volamos/commit/d9ea2debdb51603ffad7782972106c4be84c6b89))
+
 ## [0.25.0](https://github.com/sidick/volamos/compare/v0.24.0...v0.25.0) (2026-12-02)
 
 
