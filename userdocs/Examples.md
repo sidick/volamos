@@ -197,7 +197,7 @@ which libraries and files a binary you don't know actually touches:
 
 ```console
 $ volamos -s fixtures/exectest
-snoop: library "dos.library" -> base 0x00000800 (real)
+snoop: library "dos.library" -> base 0x00000C00 (real)
 snoop: library "utility.library" -> base 0x00000c00 (real)
 exec ok
 ```
