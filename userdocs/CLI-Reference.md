@@ -1967,7 +1967,10 @@ and `wild` were on), a `total`, a `by_class` object and the `list` of
 findings. Counts come three ways: `sites` is distinct program counters,
 as the text report's "site(s)"; `findings` is distinct `(pc, address,
 kind)` records, the entries of `list`; `violations` is how often they
-happened. `by_class` has the same three counts for each detector, always
+happened. The sanitizer logs at most 1000 distinct findings: past that the
+counts and `list` hold the logged ones only, and `suppressed` is how many
+further violations were seen and dropped (`0` when none were).
+`by_class` has the same three counts for each detector, always
 all five, so a count of zero is `0` and not a missing key:
 
 | Class | Detector |

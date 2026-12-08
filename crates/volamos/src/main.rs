@@ -2837,6 +2837,10 @@ fn sanitizer_json(
             ]),
         ),
         ("total", counts(&mut violations.iter())),
+        // Past `MAX_VIOLATIONS` distinct findings the log stops growing:
+        // the counts and `list` hold the logged ones only, and this is how
+        // many further violations were seen and dropped.
+        ("suppressed", Json::UInt(shadow.suppressed_count())),
         ("by_class", Json::Object(by_class)),
         ("list", Json::Array(list)),
     ])
@@ -4356,7 +4360,10 @@ fn run(opts: &Options) -> Result<i32, String> {
             Ok(SANITIZER_EXIT_CODE)
         }
         other => {
-            report::set_outcome(guest_exit, report::Reason::Normal);
+            // An error is `main`'s to describe, with the detail noted above.
+            if other.is_ok() {
+                report::set_outcome(guest_exit, report::Reason::Normal);
+            }
             other
         }
     }

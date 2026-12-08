@@ -217,6 +217,9 @@ struct State {
     detail: Option<Json>,
     /// When the report began, for the run's wall time.
     started: Option<std::time::Instant>,
+    /// The final report has been written, and a forced exit that follows
+    /// must not replace it with a poorer one.
+    written: bool,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -229,6 +232,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     reason: None,
     detail: None,
     started: None,
+    written: false,
 });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
@@ -330,33 +334,60 @@ fn write_to(path: &std::path::Path, doc: &Json) {
 /// status the process is about to exit with, and `error` the diagnostic of
 /// a run that failed (`None` for one that ended with a status).
 pub fn write_final(exit_code: i32, error: Option<String>) {
-    let st = state();
+    let mut st = state();
     let Some(path) = st.path.clone() else { return };
     let reason = match (error, st.reason.clone()) {
-        (Some(message), _) => Reason::RuntimeError(message),
+        (Some(message), previous) => {
+            // An error after the run had already found it ended another
+            // way: what that way recorded no longer describes the run.
+            if previous.is_some() {
+                st.detail = None;
+            }
+            Reason::RuntimeError(message)
+        }
         (None, Some(reason)) => reason,
         (None, None) => Reason::Normal,
     };
     write_to(&path, &document(&st, &reason, exit_code));
+    st.written = true;
 }
 
 /// Writes the report of a run refused before it started, with the
 /// diagnostic printed for it.
 pub fn write_config_error(exit_code: i32, message: String) {
-    let st = state();
+    let mut st = state();
     let Some(path) = st.path.clone() else { return };
     write_to(
         &path,
         &document(&st, &Reason::ConfigError(message), exit_code),
     );
+    st.written = true;
 }
 
 /// The exit hook: the process is being ended with `exit_code` while the
 /// run is still going, so only what was known before it started is there.
-/// A lock the run holds is not waited for -- an empty report is better
-/// than a process that does not end.
+/// The lock is held only for a moment at a time by `main`'s own report
+/// calls, so it is waited for briefly -- long enough that a signal landing
+/// in one of them still gets its report, short enough that a lock that
+/// never comes free cannot keep the process from ending. A final report
+/// that is already written is left alone: it says more.
 fn write_forced(exit_code: i32) {
-    let Ok(st) = STATE.try_lock() else { return };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    let st = loop {
+        match STATE.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    };
+    if st.written {
+        return;
+    }
     let Some(path) = st.path.clone() else { return };
     write_to(&path, &document(&st, &Reason::Forced, exit_code));
 }
