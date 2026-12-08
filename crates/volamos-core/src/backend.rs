@@ -381,6 +381,12 @@ pub struct M68kCpu {
     /// [`Self::allowance`] the run limits use, so a spinning guest costs
     /// one `Instant::now()` per check batch and nothing per instruction.
     preempt_deadline: Option<std::time::Instant>,
+    /// Execution profile and coverage collection, if `--profile` or
+    /// `--coverage` asked for it (issue #456). See [`crate::profile`].
+    profiler: Option<Box<crate::profile::Profiler>>,
+    /// The instruction [`Self::profile_step`] saw start and has not yet
+    /// charged: its address, what it was, and the cycle count before it.
+    profile_pending: Option<(u32, ControlFlowOp, u64)>,
 }
 
 /// Reason for [`M68kCpu::limited_batch`] to end the batch loop. Kept
@@ -625,6 +631,8 @@ impl M68kCpu {
             unpublished: 0,
             watch: Watch::default(),
             limited: false,
+            profiler: None,
+            profile_pending: None,
         }
     }
 
@@ -646,11 +654,11 @@ impl M68kCpu {
     /// function once the watch was added, which cost an ordinary
     /// `--no-jit` run 0.8% more host instructions.
     #[inline(always)]
-    fn limited_batch(&mut self, want: u32) -> Result<u32, BatchStop> {
+    fn limited_batch(&mut self, want: u32, mem: &FlatMemory) -> Result<u32, BatchStop> {
         if !self.limited {
             return Ok(want);
         }
-        self.limited_batch_slow(want)
+        self.limited_batch_slow(want, mem)
     }
 
     /// Per-instruction check of an active [`Self::watch`]: counts the
@@ -684,8 +692,12 @@ impl M68kCpu {
 
     /// Slow path of [`Self::limited_batch`].
     #[inline(never)]
-    fn limited_batch_slow(&mut self, mut want: u32) -> Result<u32, BatchStop> {
+    fn limited_batch_slow(&mut self, mut want: u32, mem: &FlatMemory) -> Result<u32, BatchStop> {
         use std::sync::atomic::Ordering;
+        if self.profiler.is_some() {
+            self.profile_step(mem);
+            want = 1;
+        }
         if self.watch.active {
             self.watch_check()?;
             want = 1;
@@ -756,8 +768,10 @@ impl M68kCpu {
 
     /// Recomputes [`Self::limited`].
     fn refresh_limited(&mut self) {
-        self.limited =
-            self.limits.is_some() || self.watch.active || self.preempt_deadline.is_some();
+        self.limited = self.limits.is_some()
+            || self.watch.active
+            || self.preempt_deadline.is_some()
+            || self.profiler.is_some();
     }
 
     /// Counts `n` retired instructions, which took `cost` out of
@@ -829,7 +843,13 @@ impl M68kCpu {
         // too means a caller that installs a shadow map directly
         // (bypassing the CLI) still gets precise attribution rather
         // than depending on remembering to pair the two flags.
-        let max_instructions = if self.jit && mem.shadow().is_none() && !mem.has_store_ports() {
+        // `--profile`/`--coverage` need every instruction seen on its own, as
+        // the sanitizer does: one per batch, whatever `--jit` says.
+        let max_instructions = if self.jit
+            && mem.shadow().is_none()
+            && !mem.has_store_ports()
+            && self.profiler.is_none()
+        {
             u32::MAX
         } else {
             1
@@ -842,7 +862,7 @@ impl M68kCpu {
             if !AddressSpace::is_mapped(mem, pc, 2) {
                 return self.pc_out_of_bounds(pc);
             }
-            let max_instructions = match self.limited_batch(max_instructions) {
+            let max_instructions = match self.limited_batch(max_instructions, mem) {
                 Ok(n) => n,
                 Err(stop) => return self.batch_stop_reason(stop),
             };
@@ -1109,6 +1129,43 @@ impl M68kCpu {
         }
     }
 
+    /// Profiling's per-instruction work, done where the run loops already
+    /// stop to check their limits (see [`Self::limited_batch`]), so a run
+    /// without a profile pays nothing for it: charges the instruction that
+    /// has just run to the profiler, and notes the one about to.
+    ///
+    /// It is the instruction *before* this call that is charged, from the
+    /// state it left: the program counter and stack pointer after it, and
+    /// the cycles it took (under `--clock-mhz`) as the difference of the
+    /// running count. The one about to run is classified from its opcode
+    /// first, as the sanitizer does. A library-call word is not charged: the
+    /// host services it, and the CPU never runs it.
+    fn profile_step(&mut self, mem: &FlatMemory) {
+        self.profile_flush();
+        let pc = self.core.pc;
+        let opcode = mem.peek_u16(pc);
+        if opcode & 0xF000 != 0xA000 {
+            self.profile_pending = Some((pc, m68kops::classify(opcode), self.cycles));
+        }
+    }
+
+    /// Charges the instruction [`Self::profile_step`] has noted, if any.
+    fn profile_flush(&mut self) {
+        let Some((pc, op, cycles_before)) = self.profile_pending.take() else {
+            return;
+        };
+        let new_pc = self.core.pc;
+        let sp = self.core.a(7);
+        let native = (TRAP_TABLE_BASE..TRAP_TABLE_END).contains(&new_pc);
+        let cost = crate::profile::Cost {
+            instructions: 1,
+            cycles: self.cycles.saturating_sub(cycles_before),
+        };
+        if let Some(profiler) = self.profiler.as_deref_mut() {
+            profiler.instruction(pc, cost, op, new_pc, sp, native);
+        }
+    }
+
     /// The `--clock-mhz` execution path: runs via
     /// [`m68k::CpuCore::run_for_cycles`] instead of `run_batch`,
     /// accumulating real emulated cycles into [`Self::cycles`] as it
@@ -1188,7 +1245,7 @@ impl M68kCpu {
             // are instructions left: every instruction takes at least
             // one cycle, so the budget is never overshot, and it ends
             // exactly where the interpreter's would.
-            let budget = match self.limited_batch(CYCLE_BUDGET as u32) {
+            let budget = match self.limited_batch(CYCLE_BUDGET as u32, mem) {
                 Ok(n) => n as i32,
                 Err(stop) => return self.batch_stop_reason(stop),
             };
@@ -1379,6 +1436,21 @@ impl Cpu for M68kCpu {
         self.refresh_limited();
         *budget = self.watch.budget;
         stop
+    }
+
+    fn enable_profile(&mut self) {
+        self.profiler = Some(Box::new(crate::profile::Profiler::new(self.core.pc)));
+        self.profile_pending = None;
+        self.refresh_limited();
+    }
+
+    fn take_profile(&mut self) -> Option<crate::profile::Profiler> {
+        // The last instruction is charged here: nothing runs after it.
+        self.profile_flush();
+        let mut profiler = self.profiler.take()?;
+        self.refresh_limited();
+        profiler.finish();
+        Some(*profiler)
     }
 
     fn data_register(&self, reg: DataRegister) -> u32 {
