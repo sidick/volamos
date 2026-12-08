@@ -417,6 +417,75 @@ run is slower: a 20-million-iteration gcc loop took 3.1 s against 2.5 s for
 a default run, about a quarter longer, and the
 [CLI Reference](CLI-Reference.md#-profile-file) has the rest of the details.
 
+### Training a profile-guided build (`-fprofile-use`)
+
+`--profile` is not what gcc's `-fprofile-use` reads. That wants `.gcda`
+files: arc counters from a binary built with `-fprofile-generate`, tied to
+gcc's own view of that source and those flags, and a profile of the finished
+binary has no way back to them. The way to get one is gcc's own, with
+volamos as the machine the training run happens on. The counters are exact
+whatever the emulator's speed, so a profile from volamos is the profile the
+program would have made on real hardware.
+
+Build with instrumentation, and give it a place to write its profile that is
+a valid Amiga path: a subdirectory on a volume you map with `-V`.
+
+```sh
+mkdir data
+m68k-amigaos-gcc -O2 -fprofile-generate -fprofile-dir=PGO:data -o prog prog.c
+volamos -V PGO:$PWD prog
+ls data
+```
+```
+5708
+#private#tmp#pgo456#prog-pgo.gcda
+```
+
+The program ran as usual (`5708` is its own output), and when it exited the
+profile was written into `data`. gcc names the file after the build path,
+with each `/` turned into `#`. Then rebuild from the same source and flags,
+the same `-o` name, and point `-fprofile-use` at that directory:
+
+```sh
+m68k-amigaos-gcc -O2 -fprofile-use=$PWD/data -Wmissing-profile -o prog prog.c
+```
+
+No warning means gcc found and read it. To see what it learned, add
+`-fdump-ipa-profile` and look at the counts it put on each basic block:
+
+```
+<bb 2> [count: 1]:
+<bb 3> [count: 1000]:
+<bb 4> [count: 428]:
+<bb 5> [count: 572]:
+<bb 6> [count: 1000]:
+```
+
+That is the loop running a thousand times, with the two sides of its `i % 7`
+test taken 428 and 572 times. Run the program on inputs that look like what it
+will really see: the profile is only as representative as the run that made
+it.
+
+Two things go wrong, both quietly. A profile directory that is not a valid
+Amiga path (the default, an absolute host path, or a bare `PGO:` volume root,
+whose `PGO:/...` means the parent) makes the program print
+`profiling:/path/prog-pgo.gcda:Skip` and write nothing:
+
+```console
+$ m68k-amigaos-gcc -O2 -fprofile-generate -o prog_abs prog.c
+$ volamos prog_abs
+5708
+profiling:/private/tmp/pgo456/prog_abs-pgo.gcda:Skip
+```
+
+And `-fprofile-use` with a different `-o` name than the instrumented build
+looks for a differently named file, and says `profile count data file not
+found` under `-Wmissing-profile`; that is why the flag is worth passing.
+
+This is the standard gcc flow run under volamos, tried here on a small
+program; it has not been tried on a large one, with tasks started by
+`CreateNewProc`, or with `-fprofile-update`.
+
 ## Debugging a program with gdb
 
 When a report is not enough and you want to stop the program and look,
