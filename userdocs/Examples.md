@@ -338,6 +338,7 @@ fn=start
 10 1 4
 11 3 54
 ...
+cfl=WORK:proftest.s
 cfn=func_a
 calls=3 20
 11 15 174
@@ -412,8 +413,9 @@ The file names are the ones in the debug info, such as the Amiga path
 `WORK:proftest.s`, not host paths.
 
 Both flags see every instruction one at a time, as `--sanitize` does, so the
-run is slower: about a quarter longer than a default run on a tight loop.
-See [CLI Reference](CLI-Reference.md#-profile-file) for the details.
+run is slower: a 20-million-iteration gcc loop took 3.1 s against 2.5 s for
+a default run, about a quarter longer, and the
+[CLI Reference](CLI-Reference.md#-profile-file) has the rest of the details.
 
 ## Debugging a program with gdb
 
