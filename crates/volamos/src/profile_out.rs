@@ -179,8 +179,9 @@ type Blocks = BTreeMap<(u32, Option<String>), Vec<(u32, Cost)>>;
 struct Report {
     rows: BTreeMap<u32, Row>,
     own: SelfCosts,
-    /// `(caller start, callee start)` to the edge's calls and cost.
-    edges: BTreeMap<(u32, u32), volamos_core::profile::Edge>,
+    /// `(caller start, callee start, line of the call)` to the edge's
+    /// calls and cost; the line is 0 where there is no `LINE` info.
+    edges: BTreeMap<(u32, u32, u32), volamos_core::profile::Edge>,
     events: Events,
 }
 
@@ -210,17 +211,19 @@ fn analyse(profiler: &Profiler, resolver: &Resolver) -> Report {
         row.inclusive.instructions += function.inclusive.instructions;
         row.inclusive.cycles += function.inclusive.cycles;
     }
-    // The program's own start is called once, by the system, and takes the
-    // whole run.
+    // The program's own start is also entered once, by the system, and that
+    // outermost activation takes the whole run: it is the function's
+    // inclusive cost, recursion or not.
     let root = resolver.function_start(profiler.root());
     let row = rows.entry(root).or_default();
-    row.calls = row.calls.max(1);
+    row.calls += 1;
     row.inclusive = profiler.total();
-    let mut edges: BTreeMap<(u32, u32), volamos_core::profile::Edge> = BTreeMap::new();
-    for (&(caller, callee), edge) in profiler.edges() {
+    let mut edges: BTreeMap<(u32, u32, u32), volamos_core::profile::Edge> = BTreeMap::new();
+    for (&(caller, site, callee), edge) in profiler.edges() {
         let key = (
             resolver.function_start(caller),
             resolver.function_start(callee),
+            resolver.line(site).map_or(0, |(_, line)| line),
         );
         let merged = edges.entry(key).or_default();
         merged.calls += edge.calls;
@@ -266,7 +269,7 @@ pub fn callgrind(profiler: &Profiler, resolver: &Resolver, command: &str) -> Str
             .push((*line, *cost));
     }
     // A function that only calls (no self cost recorded) still needs a block.
-    for (caller, _) in report.edges.keys() {
+    for (caller, _, _) in report.edges.keys() {
         if !blocks.keys().any(|(start, _)| start == caller) {
             blocks.entry((*caller, None)).or_default();
         }
@@ -287,7 +290,7 @@ pub fn callgrind(profiler: &Profiler, resolver: &Resolver, command: &str) -> Str
         }
         // The calls go in the function's first block only.
         if calls_written.insert(*start) {
-            for ((caller, callee), edge) in &report.edges {
+            for ((caller, callee, site_line), edge) in &report.edges {
                 if caller != start {
                     continue;
                 }
@@ -295,7 +298,9 @@ pub fn callgrind(profiler: &Profiler, resolver: &Resolver, command: &str) -> Str
                 let _ = writeln!(out, "cfn={}", resolver.name(*callee));
                 let target_line = resolver.line(*callee).map_or(0, |(_, line)| line);
                 let _ = writeln!(out, "calls={} {target_line}", edge.calls);
-                out.push_str("0 ");
+                // The line the call was made from, so a viewer can show which
+                // line of the caller the cost belongs to.
+                let _ = write!(out, "{site_line} ");
                 report.events.write(&mut out, edge.inclusive);
                 out.push('\n');
             }

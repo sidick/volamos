@@ -1424,7 +1424,7 @@ struct Cli {
                       hunk and offset. Time inside library handlers is not counted -- they run \
                       in no emulated time -- but the table lists how many calls each served. \
                       Executes one instruction at a time, as --sanitize does, so it turns the \
-                      JIT off and runs several times slower. CLI-only."
+                      JIT off if --jit was given; the bookkeeping makes a tight loop take about a quarter longer than a default run. CLI-only."
     )]
     profile: Option<PathBuf>,
 
@@ -1438,7 +1438,7 @@ struct Cli {
                       code was entered, with zero for the lines that never ran. A binary \
                       without LINE info (gcc builds carry symbols but not lines) has nothing to \
                       report, and says so. Executes one instruction at a time, as --sanitize \
-                      does, so it turns the JIT off and runs several times slower. CLI-only."
+                      does, so it turns the JIT off if --jit was given; the bookkeeping makes a tight loop take about a quarter longer than a default run. CLI-only."
     )]
     coverage: Option<PathBuf>,
 
@@ -4270,6 +4270,12 @@ fn run(opts: &Options) -> Result<i32, String> {
     let program_start = volamos_core::cpu::Cpu::pc(runtime.cpu());
     let profiling = opts.profile.is_some() || opts.coverage.is_some();
     if profiling {
+        // An overlay executable's hunks are not all loaded up front, so there
+        // is nothing to name addresses by: refused before a slow run that
+        // could not be reported.
+        if hunk_file.overlay.is_some() {
+            return Err("--profile and --coverage do not support overlay executables".to_string());
+        }
         runtime.enable_profile();
     }
     if let Some(name) = &cpu_library_name {

@@ -2067,10 +2067,11 @@ volamos:    19.7%           60           60        3  func_b
   One call stack serves the whole run: tasks started with `CreateNewProc`
   switch on the same CPU, so a profile of a multitasking guest mixes their
   inclusive costs.
-- **Speed.** It executes one instruction at a time, as
-  [`--sanitize`](#-sanitize) does, so it turns the JIT off and runs several
-  times slower than a plain `--no-jit` run. A run without the flag pays
-  nothing for it.
+- **Speed.** It sees every instruction on its own, as
+  [`--sanitize`](#-sanitize) does, so [`--jit`](#-jit-no-jit) is ignored
+  while it runs. The bookkeeping is the cost: a tight loop took 3.1 s
+  against 2.5 s for a default run, about a quarter longer. A run without
+  the flag is unaffected.
 - Only the top-level program is profiled, not programs it starts with
   `System()` or `Execute()`, and an overlay executable is not supported.
 

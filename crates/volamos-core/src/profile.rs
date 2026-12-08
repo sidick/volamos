@@ -46,8 +46,39 @@
 //! inclusive costs. An exception or `RTE` is not a call or a return here.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::m68kops::ControlFlowOp;
+
+/// A cheap hasher for the guest addresses this module keys its tables by.
+/// The standard one is built to resist hostile keys, which these are not,
+/// and every instruction of a profiled run goes through one of the tables
+/// (a multiply and a rotate per key against SipHash's rounds).
+#[derive(Default, Clone, Copy)]
+pub struct AddrHasher(u64);
+
+impl Hasher for AddrHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// A [`HashMap`] keyed by guest addresses, hashed with [`AddrHasher`].
+pub type AddrMap<K, V> = HashMap<K, V, BuildHasherDefault<AddrHasher>>;
 
 /// What an instruction, or a run of them, cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -92,6 +123,10 @@ pub struct Function {
 struct Frame {
     /// The address the call went to: the function's identity.
     entry: u32,
+    /// The function the call was made from, and the address of the call
+    /// instruction itself.
+    caller: u32,
+    site: u32,
     /// The stack pointer just after the call pushed its return address.
     sp: u32,
     /// The running total when the call was made.
@@ -102,14 +137,19 @@ struct Frame {
 #[derive(Debug, Default)]
 pub struct Profiler {
     /// Self cost of each instruction address executed.
-    by_pc: HashMap<u32, Cost>,
+    by_pc: AddrMap<u32, Cost>,
     /// Calls and inclusive cost per entry address.
-    functions: HashMap<u32, Function>,
-    /// Calls and inclusive cost per `(caller entry, callee entry)`.
-    edges: HashMap<(u32, u32), Edge>,
+    functions: AddrMap<u32, Function>,
+    /// Calls and inclusive cost per `(caller entry, call site, callee
+    /// entry)`: the site keeps the call graph able to say which line made
+    /// a call.
+    edges: AddrMap<(u32, u32, u32), Edge>,
     /// Library calls per jump-table address.
-    native: HashMap<u32, u64>,
+    native: AddrMap<u32, u64>,
     stack: Vec<Frame>,
+    /// How many open frames each function has, so a recursive call is
+    /// found without scanning the stack.
+    open: AddrMap<u32, u32>,
     /// Everything executed so far.
     total: Cost,
     /// Where the program starts: the "function" the outermost code is in.
@@ -149,9 +189,12 @@ impl Profiler {
             ControlFlowOp::Jsr | ControlFlowOp::Bsr => {
                 let caller = self.current();
                 self.functions.entry(new_pc).or_default().calls += 1;
-                self.edges.entry((caller, new_pc)).or_default().calls += 1;
+                self.edges.entry((caller, pc, new_pc)).or_default().calls += 1;
+                *self.open.entry(new_pc).or_default() += 1;
                 self.stack.push(Frame {
                     entry: new_pc,
+                    caller,
+                    site: pc,
                     sp,
                     start: self.total,
                 });
@@ -182,14 +225,15 @@ impl Profiler {
             return;
         };
         let inclusive = self.total.since(frame.start);
-        let caller = self.current();
         self.edges
-            .entry((caller, frame.entry))
+            .entry((frame.caller, frame.site, frame.entry))
             .or_default()
             .inclusive
             .add(inclusive);
         // Recursion: only the outermost open call of a function counts.
-        if !self.stack.iter().any(|f| f.entry == frame.entry) {
+        let open = self.open.entry(frame.entry).or_default();
+        *open -= 1;
+        if *open == 0 {
             self.functions
                 .entry(frame.entry)
                 .or_default()
@@ -208,22 +252,22 @@ impl Profiler {
     }
 
     /// Self cost of every instruction address executed.
-    pub fn by_pc(&self) -> &HashMap<u32, Cost> {
+    pub fn by_pc(&self) -> &AddrMap<u32, Cost> {
         &self.by_pc
     }
 
     /// Calls and inclusive cost of every function entered by a call.
-    pub fn functions(&self) -> &HashMap<u32, Function> {
+    pub fn functions(&self) -> &AddrMap<u32, Function> {
         &self.functions
     }
 
-    /// The call graph's edges.
-    pub fn edges(&self) -> &HashMap<(u32, u32), Edge> {
+    /// The call graph's edges, by `(caller entry, call site, callee entry)`.
+    pub fn edges(&self) -> &AddrMap<(u32, u32, u32), Edge> {
         &self.edges
     }
 
     /// How many library calls went to each jump-table address.
-    pub fn native_calls(&self) -> &HashMap<u32, u64> {
+    pub fn native_calls(&self) -> &AddrMap<u32, u64> {
         &self.native
     }
 
@@ -283,8 +327,8 @@ mod tests {
         let g = p.functions()[&0x3000];
         assert_eq!(g.calls, 2);
         assert_eq!(g.inclusive.instructions, 4);
-        assert_eq!(p.edges()[&(0x1000, 0x2000)].calls, 2);
-        assert_eq!(p.edges()[&(0x2000, 0x3000)].calls, 2);
+        assert_eq!(p.edges()[&(0x1000, 0x1000, 0x2000)].calls, 2);
+        assert_eq!(p.edges()[&(0x2000, 0x2000, 0x3000)].calls, 2);
     }
 
     #[test]
@@ -310,7 +354,10 @@ mod tests {
         // (the inner call's instructions are inside it, counted once).
         assert_eq!(r.inclusive.instructions, 3);
         // The inner call alone, on the self-edge.
-        assert_eq!(p.edges()[&(0x2000, 0x2000)].inclusive.instructions, 1);
+        assert_eq!(
+            p.edges()[&(0x2000, 0x2000, 0x2000)].inclusive.instructions,
+            1
+        );
     }
 
     #[test]

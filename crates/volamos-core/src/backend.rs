@@ -384,7 +384,7 @@ pub struct M68kCpu {
     /// Execution profile and coverage collection, if `--profile` or
     /// `--coverage` asked for it (issue #456). See [`crate::profile`].
     profiler: Option<Box<crate::profile::Profiler>>,
-    /// The instruction [`Self::profile_step`] saw start and has not yet
+    /// The instruction [`Self::profile_note`] saw start and has not yet
     /// charged: its address, what it was, and the cycle count before it.
     profile_pending: Option<(u32, ControlFlowOp, u64)>,
 }
@@ -692,12 +692,34 @@ impl M68kCpu {
 
     /// Slow path of [`Self::limited_batch`].
     #[inline(never)]
-    fn limited_batch_slow(&mut self, mut want: u32, mem: &FlatMemory) -> Result<u32, BatchStop> {
-        use std::sync::atomic::Ordering;
+    fn limited_batch_slow(&mut self, want: u32, mem: &FlatMemory) -> Result<u32, BatchStop> {
         if self.profiler.is_some() {
-            self.profile_step(mem);
-            want = 1;
+            return self.limited_batch_profiled(mem);
         }
+        self.limited_batch_checks(want)
+    }
+
+    /// [`Self::limited_batch_slow`] with a profile being collected, kept out
+    /// of line so the other runs that come through the slow path (those with
+    /// a limit) keep its shape.
+    #[inline(never)]
+    fn limited_batch_profiled(&mut self, mem: &FlatMemory) -> Result<u32, BatchStop> {
+        // The instruction before this call has run: charge it from the
+        // state it left, before any check below can stop the run and let
+        // the host change that state.
+        self.profile_flush();
+        // One instruction per batch. Only once every check has passed is
+        // the next instruction certain to run, so it is noted last.
+        let allowed = self.limited_batch_checks(1)?;
+        self.profile_note(mem);
+        Ok(allowed)
+    }
+
+    /// [`Self::limited_batch_slow`]'s checks: the watch, the run limits and
+    /// the preempt deadline.
+    #[inline(always)]
+    fn limited_batch_checks(&mut self, mut want: u32) -> Result<u32, BatchStop> {
+        use std::sync::atomic::Ordering;
         if self.watch.active {
             self.watch_check()?;
             want = 1;
@@ -1131,17 +1153,18 @@ impl M68kCpu {
 
     /// Profiling's per-instruction work, done where the run loops already
     /// stop to check their limits (see [`Self::limited_batch`]), so a run
-    /// without a profile pays nothing for it: charges the instruction that
-    /// has just run to the profiler, and notes the one about to.
+    /// without a profile pays nothing for it. [`Self::limited_batch_slow`]
+    /// first charges the instruction that has just run
+    /// ([`Self::profile_flush`]), then, once the checks have passed, notes
+    /// the one about to ([`Self::profile_note`]).
     ///
-    /// It is the instruction *before* this call that is charged, from the
-    /// state it left: the program counter and stack pointer after it, and
-    /// the cycles it took (under `--clock-mhz`) as the difference of the
-    /// running count. The one about to run is classified from its opcode
-    /// first, as the sanitizer does. A library-call word is not charged: the
-    /// host services it, and the CPU never runs it.
-    fn profile_step(&mut self, mem: &FlatMemory) {
-        self.profile_flush();
+    /// The one about to run is classified from its opcode, as the sanitizer
+    /// does. A library-call word is not noted: the host services it, and the
+    /// CPU never runs it. What is noted and never runs -- a `TRAP`, an
+    /// illegal instruction -- is dropped when [`Cpu::run`] returns, so
+    /// the host's changes to the registers between runs are never charged to
+    /// it.
+    fn profile_note(&mut self, mem: &FlatMemory) {
         let pc = self.core.pc;
         let opcode = mem.peek_u16(pc);
         if opcode & 0xF000 != 0xA000 {
@@ -1149,7 +1172,10 @@ impl M68kCpu {
         }
     }
 
-    /// Charges the instruction [`Self::profile_step`] has noted, if any.
+    /// Charges the instruction [`Self::profile_note`] has noted, if any: from
+    /// the state it left (the program counter and stack pointer after it)
+    /// and, under `--clock-mhz`, the cycles it took as the difference of the
+    /// running count.
     fn profile_flush(&mut self) {
         let Some((pc, op, cycles_before)) = self.profile_pending.take() else {
             return;
@@ -1383,6 +1409,10 @@ impl Cpu for M68kCpu {
     fn run(&mut self, mem: &mut Self::Memory) -> StopReason {
         self.switch_phase();
         let reason = self.run_batches(mem);
+        // An instruction noted for profiling that the loop stopped before
+        // running (a trap) must not be charged on the next run, from
+        // whatever state the host leaves.
+        self.profile_pending = None;
         self.publish();
         self.switch_phase();
         reason
@@ -3311,6 +3341,51 @@ mod tests {
             "a superscalar 060 should pair independent addq's (< 1 cycle each), got {cycles} \
              cycles for 400 instructions -- PCR.ESS is not being set at construction"
         );
+    }
+
+    /// A profile charges each executed instruction once, however often the
+    /// run is stopped and resumed (issue #456): a stop before an instruction
+    /// runs must not leave it to be charged twice.
+    #[test]
+    fn a_preempted_run_charges_each_instruction_to_the_profile_once() {
+        let mut words = vec![0x5280; 50]; // addq.l #1,d0
+        words.push(0xA000);
+        let mut mem = FlatMemory::new(TEST_MEM_SIZE);
+        load_words(&mut mem, TRAP_TABLE_END, &words);
+        let mut cpu = M68kCpu::with_config(CpuType::M68000, false);
+        cpu.set_pc(TRAP_TABLE_END);
+        cpu.enable_profile();
+        for _ in 0..3 {
+            cpu.set_preempt_deadline(Some(std::time::Instant::now()));
+            assert!(matches!(cpu.run(&mut mem), StopReason::Preempted));
+        }
+        cpu.set_preempt_deadline(None);
+        assert!(matches!(cpu.run(&mut mem), StopReason::Trap(_)));
+        let profile = cpu.take_profile().expect("a profile");
+        assert_eq!(profile.total().instructions, 50);
+        assert_eq!(profile.by_pc()[&TRAP_TABLE_END].instructions, 1);
+    }
+
+    /// An instruction the loop stops at without running -- a `TRAP` -- is not
+    /// charged, even though the host moves the program counter past it
+    /// before the next run.
+    #[test]
+    fn a_trap_instruction_the_host_steps_over_is_not_charged_to_the_profile() {
+        // addq x3 ; trap #0 ; addq x2 ; A-line stop
+        let mut words = vec![0x5280; 3];
+        words.push(0x4E40);
+        words.extend([0x5280; 2]);
+        words.push(0xA000);
+        let mut mem = FlatMemory::new(TEST_MEM_SIZE);
+        load_words(&mut mem, TRAP_TABLE_END, &words);
+        let mut cpu = M68kCpu::with_config(CpuType::M68000, false);
+        cpu.set_pc(TRAP_TABLE_END);
+        cpu.enable_profile();
+        assert!(matches!(cpu.run(&mut mem), StopReason::Trap(_)));
+        cpu.set_pc(TRAP_TABLE_END + 8); // past the TRAP, as a handler would
+        assert!(matches!(cpu.run(&mut mem), StopReason::Trap(_)));
+        let profile = cpu.take_profile().expect("a profile");
+        assert_eq!(profile.total().instructions, 5);
     }
 
     #[test]

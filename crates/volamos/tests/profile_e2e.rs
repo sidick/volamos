@@ -117,11 +117,12 @@ fn the_callgrind_file_has_self_cost_per_line_and_the_call_graph() {
     // `func_a` was called 3 times from `start`, for 15 instructions all told.
     assert!(start.contains(&"cfn=func_a"), "{start:?}");
     assert!(start.contains(&"calls=3 20"), "{start:?}");
-    assert!(start.contains(&"0 15"), "{start:?}");
+    // The call is attributed to the line of the `bsr` that made it.
+    assert!(start.contains(&"11 15"), "{start:?}");
     let func_a = block(&cg, "func_a");
     assert!(func_a.contains(&"cfn=func_b"), "{func_a:?}");
     assert!(func_a.contains(&"calls=3 30"), "{func_a:?}");
-    assert!(func_a.contains(&"0 6"), "{func_a:?}");
+    assert!(func_a.contains(&"20 6"), "{func_a:?}");
     // The file names are the ones the LINE block gives.
     assert!(cg.contains("fl=WORK:proftest.s\n"), "{cg}");
 }
