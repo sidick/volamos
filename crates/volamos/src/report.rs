@@ -212,6 +212,11 @@ struct State {
     guest_exit: Option<i32>,
     /// What `run` found the run to be, if it got that far.
     reason: Option<Reason>,
+    /// What the reason has to say beyond its name: where a limit stopped
+    /// the run, or which call or instruction ended it.
+    detail: Option<Json>,
+    /// When the report began, for the run's wall time.
+    started: Option<std::time::Instant>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -222,6 +227,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     clock: None,
     guest_exit: None,
     reason: None,
+    detail: None,
+    started: None,
 });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
@@ -236,6 +243,9 @@ pub fn begin(path: PathBuf, config: Json) {
         let mut st = state();
         st.path = Some(path);
         st.config = Some(config);
+        // The first call is the earliest moment the run is known to be
+        // under way: `begin_bare` runs before the config files are read.
+        st.started.get_or_insert_with(std::time::Instant::now);
     }
     volamos_core::exectask::register_exit_hook(write_forced);
 }
@@ -267,6 +277,12 @@ pub fn set_outcome(guest_exit: Option<i32>, reason: Reason) {
     st.reason = Some(reason);
 }
 
+/// What a run's end says beyond its reason (see [`State::detail`]): where
+/// `--timeout` or `--max-instructions` stopped it, or what ended it.
+pub fn set_detail(detail: Json) {
+    state().detail = Some(detail);
+}
+
 fn document(st: &State, reason: &Reason, exit_code: i32) -> Json {
     let guest_exit = match reason {
         // The guest's value only means something when it got to return one.
@@ -286,6 +302,14 @@ fn document(st: &State, reason: &Reason, exit_code: i32) -> Json {
                 (
                     "guest_exit_code",
                     Json::opt(guest_exit, |c| Json::Int(i64::from(c))),
+                ),
+                // Only a run that ended in a way that has more to say.
+                ("detail", section(&st.detail)),
+                // Host time since the run began, apart from the emulated
+                // time of `clock`.
+                (
+                    "wall_seconds",
+                    Json::opt(st.started, |t| Json::Float(t.elapsed().as_secs_f64())),
                 ),
             ]),
         ),

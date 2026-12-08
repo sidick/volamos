@@ -1926,7 +1926,10 @@ something that was not asked for are `null`, never missing.
 | `outcome.reason` | How the run ended, from the table below |
 | `outcome.message` | The `volamos: …` diagnostic for `runtime_error` and `config_error`, else `null` |
 | `outcome.exit_code` | The status volamos exits with, as [Exit codes](#exit-codes) describes |
-| `outcome.guest_exit_code` | What the guest returned, before `97`/`99` replaced it; `null` if it never returned one || `config` | The effective configuration, after the command line, config files and defaults are merged: `program`, `cpu`, `fpu`, `jit`, `ram_size`, `stack_size`, `memory_map` (each region's `kind`, `base` and `size`), `clock_mhz`, `cache`, `mem_wait`, `sanitize` (`enabled`, `uninit`, `low_memory`, `wild`), `stack_report`, `timeout_seconds`, `max_instructions`, `date`, `workbench`, `shell`, `gdbserver`. `null` for a run refused before it had one |
+| `outcome.guest_exit_code` | What the guest returned, before `97`/`99` replaced it; `null` if it never returned one |
+| `outcome.wall_seconds` | Host time the run took, from the start of option handling; the emulated time is `clock.emulated_seconds` |
+| `outcome.detail` | Where and why a run stopped, else `null`; see below |
+| `config` | The effective configuration, after the command line, config files and defaults are merged: `program`, `cpu`, `fpu`, `jit`, `ram_size`, `stack_size`, `memory_map` (each region's `kind`, `base` and `size`), `clock_mhz`, `cache`, `mem_wait`, `sanitize` (`enabled`, `uninit`, `low_memory`, `wild`), `stack_report`, `timeout_seconds`, `max_instructions`, `date`, `workbench`, `shell`, `gdbserver`. `null` for a run refused before it had one |
 | `sanitizer` | `null` without [`--sanitize`](#-sanitize); see below |
 | `stack` | `null` without `--stack-report`, else a list of the regions: `lower`, `task`, `bytes_used`, `bytes_total` (an empty list when no library call was ever dispatched) |
 | `clock` | `null` without [`--clock-mhz`](#-clock-mhz-n), else `cycles`, `clock_hz`, `emulated_seconds`, `instructions`, `bus_reads`, `bus_writes`, `mem_timing` (the [`--mem-wait`](#-mem-wait-spec) cache figures: `data_reads`, `line_fills`, `line_hits`, `writes`, `dirty_line_writebacks`; `null` when there was nothing to report) and `native_calls` (`total`, `copy_mem_bytes`, and `by_function`: each `function` with its `calls`) |
@@ -1941,6 +1944,23 @@ something that was not asked for are `null`, never missing.
 | `runtime_error` | volamos could not carry the run through | `98` |
 | `config_error` | A config file or the options were refused before the run | `98` |
 | `forced` | The process was ended from outside: `SIGTERM`, a second Ctrl-C, or `--timeout` on a guest blocked in a host call | `128` + the signal, or `97` |
+
+`outcome.detail` says more for three ways a run ends, each with `pc` and
+`location` (`file:line` or `symbol+offset` when the program's debug info
+or symbols give one, else `null`):
+
+- a `limit` stop has `limit` (`instructions` or `timeout`) and the
+  `instructions` retired so far;
+- a `runtime_error` from a library call volamos does not implement has
+  `failure` `unimplemented_call`, the trapping `opcode`, and `candidates`:
+  each a `library`, a `function` and the `offset` of the call. One
+  candidate with a `function` is a call to a named function in a known
+  library, so a harness sweeping many programs can group its failures by
+  `library` and `function` without parsing the message. When the address
+  names no function, the candidates are the library bases it was near,
+  with `function` `null`;
+- a `runtime_error` from an instruction the CPU could not run (an illegal
+  one, say) has `failure` `unexpected_stop` and the CPU's `reason`.
 
 The `sanitizer` section has `detectors` (which of `uninit`, `low_memory`
 and `wild` were on), a `total`, a `by_class` object and the `list` of

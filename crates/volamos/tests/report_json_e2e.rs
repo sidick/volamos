@@ -358,12 +358,62 @@ fn a_combination_the_run_refuses_is_a_runtime_error() {
 }
 
 #[test]
+fn a_call_volamos_does_not_implement_names_the_function() {
+    // move.l 4.w,a6 ; jsr -618(a6) (exec.library/AddMemList) ; rts
+    let run = run_words(&[0x2C78, 0x0004, 0x4EAE, 0xFD96, 0x4E75]);
+    assert_eq!(run.output.status.code(), Some(98), "{}", run.stderr());
+    let outcome = section(run.report(), "outcome");
+    assert!(
+        outcome.contains("\"reason\": \"runtime_error\""),
+        "{outcome}"
+    );
+    let detail = section(outcome, "detail");
+    assert!(
+        detail.contains("\"failure\": \"unimplemented_call\""),
+        "{detail}"
+    );
+    assert!(detail.contains("\"library\": \"exec.library\""), "{detail}");
+    assert!(detail.contains("\"function\": \"AddMemList\""), "{detail}");
+    assert!(detail.contains("\"offset\": -618"), "{detail}");
+}
+
+#[test]
+fn an_instruction_the_cpu_cannot_run_is_described_too() {
+    let run = run_words(&[0x4AFC]); // ILLEGAL
+    let detail = section(section(run.report(), "outcome"), "detail");
+    assert!(
+        detail.contains("\"failure\": \"unexpected_stop\""),
+        "{detail}"
+    );
+    assert!(detail.contains("\"pc\": "), "{detail}");
+}
+
+#[test]
+fn the_run_reports_its_wall_time_and_a_normal_run_has_no_detail() {
+    let run = run(&[], "hello");
+    let outcome = section(run.report(), "outcome");
+    assert!(outcome.contains("\"detail\": null"), "{outcome}");
+    let wall = outcome
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("\"wall_seconds\": "))
+        .expect("wall_seconds");
+    let seconds: f64 = wall.trim_end_matches(',').parse().expect("a number");
+    assert!((0.0..60.0).contains(&seconds), "{seconds}");
+}
+
+#[test]
 fn a_limit_stop_is_reported_as_one() {
     let run = run(&["--max-instructions", "100k"], "looper");
     assert_eq!(run.output.status.code(), Some(97), "{}", run.stderr());
     let outcome = section(run.report(), "outcome");
     assert!(outcome.contains("\"reason\": \"limit\""), "{outcome}");
     assert!(outcome.contains("\"exit_code\": 97"), "{outcome}");
+    // Where it stopped: the instruction limit, the count it had reached,
+    // and the PC of the loop (`looper` is a `BRA` to itself).
+    let detail = section(outcome, "detail");
+    assert!(detail.contains("\"limit\": \"instructions\""), "{detail}");
+    assert!(detail.contains("\"instructions\": 100000"), "{detail}");
+    assert!(detail.contains("\"pc\": "), "{detail}");
     assert!(
         section(run.report(), "config").contains("\"max_instructions\": 100000"),
         "{}",

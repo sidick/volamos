@@ -2842,6 +2842,60 @@ fn sanitizer_json(
     ])
 }
 
+/// What `--report-json` says about a run that died inside the runtime,
+/// beyond the diagnostic text (`outcome.detail`): for a call volamos does
+/// not implement, which function it was, so a sweep can group failures by
+/// function without parsing prose; for an instruction the CPU could not
+/// run, where it was and why. `None` for any other failure.
+///
+/// `candidates` are the library entries the call could have been, as the
+/// diagnostic's own guess: one `library`/`function` when the offset names
+/// a function in a known library's table, else the bases the address was
+/// near, with `function` `null`.
+fn failure_detail(
+    error: &volamos_core::dispatch::RuntimeError,
+    locate: impl Fn(u32) -> Option<String>,
+) -> Option<report::Json> {
+    use report::Json;
+    use volamos_core::dispatch::{DispatchError, RuntimeError};
+    match error {
+        RuntimeError::Dispatch(DispatchError::UnknownCall {
+            pc,
+            opcode,
+            candidates,
+        }) => {
+            let candidates = candidates
+                .iter()
+                .map(|(name, offset)| {
+                    let (library, function) = match name.split_once('/') {
+                        Some((library, function)) => (library, Some(function)),
+                        None => (name.as_str(), None),
+                    };
+                    Json::object([
+                        ("library", Json::str(library)),
+                        ("function", Json::opt(function, Json::str)),
+                        ("offset", Json::Int(i64::from(*offset))),
+                    ])
+                })
+                .collect();
+            Some(Json::object([
+                ("failure", Json::str("unimplemented_call")),
+                ("pc", Json::UInt(u64::from(*pc))),
+                ("location", Json::opt(locate(*pc), Json::Str)),
+                ("opcode", Json::UInt(u64::from(*opcode))),
+                ("candidates", Json::Array(candidates)),
+            ]))
+        }
+        RuntimeError::UnexpectedStop { reason, pc } => Some(Json::object([
+            ("failure", Json::str("unexpected_stop")),
+            ("pc", Json::UInt(u64::from(*pc))),
+            ("location", Json::opt(locate(*pc), Json::Str)),
+            ("reason", Json::str(reason.clone())),
+        ])),
+        _ => None,
+    }
+}
+
 /// `--report-json`'s `stack` section: `--stack-report`'s regions, `null`
 /// without the flag and an empty list when no library call was dispatched.
 fn stack_json<C: volamos_core::cpu::Cpu + 'static>(runtime: &Runtime<C>) -> report::Json {
@@ -4212,9 +4266,38 @@ fn run(opts: &Options) -> Result<i32, String> {
                 opts.program
             );
             limit_reached = true;
+            if report::active() {
+                let location = loaded
+                    .as_ref()
+                    .and_then(|load| load.lookup_location(&hunk_file, pc))
+                    .map(|loc| format_location(&loc));
+                let kind = match kind {
+                    volamos_core::cpu::LimitKind::Instructions => "instructions",
+                    volamos_core::cpu::LimitKind::Stopped => "timeout",
+                };
+                report::set_detail(report::Json::object([
+                    ("limit", report::Json::str(kind)),
+                    ("instructions", report::Json::UInt(instructions)),
+                    ("pc", report::Json::UInt(u64::from(pc))),
+                    ("location", report::Json::opt(location, report::Json::Str)),
+                ]));
+            }
             Ok(LIMIT_EXIT_CODE)
         }
-        Ok(other) => other.map_err(|e| format!("{}: {e}", opts.program)),
+        Ok(other) => {
+            if report::active()
+                && let Err(error) = &other
+                && let Some(detail) = failure_detail(error, |pc| {
+                    loaded
+                        .as_ref()
+                        .and_then(|load| load.lookup_location(&hunk_file, pc))
+                        .map(|loc| format_location(&loc))
+                })
+            {
+                report::set_detail(detail);
+            }
+            other.map_err(|e| format!("{}: {e}", opts.program))
+        }
     };
     let exempted = runtime.exempt_cpu_library_from_sanitizer();
     if exempted > 0 {
