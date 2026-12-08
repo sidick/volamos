@@ -127,15 +127,21 @@ volamos's `99` the sanitizer's verdict on top of it, which is the
 distinction the exit status alone cannot make. The counts are per detector,
 so a job can fail on the class it cares about and let the others through:
 
-```sh
-# Fail the job only on NULL-pointer and vector-table accesses.
-jq -e '.sanitizer.by_class.low_memory.violations == 0' report.json
+```console
+$ # Fail the job only on NULL-pointer and vector-table accesses.
+$ jq -e '.sanitizer.by_class.low_memory.violations == 0' report.json
+false
+$ echo "exit $?"
+exit 1
 ```
 
 `jq -e` exits `1` when the test is false, here because the program made
-three such accesses. Each finding is in `.sanitizer.list` with its class,
-kind, PC, address and size, and `location` (`file:line` or
-`symbol+offset`) when the program carries debug info:
+three such accesses, so a CI step that runs it fails on exactly that class.
+Each finding is in `.sanitizer.list` with its class, kind, PC, address and
+size; `site` names where a low-memory or wild-pointer access landed
+(`null_pointer`, `vector_table`, `unmapped`, ...); and `location`
+(`file:line` or `symbol+offset`) is set when the program carries debug info,
+and `null` when it does not, as here:
 
 ```console
 $ jq -c '.sanitizer.list[] | {class, kind, pc, address, site}' report.json
@@ -413,9 +419,9 @@ The file names are the ones in the debug info, such as the Amiga path
 `WORK:proftest.s`, not host paths.
 
 Both flags see every instruction one at a time, as `--sanitize` does, so the
-run is slower: a 20-million-iteration gcc loop took 3.1 s against 2.5 s for
-a default run, about a quarter longer, and the
-[CLI Reference](CLI-Reference.md#-profile-file) has the rest of the details.
+run is slower: about a quarter longer than a default run on a tight loop.
+The [CLI Reference](CLI-Reference.md#-profile-file) has the measurement and
+the rest of the details.
 
 ### Training a profile-guided build (`-fprofile-use`)
 
@@ -443,7 +449,8 @@ ls data
 
 The program ran as usual (`5708` is its own output), and when it exited the
 profile was written into `data`. gcc names the file after the build path,
-with each `/` turned into `#`. Then rebuild from the same source and flags,
+with each `/` turned into `#`; the path above is from the machine this was
+tried on, so yours will differ, and so may the exact naming with another gcc. Then rebuild from the same source and flags,
 the same `-o` name, and point `-fprofile-use` at that directory:
 
 ```sh
@@ -466,7 +473,8 @@ test taken 428 and 572 times. Run the program on inputs that look like what it
 will really see: the profile is only as representative as the run that made
 it.
 
-Two things go wrong, both quietly. A profile directory that is not a valid
+Two things go wrong, both quietly (the path in the second transcript is again
+the one from the test machine). A profile directory that is not a valid
 Amiga path (the default, an absolute host path, or a bare `PGO:` volume root,
 whose `PGO:/...` means the parent) makes the program print
 `profiling:/path/prog-pgo.gcda:Skip` and write nothing:
