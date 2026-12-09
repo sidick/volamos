@@ -102,13 +102,16 @@ fn file_part_offset(path: &[u8]) -> usize {
 /// (`"xxx:yyy/zzz/qqq"` gives the last `/`), but a `:` is kept
 /// (`"xxx:yyy"` gives the first `y`, so the directory is `"xxx:"`), and
 /// "if there is only one component, it returns a pointer to the beginning
-/// of the string". A `/` that starts the path is kept too, as it names
-/// the parent directory. Checked against Kickstart 3.1 (40.68, A1200,
+/// of the string". Slashes that start the path are kept too, as each
+/// names a parent directory (several of them as AROS's `PathPart` has
+/// it; one was checked). Checked against Kickstart 3.1 (40.68, A1200,
 /// under Copperline) with `W:test.db`, `W:`, `RAM:x`, `test.db`,
 /// `dir/test.db`, `/test.db` and `W:dir/test.db`.
 fn path_part_offset(path: &[u8]) -> usize {
     let off = file_part_offset(path);
-    if off > 1 && path[off - 1] == b'/' {
+    // Slashes that start the path are parent steps, not separators.
+    let separator = path[..off].iter().any(|&b| b != b'/');
+    if separator && path[off - 1] == b'/' {
         off - 1
     } else {
         off
@@ -357,6 +360,8 @@ mod tests {
     #[test]
     fn path_part_offset_keeps_a_leading_slash() {
         assert_eq!(path_part_offset(b"/test.db"), 1);
+        assert_eq!(path_part_offset(b"//test.db"), 2);
+        assert_eq!(path_part_offset(b"/dir/test.db"), 4);
     }
 
     // --- split_name: unit-level ---
