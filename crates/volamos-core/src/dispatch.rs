@@ -980,12 +980,49 @@ pub const TRAP_ENTRY_STUBS_ADDR: u32 = TRAP_TABLE_BASE;
 /// One past the last trap entry stub: vectors 0-63, 2 bytes each.
 const TRAP_ENTRY_STUBS_END: u32 = TRAP_ENTRY_STUBS_ADDR + 64 * 2;
 
+/// What [`Runtime::trap_code_report`] makes of an exception that reached
+/// the default trap code.
+struct TrapReport {
+    /// The stop's report.
+    reason: String,
+    /// The instruction that raised the exception, or the next one where
+    /// the frame has only that (the report says so).
+    pc: u32,
+    /// How many bytes the exception number and frame take on the stack.
+    stacked: u32,
+    /// The SR the instruction ran with, from the frame.
+    sr: u16,
+}
+
+/// Whether vector `vec_num` has a trap entry stub: 2-63 but the
+/// interrupt autovectors 24-31.
+fn has_trap_entry_stub(vec_num: u32) -> bool {
+    (2..64).contains(&vec_num) && !(24..=31).contains(&vec_num)
+}
+
 /// The vector whose trap entry stub is at `pc`, if it is one.
 fn trap_entry_vector(pc: u32) -> Option<u32> {
-    (TRAP_ENTRY_STUBS_ADDR + 2 * 2..TRAP_ENTRY_STUBS_END)
+    (TRAP_ENTRY_STUBS_ADDR..TRAP_ENTRY_STUBS_END)
         .contains(&pc)
         .then(|| (pc - TRAP_ENTRY_STUBS_ADDR) / 2)
-        .filter(|&vec_num| pc & 1 == 0 && !(24..=31).contains(&vec_num))
+        .filter(|&vec_num| pc & 1 == 0 && has_trap_entry_stub(vec_num))
+}
+
+/// The size in bytes of a 68010-or-later exception frame of `format`, as
+/// the `m68k` crate's frame builders stack it, or `None` for one it does
+/// not stack.
+fn exception_frame_size(format: u16) -> Option<u32> {
+    match format {
+        0x0 | 0x1 => Some(8),
+        0x2 | 0x3 => Some(12),
+        0x4 => Some(16),
+        0x7 => Some(60),
+        0x8 => Some(58),
+        0x9 => Some(20),
+        0xA => Some(32),
+        0xB => Some(92),
+        _ => None,
+    }
 }
 
 /// Guest address of exec's default trap code, `ExecBase.TaskTrapCode`,
@@ -1017,7 +1054,7 @@ const ILLEGAL_OPCODE: u16 = 0x4AFC;
 /// [`Runtime::new`] after its sentinel prefill, which covers the stubs'
 /// addresses.
 fn install_trap_vectors<M: AddressSpace>(mem: &mut M) {
-    for vec_num in (2..64).filter(|vec_num| !(24..=31).contains(vec_num)) {
+    for vec_num in (2..64).filter(|&vec_num| has_trap_entry_stub(vec_num)) {
         let stub = TRAP_ENTRY_STUBS_ADDR + 2 * vec_num;
         mem.write_u16(stub, ILLEGAL_OPCODE);
         mem.write_u32(vec_num * 4, stub);
@@ -5415,7 +5452,13 @@ impl<C: Cpu + 'static> Runtime<C> {
                 .read_u32(EXEC_LIBRARY_BASE + EXEC_BASE_TASKTRAPCODE_OFFSET),
             trap_code => trap_code,
         };
-        self.cpu.set_pc(trap_code);
+        // A program that cleared TaskTrapCode as well would crash real
+        // exec; here it gets the default's report rather than a run
+        // through address 0.
+        self.cpu.set_pc(match trap_code {
+            0 => DEFAULT_TRAP_CODE_ADDR,
+            trap_code => trap_code,
+        });
     }
 
     /// The report for a stop at [`DEFAULT_TRAP_CODE_ADDR`], exec's default
@@ -5423,7 +5466,7 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// the exception number on top of the stack and the frame under it.
     /// That address is the frame's PC except: in a format $2 frame, whose
     /// PC is the next instruction and whose added longword is the one that
-    /// trapped (`CHK`, `TRAPV` and divide by zero on the 68020 on), or the
+    /// trapped (`CHK`, `TRAPV`, divide by zero and trace on the 68020 on), or the
     /// faulting address for an address error on a 68040 or 68060; for
     /// `TRAP #n`, the one-word instruction before the frame's PC; in a
     /// 68000 address or bus error frame, where the PC is at offset 10 and
@@ -5432,9 +5475,10 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// floating-point instruction that took the exception the previous one
     /// left pending). On a 68000 or 68010 the frame of `CHK`, `TRAPV` and
     /// divide by zero has only the next instruction, and the report says
-    /// so. `None` when the stack holds no
-    /// exception number (a guest jumped to it).
-    fn trap_code_report(&self) -> Option<(String, u32)> {
+    /// so, as it is the address returned. `None`
+    /// when the stack holds no exception number with a frame of its vector
+    /// (a guest jumped to it).
+    fn trap_code_report(&self) -> Option<TrapReport> {
         use crate::backend::CpuType;
         use m68k::core::exceptions::vector;
 
@@ -5453,6 +5497,29 @@ impl<C: Cpu + 'static> Runtime<C> {
             Some(self.mem.read_u16(frame.wrapping_add(6)) >> 12)
         };
         let fault = matches!(vec_num, vector::BUS_ERROR | vector::ADDRESS_ERROR);
+        // On a 68010 or later the frame names its own vector: anything
+        // else on the stack is not an exception the stubs delivered.
+        let frame_size = match format {
+            None => {
+                if fault {
+                    14
+                } else {
+                    6
+                }
+            }
+            Some(format) => {
+                let vector_offset = self.mem.read_u16(frame.wrapping_add(6)) & 0x0FFF;
+                if u32::from(vector_offset) != vec_num * 4 {
+                    return None;
+                }
+                exception_frame_size(format)?
+            }
+        };
+        // The SR the instruction ran with: a 68000 group 0 frame has it at
+        // offset 8, after the access details.
+        let sr = self
+            .mem
+            .read_u16(frame.wrapping_add(if m68000 && fault { 8 } else { 0 }));
 
         // The name, and for an arithmetic exception its FPCR enable bits:
         // the enable byte is FPCR bits 15-8, BSUN, SNAN, OPERR, OVFL, UNFL,
@@ -5504,7 +5571,10 @@ impl<C: Cpu + 'static> Runtime<C> {
         // The vectors whose frame PC is the next instruction. `TRAP #n`'s
         // frame is format $0 on every CPU, but the instruction is one word.
         let trap = (vector::TRAP_BASE..=47).contains(&vec_num);
-        let after = matches!(vec_num, vector::ZERO_DIVIDE | vector::CHK | vector::TRAPV);
+        let after = matches!(
+            vec_num,
+            vector::ZERO_DIVIDE | vector::CHK | vector::TRAPV | vector::TRACE
+        );
         let frame_pc = self
             .mem
             .read_u32(frame.wrapping_add(if m68000 && fault { 10 } else { 2 }));
@@ -5542,7 +5612,12 @@ impl<C: Cpu + 'static> Runtime<C> {
 
         // a Line-F opcode for another coprocessor than the FPU (ID 1)
         if vec_num == vector::LINE_1111 && op0 & 0x0E00 != 0x0200 {
-            return Some((format!("FLine {{ opcode: {op0} }}"), pc));
+            return Some(TrapReport {
+                reason: format!("FLine {{ opcode: {op0} }}"),
+                pc,
+                stacked: 4 + frame_size,
+                sr,
+            });
         }
 
         let cpu = format!("{cpu_type:?}")
@@ -5601,7 +5676,12 @@ impl<C: Cpu + 'static> Runtime<C> {
         } else if unimplemented && !no_fpu && package && !self.cpu.fpsp_emulate() {
             reason.push_str("\nhint: --fpsp adds trap handlers equivalent to 680x0.library");
         }
-        Some((reason, pc))
+        Some(TrapReport {
+            reason,
+            pc,
+            stacked: 4 + frame_size,
+            sr,
+        })
     }
 
     /// Runs the guest program to completion, writing anything it prints
@@ -5993,10 +6073,29 @@ impl<C: Cpu + 'static> Runtime<C> {
                             queued_before_trap = None;
                             continue;
                         }
-                        let (reason, pc) = (info.pc == DEFAULT_TRAP_CODE_ADDR)
+                        let report = (info.pc == DEFAULT_TRAP_CODE_ADDR)
                             .then(|| self.trap_code_report())
-                            .flatten()
-                            .unwrap_or_else(|| (format!("{:?}", info.kind), info.pc));
+                            .flatten();
+                        let (reason, pc) = match report {
+                            Some(TrapReport {
+                                reason,
+                                pc,
+                                stacked,
+                                sr,
+                            }) => {
+                                // Unwound, so a debugger shown the
+                                // instruction sees the stack and SR it ran
+                                // with, not exec's frame.
+                                let sp = self.cpu.address_register(AddressRegister(7));
+                                self.cpu.set_sr(sr);
+                                self.cpu.set_address_register(
+                                    AddressRegister(7),
+                                    sp.wrapping_add(stacked),
+                                );
+                                (reason, pc)
+                            }
+                            None => (format!("{:?}", info.kind), info.pc),
+                        };
                         return Err(RuntimeError::UnexpectedStop { reason, pc });
                     };
 
@@ -7570,6 +7669,96 @@ mod tests {
         );
     }
 
+    /// The stop unwinds exec's frame and the exception number, so a
+    /// debugger shown the failing instruction sees the stack pointer and
+    /// SR it ran with.
+    #[test]
+    fn a_stop_at_the_default_trap_code_unwinds_the_exception_frame() {
+        let words = [
+            0x44FC, 0x0005, // move #5,ccr  (Z and C)
+            0x4AFC, // illegal, at +4
+        ];
+        for cpu_type in [CpuType::M68000, CpuType::M68030, CpuType::M68060] {
+            let mut mem = FlatMemory::new(0x2_0000);
+            let entry = TRAP_TABLE_END;
+            load_words(&mut mem, entry, &words);
+            let mut rt = Runtime::new(
+                M68kCpu::with_config(cpu_type, true),
+                mem,
+                StartConfig {
+                    entry,
+                    load_end: entry + 0x100,
+                    ..StartConfig::default()
+                },
+            );
+            let sp = rt.cpu.address_register(AddressRegister(7));
+            let sr = rt.cpu.sr();
+            match rt.run(&mut Vec::new(), None) {
+                Err(RuntimeError::UnexpectedStop { reason, pc }) => {
+                    assert_eq!(pc, entry + 4, "{cpu_type:?}: {reason}");
+                    assert!(
+                        reason.contains("illegal instruction"),
+                        "{cpu_type:?}: {reason}"
+                    );
+                }
+                other => panic!("{cpu_type:?}: {other:?}"),
+            }
+            assert_eq!(
+                rt.cpu.address_register(AddressRegister(7)),
+                sp,
+                "{cpu_type:?}"
+            );
+            assert_eq!(rt.cpu.sr(), (sr & !0x1F) | 0x05, "{cpu_type:?}");
+        }
+    }
+
+    /// A small number on the stack is not an exception number unless the
+    /// frame under it is of that vector (68010 on): a guest that pushes 5
+    /// and jumps to `TaskTrapCode` gets the plain stop at the stub, not
+    /// a divide-by-zero report built from unrelated stack words.
+    #[test]
+    fn a_jump_to_the_default_trap_code_with_a_number_pushed_is_not_a_report() {
+        let stub = DEFAULT_TRAP_CODE_ADDR;
+        let words = [
+            0x4878,
+            0x0005, // pea 5.w
+            0x4EF9,
+            (stub >> 16) as u16,
+            stub as u16, // jmp stub
+        ];
+        match run_on(CpuType::M68030, &words) {
+            Err(RuntimeError::UnexpectedStop { reason, pc }) => {
+                assert!(reason.starts_with("Illegal"), "{reason}");
+                assert_eq!(pc, stub);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// With `tc_TrapCode` and `ExecBase.TaskTrapCode` both cleared, real
+    /// exec would jump to address 0; here the default's report names the
+    /// exception instead.
+    #[test]
+    fn cleared_trap_codes_still_name_the_exception() {
+        let words = [
+            0x2C78, 0x0004, // movea.l 4.w,a6
+            0x42AE, 0x0130, // clr.l 304(a6)  TaskTrapCode
+            0x93C9, // suba.l a1,a1
+            0x4EAE, 0xFEDA, // jsr FindTask(a6)
+            0x2040, // movea.l d0,a0
+            0x42A8, 0x0032, // clr.l 50(a0)  tc_TrapCode
+            0x4E43, // trap #3, at +20
+            0x4E75, // rts
+        ];
+        match run_on(CpuType::M68020, &words) {
+            Err(RuntimeError::UnexpectedStop { reason, pc }) => {
+                assert_eq!(pc, TRAP_TABLE_END + 20, "{reason}");
+                assert!(reason.contains("TRAP #3"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// An odd longword read is an address error on a 68000; the report
     /// names the instruction and the address from the group 0 frame.
     #[test]
@@ -7592,6 +7781,37 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The 68000's group 0 frame keeps SR at offset 8: the unwind takes it
+    /// from there and drops all 14 bytes.
+    #[test]
+    fn a_68000_address_error_unwinds_its_group_0_frame() {
+        let words = [
+            0x44FC, 0x0004, // move #4,ccr  (Z)
+            0x2039, 0x0001, 0x0001, // move.l $10001,d0
+            0x4E75, // rts
+        ];
+        let mut mem = FlatMemory::new(0x2_0000);
+        let entry = TRAP_TABLE_END;
+        load_words(&mut mem, entry, &words);
+        let mut rt = Runtime::new(
+            M68kCpu::with_config(CpuType::M68000, false),
+            mem,
+            StartConfig {
+                entry,
+                load_end: entry + 0x100,
+                ..StartConfig::default()
+            },
+        );
+        let sp = rt.cpu.address_register(AddressRegister(7));
+        let sr = rt.cpu.sr();
+        assert!(matches!(
+            rt.run(&mut Vec::new(), None),
+            Err(RuntimeError::UnexpectedStop { .. })
+        ));
+        assert_eq!(rt.cpu.address_register(AddressRegister(7)), sp);
+        assert_eq!(rt.cpu.sr(), (sr & !0x1F) | 0x04);
     }
 
     /// The stub's `ILLEGAL` is not the program's: a program with its own

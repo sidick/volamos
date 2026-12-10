@@ -1014,7 +1014,11 @@ pub fn create_current_task<M: AddressSpace>(
     // #15 in tc_TrapAlloc.
     mem.write_u32(task + TC_SIGALLOC, SIG_SYSTEM_RESERVED);
     mem.write_u16(task + TC_TRAPALLOC, TRAP_SYSTEM_RESERVED);
-    mem.write_u32(task + TC_TRAPCODE, crate::dispatch::DEFAULT_TRAP_CODE_ADDR);
+    // exec's TaskTrapCode, which a program may have replaced
+    let trap_code = mem.read_u32(
+        crate::dispatch::EXEC_LIBRARY_BASE + crate::dispatch::EXEC_BASE_TASKTRAPCODE_OFFSET,
+    );
+    mem.write_u32(task + TC_TRAPCODE, trap_code);
 
     // tc_SPLower/tc_SPUpper: this run's actual stack region bounds (see
     // this function's doc).
@@ -1187,7 +1191,11 @@ fn create_task<M: AddressSpace>(
 
     mem.write_u32(task + TC_SIGALLOC, SIG_SYSTEM_RESERVED);
     mem.write_u16(task + TC_TRAPALLOC, TRAP_SYSTEM_RESERVED);
-    mem.write_u32(task + TC_TRAPCODE, crate::dispatch::DEFAULT_TRAP_CODE_ADDR);
+    // exec's TaskTrapCode, which a program may have replaced
+    let trap_code = mem.read_u32(
+        crate::dispatch::EXEC_LIBRARY_BASE + crate::dispatch::EXEC_BASE_TASKTRAPCODE_OFFSET,
+    );
+    mem.write_u32(task + TC_TRAPCODE, trap_code);
     mem.write_u32(task + TC_SPLOWER, sp_lower);
     mem.write_u32(task + TC_SPUPPER, sp_upper);
     init_msg_port_fields(mem, task + PR_MSGPORT_OFFSET, task);
