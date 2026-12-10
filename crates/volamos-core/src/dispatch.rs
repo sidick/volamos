@@ -908,8 +908,9 @@ const _: () = {
 
 /// Guest address of a single `ILLEGAL` (`0x4AFC`) opcode word, pre-seeded
 /// into vector 11's slot (`m68k::core::exceptions::vector::LINE_1111 * 4`
-/// = guest address `0x2C`), and those of vectors 55, 60 and 61, when the
-/// resolved CPU is a 68040 or 68060 -- see [`install_line_f_decline_stub`].
+/// = guest address `0x2C`), and those of vectors 51, 53, 55, 60 and 61,
+/// when the resolved CPU is a 68040 or 68060 -- see
+/// [`install_line_f_decline_stub`].
 ///
 /// # Why this exists (issue #167, second half; widened by #217)
 ///
@@ -918,8 +919,10 @@ const _: () = {
 /// exception (the original reason, below), and -- since #217 -- the
 /// unimplemented-FPU-instruction exception of a 68040/68060 whose FPU
 /// is on but has no `--fpsp`. Those chips deliver what they
-/// dropped from silicon the same way through vectors 55, 60 and 61, so
-/// the stub sits in those slots too. All of these are raised inside the
+/// dropped from silicon the same way through vectors 55, 60 and 61, and
+/// -- since #556 -- the floating-point underflow and overflow they take
+/// even when disabled, for the package to supply the result, through 51
+/// and 53, so the stub sits in those slots too. All of these are raised inside the
 /// `m68k` crate and jump straight through the slot, so without a stub a
 /// guest with no handler ran off through address 0 into the continuation
 /// stub. Because the slot is now non-zero on those CPUs, a *plain*
@@ -6911,7 +6914,7 @@ mod tests {
     #[test]
     fn install_line_f_decline_stub_is_a_no_op_for_every_other_combination() {
         // issue #167 (second half): vector 11's slot must stay genuinely
-        // zero before the 68040 -- otherwise a guest program that
+        // zero before the 68040, and so must 51 and 53 (#556) -- otherwise a guest program that
         // installs its own real handler there (a real, common idiom --
         // e.g. probing for an FPU) would stop seeing genuine 68000
         // exception semantics. See EXEC_LIBRARY_BASE's "Reserved-region
@@ -6924,6 +6927,13 @@ mod tests {
                 0,
                 "vector 11's slot should stay zero for cpu_type={cpu_type:?}"
             );
+            for vec_num in [51, 53] {
+                assert_eq!(
+                    rt.mem.read_u32(vec_num * 4),
+                    0,
+                    "vector {vec_num}, {cpu_type:?}"
+                );
+            }
         }
     }
 
@@ -7126,6 +7136,45 @@ mod tests {
                 );
                 assert!(reason.contains("--fpsp"), "{reason:?}");
                 assert_eq!(pc, TRAP_TABLE_END + 8, "{cpu_type:?} {what}");
+            }
+        }
+    }
+
+    /// With `--fpsp` the package's work is done in the crate: a disabled
+    /// overflow or underflow completes and the program runs on.
+    #[test]
+    fn overflow_and_underflow_complete_with_fpsp_556() {
+        for cpu_type in [CpuType::M68040, CpuType::M68060] {
+            for exponent in [0x7FF0, 0x000F] {
+                let words = [
+                    0x41FA, 0x0012, // lea x(pc),a0
+                    0xF210, 0x4800, // fmove.x (a0),fp0
+                    0xF200, 0x0023, // fmul.x fp0,fp0
+                    0xF280, 0x0000, // fnop
+                    0x7000, RTS, // moveq #0,d0; rts
+                    exponent, 0x0000, 0x8000, 0x0000, 0x0000, 0x0000, // x
+                ];
+                let mut mem = FlatMemory::new(0x2_0000);
+                let entry = TRAP_TABLE_END;
+                load_words(&mut mem, entry, &words);
+                let mut cpu = M68kCpu::with_config(cpu_type, true);
+                cpu.set_emulate_unimplemented_060(true);
+                cpu.set_emulate_unimplemented_040(true);
+                let mut rt = Runtime::new(
+                    cpu,
+                    mem,
+                    StartConfig {
+                        entry,
+                        load_end: entry + 0x100,
+                        ..StartConfig::default()
+                    },
+                );
+                install_line_f_decline_stub(&mut rt, cpu_type);
+                let code = rt.run(&mut Vec::new(), None);
+                assert!(
+                    matches!(code, Ok(0)),
+                    "{cpu_type:?} {exponent:#x}: {code:?}"
+                );
             }
         }
     }
