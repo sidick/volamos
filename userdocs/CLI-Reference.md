@@ -621,9 +621,10 @@ the pre-seeded stub like any other guest memory write.
 A program can also ask the FPU to trap on a floating-point exception,
 by setting its enable bit in the FPCR: divide by zero, operand error,
 overflow, underflow, inexact result, signaling NaN, or branch on
-unordered. Any FPU takes it, a 68881/68882 too. On AmigaOS a program
-that does this installs its own handler, or exec's default one puts up
-an alert. Under volamos the run stops and names the exception and the
+unordered. Any FPU takes it, a 68881/68882 too. On AmigaOS the
+exception goes to the task's trap handler (`tc_TrapCode`), whose default
+puts up an alert. volamos does not deliver CPU exceptions to
+`tc_TrapCode`, so the run stops instead and names the exception and the
 instruction that raised it:
 
 ```console
@@ -632,8 +633,8 @@ volamos: a-program-that-enables-dz: unexpected CPU stop at 0x00003ee2: f22f 5420
 hint: the program enabled this exception in the FPCR ($0400) and has no handler for it at vector 50
 ```
 
-A program that installs its own handler at the vector gets the
-exception as on AmigaOS. An overflow or underflow on a 68040 or 68060
+A program that writes its own handler into the exception vector
+itself gets the exception. An overflow or underflow on a 68040 or 68060
 without `--fpsp` stops whether enabled or not; see
 [`--fpsp`](#-fpsp).
 

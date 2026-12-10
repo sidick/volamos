@@ -928,9 +928,10 @@ const _: () = {
 /// FPU, a 68881/68882 included, takes one the program enabled in the FPCR.
 /// All of these are raised inside the `m68k` crate and jump straight
 /// through the slot, so without a stub a guest with no handler ran off
-/// through address 0 into the continuation stub. Because the slot is now non-zero on those CPUs, a *plain*
-/// Line-F opcode (a non-FPU coprocessor ID, a PMMU opcode) also arrives
-/// here instead of being declined as `FLine`; `unimplemented_trap_report`
+/// through address 0 into the continuation stub. Because vector 11's slot
+/// is non-zero on a 68040 or 68060, a *plain* Line-F opcode (a non-FPU
+/// coprocessor ID, a PMMU opcode) also arrives here on those CPUs instead
+/// of being declined as `FLine`; `unimplemented_trap_report`
 /// rebuilds that report from the stacked frame so it isn't lost.
 ///
 /// On the CPUs before the 68040, an
@@ -5444,24 +5445,30 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// trapped. `None` when the stack holds no
     /// frame of a vector the stub is installed for (a guest jumped to it).
     fn unimplemented_trap_report(&self) -> Option<(String, u32)> {
+        use crate::backend::CpuType;
         use m68k::core::exceptions::vector;
 
         let sp = self.cpu.address_register(AddressRegister(7));
         let format_vector = self.mem.read_u16(sp.wrapping_add(6));
         let format = format_vector >> 12;
         let vec_num = u32::from(format_vector & 0x0FFF) >> 2;
-        let what = match vec_num {
-            vector::LINE_1111 => "unimplemented FPU instruction",
-            vector::FP_BSUN => "floating-point branch or set on unordered",
-            vector::FP_INEX => "floating-point inexact result",
-            vector::FP_DZ => "floating-point divide by zero",
-            vector::FP_UNFL => "floating-point underflow",
-            vector::FP_OPERR => "floating-point operand error",
-            vector::FP_OVFL => "floating-point overflow",
-            vector::FP_SNAN => "floating-point signaling NaN",
-            vector::FP_UNSUPP_DATA_TYPE => "unimplemented FPU operand data type",
-            vector::FP_UNIMPLEMENTED_EA => "unimplemented FPU addressing mode",
-            vector::UNIMPLEMENTED_INTEGER => "unimplemented integer instruction",
+        // The name, and for an arithmetic exception its FPCR enable bits:
+        // the enable byte is FPCR bits 15-8, BSUN, SNAN, OPERR, OVFL, UNFL,
+        // DZ, INEX2, INEX1, the last two sharing vector 49 (MC68881/
+        // MC68882UM 6.1; the `m68k` crate's `fpu_enabled_exception` takes
+        // them in that order).
+        let (what, enable_mask) = match vec_num {
+            vector::LINE_1111 => ("unimplemented FPU instruction", 0),
+            vector::FP_BSUN => ("floating-point branch or set on unordered", 0x8000),
+            vector::FP_INEX => ("floating-point inexact result", 0x0300),
+            vector::FP_DZ => ("floating-point divide by zero", 0x0400),
+            vector::FP_UNFL => ("floating-point underflow", 0x0800),
+            vector::FP_OPERR => ("floating-point operand error", 0x2000),
+            vector::FP_OVFL => ("floating-point overflow", 0x1000),
+            vector::FP_SNAN => ("floating-point signaling NaN", 0x4000),
+            vector::FP_UNSUPP_DATA_TYPE => ("unimplemented FPU operand data type", 0),
+            vector::FP_UNIMPLEMENTED_EA => ("unimplemented FPU addressing mode", 0),
+            vector::UNIMPLEMENTED_INTEGER => ("unimplemented integer instruction", 0),
             _ => return None,
         };
         // the formats the 68040/68060 stack for these vectors
@@ -5501,29 +5508,22 @@ impl<C: Cpu + 'static> Runtime<C> {
         } else {
             format!("{op0:04x} {op1:04x}: {what} on {cpu} (exception vector {vec_num})")
         };
-        // The FPCR enable bit of an arithmetic exception: set, the program
-        // asked for it; clear, it is an overflow or underflow the 68040 or
-        // 68060 takes for the package. The enable byte is FPCR bits 15-8:
-        // BSUN, SNAN, OPERR, OVFL, UNFL, DZ, INEX2, INEX1, the last two
-        // sharing vector 49 (MC68881/MC68882UM 6.1; the `m68k` crate's
-        // `fpu_enabled_exception` takes them in that order).
-        let enable_mask = match vec_num {
-            vector::FP_BSUN => 0x8000,
-            vector::FP_INEX => 0x0300,
-            vector::FP_DZ => 0x0400,
-            vector::FP_UNFL => 0x0800,
-            vector::FP_OPERR => 0x2000,
-            vector::FP_OVFL => 0x1000,
-            vector::FP_SNAN => 0x4000,
-            _ => 0,
-        };
+        // An arithmetic exception whose FPCR enable bit is set is the
+        // program's own. One whose bit is clear is an overflow or underflow
+        // a 68040 or 68060 takes for the package, or one the program
+        // disabled after raising it (a 6888x holds it for the next
+        // instruction): the FPCR is read now, not when it was raised.
         let fpcr = self.cpu.fpu_state().map_or(0, |state| state.fpcr);
+        let package = matches!(
+            self.cpu.cpu_type(),
+            CpuType::M68040 | CpuType::M68EC040 | CpuType::M68LC040 | CpuType::M68060
+        );
         if arithmetic && fpcr & enable_mask != 0 {
             reason.push_str(&format!(
                 "\nhint: the program enabled this exception in the FPCR (${fpcr:04x}) \
                  and has no handler for it at vector {vec_num}"
             ));
-        } else if !no_fpu && !self.cpu.fpsp_emulate() {
+        } else if !no_fpu && package && !self.cpu.fpsp_emulate() {
             reason.push_str("\nhint: --fpsp adds trap handlers equivalent to 680x0.library");
         }
         Some((reason, pc))
@@ -5900,7 +5900,12 @@ impl<C: Cpu + 'static> Runtime<C> {
                         // `Cpu::take_hardware_exception`'s doc comment.
                         // Only report a hard failure if the guest never
                         // installed a handler for it.
-                        if self.cpu.take_hardware_exception(&mut self.mem, info.kind) {
+                        // The stub's own ILLEGAL ends an exception the
+                        // guest has no handler for: it is not the guest's
+                        // illegal instruction, whatever its vector 4 holds.
+                        if info.pc != LINE_F_DECLINE_STUB_ADDR
+                            && self.cpu.take_hardware_exception(&mut self.mem, info.kind)
+                        {
                             // The guest's own exception: a violation its
                             // frame makes is the instruction's.
                             queued_before_trap = None;
@@ -7347,6 +7352,65 @@ mod tests {
                     "{cpu_type:?} {what}: got {reason:?}"
                 );
                 assert_eq!(pc, TRAP_TABLE_END + 10 + at, "{cpu_type:?} {what}");
+            }
+        }
+    }
+
+    /// The stub's `ILLEGAL` is not the program's: a program with its own
+    /// illegal-instruction handler (vector 4) and none for the FPU
+    /// exception still stops with the FPU report. Here the vector 4
+    /// handler would end the run with exit code 42.
+    #[test]
+    fn a_programs_illegal_instruction_handler_does_not_see_the_stub_560() {
+        let entry = TRAP_TABLE_END;
+        let handler = entry + 34;
+        let mut words = vec![
+            0x21FC, // move.l #handler,$10.w
+            (handler >> 16) as u16,
+            handler as u16,
+            0x0010,
+        ];
+        // DZ enabled, then 1/0 (fdiv at +8 in the body, +26 overall)
+        words.extend(with_fpcr(
+            0x0400,
+            &[0x7001, 0xF200, 0x4000, 0x7200, 0xF201, 0x4020],
+        ));
+        assert_eq!(entry + words.len() as u32 * 2, handler);
+        words.extend_from_slice(&[
+            0x7042, // moveq #42,d0
+            0x2F7C, // move.l #EXIT_STUB_ADDR,2(sp)
+            (EXIT_STUB_ADDR >> 16) as u16,
+            EXIT_STUB_ADDR as u16,
+            0x0002,
+            0x4E73, // rte
+        ]);
+        for cpu_type in [CpuType::M68030, CpuType::M68060] {
+            let (reason, pc) = fpu_stop(cpu_type, true, &words);
+            assert!(
+                reason.contains("floating-point divide by zero"),
+                "{cpu_type:?}: {reason:?}"
+            );
+            assert_eq!(pc, entry + 26, "{cpu_type:?}");
+        }
+    }
+
+    /// On a 68881/68882 an arithmetic exception never suggests `--fpsp`,
+    /// which only does something on a 68040 or 68060: here the program
+    /// enables DZ, divides by zero, then clears the FPCR (which does not
+    /// take the held exception) before the FNOP takes it.
+    #[test]
+    fn a_6888x_exception_never_suggests_fpsp_560() {
+        let mut words = vec![0x243C, 0, 0x0400, 0xF202, 0x9000];
+        words.extend_from_slice(&[0x7001, 0xF200, 0x4000, 0x7200, 0xF201, 0x4020]);
+        words.extend_from_slice(&[0x7400, 0xF202, 0x9000]); // moveq #0,d2; fmove.l d2,fpcr
+        words.extend_from_slice(&[0xF280, 0x0000]);
+        for cpu_type in [CpuType::M68020, CpuType::M68030] {
+            for fpsp in [false, true] {
+                let (reason, _) = fpu_stop(cpu_type, fpsp, &words);
+                assert!(
+                    reason.contains("floating-point divide by zero") && !reason.contains("hint"),
+                    "{cpu_type:?}: {reason:?}"
+                );
             }
         }
     }
