@@ -96,7 +96,7 @@ pub const TRAP_TABLE_BASE: u32 = 0x0400;
 /// padding word, rounded up to keep [`TRAP_TABLE_END`] 4-byte aligned,
 /// which the heap-start rounding in `crate::dispatch::Runtime::new`'s
 /// own doc relies on -- no library involved at all) from `0x2C00` for
-/// [`crate::dispatch::LINE_F_DECLINE_STUB_ADDR`] (issue #167's
+/// [`crate::dispatch::DEFAULT_TRAP_CODE_ADDR`] (issue #167's
 /// second half): the fixed-address stub pre-seeded into the slots of
 /// vectors 48-54 on every CPU (#560) and 11, 55, 60 and 61 on a
 /// 68040/68060, so the `m68k` crate's
