@@ -618,6 +618,25 @@ any FPU instruction (the common "catch the exception, fall back to
 software float" idiom) is unaffected — that write simply overwrites
 the pre-seeded stub like any other guest memory write.
 
+A program can also ask the FPU to trap on a floating-point exception,
+by setting its enable bit in the FPCR: divide by zero, operand error,
+overflow, underflow, inexact result, signaling NaN, or branch on
+unordered. Any FPU takes it, a 68881/68882 too. On AmigaOS a program
+that does this installs its own handler, or exec's default one puts up
+an alert. Under volamos the run stops and names the exception and the
+instruction that raised it:
+
+```console
+$ volamos --cpu 68030 --fpu a-program-that-enables-dz
+volamos: a-program-that-enables-dz: unexpected CPU stop at 0x00003ee2: f22f 5420: floating-point divide by zero on 68030 (exception vector 50)
+hint: the program enabled this exception in the FPCR ($0400) and has no handler for it at vector 50
+```
+
+A program that installs its own handler at the vector gets the
+exception as on AmigaOS. An overflow or underflow on a 68040 or 68060
+without `--fpsp` stops whether enabled or not; see
+[`--fpsp`](#-fpsp).
+
 !!! note "Performance: software math libraries are faster than a real FPU"
     Programs that do floating-point math through `mathffp.library`/
     `mathtrans.library`/`mathieeedoubbas.library` (the common path for
