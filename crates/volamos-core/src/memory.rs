@@ -363,8 +363,8 @@ pub struct MemWaitCosts {
 /// if it crosses a multiple of `boundary` bytes.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct MisalignedCost {
-    /// A power of two, or `None` for the size of the access.
-    pub(crate) boundary: Option<u32>,
+    /// A power of two.
+    pub(crate) boundary: u32,
     pub(crate) clocks: u32,
 }
 
@@ -372,8 +372,7 @@ impl MisalignedCost {
     #[inline]
     fn clocks_for(self, address: u32, len: u32) -> u64 {
         debug_assert!(len.is_power_of_two());
-        let boundary = self.boundary.unwrap_or(len);
-        if self.clocks != 0 && (address & (boundary - 1)) + len > boundary {
+        if self.clocks != 0 && (address & (self.boundary - 1)) + len > self.boundary {
             u64::from(self.clocks)
         } else {
             0

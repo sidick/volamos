@@ -1088,10 +1088,12 @@ is:
 | 68020 | 4 bytes | 3 |
 | 68030 | 4 bytes | 2 |
 | 68040 | 8 bytes for reads, 16 bytes for writes | 1 |
-| 68060 | their own size | 1 for reads, 2 for writes |
+| 68060 | 4 bytes | 1 for reads, 2 for writes |
 
 These are Motorola's figures for memory without wait states, or for data
-in the cache on the 68040 and 68060. `--mem-wait` adds its own clocks to
+in the cache on the 68040 and 68060. On the 68060 they agree with a real
+one, where a word at an odd address within a longword takes no longer
+than an aligned word. `--mem-wait` adds its own clocks to
 them. The 68000 and 68010 aren't affected: there, word and longword
 accesses to odd addresses cause an address error.
 
