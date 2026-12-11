@@ -305,18 +305,20 @@ fn misaligned_costs(cpu_type: CpuType) -> (MisalignedCost, MisalignedCost) {
     match cpu_type {
         // A second bus cycle (MC68020UM, Table 5-6), which takes three
         // clocks without wait states (MC68020UM, 9.5).
-        CpuType::M68EC020 | CpuType::M68020 => (cost(Some(4), 3), cost(Some(4), 3)),
+        CpuType::M68EC020 | CpuType::M68020 => (cost(4, 3), cost(4, 3)),
         // A second bus cycle (MC68030UM, Table 7-6), which takes two
         // clocks.
-        CpuType::M68EC030 | CpuType::M68030 => (cost(Some(4), 2), cost(Some(4), 2)),
+        CpuType::M68EC030 | CpuType::M68030 => (cost(4, 2), cost(4, 2)),
         // Another cache access, where a read gets 8 bytes and a write is
         // within a 16-byte line (MC68040UM, 4.1).
-        CpuType::M68EC040 | CpuType::M68LC040 | CpuType::M68040 => {
-            (cost(Some(8), 1), cost(Some(16), 1))
-        }
-        // MC68060UM, 10.2. An estimate for FPU operands of several longwords:
-        // each misaligned longword is charged, not the operand once.
-        CpuType::M68060 => (cost(None, 1), cost(None, 2)),
+        CpuType::M68EC040 | CpuType::M68LC040 | CpuType::M68040 => (cost(8, 1), cost(16, 1)),
+        // MC68060UM, 10.2, gives the clocks, but not that only an access that
+        // crosses a longword takes them. That is measured, on an A3000 with a
+        // TF4060 (68060 at 50 MHz, 2026-12-11): word and longword reads and
+        // writes at offsets 0 to 3 and across a line. `misaligned.py` and
+        // `a3000-misaligned.txt` in tools/bench060 of
+        // https://github.com/tinic/m68k-rs/tree/amiga-timing.
+        CpuType::M68060 => (cost(4, 1), cost(4, 2)),
         _ => Default::default(),
     }
 }
@@ -2749,9 +2751,9 @@ mod tests {
                 WRITE_LONG,
                 &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1],
             ),
-            (CpuType::M68060, READ_WORD, &[0, 1]),
+            (CpuType::M68060, READ_WORD, &[0, 0, 0, 1]),
             (CpuType::M68060, READ_LONG, &[0, 1, 1, 1]),
-            (CpuType::M68060, WRITE_WORD, &[0, 2]),
+            (CpuType::M68060, WRITE_WORD, &[0, 0, 0, 2]),
             (CpuType::M68060, WRITE_LONG, &[0, 2, 2, 2]),
         ];
         for (cpu_type, opcode, extra) in expected {
