@@ -312,9 +312,12 @@ fn misaligned_costs(cpu_type: CpuType) -> (MisalignedCost, MisalignedCost) {
         // Another cache access, where a read gets 8 bytes and a write is
         // within a 16-byte line (MC68040UM, 4.1).
         CpuType::M68EC040 | CpuType::M68LC040 | CpuType::M68040 => (cost(8, 1), cost(16, 1)),
-        // MC68060UM, 10.2. A word at an odd address within a longword takes no
-        // longer on a real 68060. An estimate for FPU operands of several longwords:
-        // each misaligned longword is charged, not the operand once.
+        // MC68060UM, 10.2, gives the clocks, but not that only an access that
+        // crosses a longword takes them. That is measured, on an A3000 with a
+        // TF4060 (68060 at 50 MHz, 2026-12-11): word and longword reads and
+        // writes at offsets 0 to 3 and across a line. `misaligned.py` and
+        // `a3000-misaligned.txt` in tools/bench060 of
+        // https://github.com/tinic/m68k-rs/tree/amiga-timing.
         CpuType::M68060 => (cost(4, 1), cost(4, 2)),
         _ => Default::default(),
     }
