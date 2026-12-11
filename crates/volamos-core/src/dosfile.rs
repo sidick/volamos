@@ -366,7 +366,15 @@ pub(crate) enum HostHandle {
     /// Amiga path back for `NameFromFH`; `ExamineFH`/`DupLockFromFH`/
     /// `ParentOfFH` (`crate::doslock`) need the host path too, the same
     /// way `Examine`/`Lock` do from a `LockEntry`.
-    HostFile(File, String, std::path::PathBuf),
+    HostFile {
+        file: File,
+        amiga_path: String,
+        host_path: std::path::PathBuf,
+        /// Whether the file is open with an exclusive lock: opened with
+        /// `MODE_NEWFILE`, or changed to it by `ChangeMode` -- see
+        /// [`crate::doslock`]'s module docs.
+        exclusive: bool,
+    },
     /// The `Input()` default handle: reads come from host stdin.
     Stdin,
     /// The `Output()` default handle. Writes to this handle are
@@ -900,12 +908,28 @@ impl DosState {
         amiga_path: String,
         access_mode: i32,
     ) -> Result<u32, i32> {
-        let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
-        let file = open_host_file_for_mode(vfs, &host_path, access_mode)?;
+        let handle = self.open_host_file(host_path, amiga_path, access_mode)?;
         let addr = self.alloc_file_handle(heap, mem, false)?;
-        self.handles
-            .insert(addr, HostHandle::HostFile(file, amiga_path, host_path));
+        self.handles.insert(addr, handle);
         Ok(bptr_from_addr(addr))
+    }
+
+    /// Opens a host file per `access_mode`, unless it is already open with
+    /// an exclusive lock.
+    fn open_host_file(
+        &self,
+        host_path: std::path::PathBuf,
+        amiga_path: String,
+        access_mode: i32,
+    ) -> Result<HostHandle, i32> {
+        let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
+        self.check_not_in_use(&host_path)?;
+        Ok(HostHandle::HostFile {
+            file: open_host_file_for_mode(vfs, &host_path, access_mode)?,
+            amiga_path,
+            host_path,
+            exclusive: access_mode == MODE_NEWFILE,
+        })
     }
 
     /// Resolves a packet-level `(parent lock, relative name)` pair down
@@ -1009,7 +1033,7 @@ impl DosState {
     /// `fh_Arg1`, per [`Self::alloc_file_handle`]). This just resolves
     /// `name` relative to `parent_lock_addr` (via [`Self::combine_lock_path`]),
     /// opens the host file per `access_mode` (via
-    /// [`open_host_file_for_mode`], the same helper [`Self::open_resolved`]
+    /// [`Self::open_host_file`], the same helper [`Self::open_resolved`]
     /// uses), and registers it in `self.handles` keyed by `fh_addr` --
     /// exactly what every other packet/LVO handler already looks up by.
     pub fn open_into_handle(
@@ -1029,11 +1053,8 @@ impl DosState {
         let resolved = vfs
             .resolve_with_amiga_path(&combined, resolve_mode)
             .map_err(|e| map_vfs_error(&e))?;
-        let file = open_host_file_for_mode(vfs, &resolved.host_path, access_mode)?;
-        self.handles.insert(
-            fh_addr,
-            HostHandle::HostFile(file, resolved.amiga_path, resolved.host_path),
-        );
+        let handle = self.open_host_file(resolved.host_path, resolved.amiga_path, access_mode)?;
+        self.handles.insert(fh_addr, handle);
         Ok(())
     }
 
@@ -1131,11 +1152,12 @@ impl DosState {
         let addr = self.alloc_file_handle(heap, mem, false)?;
         self.handles.insert(
             addr,
-            HostHandle::HostFile(
+            HostHandle::HostFile {
                 file,
-                host_path.to_string_lossy().into_owned(),
-                host_path.to_path_buf(),
-            ),
+                amiga_path: host_path.to_string_lossy().into_owned(),
+                host_path: host_path.to_path_buf(),
+                exclusive: false,
+            },
         );
         Ok(bptr_from_addr(addr))
     }
@@ -1252,7 +1274,7 @@ impl DosState {
         match self.handles.get_mut(&addr) {
             Some(HostHandle::Pipe { .. }) => unreachable!("handled above"),
             Some(HostHandle::Device { .. }) => unreachable!("handled above"),
-            Some(HostHandle::HostFile(f, _, _)) => {
+            Some(HostHandle::HostFile { file: f, .. }) => {
                 let mut buf = vec![0u8; len];
                 let n = f.read(&mut buf).map_err(|e| map_io_error(&e))?;
                 buf.truncate(n);
@@ -1301,7 +1323,9 @@ impl DosState {
         match self.handles.get_mut(&addr) {
             Some(HostHandle::Pipe { .. }) => unreachable!("handled above"),
             Some(HostHandle::Device { .. }) => unreachable!("handled above"),
-            Some(HostHandle::HostFile(f, _, host_path)) => f
+            Some(HostHandle::HostFile {
+                file: f, host_path, ..
+            }) => f
                 .write(data)
                 .map_err(|e| write_error(self.vfs.as_ref(), host_path, &e)),
             Some(HostHandle::Stdin) | Some(HostHandle::Stdout) => Err(ERROR_ACTION_NOT_KNOWN),
@@ -1342,7 +1366,7 @@ impl DosState {
             return done;
         }
         match self.handles.get_mut(&addr) {
-            Some(HostHandle::HostFile(f, _, _)) => {
+            Some(HostHandle::HostFile { file: f, .. }) => {
                 let old = f.stream_position().map_err(|_| ERROR_SEEK_ERROR)? as i64;
                 let len = f.metadata().map_err(|_| ERROR_SEEK_ERROR)?.len() as i64;
                 let target = match offset_mode {
@@ -1383,7 +1407,9 @@ impl DosState {
             return done;
         }
         match self.handles.get_mut(&addr) {
-            Some(HostHandle::HostFile(f, _, host_path)) => {
+            Some(HostHandle::HostFile {
+                file: f, host_path, ..
+            }) => {
                 let old_pos = f.stream_position().map_err(|_| ERROR_SEEK_ERROR)? as i64;
                 let len = f.metadata().map_err(|_| ERROR_SEEK_ERROR)?.len() as i64;
                 let target = match offset_mode {
@@ -1469,7 +1495,7 @@ impl DosState {
     /// handles (stdin/stdout aren't Amiga path-backed objects at all).
     pub fn name_from_fh(&self, addr: u32) -> Result<String, i32> {
         match self.handles.get(&addr) {
-            Some(HostHandle::HostFile(_, amiga_path, _)) => Ok(amiga_path.clone()),
+            Some(HostHandle::HostFile { amiga_path, .. }) => Ok(amiga_path.clone()),
             Some(HostHandle::Device { path, .. }) => Ok(path.clone()),
             Some(HostHandle::Stdin)
             | Some(HostHandle::Stdout)
