@@ -3,6 +3,34 @@
 This page tracks major milestones during development, following the
 version scheme in `Cargo.toml`.
 
+## [0.26.0](https://github.com/sidick/volamos/compare/v0.25.0...v0.26.0) (2026-12-12)
+
+
+### Features
+
+* **cli:** add --profile and --coverage ([#548](https://github.com/sidick/volamos/issues/548)) ([93aaa5e](https://github.com/sidick/volamos/commit/93aaa5ee731fa417851f229f456dc8b48d213295))
+* **cli:** reproducible wall clock with --date and SOURCE_DATE_EPOCH ([#533](https://github.com/sidick/volamos/issues/533)) ([dc22fae](https://github.com/sidick/volamos/commit/dc22fae082e4ab8af9080409fe28694d2ca81cfc))
+* **cli:** stop in gdb at a sanitizer violation ([#537](https://github.com/sidick/volamos/issues/537)) ([6dd185a](https://github.com/sidick/volamos/commit/6dd185acc5b07f6259d651f70dc50758535648f1))
+* **cli:** write a machine-readable report of the run with --report-json ([#546](https://github.com/sidick/volamos/issues/546)) ([71e3ae1](https://github.com/sidick/volamos/commit/71e3ae1469802c0e6391f7684e580a446bfbcf78))
+* **dos:** call the guest hook in ExAll's eac_MatchFunc ([#535](https://github.com/sidick/volamos/issues/535)) ([2acc571](https://github.com/sidick/volamos/commit/2acc571d6224e7e32787c8f79736e62483c419e9))
+* **exec:** deliver CPU exceptions to the task's tc_TrapCode ([#563](https://github.com/sidick/volamos/issues/563)) ([40603ac](https://github.com/sidick/volamos/commit/40603ac650a5f1e22750a84c9bf24a53a2cab5a0))
+
+
+### Bug Fixes
+
+* **backend:** charge --clock-mhz for misaligned accesses ([#544](https://github.com/sidick/volamos/issues/544)) ([e321919](https://github.com/sidick/volamos/commit/e321919dc0635568ad19f4de1cac099e52ecaaf7))
+* **backend:** charge a 68060 only for accesses that cross a longword ([#564](https://github.com/sidick/volamos/issues/564)) ([dc2106c](https://github.com/sidick/volamos/commit/dc2106cf65d3e79c89e5f2084361136e3fc890fd))
+* **backend:** replace cache lines at random, like the 68040 ([#547](https://github.com/sidick/volamos/issues/547)) ([ccecf3b](https://github.com/sidick/volamos/commit/ccecf3b3f8105228d6da4800000ec50c95d1c305))
+* **cli:** stop with a named report on an enabled FPU exception ([#562](https://github.com/sidick/volamos/issues/562)) ([fef8db4](https://github.com/sidick/volamos/commit/fef8db4598edc389b762fd1b8f5ebf8fb86d66ce))
+* **cli:** stop with a named report on an FPU overflow or underflow ([#561](https://github.com/sidick/volamos/issues/561)) ([7b2ae60](https://github.com/sidick/volamos/commit/7b2ae60363d042bfc2d526d3b7fc82af0c2ed43c))
+* **dispatch:** name the function in an unhandled-call error ([#540](https://github.com/sidick/volamos/issues/540)) ([62ea63a](https://github.com/sidick/volamos/commit/62ea63a39dca2c553f053b54a59cfb5638a6e5c7))
+* **dos:** add AttemptLockDosList ([#539](https://github.com/sidick/volamos/issues/539)) ([0d60cf3](https://github.com/sidick/volamos/commit/0d60cf394fcb52ec8f092b55b920c3d916589ea4))
+* **dos:** add GetConsoleTask and SetConsoleTask ([#536](https://github.com/sidick/volamos/issues/536)) ([d9ea2de](https://github.com/sidick/volamos/commit/d9ea2debdb51603ffad7782972106c4be84c6b89))
+* **dos:** handle quotes in System() and Execute() command lines ([#542](https://github.com/sidick/volamos/issues/542)) ([42733b2](https://github.com/sidick/volamos/commit/42733b272b3e6f8a5f31434a3efd50208e88de1e))
+* **dos:** keep a device name's colon in PathPart ([#555](https://github.com/sidick/volamos/issues/555)) ([0e830b1](https://github.com/sidick/volamos/commit/0e830b11b27905c3416fa265e3adb2c1bc9f513c))
+* **exec:** open a library loaded with --libs-dir again ([#551](https://github.com/sidick/volamos/issues/551)) ([44d7e6d](https://github.com/sidick/volamos/commit/44d7e6d0cc169e85258c19d043865fc0cc157865))
+* **loader:** read HUNK_RELRELOC32 in a load file as 16-bit words ([#558](https://github.com/sidick/volamos/issues/558)) ([a477208](https://github.com/sidick/volamos/commit/a477208bc3546eac791108bc373125aea6f1be9c))
+
 ## [0.25.0](https://github.com/sidick/volamos/compare/v0.24.0...v0.25.0) (2026-12-02)
 
 
