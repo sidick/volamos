@@ -2491,38 +2491,34 @@ fn open_library_common<C: Cpu>(
     // Exception: a handful of standard Workbench 3.1 libraries (see
     // [`STANDARD_WORKBENCH_LIBRARIES`]) ship on every real install and
     // are treated as always present.
-    let search_path = if name.contains(':') {
-        name.to_string()
+    let exists = |path: &str, file_only: bool| {
+        ctx.dos
+            .vfs
+            .as_ref()
+            .and_then(|vfs| vfs.resolve(path, ResolveMode::MustExist).ok())
+            .is_some_and(|host| !file_only || host.is_file())
+    };
+    let (search_path, resolves_on_disk) = if name.contains(':') {
+        (name.to_string(), exists(name, false))
     } else {
         // `LIBS:` first, so nothing that opened before opens differently;
         // then the name as given, which the file system takes relative to
-        // the current directory, and then the root of `SYS:`.
+        // the current directory, and then the root of `SYS:` -- the last two
+        // only for a file, since a directory is no library.
         let in_libs = format!("LIBS:{name}");
         let in_sys = format!("SYS:{name}");
-        let is_file = |path: &str| {
-            ctx.dos
-                .vfs
-                .as_ref()
-                .and_then(|vfs| vfs.resolve(path, ResolveMode::MustExist).ok())
-                .is_some_and(|host| host.is_file())
-        };
-        if is_file(&in_libs) {
-            in_libs
-        } else if is_file(name) {
-            name.to_string()
-        } else if !name.starts_with('/') && is_file(&in_sys) {
+        if exists(&in_libs, false) {
+            (in_libs, true)
+        } else if exists(name, true) {
+            (name.to_string(), true)
+        } else if !name.starts_with('/') && exists(&in_sys, true) {
             // Not a name that goes to a parent: `/Deep/x` opened from the
             // current directory's parent only, never from the root of `SYS:`.
-            in_sys
+            (in_sys, true)
         } else {
-            in_libs
+            (in_libs, false)
         }
     };
-    let resolves_on_disk = ctx
-        .dos
-        .vfs
-        .as_ref()
-        .is_some_and(|vfs| vfs.resolve(&search_path, ResolveMode::MustExist).is_ok());
 
     if resolves_on_disk {
         match crate::execlib::begin_open(ctx, name, &search_path, requested_version)? {

@@ -240,3 +240,51 @@ fn a_parent_relative_library_name_opens_from_the_current_directorys_parent() {
     let from_deep = open_from(&tmp, "SYS:Deep", "/Deep/test.library");
     assert_eq!(stdout_of(&from_deep), EXPECTED_STDOUT);
 }
+
+/// What is looked at first: `LIBS:`, then the current directory, then the
+/// root of `SYS:`. A file that is not a library in a place that comes later
+/// would make the open fail if it were taken, so success shows it wasn't.
+#[test]
+fn libs_comes_before_the_current_directory_and_the_current_directory_before_sys() {
+    // `LIBS:` over the current directory: a good one in `libs/`, rubbish in
+    // the directory the program is in.
+    let tmp = setup_libs_dir("precedence-libs");
+    fs::create_dir(tmp.path().join("Deep")).expect("create Deep");
+    fs::write(
+        tmp.path().join("Deep").join("test.library"),
+        b"not a library",
+    )
+    .expect("write rubbish");
+    let output = volamos()
+        .arg("-V")
+        .arg(format!("SYS:{}", tmp.path().display()))
+        .arg("-a")
+        .arg("LIBS:SYS:libs")
+        .arg("--cwd")
+        .arg("SYS:Deep")
+        .arg(LIBCALL_PATH)
+        .arg("test.library")
+        .output()
+        .expect("failed to run volamos");
+    assert_eq!(stdout_of(&output), EXPECTED_STDOUT, "LIBS: first");
+
+    // The current directory over `SYS:`: the good one is `SYS:Deep/`, and
+    // there is rubbish at `SYS:Deep/Deep/`.
+    let tmp = setup_deep_dir("precedence-cwd");
+    fs::create_dir_all(tmp.path().join("Deep").join("Deep")).expect("create Deep/Deep");
+    fs::write(
+        tmp.path().join("Deep").join("Deep").join("test.library"),
+        b"not a library",
+    )
+    .expect("write rubbish");
+    // From `SYS:Deep`, `Deep/test.library` is the rubbish in the current
+    // directory, and the good one is under `SYS:`: taking the current
+    // directory's first, the open fails, as it does on a real Kickstart's
+    // (which finds a library there only if it is one).
+    let from_deep = open_from(&tmp, "SYS:Deep", "Deep/test.library");
+    assert_ne!(
+        stdout_of(&from_deep),
+        EXPECTED_STDOUT,
+        "the current directory comes before SYS:"
+    );
+}
