@@ -2253,8 +2253,12 @@ proof, `geigerchain` with `--expect-stack`, ends `stacks: PASS` on one.
   `--geiger-rate`. Samples are periodic, as Geiger's are, so a loop whose
   length divides the period can be sampled at one point of it.
 - **The call stack is exact**, the return address of each open call,
-  innermost first, up to 64 deep, and does not depend on the program's frame
-  pointers or on how it was built.
+  innermost first, up to 64 deep (a deeper one loses its outermost callers,
+  and volamos says so), and does not depend on the program's frame pointers
+  or on how it was built.
+- **The period is a whole number of cycles**, `clock / rate` rounded down,
+  so the rate in the file is nominal: 7.09379 MHz at 1000 Hz samples every
+  7093 cycles, about 0.01% faster.
 - **What is made up.** The beam position a sample carries is worked out from
   the cycle count as a PAL machine's would run; the interrupt level, audio
   channel and Exec version (Kickstart 3.1's 40) are Geiger's own; the CPU is

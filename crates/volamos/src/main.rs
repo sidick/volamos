@@ -3152,6 +3152,14 @@ fn write_profile_outputs(
                     String::new()
                 }
             );
+            let deepest = profiler.chains().iter().map(Vec::len).max().unwrap_or(0);
+            if deepest > geiger_prof::MAX_STACK_DEPTH {
+                eprintln!(
+                    "volamos: --geiger-profile: calls were {deepest} deep and the format keeps \
+                     {}: the outermost callers are missing from the stacks",
+                    geiger_prof::MAX_STACK_DEPTH
+                );
+            }
             if kept == 0 {
                 eprintln!(
                     "volamos: --geiger-profile: the run was shorter than one sample; \

@@ -126,6 +126,15 @@ pub fn encode(profiler: &Profiler, capture: &Capture) -> Vec<u8> {
         _ => 0,
     };
 
+    // One entry per hunk that was loaded somewhere.
+    let segments: Vec<(u32, u32)> = capture
+        .file
+        .hunks
+        .iter()
+        .zip(&capture.load.hunk_addrs)
+        .map(|(hunk, base)| (*base, (hunk.reserved_size as u32).div_ceil(4) * 4))
+        .collect();
+
     let mut out = Vec::new();
     let long = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_be_bytes());
     let mut flags = 0;
@@ -146,7 +155,7 @@ pub fn encode(profiler: &Profiler, capture: &Capture) -> Vec<u8> {
         0, // VBR
         u32::from(capture.attn_flags),
         4, // the interrupt level Geiger samples on
-        capture.file.hunks.len() as u32,
+        segments.len() as u32,
         0,  // libraries
         0,  // LVOs
         0,  // marks
@@ -174,9 +183,9 @@ pub fn encode(profiler: &Profiler, capture: &Capture) -> Vec<u8> {
         long(&mut out, word);
     }
 
-    for (hunk, base) in capture.file.hunks.iter().zip(&capture.load.hunk_addrs) {
-        long(&mut out, *base);
-        long(&mut out, (hunk.reserved_size as u32).div_ceil(4) * 4);
+    for &(base, size) in &segments {
+        long(&mut out, base);
+        long(&mut out, size);
     }
 
     // The one task, named for the program: 28 bytes, as Geiger keeps it.
