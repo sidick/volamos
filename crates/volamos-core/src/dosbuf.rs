@@ -792,6 +792,34 @@ mod tests {
     }
 
     #[test]
+    fn readitem_reads_a_selected_copy_of_a_file_handle_571() {
+        // SelectInput(copy), then ReadItem(buffer, 16, NULL), which reads
+        // the current Input(): "hi" is an unquoted item (ITEM_UNQUOTED = 1).
+        let tmp = TempDir::new("copy-readitem");
+        fs::write(tmp.path().join("f.txt"), b"hi there\n").unwrap();
+        let name = b"SYS:f.txt\0";
+
+        let mut words = Vec::new();
+        let name_idx = push_move_imm_to_d(&mut words, 1, 0);
+        push_move_imm_to_d(&mut words, 2, MODE_OLDFILE as u32);
+        push_jsr(&mut words, 6, -30); // Open(a6)
+        words.push(0x2C00); // move.l d0,d6
+        push_copy_of_d6_into_d1(&mut words, true);
+        push_jsr(&mut words, 6, -294); // SelectInput(copy)
+        let buf_idx = push_move_imm_to_d(&mut words, 1, 0); // D1 = buffer
+        push_move_imm_to_d(&mut words, 2, 16);
+        push_move_imm_to_d(&mut words, 3, 0); // no CSource: Input()
+        push_jsr(&mut words, 6, -810); // ReadItem
+        words.push(RTS);
+        let name_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
+        let buf_addr = name_addr + name.len() as u32;
+        patch_imm32(&mut words, name_idx, name_addr);
+        patch_imm32(&mut words, buf_idx, buf_addr);
+        let (code, _) = run_words(&words, name_addr, name, Some(tmp.path()));
+        assert_eq!(code, 1, "an unquoted item, not ITEM_ERROR");
+    }
+
+    #[test]
     fn a_file_handle_that_names_no_handle_is_still_an_error_571() {
         // The same copy, without fh_Arg1: nothing says which file it is.
         let mut words = Vec::new();

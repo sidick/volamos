@@ -1866,7 +1866,10 @@ fn input_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
 /// Not `Close`, which a copy's owner does by `FreeDosObject`, nor
 /// `SelectInput`/`SelectOutput`, which store the handle as given, nor
 /// `OpenFromLock` and `ChangeMode`, whose argument is a lock or depends on
-/// its type. From the NDK 3.2 `dos.library` autodocs.
+/// its type. From the NDK 3.2 `dos.library` autodocs. The list is kept by
+/// hand, as the LVO tables don't say which argument is a handle: a new
+/// handler that takes one in `D1` is added here, and the test beside it
+/// checks that each name is such a function.
 pub(crate) fn takes_file_handle_in_d1(name: &str) -> bool {
     matches!(
         name,
