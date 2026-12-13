@@ -66,7 +66,7 @@ const WBENCHSCREEN: u16 = 0x0001;
 // ---- struct ViewPort (graphics/view.h), embedded in Screen -----------
 
 const VP_NEXT: u32 = 0;
-const VP_COLORMAP: u32 = 4;
+pub(crate) const VP_COLORMAP: u32 = 4;
 const VP_DWIDTH: u32 = 24;
 const VP_DHEIGHT: u32 = 26;
 const VP_MODES: u32 = 32;
@@ -223,10 +223,32 @@ fn ensure_default_screen<M: AddressSpace>(
     mem.write_u8(screen + SCR_WBORBOTTOM, 0);
     mem.write_u32(screen + SCR_FONT, 0);
 
-    // ViewPort: no real ColorMap/copper lists, but honest dimensions.
+    // ViewPort: a ColorMap with the Workbench's colours but no copper
+    // lists, and honest dimensions.
+    let colormap = heap
+        .alloc(&mut *mem, crate::graphics::COLORMAP_SIZE)
+        .expect("guest heap has room for the Screen's ColorMap");
+    let table = heap
+        .alloc(&mut *mem, 2 * crate::graphics::DEFAULT_COLORS.len() as u32)
+        .expect("guest heap has room for the ColorMap's colour table");
+    for off in (0..crate::graphics::COLORMAP_SIZE).step_by(4) {
+        mem.write_u32(colormap + off, 0);
+    }
+    mem.write_u8(
+        colormap + crate::graphics::CM_TYPE,
+        crate::graphics::COLORMAP_TYPE_V39,
+    );
+    mem.write_u16(
+        colormap + crate::graphics::CM_COUNT,
+        crate::graphics::DEFAULT_COLORS.len() as u16,
+    );
+    mem.write_u32(colormap + crate::graphics::CM_COLORTABLE, table);
+    for (i, color) in crate::graphics::DEFAULT_COLORS.iter().enumerate() {
+        mem.write_u16(table + 2 * i as u32, *color);
+    }
     let vp = screen + SCR_VIEWPORT;
     mem.write_u32(vp + VP_NEXT, 0);
-    mem.write_u32(vp + VP_COLORMAP, 0);
+    mem.write_u32(vp + VP_COLORMAP, colormap);
     mem.write_u16(vp + VP_DWIDTH, 640);
     mem.write_u16(vp + VP_DHEIGHT, 200);
     mem.write_u16(vp + VP_MODES, 0);
