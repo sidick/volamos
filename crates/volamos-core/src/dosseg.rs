@@ -1631,38 +1631,75 @@ struct RunLine {
     command: Vec<u8>,
 }
 
+/// What the Shell sees on a command line: a word, or the start of a
+/// redirection, whose name is the word after it.
+enum RunToken<'a> {
+    Word(&'a [u8]),
+    Output { append: bool },
+    Input,
+}
+
+/// Splits `line` as the Shell does: words are separated by spaces and tabs
+/// outside double quotes (inside them `*` escapes the next character, so
+/// `*"` is a quote that does not end the string), and `>`, `>>` and `<` start
+/// a redirection wherever they are outside quotes, `prog>file` included.
+fn run_tokens(line: &[u8]) -> Vec<RunToken<'_>> {
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < line.len() {
+        match line[i] {
+            b' ' | b'\t' => i += 1,
+            b'>' if line.get(i + 1) == Some(&b'>') => {
+                tokens.push(RunToken::Output { append: true });
+                i += 2;
+            }
+            b'>' => {
+                tokens.push(RunToken::Output { append: false });
+                i += 1;
+            }
+            b'<' => {
+                tokens.push(RunToken::Input);
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                let mut quoted = false;
+                while i < line.len() {
+                    let byte = line[i];
+                    if quoted && byte == b'*' {
+                        i += 2; // the escaped character, which may be a quote
+                        continue;
+                    }
+                    if byte == b'"' {
+                        quoted = !quoted;
+                    } else if !quoted && matches!(byte, b' ' | b'\t' | b'>' | b'<') {
+                        break;
+                    }
+                    i += 1;
+                }
+                tokens.push(RunToken::Word(&line[start..i.min(line.len())]));
+            }
+        }
+    }
+    tokens
+}
+
 /// Reads `line` as a `Run` command line, if it is one: `Run`, in any case,
 /// then redirections and the command, in any order, as `Run >NIL: <NIL:
-/// OPELIM:Master` is. A redirection is `>name`, `>>name` or `<name`, with the
-/// name in the same word or the next. `None` if the first word is not `Run`,
-/// or there is no command after it.
+/// OPELIM:Master` is (see [`run_tokens`] for what a redirection is). `None`
+/// if the first word is not `Run`, or there is no command after it, or a
+/// redirection has no name.
 fn parse_run_line(line: &[u8]) -> Option<RunLine> {
-    // Words, as the Shell splits them: on white space outside double quotes.
-    let mut words: Vec<&[u8]> = Vec::new();
-    let (mut start, mut quoted) = (None, false);
-    for (i, &byte) in line.iter().enumerate() {
-        if byte == b'"' {
-            quoted = !quoted;
+    let mut tokens = run_tokens(line).into_iter();
+    match tokens.next()? {
+        RunToken::Word(word) if word.eq_ignore_ascii_case(b"run") => {}
+        _ => return None,
+    }
+    let name_of = |token: Option<RunToken<'_>>| -> Option<String> {
+        match token? {
+            RunToken::Word(bytes) => Some(guest_name(bytes).trim_matches('"').to_string()),
+            _ => None,
         }
-        match (start, byte.is_ascii_whitespace() && !quoted) {
-            (None, false) => start = Some(i),
-            (Some(from), true) => {
-                words.push(&line[from..i]);
-                start = None;
-            }
-            _ => {}
-        }
-    }
-    if let Some(from) = start {
-        words.push(&line[from..]);
-    }
-    let mut words = words.into_iter();
-    if !words.next()?.eq_ignore_ascii_case(b"run") {
-        return None;
-    }
-    let name_of = |bytes: &[u8]| -> String {
-        let name = guest_name(bytes);
-        name.trim_matches('"').to_string()
     };
     let redirect = |name: String, append: bool| {
         if name.eq_ignore_ascii_case("NIL:") {
@@ -1673,28 +1710,11 @@ fn parse_run_line(line: &[u8]) -> Option<RunLine> {
     };
     let (mut input, mut output) = (Redirect::Default, Redirect::Default);
     let mut command: Vec<&[u8]> = Vec::new();
-    while let Some(word) = words.next() {
-        match word.first() {
-            Some(b'>') => {
-                let append = word.starts_with(b">>");
-                let rest = &word[if append { 2 } else { 1 }..];
-                let name = if rest.is_empty() {
-                    name_of(words.next()?)
-                } else {
-                    name_of(rest)
-                };
-                output = redirect(name, append);
-            }
-            Some(b'<') => {
-                let rest = &word[1..];
-                let name = if rest.is_empty() {
-                    name_of(words.next()?)
-                } else {
-                    name_of(rest)
-                };
-                input = redirect(name, false);
-            }
-            _ => command.push(word),
+    while let Some(token) = tokens.next() {
+        match token {
+            RunToken::Output { append } => output = redirect(name_of(tokens.next())?, append),
+            RunToken::Input => input = redirect(name_of(tokens.next())?, false),
+            RunToken::Word(word) => command.push(word),
         }
     }
     if command.is_empty() {
@@ -1740,6 +1760,7 @@ fn run_builtin<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     run: &RunLine,
     copy_vars: bool,
+    caller_output: Option<u32>,
 ) -> Result<(), RunError> {
     use crate::dosfile::{MODE_NEWFILE, MODE_READWRITE, OFFSET_END};
     let mut opened: Vec<u32> = Vec::new();
@@ -1759,13 +1780,19 @@ fn run_builtin<C: Cpu>(
         };
         close |= crate::exectask::PRF_CLOSEINPUT;
         let output = match &run.output {
-            Redirect::Default => {
-                let addr = ctx
-                    .dos
-                    .console_output_addr(ctx.heap, ctx.mem)
-                    .map_err(RunError::Redirect)?;
-                bptr_from_addr(addr)
-            }
+            // `Run`'s own output, which is the `SYS_Output` or `Execute` output
+            // it was given (the caller's, which it closes) and otherwise the
+            // console.
+            Redirect::Default => match caller_output {
+                Some(bptr) => bptr,
+                None => {
+                    let addr = ctx
+                        .dos
+                        .console_output_addr(ctx.heap, ctx.mem)
+                        .map_err(RunError::Redirect)?;
+                    bptr_from_addr(addr)
+                }
+            },
             Redirect::Nil => {
                 close |= crate::exectask::PRF_CLOSEOUTPUT;
                 open(ctx, "NIL:", MODE_OLDFILE)?
@@ -1780,7 +1807,9 @@ fn run_builtin<C: Cpu>(
             Redirect::File { name, append: true } => {
                 close |= crate::exectask::PRF_CLOSEOUTPUT;
                 let bptr = open(ctx, name, MODE_READWRITE)?;
-                let _ = ctx.dos.seek(addr_from_bptr(bptr), 0, OFFSET_END);
+                ctx.dos
+                    .seek(addr_from_bptr(bptr), 0, OFFSET_END)
+                    .map_err(RunError::Redirect)?;
                 bptr
             }
         };
@@ -1808,8 +1837,9 @@ fn run_builtin_result<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     run: &RunLine,
     copy_vars: bool,
+    caller_output: Option<u32>,
 ) -> i32 {
-    match run_builtin(ctx, run, copy_vars) {
+    match run_builtin(ctx, run, copy_vars, caller_output) {
         Ok(()) => 0,
         Err(RunError::Redirect(io_err)) => {
             ctx.dos.set_io_err(io_err);
@@ -1863,7 +1893,11 @@ fn system_tag_list_handler<C: Cpu + 'static>(
         .is_none_or(|value| value != 0);
     ctx.dos.refresh_command_dirs(ctx.mem, ctx.current_task);
     let code = if let Some(run) = parse_run_line(&command_line) {
-        run_builtin_result(ctx, &run, copy_vars)
+        // Its output, unless it redirects it: `SYS_Output`, as measured on
+        // Kickstart 3.1 (`[CLI 3]` went to the file, and the command's
+        // `Output()` was not the console), and the console without one.
+        let output = crate::exectask::tag_data(ctx.mem, tags, SYS_OUTPUT).filter(|&bptr| bptr != 0);
+        run_builtin_result(ctx, &run, copy_vars, output)
     } else if asynch {
         match start_system_child(ctx, &command_line, tags, copy_vars, None) {
             Ok(()) => 0,
@@ -1992,11 +2026,12 @@ fn start_system_child<C: Cpu>(
 fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let cmd_ptr = ctx.cpu.data_register(DataRegister(1));
     let _input_bptr = ctx.cpu.data_register(DataRegister(2)); // unused: see module docs
-    let _output_bptr = ctx.cpu.data_register(DataRegister(3)); // unused: see module docs
+    let _output_bptr = ctx.cpu.data_register(DataRegister(3)); // only a Run line's output
     let command_line = read_c_string(ctx.mem, cmd_ptr);
     ctx.dos.refresh_command_dirs(ctx.mem, ctx.current_task);
     if let Some(run) = parse_run_line(&command_line) {
-        let ok = run_builtin_result(ctx, &run, true) == 0;
+        let output = Some(_output_bptr).filter(|&bptr| bptr != 0);
+        let ok = run_builtin_result(ctx, &run, true, output) == 0;
         ctx.cpu
             .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
         return Ok(());
@@ -4038,6 +4073,28 @@ mod tests {
     }
 
     #[test]
+    fn a_run_line_is_split_as_the_shell_does() {
+        // A redirection starts wherever it is outside quotes, and `*"` in a
+        // quoted word does not end it.
+        let got = run_line("Run prog>SYS:log arg").unwrap();
+        assert_eq!(got.command, b"prog arg");
+        assert_eq!(
+            got.output,
+            Redirect::File {
+                name: "SYS:log".into(),
+                append: false
+            }
+        );
+        let got = run_line("Run \"my prog\" \"a *\" b>c\" >NIL:").unwrap();
+        assert_eq!(got.command, b"\"my prog\" \"a *\" b>c\"");
+        assert_eq!(got.output, Redirect::Nil);
+        // A tab is white space; a quoted `>` is not a redirection.
+        let got = run_line("Run\tprog\t\"a>b\"").unwrap();
+        assert_eq!(got.command, b"prog \"a>b\"");
+        assert_eq!(got.output, Redirect::Default);
+    }
+
+    #[test]
     fn what_is_not_run_or_has_no_command_is_not_a_run_line() {
         assert_eq!(run_line("Runner x"), None);
         assert_eq!(run_line("echo Run x"), None);
@@ -4051,10 +4108,22 @@ mod tests {
     /// and leaves System's result in `result_slot`; with a child program
     /// `SYS:child` that writes its arguments with `PutStr` and exits 7.
     fn run_through_system(cmd: &[u8], tmp: &TempDir, delay: u32) -> (Runtime<M68kCpu>, u32) {
+        run_through_system_with_output(cmd, None, tmp, delay)
+    }
+
+    /// As [`run_through_system`], with `SYS_Output` a file the caller has
+    /// opened (`MODE_NEWFILE`), if `sys_output` names one.
+    fn run_through_system_with_output(
+        cmd: &[u8],
+        sys_output: Option<&[u8]>,
+        tmp: &TempDir,
+        delay: u32,
+    ) -> (Runtime<M68kCpu>, u32) {
         let extra_addr = TRAP_TABLE_END + 0x300;
         let cmd_addr = extra_addr;
         let dos_name = extra_addr + 160;
         let result_slot = extra_addr + 200;
+        let (tags, output_name) = (extra_addr + 208, extra_addr + 232);
 
         let mut child = vec![0x2408]; // move.l A0,D2
         child.extend_from_slice(&[0x2C78, 0x0004]); // movea.l 4.w,A6 (SysBase)
@@ -4069,9 +4138,15 @@ mod tests {
         fs::write(tmp.path().join("child"), hunk_file_from_words(&child)).unwrap();
 
         let mut words = Vec::new();
+        if sys_output.is_some() {
+            load_d_imm(&mut words, 1, output_name);
+            load_d_imm(&mut words, 2, 1006); // MODE_NEWFILE
+            push_jsr(&mut words, 6, -30);
+            store_d0_abs(&mut words, tags + 4); // SYS_Output's value
+        }
         load_d_imm(&mut words, 1, cmd_addr);
-        load_d_imm(&mut words, 2, 0); // no tags
-        push_jsr(&mut words, 6, -606); // SystemTagList(cmd, NULL)
+        load_d_imm(&mut words, 2, if sys_output.is_some() { tags } else { 0 });
+        push_jsr(&mut words, 6, -606); // SystemTagList(cmd, tags)
         store_d0_abs(&mut words, result_slot);
         load_d_imm(&mut words, 1, delay);
         push_jsr(&mut words, 6, -198); // Delay: the command runs
@@ -4085,6 +4160,14 @@ mod tests {
         }
         for (i, &b) in b"dos.library\0".iter().enumerate() {
             mem.write_u8(dos_name + i as u32, b);
+        }
+        if let Some(name) = sys_output {
+            for (i, &b) in name.iter().chain(&[0u8]).enumerate() {
+                mem.write_u8(output_name + i as u32, b);
+            }
+            let sys_output_tag: u32 = 0x8000_0000 + 32 + 2;
+            mem.write_u32(tags, sys_output_tag);
+            mem.write_u32(tags + 8, 0); // TAG_DONE
         }
         let mut rt = Runtime::new(
             M68kCpu::new(),
@@ -4113,6 +4196,24 @@ mod tests {
         assert_eq!(rt.memory().read_u32(slot), 0, "System returns 0 for a Run");
         let written = fs::read(tmp.path().join("out")).expect("the command's output file");
         assert_eq!(written, b"hi there \n");
+    }
+
+    #[test]
+    fn a_run_with_no_redirection_writes_where_system_was_told_to_write() {
+        // Kickstart 3.1: `System("Run TEST:child", SYS_Output, file)` put
+        // Run's `[CLI 3]` in the file, and the command's Output() was no
+        // console. Here the command's output is that file.
+        let tmp = TempDir::new("run-sysoutput");
+        run_through_system_with_output(b"Run SYS:child via tag", Some(b"SYS:viatag"), &tmp, 25);
+        let written = fs::read(tmp.path().join("viatag")).expect("the SYS_Output file");
+        assert_eq!(written, b"via tag \n");
+    }
+
+    #[test]
+    fn run_appends_to_a_file_that_is_not_there_yet() {
+        let tmp = TempDir::new("run-append-new");
+        run_through_system(b"Run >>SYS:fresh SYS:child new", &tmp, 25);
+        assert_eq!(fs::read(tmp.path().join("fresh")).unwrap(), b"new \n");
     }
 
     #[test]
