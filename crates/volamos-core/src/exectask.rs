@@ -2961,7 +2961,12 @@ pub fn check_stack_bounds<M: AddressSpace>(
     let lower = mem.read_u32(task + TC_SPLOWER);
     let upper = mem.read_u32(task + TC_SPUPPER);
     if a7 < lower || a7 > upper {
-        return Err(DispatchError::StackOverflow { a7, lower, upper });
+        return Err(DispatchError::StackOverflow {
+            a7,
+            lower,
+            upper,
+            private: false,
+        });
     }
     Ok(())
 }

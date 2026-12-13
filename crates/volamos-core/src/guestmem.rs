@@ -1348,6 +1348,19 @@ impl GuestHeap {
         })
     }
 
+    /// The live allocation whose user bytes hold `addr`, as `(start, size)`
+    /// -- `addr` may be one past the end, where a stack that grows down from
+    /// the top of its block begins. A scan of every live allocation, so for
+    /// the rare question, not a per-access one.
+    pub fn live_alloc_containing(&self, addr: u32) -> Option<(u32, u32)> {
+        self.live
+            .iter()
+            .find(|&(&start, live)| {
+                addr >= start && u64::from(addr) <= u64::from(start) + u64::from(live.user_size)
+            })
+            .map(|(&start, live)| (start, live.user_size))
+    }
+
     /// Total free bytes remaining across all free blocks (not
     /// necessarily allocatable as one contiguous chunk). Mostly useful
     /// for tests/diagnostics.
