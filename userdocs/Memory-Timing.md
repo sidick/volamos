@@ -35,7 +35,9 @@ bus access, with no line to share, so what a program pays is per access. The
 `chip` preset above is the cost of a line fill over the 68040 card's bridge,
 which is a different number, so it is only right for the model that bills
 chip RAM through the cache (the default, without a class). To cost chip RAM
-as chip RAM, use a per-access figure with the `chip=` class:
+as chip RAM, use a per-access figure with the `chip=` class (the two
+per-access presets are for chip RAM only: nothing has been measured for slow
+RAM, so give `slow=` a figure of your own):
 
 ```sh
 volamos --cpu 68040 --clock-mhz 25 --mem-wait a3640,chip=a3640-chip-est ./bench
@@ -54,11 +56,12 @@ Nobody has measured one cache-inhibited chip *read* on a 68040 or 68060, so
 Adding the bridge's extra time to the 030's read gives **1422 ns**. Its write
 figure, 856 ns, is not an estimate: a write-through store is one bus write.
 
-That is a guess about the bridge costing a read what it costs a write. The
-real figure is bounded: it cannot be lower than the 030's 1134 ns, and an
-access cannot cost more than the 3416 ns it takes to fill a whole line over
-the same bridge. Treat a run that depends on chip reads as good to about
-that range, and prefer your own measurement if you have a machine.
+That is a guess that the bridge costs a read what it costs a write. The
+range around it is a judgement, not an error bar: one access can't cost more
+than the 3416 ns it takes to fill a whole line over the same bridge, and the
+low end, 1134 ns, assumes the bridge doesn't make a read quicker than the
+030's direct slot does. Treat a run that depends on chip reads accordingly,
+and prefer your own measurement if you have a machine.
 
 ## Measuring your own machine
 

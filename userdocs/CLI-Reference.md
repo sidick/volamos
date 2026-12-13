@@ -1199,7 +1199,7 @@ rather than silently modeling nothing.
 | `READ` | `READ` | `READ` | | Both costs the same, in clocks (or ns with a suffix) |
 | `READ,WRITE` | `READ` | `WRITE` | | e.g. `32.6,9.2` clocks, or `1304ns,368ns` |
 
-Two more presets are for the `chip=` and `slow=` classes
+Two more presets are for the `chip=` class
 ([below](#costing-a-class-of-ram)) and cost **one access**, not a line:
 
 | `SPEC` | Read | Write | What it measures |
