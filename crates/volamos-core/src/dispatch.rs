@@ -1306,7 +1306,7 @@ pub enum DispatchError {
     UnknownLibraryFunction { library: String, name: String },
     /// The current task's stack pointer (`A7`) is outside its
     /// `tc_SPLower`/`tc_SPUpper` bounds (read fresh from guest memory --
-    /// see [`crate::exectask::check_stack_bounds`], which is
+    /// see `Runtime::check_stack`, which is
     /// `StackSwap`-aware). This is the "stack-overflow bug class vamos
     /// is known to hit" (`docs/plan.md`'s Phase 3 scope): a guest
     /// program that recurses or allocates a large stack frame runs off
@@ -1429,7 +1429,7 @@ impl fmt::Display for DispatchError {
                     // recursion ran A7 down through the entire guest
                     // heap without a single intervening library call
                     // (the only point this check runs -- see
-                    // check_stack_bounds's granularity caveat), trampled
+                    // `Runtime::check_stack`'s granularity caveat), trampled
                     // the task struct, and the next trap then read stack
                     // debris back as "bounds". Suggesting --stack for
                     // that case sends the user chasing a knob that can't
@@ -3056,7 +3056,7 @@ pub struct Runtime<C: Cpu> {
     /// can run on more than one distinct stack over its lifetime
     /// (`StackSwap`); keying by task would conflate usage across
     /// unrelated stacks into one misleading number. Updated at the exact
-    /// point [`exectask::check_stack_bounds`] already reads `A7` and the
+    /// point `Runtime::check_stack` already reads `A7` and the
     /// current task's `tc_SPLower`/`tc_SPUpper` fresh from guest memory,
     /// so this sees the same real-time picture that check does (including
     /// after a `StackSwap`). Empty unless [`Self::enable_stack_report`]
@@ -3100,7 +3100,7 @@ pub struct StackUsageEntry {
     /// this is constant for the life of this entry in practice.
     pub sp_upper: u32,
     /// The lowest `A7` ever observed on this stack region, at the
-    /// trap-dispatch-boundary granularity [`exectask::check_stack_bounds`]'s
+    /// trap-dispatch-boundary granularity `Runtime::check_stack`'s
     /// own doc already describes (a guest that recurses deep without
     /// ever making a library call won't have its true minimum seen until
     /// its next trap, if any) -- so this is a lower bound on how far the
@@ -4175,15 +4175,21 @@ impl<C: Cpu + 'static> Runtime<C> {
         let lower = self.mem.read_u32(task + exectask::TC_SPLOWER);
         let upper = self.mem.read_u32(task + exectask::TC_SPUPPER);
         if a7 >= lower && a7 <= upper {
-            self.private_stacks.remove(&task);
+            if !self.private_stacks.is_empty() {
+                self.private_stacks.remove(&task);
+            }
             return Ok(());
         }
-        let current = self.private_stacks.get(&task).copied();
-        if let Some((lo, hi)) = current
-            && a7 >= lo
-            && a7 <= hi
-        {
-            return Ok(());
+        let mut current = self.private_stacks.get(&task).copied();
+        if let Some((lo, hi)) = current {
+            // The block has to still be there: a program that has freed it
+            // while on it, or a task that is gone, leaves no stack behind.
+            if self.heap.size_of_live_alloc(lo) != Some(hi - lo) {
+                self.private_stacks.remove(&task);
+                current = None;
+            } else if a7 >= lo && a7 <= hi {
+                return Ok(());
+            }
         }
         // A block the program could have moved its stack to: live, big
         // enough, and not touching the stack that was just left.
@@ -4192,7 +4198,10 @@ impl<C: Cpu + 'static> Runtime<C> {
             && let Some((start, size)) = self.heap.live_alloc_containing(a7)
         {
             let end = start.wrapping_add(size);
-            if size >= PRIVATE_STACK_MIN && end != left_lo && start != left_hi {
+            // Not the stack just left, nor anything touching it: the block
+            // that holds it, or the neighbour a descent reaches first.
+            let touches_left = start <= left_hi && end >= left_lo;
+            if size >= PRIVATE_STACK_MIN && !touches_left {
                 self.private_stacks.insert(task, (start, end));
                 return Ok(());
             }
@@ -4209,7 +4218,7 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// Updates [`Self::stack_usage`] for the stack region `task` is
     /// currently on, given its freshly-observed `a7`, `sp_lower`, and
     /// `sp_upper` (the caller already read these for
-    /// [`exectask::check_stack_bounds`], so this takes them rather than
+    /// `Runtime::check_stack`, so this takes them rather than
     /// re-reading guest memory itself).
     fn record_stack_usage(&mut self, task: u32, a7: u32, sp_lower: u32, sp_upper: u32) {
         let entry = self.stack_usage.entry(sp_lower).or_insert(StackUsageEntry {
@@ -4229,7 +4238,7 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// [`Self::emulated_cycles`] already uses). `Some(&[])` (as opposed
     /// to `None`) is possible for a program that made no library calls
     /// at all -- `--stack-report`'s own granularity limit, same as
-    /// [`exectask::check_stack_bounds`]'s.
+    /// `Runtime::check_stack`'s.
     pub fn stack_usage_report(&self) -> Option<Vec<StackUsageEntry>> {
         if !self.stack_report_enabled {
             return None;
@@ -6292,7 +6301,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                     // overflows its stack and only touches memory
                     // (never calling a library function) won't be
                     // caught until its next library call, if any; see
-                    // crate::exectask::check_stack_bounds's doc.
+                    // `Runtime::check_stack`'s doc.
                     let a7 = self.cpu.address_register(AddressRegister(7));
                     self.check_stack(a7)?;
 
@@ -6300,9 +6309,15 @@ impl<C: Cpu + 'static> Runtime<C> {
                     // same checkpoint as the overflow check just above, so
                     // this sees the same real-time tc_SPLower/tc_SPUpper
                     // (StackSwap-aware) picture that check already read.
-                    if self.stack_report_enabled && !self.private_stacks.contains_key(&self.task) {
-                        let sp_lower = self.mem.read_u32(self.task + exectask::TC_SPLOWER);
-                        let sp_upper = self.mem.read_u32(self.task + exectask::TC_SPUPPER);
+                    if self.stack_report_enabled {
+                        // On a stack of the program's own, that stack's block.
+                        let (sp_lower, sp_upper) = match self.private_stacks.get(&self.task) {
+                            Some(&block) => block,
+                            None => (
+                                self.mem.read_u32(self.task + exectask::TC_SPLOWER),
+                                self.mem.read_u32(self.task + exectask::TC_SPUPPER),
+                            ),
+                        };
                         self.record_stack_usage(self.task, a7, sp_lower, sp_upper);
                     }
 
@@ -8520,6 +8535,48 @@ mod tests {
     }
 
     #[test]
+    fn stack_report_follows_the_stack_the_program_is_on() {
+        let probe = runtime_that_moves_a7_through(&[]);
+        let (mut heap, mut mem) = (probe.heap, probe.mem);
+        let block = heap.alloc(&mut mem, 4096).expect("a block");
+        let mut rt = runtime_that_moves_a7_through(&[block + 4000]);
+        assert_eq!(rt.heap.alloc(&mut rt.mem, 4096).expect("a block"), block);
+        rt.enable_stack_report();
+        let mut out = Vec::new();
+        rt.run(&mut out, None).expect("run");
+        let report = rt.stack_usage_report().expect("enabled");
+        let private = report
+            .iter()
+            .find(|e| e.sp_lower == block)
+            .expect("an entry for the block the program switched to");
+        assert_eq!(private.sp_upper, block + 4096);
+        assert!(
+            private.min_a7_seen < block + 4000 && private.min_a7_seen >= block,
+            "the deepest A7 seen in the block, {:#x}",
+            private.min_a7_seen
+        );
+        assert!(report.len() >= 2, "and the task's own stack's");
+    }
+
+    #[test]
+    fn a_stack_in_a_block_that_has_been_freed_is_an_overflow() {
+        // On a stack of its own, the program frees the block (FreeMem, exec
+        // -210 with A1 = block, D0 = size) and carries on in it.
+        let probe = runtime_that_moves_a7_through(&[]);
+        let (mut heap, mut mem) = (probe.heap, probe.mem);
+        let block = heap.alloc(&mut mem, 4096).expect("a block");
+        let mut rt = runtime_that_moves_a7_through(&[block + 4000]);
+        assert_eq!(rt.heap.alloc(&mut rt.mem, 4096).expect("a block"), block);
+        rt.heap
+            .free(block)
+            .expect("free it behind the program's back");
+        let mut out = Vec::new();
+        let err = rt.run(&mut out, None).expect_err("not a live block");
+        let (_, _, _, private) = overflow_of(err);
+        assert!(!private);
+    }
+
+    #[test]
     fn a_small_allocation_is_not_taken_for_a_stack() {
         let probe = runtime_that_moves_a7_through(&[]);
         let (mut heap, mut mem) = (probe.heap, probe.mem);
@@ -8564,7 +8621,7 @@ mod tests {
         // call (seen in the wild: a panic handler that re-panicked
         // forever while formatting its own message) pushes A7 down
         // through the guest heap and overwrites the task struct itself
-        // before the next trap lets check_stack_bounds fire. The bounds
+        // before the next trap lets check_stack fire. The bounds
         // it then reads are stack debris, recognizable when inverted
         // (lower > upper -- a state no runtime code path ever writes).
         // Suggesting --stack for that case is actively misleading (the
