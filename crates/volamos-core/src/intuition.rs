@@ -7,8 +7,8 @@
 //! host clock.
 //!
 //! Struct offsets follow NDK 3.2 headers and m68k word alignment.
-//! `Layer_Info` is reserved as an opaque zeroed region, and the private
-//! `Window` tail after `MoreFlags` is omitted.
+//! `Layer_Info` is a zeroed region of its real size (102 bytes), and the
+//! private `Window` tail after `MoreFlags` is omitted.
 
 use crate::cpu::{AddressRegister, Cpu, DataRegister};
 use crate::dispatch::{DispatchError, HandlerContext, LibraryTable};
@@ -20,8 +20,8 @@ use crate::memory::AddressSpace;
 
 // ---- struct Screen (intuition/screens.h) -----------------------------
 
-/// `sizeof(struct Screen)` for this runtime's purposes -- see the module
-/// docs' "Struct layouts" paragraph for the `Layer_Info` approximation.
+/// `sizeof(struct Screen)`: 346, as in the NDK 3.2 headers and as a real
+/// Kickstart 3.1 and 3.2 copy for `GetScreenData` (see [`SCR_LAYERINFO_SIZE`]).
 const SCREEN_SIZE: u32 = 346;
 const SCR_NEXTSCREEN: u32 = 0;
 const SCR_FIRSTWINDOW: u32 = 4;
@@ -664,9 +664,9 @@ mod tests {
         assert_eq!(height, 200);
     }
 
-    /// A program that calls `GetScreenData` with `size` in `D0`, a 346-byte
-    /// buffer at 0x1_8000 pre-filled with 0xAA, and the bytes it left.
-    fn get_screen_data_with_d0(d0: u32) -> Vec<u8> {
+    /// A program that calls `GetScreenData` with `size` in `D0`, and a buffer
+    /// at 0x1_8000 pre-filled with `fill`: the bytes it left.
+    fn get_screen_data_filled(d0: u32, fill: u8) -> Vec<u8> {
         let buf_addr: u32 = 0x1_8000;
         let mut words = vec![
             move_imm_to_a(0),
@@ -680,7 +680,7 @@ mod tests {
         words.push(RTS);
         let mut rt = intuition_program(&words);
         for i in 0..400 {
-            rt.memory_mut().write_u8(buf_addr + i, 0xAA);
+            rt.memory_mut().write_u8(buf_addr + i, fill);
         }
         let mut out = Vec::new();
         rt.run(&mut out, None).expect("run should succeed");
@@ -689,19 +689,31 @@ mod tests {
             .collect()
     }
 
-    fn changed(bytes: &[u8]) -> usize {
-        bytes.iter().rposition(|&b| b != 0xAA).map_or(0, |i| i + 1)
+    /// How many bytes `GetScreenData` wrote: the last that differs from the
+    /// fill, under two fills so that a byte the screen has as the fill value
+    /// still shows.
+    fn get_screen_data_with_d0(d0: u32) -> usize {
+        [0xAA, 0x55]
+            .into_iter()
+            .map(|fill| {
+                get_screen_data_filled(d0, fill)
+                    .iter()
+                    .rposition(|&b| b != fill)
+                    .map_or(0, |i| i + 1)
+            })
+            .max()
+            .unwrap()
     }
 
     #[test]
     fn get_screen_data_size_is_the_low_word_of_d0_as_on_real_kickstart() {
         // Real Kickstart 3.1 (40.68) and 3.2, from Copperline: the high word
         // is garbage a `move.w #n,d0` left behind, and is ignored.
-        assert_eq!(changed(&get_screen_data_with_d0(20)), 20);
-        assert_eq!(changed(&get_screen_data_with_d0(0x0001_0014)), 20);
-        assert_eq!(changed(&get_screen_data_with_d0(0xFFFF_0014)), 20);
-        assert_eq!(changed(&get_screen_data_with_d0(0x00BE_00BE)), 190);
-        assert_eq!(changed(&get_screen_data_with_d0(0xFFFF_0000)), 0);
+        assert_eq!(get_screen_data_with_d0(20), 20);
+        assert_eq!(get_screen_data_with_d0(0x0001_0014), 20);
+        assert_eq!(get_screen_data_with_d0(0xFFFF_0014), 20);
+        assert_eq!(get_screen_data_with_d0(0x00BE_00BE), 190);
+        assert_eq!(get_screen_data_with_d0(0xFFFF_0000), 0);
     }
 
     #[test]
@@ -709,9 +721,9 @@ mod tests {
         // sizeof(struct Screen) in the NDK 3.2 headers, and what a real
         // Kickstart 3.1 and 3.2 copy for a size of 512.
         assert_eq!(SCREEN_SIZE, 346);
-        assert_eq!(changed(&get_screen_data_with_d0(512)), 346);
-        assert_eq!(changed(&get_screen_data_with_d0(346)), 346);
-        assert_eq!(changed(&get_screen_data_with_d0(345)), 345);
+        assert_eq!(get_screen_data_with_d0(512), 346);
+        assert_eq!(get_screen_data_with_d0(346), 346);
+        assert_eq!(get_screen_data_with_d0(345), 345);
     }
 
     #[test]
