@@ -1212,6 +1212,46 @@ describe *that* machine, and the numeric form is there for any other.
 volamos --cpu 68040 --clock-mhz 25 --mem-wait a3640 ./bench
 ```
 
+### Costing a class of RAM
+
+By default one cost applies to all of guest memory, chip RAM included, and
+every access goes through the modeled data cache. Real memory isn't like
+that: chip and slow RAM are **cache-inhibited** (the custom chips write
+them by DMA, so `68040.library` maps them that way), and Zorro III, the
+motherboard and a CPU card's RAM each run at their own speed. Give a class
+a cost of its own after the cost of all memory, comma-separated:
+
+```sh
+volamos --cpu 68040 --clock-mhz 25 --mem-wait a3640,z3=zorro3,chip=1130ns ./bench
+```
+
+| Part | Spelling | Meaning |
+| --- | --- | --- |
+| `CLASS` | `chip`, `slow`, `fast`, `accel`, `z3` | the same names as `--chip`, `--slow`, `--fast`, `--accel` and `--z3` |
+| `COST` | `READ` or `READ/WRITE` | clocks; with an `ns` suffix, nanoseconds converted at `--clock-mhz`; one figure covers both |
+| `COST` for `fast`, `accel`, `z3` | a preset name too | the preset's line fill and write |
+
+- **`fast`, `accel` and `z3` keep the cache model**, with their own line
+  fill and write costs: a line from Zorro III RAM costs what the `z3`
+  figure says, and a dirty line is written back at the cost of the RAM it
+  came from.
+- **`chip` and `slow` bypass the cache.** Their figure is *per access*, for
+  reads and writes alike, so four longwords from one chip line cost four
+  accesses and a store is never free, whatever the part's write policy.
+  A preset is refused for them: the presets are the cost of filling a
+  16-byte line, which is not what one access costs, and no per-access
+  figure has been measured on a 68040 or 68060 yet
+  ([issue #581](https://github.com/sidick/volamos/issues/581)). The one
+  real per-access chip figure is the 68030 board's, about 1.13 µs.
+- **Without `CLASS=COST` nothing changes**: chip RAM is cached like the
+  rest, and every number recorded before this existed is the same.
+- The cost of all memory can be left out (`--mem-wait chip=1130ns`), in
+  which case everything not given a class is free and the cache is still
+  modeled.
+- The exit report counts the cache-inhibited accesses separately, because
+  they touch no line: "N reads and M writes were cache-inhibited bus
+  accesses (chip or slow RAM)".
+
 The exit report gains a line showing how the cache behaved, which is
 what explains the cycle count — the same loop over a working set that
 fits and one that doesn't produce the same instruction stream and very
@@ -1284,11 +1324,11 @@ Two things it deliberately doesn't do:
   only with `--cache`.** The 68020/68030/68060 timing models take cache
   residency themselves rather than a fill cost (see
   [`--cache`](#-cache)).
-- **No chip/fast RAM split.** One cost applies to all of guest memory;
-  per-region costs need
-  [issue #135](https://github.com/sidick/volamos/issues/135) first. The
+- **The presets are not per class.** `a3640`, `zorro3` and `chip` are one
+  cost for all memory, as above; costing chip RAM as chip RAM needs
+  [`CLASS=COST`](#costing-a-class-of-ram) and a figure of your own. The
   `chip` preset is there for a run whose working set you know lives in
-  chip RAM.
+  chip RAM, and models it as cached, which real chip RAM is not.
 
 Off by default, so `--clock-mhz` numbers recorded before this existed
 stay reproducible.
