@@ -1130,6 +1130,16 @@ const NP_HOMEDIR: u32 = NP_DUMMY + 16;
 /// `NP_CopyVars` (`NP_Dummy + 17`, `BOOL`): copy the caller's local
 /// shell variables to the new process. Default TRUE.
 pub(crate) const NP_COPYVARS: u32 = NP_DUMMY + 17;
+/// `NP_Cli` (`NP_Dummy + 18`, `BOOL`): give the new process a
+/// `CommandLineInterface` of its own. Default FALSE.
+const NP_CLI: u32 = NP_DUMMY + 18;
+/// `NP_Path` (`NP_Dummy + 19`, `BPTR`): the `cli_CommandDir` path list
+/// of an `NP_Cli` process, which the process then owns. Default: a copy
+/// of the caller's.
+const NP_PATH: u32 = NP_DUMMY + 19;
+/// `NP_CommandName` (`NP_Dummy + 20`): the `cli_CommandName` of an
+/// `NP_Cli` process, a C string. Default: empty.
+const NP_COMMANDNAME: u32 = NP_DUMMY + 20;
 /// `NP_Name` (`NP_Dummy + 12`): process name, a plain NUL-terminated C
 /// string per the autodoc (not a `BSTR`).
 const NP_NAME: u32 = NP_DUMMY + 12;
@@ -1241,8 +1251,16 @@ fn open_nil<C: Cpu>(ctx: &mut HandlerContext<'_, C>, mode: i32) -> u32 {
 /// failure the caller keeps ownership, and a seglist the guest already
 /// unloaded fails the run at exit rather than panicking. Giving both
 /// `NP_Seglist` and `NP_Entry` is documented as invalid; `NP_Seglist`
-/// wins here, and that choice is not hardware-checked. The remaining
-/// tags (`NP_Cli`/`NP_Path`/`NP_CopyVars`/...) are ignored.
+/// wins here, and that choice is not hardware-checked.
+///
+/// `NP_Cli` (issue #568) gives the child a `CommandLineInterface` of its
+/// own, as AROS's `CreateNewProc` (`rom/dos/createnewproc.c`) does: its
+/// `cli_DefaultStack` from the child's stack, its `cli_CommandDir` from
+/// `NP_Path` or else a copy of the caller's command path, and its
+/// `cli_CommandName` from `NP_CommandName`. libnix's `posix_spawn()`,
+/// and with it `system()`, `popen()` and gcc's driver, creates its child
+/// this way and runs the program with `RunCommand()` only when `pr_CLI`
+/// is set. The prompt is not copied. The remaining tags are ignored.
 ///
 /// The child's initial registers: `A7` = the top of its own freshly
 /// allocated stack (with [`crate::dispatch::TASK_EXIT_STUB_ADDR`]
@@ -1313,6 +1331,8 @@ fn create_new_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
         _ => None,
     };
 
+    let cli = tag_data(ctx.mem, tags, NP_CLI).is_some_and(|v| v != 0);
+
     let mut flags = 0;
     if tag_data(ctx.mem, tags, NP_CLOSEINPUT).is_none_or(|v| v != 0) {
         flags |= PRF_CLOSEINPUT;
@@ -1341,10 +1361,28 @@ fn create_new_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
         current_dir: tag_data(ctx.mem, tags, NP_CURRENTDIR),
         home_dir: tag_data(ctx.mem, tags, NP_HOMEDIR),
         copy_vars: tag_data(ctx.mem, tags, NP_COPYVARS).is_none_or(|v| v != 0),
-        cli_command_name: None,
+        cli_command_name: cli.then(|| match tag_data(ctx.mem, tags, NP_COMMANDNAME) {
+            Some(ptr) if ptr != 0 => {
+                String::from_utf8_lossy(&crate::guestmem::read_c_string(ctx.mem, ptr)).into_owned()
+            }
+            _ => String::new(),
+        }),
         seglist: seglist_to_free,
     };
     let task = spawn_process(ctx, spec).unwrap_or(0);
+    if task != 0 && cli {
+        match tag_data(ctx.mem, tags, NP_PATH) {
+            Some(path) => {
+                let cli = crate::guestmem::addr_from_bptr(ctx.mem.read_u32(task + PR_CLI_OFFSET));
+                ctx.mem.write_u32(cli + CLI_COMMAND_DIR_OFFSET, path);
+            }
+            None => {
+                ctx.dos.refresh_command_dirs(ctx.mem, ctx.current_task);
+                let dirs = ctx.dos.command_dirs.clone();
+                ctx.dos.seed_command_dirs(ctx.heap, ctx.mem, task, &dirs);
+            }
+        }
+    }
     ctx.cpu.set_data_register(DataRegister(0), task);
     Ok(())
 }
@@ -9597,6 +9635,86 @@ mod tests {
             &|marker| load_d0_from(marker).to_vec(),
         );
         assert_eq!(code, i32::from(b'V'), "no node for the copied variable");
+    }
+
+    /// `moveq #1,d0` and stores it in the extra tag's cell: the tag's value
+    /// is TRUE.
+    fn extra_tag_true_words(marker: u32) -> Vec<u16> {
+        let mut w = vec![0x7001]; // moveq #1,d0
+        w.extend_from_slice(&store_d0_at(extra_tag_cell(marker)));
+        w
+    }
+
+    /// The child stores `Cli()` (its `pr_CLI`, as an address) in the
+    /// shared word.
+    fn child_stores_cli_words(marker: u32) -> Vec<u16> {
+        let mut w = jsr_disp16_a6(-492).to_vec(); // Cli
+        w.extend_from_slice(&store_d0_at(marker));
+        w
+    }
+
+    #[test]
+    fn np_cli_gives_the_child_a_cli_568() {
+        let case = ProcCase {
+            extra_tag: Some(NP_CLI),
+            ..ProcCase::default()
+        };
+        let code = run_case(
+            case,
+            &extra_tag_true_words,
+            &child_stores_cli_words,
+            &|marker| load_d0_from(marker).to_vec(),
+        );
+        assert_ne!(code, 0, "NP_Cli TRUE, but the child has no CLI");
+    }
+
+    #[test]
+    fn a_child_without_np_cli_has_no_cli_568() {
+        let code = run_parent_and_child(&[], &child_stores_cli_words, &|marker| {
+            load_d0_from(marker).to_vec()
+        });
+        assert_eq!(code, 0, "NP_Cli defaults to FALSE");
+    }
+
+    #[test]
+    fn np_command_name_is_the_childs_cli_command_name_568() {
+        // The child copies its cli_CommandName with GetProgramName and
+        // reports the first character.
+        let case = ProcCase {
+            strings: vec![(0, b"Cmd")],
+            extra_tag: Some(NP_CLI),
+            ..ProcCase::default()
+        };
+        // Both NP_Cli and NP_CommandName: the second tag goes after the
+        // first in the list run_case builds, as the parent's code fills it.
+        let code = run_case(
+            case,
+            &|marker| {
+                let mut w = extra_tag_true_words(marker);
+                // tags + 16: the TAG_DONE run_case wrote; make it NP_CommandName.
+                w.extend_from_slice(&imm_to_d(0, NP_COMMANDNAME));
+                w.extend_from_slice(&store_d0_at(marker + 16 + 16));
+                w.extend_from_slice(&imm_to_d(0, str_addr(marker, 0)));
+                w.extend_from_slice(&store_d0_at(marker + 16 + 20));
+                w
+            },
+            &|marker| {
+                let buf = str_addr(marker, 0x80);
+                let mut w = imm_to_d(1, buf).to_vec();
+                w.extend_from_slice(&imm_to_d(2, 32));
+                w.extend_from_slice(&jsr_disp16_a6(-576)); // GetProgramName
+                w.extend_from_slice(&[0x7000, 0x1039]); // moveq #0,d0; move.b (abs).l,d0
+                w.extend_from_slice(&[(buf >> 16) as u16, buf as u16]);
+                w.extend_from_slice(&store_d0_at(marker));
+                w
+            },
+            &|marker| load_d0_from(marker).to_vec(),
+        );
+        assert_eq!(
+            code,
+            i32::from(b'C'),
+            "cli_CommandName isn't NP_CommandName"
+        );
     }
 
     #[test]

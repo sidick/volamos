@@ -233,7 +233,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `SystemTagList`/`System`/`Execute` for tools that shell out to
   another guest program. The command name may be in double quotes, and the
   command gets the rest of the line unchanged, quotes included, as on
-  AmigaOS. Overlay executables (`HUNK_OVERLAY`) load node
+  AmigaOS. `RunCommand` returns with its caller's `D2`-`D7` and `A2`-`A6`
+  as they were, like any library call, whatever the command did with
+  them. Overlay executables (`HUNK_OVERLAY`) load node
   by node through the overlay manager's `LoadSeg(NULL, table, fh)`; a
   node can be `UnLoadSeg`ed when a sibling displaces it, and unloading
   the root frees every loaded node, the overlay tables, and closes the
@@ -270,7 +272,12 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   process `UnLoadSeg` it when it ends (a seglist the guest already
   unloaded stops the run at that point); its default is `FALSE`,
   whatever `dostags.i` and the V40 autodoc say, since the NDK 3.2
-  autodoc admits the documented `TRUE` was never true.
+  autodoc admits the documented `TRUE` was never true. `NP_Cli` gives
+  the process a `CommandLineInterface` of its own: its command path is
+  `NP_Path`, or else a copy of its caller's, and its `cli_CommandName`
+  is `NP_CommandName`. That is how libnix's `posix_spawn()`, `system()`
+  and `popen()` start a command, and with them gcc's driver its `cc1`,
+  `as` and `ld`.
 
   Each process has its own current directory: it starts in a `DupLock` of its parent's (or in
   `NP_CurrentDir`'s lock as given), `CurrentDir` in one process no longer

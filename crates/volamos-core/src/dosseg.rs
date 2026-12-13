@@ -1825,6 +1825,13 @@ fn run_command_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     let task = ctx.current_task;
     let old_a7 = ctx.cpu.address_register(AddressRegister(7));
     let old_a6 = ctx.cpu.address_register(AddressRegister(6));
+    // The registers a library call preserves, which the command need not:
+    // its caller finds them as they were, as after real RunCommand (AROS's
+    // m68k `CallEntry`, `arch/m68k-all/dos/callentry.S`, saves D2-D7/A2-A6
+    // around the command). libnix's posix_spawn() keeps its
+    // CommandLineInterface pointer in one (issue #568).
+    let old_d = [2, 3, 4, 5, 6, 7].map(|n| ctx.cpu.data_register(DataRegister(n)));
+    let old_a = [2, 3, 4, 5].map(|n| ctx.cpu.address_register(AddressRegister(n)));
     let old_sp_lower = ctx.mem.read_u32(task + TC_SPLOWER);
     let old_sp_upper = ctx.mem.read_u32(task + TC_SPUPPER);
     let old_pr_arguments = ctx.mem.read_u32(task + PR_ARGUMENTS_OFFSET);
@@ -1891,6 +1898,12 @@ fn run_command_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 
             ctx.cpu.set_address_register(AddressRegister(7), old_a7);
             ctx.cpu.set_address_register(AddressRegister(6), old_a6);
+            for (n, value) in (2..).zip(old_d) {
+                ctx.cpu.set_data_register(DataRegister(n), value);
+            }
+            for (n, value) in (2..).zip(old_a) {
+                ctx.cpu.set_address_register(AddressRegister(n), value);
+            }
             ctx.mem.write_u32(task + TC_SPLOWER, old_sp_lower);
             ctx.mem.write_u32(task + TC_SPUPPER, old_sp_upper);
             ctx.mem
@@ -3207,6 +3220,45 @@ mod tests {
             code, -1,
             "RunCommand should refuse the length, not run the child"
         );
+    }
+
+    #[test]
+    fn run_command_keeps_the_callers_d2_d7_and_a2_a5_568() {
+        // Child: overwrites D5 and A3, as a command that does not save
+        // them, and returns. The caller then exits with A3 + D5, which is
+        // its own 0x1234 only if RunCommand restored both.
+        let mut child_words = Vec::new();
+        child_words.extend_from_slice(&[move_imm_to_d(5), 0, 0x5555]);
+        child_words.extend_from_slice(&[0x267C, 0, 0x7777]); // movea.l #imm,a3
+        child_words.push(RTS);
+        let tmp = TempDir::new("runcommand-regs");
+        fs::write(tmp.path().join("child"), hunk_file_from_words(&child_words)).unwrap();
+        let name = b"SYS:child\0";
+
+        let mut words = vec![move_imm_to_d(5), 0, 0x1200];
+        words.extend_from_slice(&[0x267C, 0, 0x0034]); // movea.l #imm,a3
+        let name_idx = words.len();
+        words.push(move_imm_to_d(1)); // D1 = name ptr (patched below)
+        words.push(0);
+        words.push(0);
+        push_jsr(&mut words, 6, -150); // LoadSeg(a6): D0 = BPTR
+        words.push(move_d0_to_d(1)); // D1 = seglist BPTR
+        words.extend_from_slice(&[move_imm_to_d(2), 0, 8192]); // D2 = stack size
+        words.extend_from_slice(&[move_imm_to_d(3), 0, 0]); // D3 = paramptr
+        words.extend_from_slice(&[move_imm_to_d(4), 0, 0]); // D4 = paramlen
+        push_jsr(&mut words, 6, -504); // RunCommand(a6)
+        words.push(0x200B); // move.l a3,d0
+        words.push(0xD085); // add.l d5,d0
+        words.push(RTS);
+
+        let name_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
+        patch_imm32(&mut words, name_idx, name_addr);
+
+        let mut rt = runtime_with_program_and_extra_fpu(&words, name_addr, name, Some(tmp.path()));
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+
+        assert_eq!(code, 0x1234, "the command's D5/A3 leaked to its caller");
     }
 
     #[test]
