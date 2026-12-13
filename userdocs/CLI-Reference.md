@@ -1248,6 +1248,9 @@ volamos --cpu 68040 --clock-mhz 25 --mem-wait a3640,z3=zorro3,chip=1130ns ./benc
 - The cost of all memory can be left out (`--mem-wait chip=1130ns`), in
   which case everything not given a class is free and the cache is still
   modeled.
+- **Instruction-fetch fills** (`--cache` on a 68040) are still billed at the
+  cost of all memory, whatever class the code is in: with
+  `--mem-wait chip=1130ns` alone they are free.
 - The exit report counts the cache-inhibited accesses separately, because
   they touch no line: "N reads and M writes were cache-inhibited bus
   accesses (chip or slow RAM)".
@@ -2036,7 +2039,7 @@ something that was not asked for are `null`, never missing.
 | `outcome.guest_exit_code` | What the guest returned, before `97`/`99` replaced it; `null` if it never returned one |
 | `outcome.wall_seconds` | Host time the run took, from the start of option handling; the emulated time is `clock.emulated_seconds` |
 | `outcome.detail` | Where and why a run stopped, else `null`; see below |
-| `config` | The effective configuration, after the command line, config files and defaults are merged: `program`, `cpu`, `fpu`, `jit`, `ram_size`, `stack_size`, `memory_map` (each region's `kind`, `base` and `size`), `clock_mhz`, `cache`, `mem_wait`, `sanitize` (`enabled`, `uninit`, `low_memory`, `wild`), `stack_report`, `timeout_seconds`, `max_instructions`, `date`, `workbench`, `shell`, `gdbserver`. `null` for a run refused before it had one |
+| `config` | The effective configuration, after the command line, config files and defaults are merged: `program`, `cpu`, `fpu`, `jit`, `ram_size`, `stack_size`, `memory_map` (each region's `kind`, `base` and `size`), `clock_mhz`, `cache`, `mem_wait` (the cost of all memory in clocks, and `regions`: for each class given its own cost, `read_clocks`, `write_clocks` and `cached`, which says whether they are per line or, when false, per access), `sanitize` (`enabled`, `uninit`, `low_memory`, `wild`), `stack_report`, `timeout_seconds`, `max_instructions`, `date`, `workbench`, `shell`, `gdbserver`. `null` for a run refused before it had one |
 | `sanitizer` | `null` without [`--sanitize`](#-sanitize); see below |
 | `stack` | `null` without `--stack-report`, else a list of the regions: `lower`, `task`, `bytes_used`, `bytes_total` (an empty list when no library call was ever dispatched) |
 | `clock` | `null` without [`--clock-mhz`](#-clock-mhz-n), else `cycles`, `clock_hz`, `emulated_seconds`, `instructions`, `bus_reads`, `bus_writes`, `mem_timing` (the [`--mem-wait`](#-mem-wait-spec) cache figures: `data_reads`, `line_fills`, `line_hits`, `writes`, `dirty_line_writebacks`; `null` when there was nothing to report) and `native_calls` (`total`, `copy_mem_bytes`, and `by_function`: each `function` with its `calls`) |
