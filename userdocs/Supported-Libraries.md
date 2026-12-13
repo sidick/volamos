@@ -307,9 +307,7 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   each directory; a caller without a CLI has none to copy. All of it goes
   back to the heap when the process ends. The behaviour is that of the NDK
   3.2 `CreateNewProc` autodoc and AROS's `createnewproc.c`; it has not been
-  checked on real hardware. A `FileHandle` that a program copies
-  field by field, as `posix_spawn()` does for the child's standard
-  handles, is not yet recognised: writing to the copy fails.
+  checked on real hardware.
 - Console task: `GetConsoleTask`/`SetConsoleTask` read and set the calling
   process's `pr_ConsoleTask`; `SetConsoleTask` returns the previous value.
   clib2's Workbench startup makes its console window the console

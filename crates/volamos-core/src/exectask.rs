@@ -1399,10 +1399,21 @@ fn create_new_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
     Ok(())
 }
 
+/// The address of `task`'s `struct CommandLineInterface`, or `0`: a task
+/// that is not a `Process` (one made with `AddTask`) has no `pr_CLI` to
+/// read, and the bytes at that offset of its shorter `struct Task` are
+/// someone else's.
+fn process_cli(mem: &dyn AddressSpace, task: u32) -> u32 {
+    if mem.read_u8(task + LN_TYPE) != NT_PROCESS {
+        return 0;
+    }
+    crate::guestmem::addr_from_bptr(mem.read_u32(task + PR_CLI_OFFSET))
+}
+
 /// `cli_CommandName` of `task`'s CLI, which `NP_Cli`'s `NP_CommandName`
 /// defaults to; empty if it has no CLI.
 fn caller_command_name(mem: &dyn AddressSpace, task: u32) -> String {
-    let cli = crate::guestmem::addr_from_bptr(mem.read_u32(task + PR_CLI_OFFSET));
+    let cli = process_cli(mem, task);
     if cli == 0 {
         return String::new();
     }
@@ -1548,21 +1559,28 @@ pub(crate) fn spawn_process<C: Cpu>(
         // somewhere to write. A startup that wants them (libnix's
         // `posix_spawn()` child reads and writes the CLI) finds them there.
         let mut buffers = [0u32; 4];
-        for buffer in &mut buffers {
-            let block = ctx
+        for n in 0..buffers.len() {
+            let Ok(block) = ctx
                 .heap
                 .alloc(ctx.mem, crate::dosfile::CLI_BUFFER_DEFAULT + 1)
-                .ok()?;
+            else {
+                // The heap is full: give back what the CLI took.
+                for done in &buffers[..n] {
+                    let _ = ctx.heap.free(*done);
+                }
+                let _ = ctx.heap.free(cli);
+                return None;
+            };
             for i in 0..=crate::dosfile::CLI_BUFFER_DEFAULT {
                 ctx.mem.write_u8(block.wrapping_add(i), 0);
             }
-            *buffer = block;
+            buffers[n] = block;
         }
         let [set_name, command_name_bstr, command_file, prompt] = buffers;
         write_bstr(ctx.mem, command_name_bstr, command_name.as_bytes());
         // The prompt starts as the caller's (AROS does the same), so a
         // command run from a shell shows the shell's.
-        let caller_cli = crate::guestmem::addr_from_bptr(ctx.mem.read_u32(parent + PR_CLI_OFFSET));
+        let caller_cli = process_cli(ctx.mem, parent);
         if caller_cli != 0 {
             let caller_prompt =
                 crate::guestmem::addr_from_bptr(ctx.mem.read_u32(caller_cli + CLI_PROMPT_OFFSET));
@@ -9546,6 +9564,24 @@ mod tests {
             tags: all,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_task_that_is_not_a_process_has_no_cli_to_read_568() {
+        // A `Task` from AddTask is 92 bytes; `pr_CLI` is at offset 172 of a
+        // `Process`, so whatever lies there is not a BPTR.
+        let mut mem = FlatMemory::new(0x1000);
+        let task = 0x100;
+        mem.write_u8(task + LN_TYPE, NT_TASK);
+        mem.write_u32(task + PR_CLI_OFFSET, 0x40);
+        assert_eq!(process_cli(&mem, task), 0);
+        assert_eq!(caller_command_name(&mem, task), "");
+        mem.write_u8(task + LN_TYPE, NT_PROCESS);
+        assert_eq!(
+            process_cli(&mem, task),
+            0x100,
+            "a Process: the BPTR, as an address"
+        );
     }
 
     #[test]
