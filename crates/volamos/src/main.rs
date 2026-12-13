@@ -2069,7 +2069,8 @@ fn parse_mem_wait(raw: &str) -> Result<MemWaitSpec, String> {
                 .join("; ");
             format!(
                 "invalid --mem-wait value '{raw}': expected clocks as READ or READ,WRITE \
-                 (e.g. 32.6,9.2), or one of these presets: {presets}"
+                 (e.g. 32.6,9.2), or one of these presets, which are times converted to \
+                 clocks at --clock-mhz, not numbers to type: {presets}"
             )
         })?;
         if !value.is_finite() || value < 0.0 {
@@ -6136,6 +6137,10 @@ mod tests {
         let err = parse_mem_wait("a4000").expect_err("not a preset");
         assert!(err.contains("a3640"), "{err}");
         assert!(err.contains("READ,WRITE"), "{err}");
+        assert!(
+            err.contains("converted to clocks at --clock-mhz") && err.contains("1304 ns"),
+            "{err}"
+        );
     }
 
     #[test]
