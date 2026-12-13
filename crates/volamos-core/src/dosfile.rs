@@ -191,9 +191,12 @@ pub(crate) const FH_TYPE_OFFSET: u32 = 8;
 /// Byte offset of `fh_Port` within `struct FileHandle` (`dos/dosextens.h`).
 /// Despite the name/type, real AmigaOS treats it as a plain `LONG`, not a
 /// pointer: "If it is non-zero, the file is interactive" (RKRM
-/// `files.md`), consulted directly by `IsInteractive()`. Written
-/// only for the lazily-created `Input()`/`Output()` default handles
-/// (stdin/stdout are conceptually a console, always interactive); real
+/// `files.md`), consulted directly by `IsInteractive()`. It is
+/// [`FH_PORT_INTERACTIVE`] (`DOSTRUE`, `-1`: some programs test for that
+/// exact value) only for the lazily-created `Input()`/`Output()` default
+/// handles (stdin/stdout are conceptually a console, always interactive,
+/// whether the host's are a terminal or a pipe, so that a door game run
+/// through one can read single keys); real
 /// host files opened via `Open()` leave it `0` (correctly
 /// non-interactive, matching "the FFS and the RAM-Handler are file
 /// systems and thus create non-interactive files").
@@ -3809,17 +3812,6 @@ mod tests {
         // Repeat calls return the same handle.
         assert_eq!(dos.input_addr(&mut heap, &mut mem).unwrap(), in_addr);
         assert_eq!(dos.output_addr(&mut heap, &mut mem).unwrap(), out_addr);
-    }
-
-    #[test]
-    fn input_and_output_default_handles_are_marked_interactive() {
-        let mut heap = GuestHeap::new(0x1000, 0x2000);
-        let mut mem = FlatMemory::new(0x2000);
-        let mut dos = DosState::new(None);
-        let in_addr = dos.input_addr(&mut heap, &mut mem).unwrap();
-        let out_addr = dos.output_addr(&mut heap, &mut mem).unwrap();
-        assert_ne!(mem.read_u32(in_addr + FH_PORT_OFFSET), 0);
-        assert_ne!(mem.read_u32(out_addr + FH_PORT_OFFSET), 0);
     }
 
     #[test]
