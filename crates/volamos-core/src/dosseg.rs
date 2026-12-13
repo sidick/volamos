@@ -1825,6 +1825,16 @@ fn run_command_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     let task = ctx.current_task;
     let old_a7 = ctx.cpu.address_register(AddressRegister(7));
     let old_a6 = ctx.cpu.address_register(AddressRegister(6));
+    // A library call keeps D2-D7 and A2-A5 for its caller, and a command is a
+    // program that clobbers what it likes: AROS's `AOS_CallEntry`, which
+    // RunCommand starts it through on m68k, does `movem.l d2-d7/a2-a6,-(sp)`
+    // first and restores them on the way out (`arch/m68k-all/dos/callentry.S`).
+    // The caller's own D2-D4 are RunCommand's arguments, so they come back as
+    // they were passed. Issue #575.
+    let old_data: [u32; 6] =
+        std::array::from_fn(|i| ctx.cpu.data_register(DataRegister(2 + i as u8)));
+    let old_addr: [u32; 4] =
+        std::array::from_fn(|i| ctx.cpu.address_register(AddressRegister(2 + i as u8)));
     let old_sp_lower = ctx.mem.read_u32(task + TC_SPLOWER);
     let old_sp_upper = ctx.mem.read_u32(task + TC_SPUPPER);
     let old_pr_arguments = ctx.mem.read_u32(task + PR_ARGUMENTS_OFFSET);
@@ -1891,6 +1901,13 @@ fn run_command_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 
             ctx.cpu.set_address_register(AddressRegister(7), old_a7);
             ctx.cpu.set_address_register(AddressRegister(6), old_a6);
+            for (i, value) in old_data.into_iter().enumerate() {
+                ctx.cpu.set_data_register(DataRegister(2 + i as u8), value);
+            }
+            for (i, value) in old_addr.into_iter().enumerate() {
+                ctx.cpu
+                    .set_address_register(AddressRegister(2 + i as u8), value);
+            }
             ctx.mem.write_u32(task + TC_SPLOWER, old_sp_lower);
             ctx.mem.write_u32(task + TC_SPUPPER, old_sp_upper);
             ctx.mem
@@ -3206,6 +3223,68 @@ mod tests {
         assert_eq!(
             code, -1,
             "RunCommand should refuse the length, not run the child"
+        );
+    }
+
+    #[test]
+    fn run_command_keeps_the_callers_registers_when_the_command_clobbers_them() {
+        // A library call keeps D2-D7 and A2-A5; only D0, D1, A0 and A1 are
+        // scratch. AROS's `AOS_CallEntry`, which RunCommand runs a command
+        // through on m68k, does `movem.l d2-d7/a2-a6,-(sp)` and back. Child:
+        // clears all of them. Parent: puts 1, 2, 4 in D5-D7 and 8, 16, 32,
+        // 64 in A2-A5, calls RunCommand, and exits with their sum.
+        let mut child_words = vec![
+            0x7A00, // moveq #0,d5
+            0x7C00, // moveq #0,d6
+            0x7E00, // moveq #0,d7
+            0x95CA, // suba.l a2,a2
+            0x97CB, // suba.l a3,a3
+            0x99CC, // suba.l a4,a4
+            0x9BCD, // suba.l a5,a5
+        ];
+        child_words.push(RTS);
+        let tmp = TempDir::new("runcommand-registers");
+        fs::write(tmp.path().join("child"), hunk_file_from_words(&child_words)).unwrap();
+        let name = b"SYS:child\0";
+
+        let mut words = vec![
+            0x7A01, // moveq #1,d5
+            0x7C02, // moveq #2,d6
+            0x7E04, // moveq #4,d7
+            0x347C, 8, // movea.w #8,a2
+            0x367C, 16, // movea.w #16,a3
+            0x387C, 32, // movea.w #32,a4
+            0x3A7C, 64, // movea.w #64,a5
+        ];
+        let name_idx = words.len();
+        words.extend_from_slice(&[move_imm_to_d(1), 0, 0]); // D1 = name (patched below)
+        push_jsr(&mut words, 6, -150); // LoadSeg(a6): D0 = BPTR
+        words.push(move_d0_to_d(1)); // D1 = seglist
+        words.extend_from_slice(&[move_imm_to_d(2), 0, 8192]); // D2 = stack size
+        words.extend_from_slice(&[move_imm_to_d(3), 0, 0]); // D3 = paramptr
+        words.extend_from_slice(&[move_imm_to_d(4), 0, 0]); // D4 = paramlen
+        push_jsr(&mut words, 6, -504); // RunCommand(a6)
+        words.extend_from_slice(&[
+            0x7000, // moveq #0,d0
+            0xD085, // add.l d5,d0
+            0xD086, // add.l d6,d0
+            0xD087, // add.l d7,d0
+            0xD08A, // add.l a2,d0
+            0xD08B, // add.l a3,d0
+            0xD08C, // add.l a4,d0
+            0xD08D, // add.l a5,d0
+        ]);
+        words.push(RTS);
+        let name_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
+        patch_imm32(&mut words, name_idx, name_addr);
+
+        let mut rt = runtime_with_program_and_extra(&words, name_addr, name, Some(tmp.path()));
+        let mut out = Vec::new();
+        let code = rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(
+            code,
+            1 + 2 + 4 + 8 + 16 + 32 + 64,
+            "D5-D7 and A2-A5 as the caller left them"
         );
     }
 
