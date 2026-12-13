@@ -395,7 +395,7 @@ fn emit_sequence(
 /// The raw input event class `digits` names (`CSI n {`): a plain decimal
 /// number below 32, which is as many as a bit mask holds.
 fn event_class(digits: &[u8]) -> Option<u32> {
-    if digits.is_empty() || digits.len() > 3 {
+    if digits.is_empty() || digits.len() > 3 || !digits.iter().all(u8::is_ascii_digit) {
         return None;
     }
     let class = digits
@@ -633,6 +633,14 @@ mod tests {
         }
         // A class that is usable still counts beside one that is not.
         assert_eq!(raw_classes(&[b"\x9b99;12;{"]).0, 1 << 12);
+    }
+
+    #[test]
+    fn a_class_that_is_not_all_digits_is_none_not_a_panic_488() {
+        assert_eq!(event_class(b"12"), Some(12));
+        assert_eq!(event_class(b"1a"), None);
+        assert_eq!(event_class(b"\x1f"), None);
+        assert_eq!(event_class(b""), None);
     }
 
     #[test]

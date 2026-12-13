@@ -286,6 +286,8 @@ pub fn set_raw_event_classes(classes: u32) {
     let size = 1 << RAW_EVENT_SIZE_WINDOW;
     #[cfg(unix)]
     if classes & size != 0 && before & size == 0 && stdin_is_tty() {
+        // A resize from before the guest asked is not news to it.
+        unix::forget_pending_resize();
         unix::start_resize_notifier();
     }
     #[cfg(not(unix))]
@@ -544,7 +546,11 @@ mod unix {
         let mut term = STDIN_TERM.lock().unwrap_or_else(|e| e.into_inner());
         let first = term.saved.is_none();
         term.set_raw(raw)?;
-        super::RAW.store(raw, std::sync::atomic::Ordering::SeqCst);
+        if super::RAW.swap(raw, std::sync::atomic::Ordering::SeqCst) != raw {
+            // A resize while the console was in the other mode is not
+            // reported once it changes (issue #488).
+            forget_pending_resize();
+        }
         if first {
             register_exit_hook();
         }
@@ -648,37 +654,103 @@ mod unix {
     pub(super) fn start_resize_notifier() {
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
-            let mut fds = [0i32; 2];
-            // SAFETY: `fds` holds the two descriptors pipe(2) fills in.
-            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-                return;
-            }
-            for fd in fds {
-                // SAFETY: fcntl(2) on a descriptor this function just made.
-                unsafe {
-                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                    let flags = libc::fcntl(fd, libc::F_GETFL);
-                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                }
-            }
-            RESIZE_READ.store(fds[0], std::sync::atomic::Ordering::SeqCst);
-            RESIZE_WRITE.store(fds[1], std::sync::atomic::Ordering::SeqCst);
-            // SAFETY: an all-zero sigaction is a valid starting point; the
-            // handler touches nothing but atomics and write(2).
-            unsafe {
-                let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = on_winch as extern "C" fn(i32) as libc::sighandler_t;
-                action.sa_flags = libc::SA_RESTART;
-                libc::sigemptyset(&mut action.sa_mask);
-                libc::sigaction(libc::SIGWINCH, &action, std::ptr::null_mut());
+            if let Err(error) = install_resize_notifier() {
+                // Not fatal (the guest just gets no resize reports), but not
+                // silent either.
+                eprintln!("volamos: cannot watch the terminal size: {error}");
             }
         });
+    }
+
+    /// The work of [`start_resize_notifier`]. Nothing is left installed if a
+    /// step fails: the handler writes to a pipe that is not non-blocking
+    /// only if every `fcntl` worked.
+    fn install_resize_notifier() -> std::io::Result<()> {
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` holds the two descriptors pipe(2) fills in.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let prepare = |fd: i32| -> std::io::Result<()> {
+            // SAFETY: fcntl(2) on a descriptor this function just made.
+            unsafe {
+                if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        };
+        if let Err(error) = prepare(fds[0]).and_then(|()| prepare(fds[1])) {
+            // SAFETY: closing the two descriptors made above.
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            return Err(error);
+        }
+        RESIZE_READ.store(fds[0], std::sync::atomic::Ordering::SeqCst);
+        RESIZE_WRITE.store(fds[1], std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: an all-zero sigaction is a valid starting point; the
+        // handler touches nothing but atomics and write(2).
+        let installed = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_winch as extern "C" fn(i32) as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(libc::SIGWINCH, &action, std::ptr::null_mut())
+        };
+        if installed != 0 {
+            let error = std::io::Error::last_os_error();
+            // The handler never runs, so the pipe is not waited on.
+            RESIZE_READ.store(-1, std::sync::atomic::Ordering::SeqCst);
+            RESIZE_WRITE.store(-1, std::sync::atomic::Ordering::SeqCst);
+            // SAFETY: closing the two descriptors made above.
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// The read end of the resize pipe, once there is one.
     fn resize_read_fd() -> Option<i32> {
         let fd = RESIZE_READ.load(std::sync::atomic::Ordering::SeqCst);
         (fd >= 0).then_some(fd)
+    }
+
+    /// Drops a resize that has been seen and not reported, and the wake it
+    /// left on the pipe: one from before the guest asked for the event, or
+    /// while the console was cooked, is not news to it.
+    pub(super) fn forget_pending_resize() {
+        if let Some(fd) = resize_read_fd() {
+            drain_fd(fd);
+        }
+        RESIZE_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a resize has been seen and not yet reported.
+    #[cfg(test)]
+    pub(super) fn resize_pending() -> bool {
+        RESIZE_PENDING.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// For a test: stands in a pipe for the resize pipe.
+    #[cfg(test)]
+    pub(super) fn set_resize_pipe_for_test(read: i32, write: i32) {
+        RESIZE_READ.store(read, std::sync::atomic::Ordering::SeqCst);
+        RESIZE_WRITE.store(write, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// For a test: what the handler does to the flag.
+    #[cfg(test)]
+    pub(super) fn mark_resize_pending_for_test() {
+        RESIZE_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Reads out whatever `fd` (non-blocking) holds, so that it stops waking
@@ -746,9 +818,10 @@ mod unix {
     }
 
     /// Whether `revents` of a poll on stdin mean a read would not block:
-    /// input, or a hang-up or error, which a read reports at once.
-    fn key_ready(revents: libc::c_short) -> bool {
-        revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+    /// input, or a hang-up, an error or a closed descriptor, which a read
+    /// reports at once rather than the wait going round again.
+    pub(super) fn key_ready(revents: libc::c_short) -> bool {
+        revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
     }
 
     /// [`stdin_ready`], but a resize the guest asked to be told of also ends
@@ -801,11 +874,15 @@ mod unix {
                     return Ok(n);
                 }
             }
-            if let Some(wait) = super::held_input_wait()
-                && !stdin_ready(wait)
-            {
-                super::flush_input(&mut lookahead());
-                continue;
+            if let Some(wait) = super::held_input_wait() {
+                let ready = stdin_ready_or_resize(wait);
+                if !lookahead().is_empty() {
+                    continue; // a resize report arrived meanwhile
+                }
+                if !ready {
+                    super::flush_input(&mut lookahead());
+                    continue;
+                }
             }
             if let Some(resize_fd) = resize_read_fd() {
                 // A read in progress is not interrupted by a signal, so wait
@@ -1225,6 +1302,38 @@ mod resize_tests {
             assert!(revents & libc::POLLIN != 0 && !resize);
             for fd in [key_r, key_w, resize_r, resize_w] {
                 unsafe { libc::close(fd) };
+            }
+        }
+
+        #[test]
+        fn a_closed_descriptor_ends_a_wait_so_the_read_reports_it_488() {
+            // POLLNVAL, as stdin closed under the guest would give: not a
+            // wait to go round again.
+            assert!(unix::key_ready(libc::POLLNVAL));
+            assert!(unix::key_ready(libc::POLLHUP));
+            assert!(!unix::key_ready(0));
+        }
+
+        #[test]
+        fn a_resize_from_before_the_guest_asked_is_forgotten_488() {
+            // Run alone in this module: the flag is the process's.
+            let (resize_r, resize_w) = pipe();
+            unix::set_resize_pipe_for_test(resize_r, resize_w);
+            put(resize_w);
+            unix::mark_resize_pending_for_test();
+            assert!(unix::resize_pending());
+            unix::forget_pending_resize();
+            assert!(!unix::resize_pending(), "the flag");
+            // (poll ignores a negative descriptor, so only the pipe counts.)
+            assert_eq!(
+                unix::poll_key_or_resize(-1, resize_r, Some(Duration::ZERO)),
+                (0, false),
+                "and the byte on the pipe"
+            );
+            unix::set_resize_pipe_for_test(-1, -1);
+            unsafe {
+                libc::close(resize_r);
+                libc::close(resize_w);
             }
         }
 
