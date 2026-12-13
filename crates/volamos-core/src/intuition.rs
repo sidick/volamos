@@ -165,8 +165,9 @@ pub struct IntuitionState {
     /// What `OpenWorkBench`/`CloseWorkBench` toggle. A booted system has its
     /// Workbench open, so this starts `true`.
     workbench_open: bool,
-    /// `OpenWindow`s not yet closed, which keep `CloseWorkBench` from closing.
-    open_windows: u32,
+    /// The windows `OpenWindow` has made and `CloseWindow` has not closed,
+    /// which keep `CloseWorkBench` from closing the screen.
+    open_windows: std::collections::HashSet<u32>,
 }
 
 impl IntuitionState {
@@ -174,7 +175,7 @@ impl IntuitionState {
         Self {
             default_screen: None,
             workbench_open: true,
-            open_windows: 0,
+            open_windows: std::collections::HashSet::new(),
         }
     }
 }
@@ -434,7 +435,11 @@ fn open_window_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
         return Ok(());
     };
 
-    ctx.intuition.open_windows += 1;
+    // A window on the Workbench screen opens it if it was closed (measured
+    // on Kickstart 3.1 and 3.2: after `CloseWorkBench`, `OpenWindow` and
+    // `CloseWindow`, `CloseWorkBench` was `TRUE` again).
+    ctx.intuition.open_windows.insert(window);
+    ctx.intuition.workbench_open = true;
     ctx.mem.write_u32(rport + RP_LAYER, 0);
     ctx.mem.write_u32(rport + RP_BITMAP, wscreen + SCR_BITMAP);
     init_msg_port_fields(ctx.mem, user_port, ctx.current_task);
@@ -504,6 +509,8 @@ fn close_window_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
     }
     let rport = ctx.mem.read_u32(window + WIN_RPORT);
     let user_port = ctx.mem.read_u32(window + WIN_USERPORT);
+    // Not open any more, whether or not the frees below go through.
+    ctx.intuition.open_windows.remove(&window);
     let fail =
         |what: &str, addr: u32, e: crate::guestmem::GuestHeapError| DispatchError::HandlerFailed {
             library: "intuition.library".to_string(),
@@ -520,7 +527,6 @@ fn close_window_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
     ctx.heap
         .free(window)
         .map_err(|e| fail("Window", window, e))?;
-    ctx.intuition.open_windows = ctx.intuition.open_windows.saturating_sub(1);
     Ok(())
 }
 
@@ -552,6 +558,11 @@ const DEFAULT_PREFS: [u8; PREFS_SIZE as usize] = [
 /// `GetPrefs` (`A0` = buffer, `D0` = size): copies the system `Preferences`
 /// into the buffer, `min(size, 232)` bytes, and returns the buffer.
 ///
+/// (A size above `$FFFF` is read as its low word, so `$00010000` copies
+/// nothing. On Kickstart 3.1 it would copy 232 and on 3.2 nothing; no
+/// program passes such a size on purpose, and the low word is the one that
+/// can't write past a buffer sized by a `move.w`.)
+///
 /// This runtime has one, the defaults a freshly booted Kickstart has
 /// ([`DEFAULT_PREFS`]); nothing sets `Preferences` here. The size is taken
 /// from the low word of `D0`, as `GetScreenData`'s is: a real Kickstart 3.2
@@ -577,7 +588,7 @@ fn get_prefs_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
 /// as they do on a real one with the Workbench closed.
 fn close_workbench_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let state = &mut *ctx.intuition;
-    let closed = state.workbench_open && state.open_windows == 0;
+    let closed = state.workbench_open && state.open_windows.is_empty();
     if closed {
         state.workbench_open = false;
     }
@@ -969,6 +980,16 @@ mod tests {
         assert_ne!(got[2], 0, "OpenWorkBench returns the screen");
         assert_eq!(got[2], got[3], "the same screen each time");
         assert_eq!(got[4..], [1, 0]);
+    }
+
+    #[test]
+    fn a_window_opened_on_a_closed_workbench_opens_it_again() {
+        // Kickstart 3.1 and 3.2: after CloseWorkBench, an OpenWindow and its
+        // CloseWindow, CloseWorkBench is TRUE again: the window reopened it.
+        let got = workbench_calls(&[CLOSE_WORKBENCH, OPEN_WINDOW, CLOSE_WINDOW, CLOSE_WORKBENCH]);
+        assert_eq!(got[0], 1, "closed it");
+        assert_ne!(got[1], 0, "the window opened");
+        assert_eq!(got[3], 1, "and it had reopened the Workbench");
     }
 
     #[test]

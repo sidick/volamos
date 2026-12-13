@@ -641,15 +641,17 @@ gets the bytes it asked for, not the whole struct on top of its stack.
 (which report which button a real user pressed) return a fixed
 default (`TRUE`/`0` respectively) rather than trying to guess, since
 there's no display to show anything on in the first place.
+
 `GetPrefs` gives the 232-byte `Preferences` a freshly booted Kickstart 3.1 and
 3.2 have (the same on both, read back in Copperline), `min(size, 232)` of them
 with the size from the low word of `D0`, and returns the buffer; nothing sets
 `Preferences` here, so a program that changes them with `SetPrefs` isn't
 supported. `CloseWorkBench` is `TRUE` when it closes the Workbench screen and
 `FALSE` if it is already closed or a window is open on it; `OpenWorkBench`
-opens it again and returns the screen. The Workbench starts open, as on a
-booted system, and nothing is drawn: closing it changes only what these two
-calls answer.
+opens it again and returns the screen, as does an `OpenWindow` on the
+default screen. The Workbench starts open, as on a booted system (a boot from
+ROM alone starts with it closed), and nothing is drawn: closing it changes
+only what these calls answer.
 
 ## Math libraries
 
