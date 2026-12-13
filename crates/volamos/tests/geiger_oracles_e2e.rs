@@ -258,6 +258,12 @@ fn geigerchain_without_frame_pointers_has_the_same_call_graph() {
 ///
 /// A loop turn costs the body plus 10 for the taken branch, and the last
 /// turn 2 more, its branch not being taken.
+///
+/// The 12 for a branch not taken is the word form, 8 for the short one: the
+/// source says plain `beq`/`bne`, and the committed binary has the assembler's
+/// choice (the word form, which `build.sh`'s binutils gave). If a rebuild
+/// chose differently, every cycle figure here moves by 4 for the `beq` and 2
+/// for the last `bne`, which is the assembler's doing, not the cycle model's.
 fn kernel_cycles(entry: u64, body: u64, reps: u64) -> u64 {
     // `entry` is the `move.l` and `beq` (not taken), 16 + 12, and a `moveq`
     // if there is one; then the loop, and the `rts`.

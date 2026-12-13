@@ -1724,7 +1724,9 @@ vlink -bamigahunk -s -o fixtures/relreloc32 relreloc32.o
 programs of [tinic/geiger](https://github.com/tinic/geiger), a sampling
 profiler for real Amigas, at commit
 `5132e330f85c1636708065983a35051749ea6257` (MIT, `geiger/LICENSE`;
-`geigerspin.c` differs only in including `compat.h` from its own directory).
+`geigerspin.c` differs only in including `compat.h` from its own directory;
+their comments still name Geiger's Makefile and its `geiger-report` checks,
+which are not here).
 They were written to prove a profiler on a program that is not part of it, so
 they are an oracle for `--profile` that nothing in this repository wrote:
 
