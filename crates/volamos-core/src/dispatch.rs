@@ -2386,9 +2386,16 @@ fn tagged_open_library_handler<C: Cpu>(
 ///    structural load failure is a hard error.
 /// 3. Registry hit on a `Real`/`Faked` library: the cached base, unchanged.
 /// 4. No hit: resolve `name` on the `Vfs` (full path as-is if it contains
-///    `:`, else `LIBS:name` -- see the NDK `OpenLibrary` autodoc's own
-///    "A full path name for the library name is legitimate" note, found
-///    needed by the real SAS/C `sc` driver's `"sc:libs/sc1.library"`).
+///    `:`, else `LIBS:name`, else `name` relative to the current directory,
+///    else `SYS:name` -- see the NDK `OpenLibrary` autodoc's own "A full path name for the
+///    library name is legitimate" note, found needed by the real SAS/C `sc`
+///    driver's `"sc:libs/sc1.library"`). A real Kickstart 3.1 and 3.2 look
+///    in the current directory and in the root of `SYS:` too (measured in
+///    Copperline with the library only in `TEST:Deep`, `TEST:` being the
+///    boot volume: the bare `x` opened from `TEST:Deep`, and `Deep/x` from
+///    `TEST:`, from `TEST:Deep` and from `RAM:`, which has no `Deep`), which
+///    a door game that keeps its libraries in `Libs/` beside itself depends
+///    on.
 ///    If it resolves, attempt a real load via [`crate::execlib::
 ///    begin_open`] -- on success the open is now running asynchronously
 ///    (via the trampoline primitive) and this handler returns
@@ -2487,7 +2494,29 @@ fn open_library_common<C: Cpu>(
     let search_path = if name.contains(':') {
         name.to_string()
     } else {
-        format!("LIBS:{name}")
+        // `LIBS:` first, so nothing that opened before opens differently;
+        // then the name as given, which the file system takes relative to
+        // the current directory, and then the root of `SYS:`.
+        let in_libs = format!("LIBS:{name}");
+        let in_sys = format!("SYS:{name}");
+        let is_file = |path: &str| {
+            ctx.dos
+                .vfs
+                .as_ref()
+                .and_then(|vfs| vfs.resolve(path, ResolveMode::MustExist).ok())
+                .is_some_and(|host| host.is_file())
+        };
+        if is_file(&in_libs) {
+            in_libs
+        } else if is_file(name) {
+            name.to_string()
+        } else if !name.starts_with('/') && is_file(&in_sys) {
+            // Not a name that goes to a parent: `/Deep/x` opened from the
+            // current directory's parent only, never from the root of `SYS:`.
+            in_sys
+        } else {
+            in_libs
+        }
     };
     let resolves_on_disk = ctx
         .dos
