@@ -225,27 +225,7 @@ fn ensure_default_screen<M: AddressSpace>(
 
     // ViewPort: a ColorMap with the Workbench's colours but no copper
     // lists, and honest dimensions.
-    let colormap = heap
-        .alloc(&mut *mem, crate::graphics::COLORMAP_SIZE)
-        .expect("guest heap has room for the Screen's ColorMap");
-    let table = heap
-        .alloc(&mut *mem, 2 * crate::graphics::DEFAULT_COLORS.len() as u32)
-        .expect("guest heap has room for the ColorMap's colour table");
-    for off in (0..crate::graphics::COLORMAP_SIZE).step_by(4) {
-        mem.write_u32(colormap + off, 0);
-    }
-    mem.write_u8(
-        colormap + crate::graphics::CM_TYPE,
-        crate::graphics::COLORMAP_TYPE_V39,
-    );
-    mem.write_u16(
-        colormap + crate::graphics::CM_COUNT,
-        crate::graphics::DEFAULT_COLORS.len() as u16,
-    );
-    mem.write_u32(colormap + crate::graphics::CM_COLORTABLE, table);
-    for (i, color) in crate::graphics::DEFAULT_COLORS.iter().enumerate() {
-        mem.write_u16(table + 2 * i as u32, *color);
-    }
+    let colormap = crate::graphics::alloc_default_colormap(heap, mem);
     let vp = screen + SCR_VIEWPORT;
     mem.write_u32(vp + VP_NEXT, 0);
     mem.write_u32(vp + VP_COLORMAP, colormap);

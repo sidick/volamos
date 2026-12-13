@@ -662,8 +662,10 @@ data); `SetAPen`, `SetBPen`, `SetDrMd`, `Move`, `Draw`, `Text`, `TextLength`,
 `RectFill` and `SetRast` keep a `RastPort`'s state and draw nothing; `WaitTOF`
 and `WaitBlit` return at once. The default screen has a `ColorMap` of the 32
 colours the Workbench's has on Kickstart 3.1 and 3.2, which `LoadRGB4` sets
-entries of (only as many as the map has, 12 bits each) and `GetRGB4` reads
-(`-1` past the end), as on a real one. `VBeamPos` gives a scan line, 0 to 312,
+entries of (the one case measured on a real Kickstart is a count within the
+map, which volamos does as it does; a count past the map's end stops at it
+here, and a `NULL` `ViewPort` or a missing map is ignored) and `GetRGB4`
+reads (`-1` past the end, as on a real one). `VBeamPos` gives a scan line, 0 to 312,
 where the beam would be: from the emulated time under `--clock-mhz`, so a run
 is repeatable, and from the host's clock without; door games seed their
 random numbers with it. Every other `graphics.library` call is unhandled.

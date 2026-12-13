@@ -1,7 +1,9 @@
-//! `graphics.library`: fonts, a `RastPort`'s drawing state and the
-//! palette and beam calls, all headless -- see the docs. The font part:
-//! `OpenFont`/`CloseFont`/`SetFont`, and only
-//! for the one font this runtime can honestly claim to know everything
+//! `graphics.library`, headless: fonts, a `RastPort`'s drawing state, the
+//! palette (`LoadRGB4`, `GetRGB4`, over the `ColorMap` the default screen
+//! gets from [`alloc_default_colormap`], called from `crate::intuition`
+//! where the screen is made) and the beam (`VBeamPos`). The fonts:
+//! `OpenFont`/`CloseFont`/`SetFont` handle only
+//! the one font this runtime can honestly claim to know everything
 //! about -- the built-in ROM font `"topaz.font"` at 8pt ("topaz 8").
 //! (`SetFont` itself is font-agnostic -- a pure RastPort field update,
 //! see [`set_font_handler`] -- but the only font `OpenFont` will ever
@@ -390,6 +392,30 @@ pub(crate) const DEFAULT_COLORS: [u16; 32] = [
     0x0888, 0x0999, 0x0AAA, 0x0BBB, 0x0CCC, 0x0DDD, 0x0EEE, 0x0FFF,
 ];
 
+/// Allocates the `ColorMap` of the default screen's `ViewPort`, with
+/// [`DEFAULT_COLORS`] in a table of its own, and returns it. Zeroed otherwise
+/// (`Flags`, the transparency fields). Called when the screen is made, from
+/// `crate::intuition`; panics if the guest heap has no room for 116 bytes,
+/// as the screen's other allocations do.
+pub(crate) fn alloc_default_colormap(heap: &mut GuestHeap, mem: &mut dyn AddressSpace) -> u32 {
+    let colormap = heap
+        .alloc(&mut *mem, COLORMAP_SIZE)
+        .expect("guest heap has room for the Screen's ColorMap");
+    let table = heap
+        .alloc(&mut *mem, 2 * DEFAULT_COLORS.len() as u32)
+        .expect("guest heap has room for the ColorMap's colour table");
+    for off in (0..COLORMAP_SIZE).step_by(4) {
+        mem.write_u32(colormap + off, 0);
+    }
+    mem.write_u8(colormap + CM_TYPE, COLORMAP_TYPE_V39);
+    mem.write_u16(colormap + CM_COUNT, DEFAULT_COLORS.len() as u16);
+    mem.write_u32(colormap + CM_COLORTABLE, table);
+    for (i, color) in DEFAULT_COLORS.iter().enumerate() {
+        mem.write_u16(table + 2 * i as u32, *color);
+    }
+    colormap
+}
+
 /// The colour table of the `ColorMap` at `cm`, as `(table, count)`, if there
 /// is one.
 fn color_table(mem: &dyn AddressSpace, cm: u32) -> Option<(u32, u32)> {
@@ -404,12 +430,15 @@ fn color_table(mem: &dyn AddressSpace, cm: u32) -> Option<(u32, u32)> {
 /// `LoadRGB4` (`A0` = `ViewPort`, `A1` = a table of `UWORD` colours as
 /// `$0RGB`, `D0` = how many): sets that many entries of the `ViewPort`'s
 /// `ColorMap`, from the first, and returns nothing. Nothing is shown here, so
-/// the map is all there is to set. Entries past the map's `Count` are not
-/// written, and a count of 0, or a `ViewPort` with no map, does nothing; only
-/// the low 12 bits of an entry are kept, as the map holds 4 bits a gun.
-/// Checked against `GetRGB4` on Kickstart 3.1 (40.68) and 3.2 in Copperline:
-/// `LoadRGB4(vp, {$0F00, $00F0}, 2)` made entry 0 `$F00` and entry 1 `$0F0`,
-/// and a count of 0 changed nothing.
+/// the map is all there is to set.
+///
+/// Measured against `GetRGB4` on Kickstart 3.1 (40.68) and 3.2 in
+/// Copperline: `LoadRGB4(vp, {$0F00, $00F0}, 2)` made entry 0 `$F00` and
+/// entry 1 `$0F0`, and a count of 0 changed nothing. Not measured, and
+/// guarded here so that a guest's mistake is not a host's: a count above the
+/// map's `Count` stops at it, a `ViewPort` that is `NULL` or has no map does
+/// nothing (a real one would likely fault), and the low 12 bits of an entry
+/// are kept, as the map holds 4 bits a gun.
 fn load_rgb4_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let viewport = ctx.cpu.address_register(AddressRegister(0));
     let colors = ctx.cpu.address_register(AddressRegister(1));
@@ -449,16 +478,23 @@ const FRAME_LINES: u128 = 313;
 /// A scan line is 64 microseconds.
 const LINE_MICROS: u128 = 64;
 
+/// The scan line a counter of E-clock `ticks` is at: 64 microseconds to a
+/// line, wrapping every 313.
+fn beam_line(ticks: u64) -> u32 {
+    let micros = u128::from(ticks) * 1_000_000 / u128::from(crate::exectask::ECLOCK_PAL_HZ);
+    ((micros / LINE_MICROS) % FRAME_LINES) as u32
+}
+
 /// `VBeamPos` (no args): the vertical position of the video beam, as a line
 /// number. There is no beam here, so it is where one would be: the line the
-/// time is at, 64 microseconds to a line over a frame of 313, from the
-/// emulated time under `--clock-mhz` (which keeps a run repeatable) and the
-/// host's clock without. Door games seed their random numbers with it.
+/// time is at (see [`beam_line`]), from the emulated time under `--clock-mhz`
+/// (the same E-clock `ReadEClock` reads, which advances as the program's
+/// instructions do, so a loop waiting for the line to change ends, and a run
+/// is repeatable) and from the host's monotonic clock without. Door games seed
+/// their random numbers with it.
 fn vbeam_pos_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let ticks = u128::from(crate::exectask::eclock_ticks_now(&*ctx.cpu));
-    let micros = ticks * 1_000_000 / u128::from(crate::exectask::ECLOCK_PAL_HZ);
-    let line = (micros / LINE_MICROS) % FRAME_LINES;
-    ctx.cpu.set_data_register(DataRegister(0), line as u32);
+    let line = beam_line(crate::exectask::eclock_ticks_now(&*ctx.cpu));
+    ctx.cpu.set_data_register(DataRegister(0), line);
     Ok(())
 }
 
@@ -694,6 +730,63 @@ mod tests {
         // An entry the map doesn't have is -1, as on a real one.
         assert_eq!(get(32), -1);
         assert_eq!(get(999), -1);
+    }
+
+    #[test]
+    fn load_rgb4_stops_at_the_end_of_the_map_and_survives_a_missing_one() {
+        // 40 colours into a map of 32: entry 31 is the 32nd, nothing past it.
+        let colors: Vec<u16> = (0..40).map(|i| 0x0100 + i).collect();
+        assert_eq!(load_then_get(&colors, 40, 31), 0x0100 + 31);
+        assert_eq!(load_then_get(&colors, 40, 32), -1);
+        // A ViewPort with no ColorMap (cleared first: `clr.l 48(a2)`), and
+        // a map that isn't there, do nothing and answer -1.
+        let mut body = vec![
+            0x42AA,
+            48,
+            0x41EA,
+            44,
+            move_imm_to_a(1),
+            0x0001,
+            0x8000,
+            0x303C,
+            2,
+        ];
+        body.extend_from_slice(&jsr_disp16_a6(-192)); // LoadRGB4
+        body.extend_from_slice(&[0x206A, 48, 0x303C, 0]);
+        body.extend_from_slice(&jsr_disp16_a6(-582)); // GetRGB4(NULL, 0)
+        assert_eq!(screen_program(&body, &[0x0123, 0x0456]), -1);
+        // And a NULL ViewPort.
+        let mut body = vec![
+            move_imm_to_a(0),
+            0,
+            0,
+            move_imm_to_a(1),
+            0x0001,
+            0x8000,
+            0x303C,
+            2,
+        ];
+        body.extend_from_slice(&jsr_disp16_a6(-192));
+        body.extend_from_slice(&[0x7007]); // moveq #7,d0
+        assert_eq!(screen_program(&body, &[0x0123, 0x0456]), 7);
+    }
+
+    #[test]
+    fn the_beam_line_follows_the_time_and_wraps_each_frame() {
+        let hz = u64::from(crate::exectask::ECLOCK_PAL_HZ);
+        assert_eq!(beam_line(0), 0);
+        // 64 microseconds is a line: 46 E-clock ticks (1.41 us each) is 65 us.
+        assert_eq!(beam_line(46), 1);
+        assert_eq!(beam_line(45), 0, "63.4 us is still the first line");
+        // A frame is 313 lines, 20 032 us: 14 210 ticks is 20 031 us.
+        assert_eq!(beam_line(14_210), 312);
+        assert_eq!(beam_line(14_211), 0, "and then it wraps");
+        // A second is 49.9 frames: the line is where the fraction puts it.
+        assert_eq!(beam_line(hz), (1_000_000 / 64 % 313) as u32);
+        // Never out of 0..=312, whatever the time.
+        for ticks in (0..5_000_000).step_by(997) {
+            assert!(beam_line(ticks) <= 312);
+        }
     }
 
     #[test]
