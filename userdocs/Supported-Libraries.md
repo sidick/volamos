@@ -746,7 +746,8 @@ error codes and messages).
   `In_LocalAddr` says whether an address is on a network the guest's
   interfaces are attached to, as 4.4BSD's `in_localaddr()` does: the host's
   interfaces (read with `getifaddrs`) with `--net`, and with `--net=loopback`
-  only `127.0.0.0/8`, which is always local. `In_CanForward` is 0 for the
+  only `127.0.0.0/8`, which is always local (on a Windows host, where the
+  host's interfaces are not modelled, it is only that). `In_CanForward` is 0 for the
   `0.x.x.x` and loopback networks and for multicast and reserved addresses.
 - Lookups: `gethostbyname`, `gethostbyaddr`, `gethostname`, `gethostid`,
   `getservbyname`, `getservbyport`, `getprotobyname`, `getprotobynumber`,

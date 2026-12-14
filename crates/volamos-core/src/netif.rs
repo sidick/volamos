@@ -10,7 +10,11 @@
 //! interface (`--net=loopback`), it is `lo0` alone, as on a stack that has no
 //! interface added yet (AmiNetXDuo's, whose source the newer calls follow).
 //!
-//! Only IPv4 is modelled, as the library's sockets are IPv4.
+//! Only IPv4 is modelled, as the library's sockets are IPv4. An interface
+//! counts if it is up, as in 4.4BSD, which does not look at the link: one
+//! with no cable still makes its subnet "directly attached". On a Windows
+//! host there is no `getifaddrs` and the host's interfaces are not modelled:
+//! only the loopback network is local there.
 
 use std::net::Ipv4Addr;
 
@@ -47,20 +51,29 @@ pub fn host_ipv4_networks() -> Vec<Ipv4Network> {
     }
     let mut cursor = list;
     while !cursor.is_null() {
+        // SAFETY: a non-NULL `cursor` is an element of the list getifaddrs
+        // returned, which stays valid until freeifaddrs below.
         let ifa = unsafe { &*cursor };
         cursor = ifa.ifa_next;
         let up = ifa.ifa_flags & libc::IFF_UP as libc::c_uint != 0;
         if !up || ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
             continue;
         }
+        // SAFETY: `ifa_addr` is not NULL (checked above) and points at a
+        // sockaddr, whose family field every kind of address has.
         if i32::from(unsafe { (*ifa.ifa_addr).sa_family }) != libc::AF_INET {
             continue;
         }
+        // Only for an AF_INET entry (checked above): its address and its
+        // netmask are `sockaddr_in`s.
         let v4 = |sa: *const libc::sockaddr| {
+            // SAFETY: `sa` is a non-NULL pointer to the address or netmask
+            // of an AF_INET entry, which is a `sockaddr_in`.
             let sin = unsafe { &*sa.cast::<libc::sockaddr_in>() };
             Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))
         };
         found.push(Ipv4Network {
+            // SAFETY: `ifa_name` is a NUL-terminated string.
             name: unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
                 .to_string_lossy()
                 .into_owned(),
@@ -68,6 +81,8 @@ pub fn host_ipv4_networks() -> Vec<Ipv4Network> {
             netmask: v4(ifa.ifa_netmask),
         });
     }
+    // SAFETY: `list` came from a successful getifaddrs, and nothing borrows
+    // from it any longer (the names were copied).
     unsafe { libc::freeifaddrs(list) };
     found
 }

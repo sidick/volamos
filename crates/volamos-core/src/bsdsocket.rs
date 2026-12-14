@@ -9216,7 +9216,10 @@ mod tests {
             address_helper(-612, Ipv4Addr::LOCALHOST, NetAccess::Host),
             1
         );
-        if let Some(own) = crate::netif::host_ipv4_networks().first() {
+        // (An interface with a zero mask, some tunnels have one, is attached
+        // to no network.)
+        let networks = crate::netif::host_ipv4_networks();
+        if let Some(own) = networks.iter().find(|n| !n.netmask.is_unspecified()) {
             assert_eq!(
                 address_helper(-612, own.address, NetAccess::Host),
                 1,
