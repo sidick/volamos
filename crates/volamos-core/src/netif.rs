@@ -1,6 +1,6 @@
 //! The network interfaces a guest's `bsdsocket.library` sees, for the calls
-//! that ask about them: `In_LocalAddr()` first (and, to come, the interface
-//! list and `QueryInterfaceTagList()`).
+//! that ask about them: `In_LocalAddr()`, `ObtainInterfaceList()` and
+//! `QueryInterfaceTagList()`.
 //!
 //! What the guest sees depends on [`crate::bsdsocket::NetAccess`]. With the
 //! host's network, its interfaces are the host's, read through
@@ -27,6 +27,35 @@ pub struct Ipv4Network {
     pub netmask: Ipv4Addr,
 }
 
+/// An interface as the guest's `ObtainInterfaceList()` and
+/// `QueryInterfaceTagList()` describe it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetInterface {
+    /// The interface's name (`en0`, `lo0`); at most 15 bytes, as the calls
+    /// that take one want.
+    pub name: String,
+    /// Its first IPv4 address, and the mask and broadcast address of the
+    /// network it is on (`0.0.0.0` if it has no broadcast address).
+    pub address: Ipv4Addr,
+    pub netmask: Ipv4Addr,
+    pub broadcast: Ipv4Addr,
+    /// The largest packet it carries.
+    pub mtu: u32,
+    /// Its hardware (Ethernet) address, if it has one.
+    pub hardware: Option<[u8; 6]>,
+    /// Whether the address is known not to change by itself: `lo0`'s is.
+    /// The host's interfaces might have DHCP leases, which the host does not
+    /// say through `getifaddrs`.
+    pub address_is_static: bool,
+}
+
+/// The MTU of `lo0` on the hosts volamos runs on (BSD's and Linux's both use
+/// 16384 or more; the figure only has to be plausible for a guest that sizes a
+/// buffer by it).
+const LOOPBACK_MTU: u32 = 16384;
+/// What a host interface's MTU is taken to be if the host won't say.
+const DEFAULT_MTU: u32 = 1500;
+
 /// The network of a stack that has only its loopback interface: `lo0`,
 /// `127.0.0.1` with the class A mask. What `--net=loopback` guests have.
 pub fn loopback_network() -> Ipv4Network {
@@ -37,11 +66,130 @@ pub fn loopback_network() -> Ipv4Network {
     }
 }
 
-/// The IPv4 addresses of the host's interfaces that are up, in the order
-/// `getifaddrs(3)` gives them. Empty where there is no `getifaddrs` (the
-/// Windows host's network is not modelled).
+/// The interface of a stack that has only its loopback interface: `lo0`, with
+/// no hardware address and no broadcast address.
+pub fn loopback_interface() -> NetInterface {
+    let net = loopback_network();
+    NetInterface {
+        name: net.name,
+        address: net.address,
+        netmask: net.netmask,
+        broadcast: Ipv4Addr::UNSPECIFIED,
+        mtu: LOOPBACK_MTU,
+        hardware: None,
+        address_is_static: true,
+    }
+}
+
+/// The directed broadcast address of the network `address` is on with `mask`,
+/// as 4.4BSD fills in an interface's: `0.0.0.0` for a host route (a mask of all
+/// ones) or no mask.
+fn broadcast_of(address: Ipv4Addr, netmask: Ipv4Addr) -> Ipv4Addr {
+    let mask = u32::from(netmask);
+    if mask == 0 || mask == u32::MAX {
+        return Ipv4Addr::UNSPECIFIED;
+    }
+    Ipv4Addr::from((u32::from(address) & mask) | !mask)
+}
+
+/// What `getifaddrs(3)` says about an interface that is up: an IPv4 address,
+/// or its link-level data.
 #[cfg(unix)]
-pub fn host_ipv4_networks() -> Vec<Ipv4Network> {
+enum RawEntry {
+    Inet {
+        name: String,
+        address: Ipv4Addr,
+        netmask: Ipv4Addr,
+    },
+    Link {
+        name: String,
+        hardware: Option<[u8; 6]>,
+        mtu: Option<u32>,
+    },
+}
+
+/// What macOS's `getifaddrs(3)` (and its routing socket) give a program that is
+/// not privileged for an interface whose real hardware address it keeps
+/// private, Wi-Fi's: this placeholder, not an address. The real one is shown
+/// by `ifconfig` and `netstat`, which are privileged. A guest that took it for
+/// an address would find every Mac on its network with the same one, so it is
+/// left out: the interface has no hardware address to the guest.
+#[cfg(target_os = "macos")]
+const MACOS_PLACEHOLDER_HARDWARE: [u8; 6] = [2, 0, 0, 0, 0, 0];
+
+/// The hardware address and MTU in an `AF_LINK` entry (BSD's and macOS's
+/// `sockaddr_dl`), if it has them. The MTU is `ifi_mtu`, at offset 8 of the
+/// `if_data` that `ifa_data` points at (the same in the 32- and 64-bit
+/// layouts).
+#[cfg(target_os = "macos")]
+fn link_data(ifa: &libc::ifaddrs) -> Option<(Option<[u8; 6]>, Option<u32>)> {
+    if i32::from(unsafe { (*ifa.ifa_addr).sa_family }) != libc::AF_LINK {
+        return None;
+    }
+    // SAFETY: an AF_LINK `ifa_addr` is a `sockaddr_dl`: `sdl_nlen` bytes of the
+    // interface's name and then `sdl_alen` of its link-level address, from
+    // `sdl_data` on, inside the `sdl_len` bytes the sockaddr has (which can be
+    // more than the 12 `sdl_data` declares).
+    let hardware = unsafe {
+        let sdl = &*ifa.ifa_addr.cast::<libc::sockaddr_dl>();
+        let (nlen, alen) = (usize::from(sdl.sdl_nlen), usize::from(sdl.sdl_alen));
+        if alen == 6 && nlen + alen <= usize::from(sdl.sdl_len).saturating_sub(8) {
+            let at = sdl.sdl_data.as_ptr().cast::<u8>().add(nlen);
+            Some(std::array::from_fn(|k| *at.add(k)))
+        } else {
+            None
+        }
+    };
+    // SAFETY: an AF_LINK entry's `ifa_data` is its `if_data`, whose
+    // `ifi_mtu` is at offset 8, when it is not NULL.
+    let mtu = (!ifa.ifa_data.is_null()).then(|| unsafe {
+        ifa.ifa_data
+            .cast::<u8>()
+            .add(8)
+            .cast::<u32>()
+            .read_unaligned()
+    });
+    Some((hardware, mtu))
+}
+
+/// The hardware address in an `AF_PACKET` entry (Linux's `sockaddr_ll`); the
+/// MTU is in sysfs, not here.
+#[cfg(target_os = "linux")]
+fn link_data(ifa: &libc::ifaddrs) -> Option<(Option<[u8; 6]>, Option<u32>)> {
+    if i32::from(unsafe { (*ifa.ifa_addr).sa_family }) != libc::AF_PACKET {
+        return None;
+    }
+    // SAFETY: an AF_PACKET `ifa_addr` is a `sockaddr_ll`.
+    let sll = unsafe { &*ifa.ifa_addr.cast::<libc::sockaddr_ll>() };
+    let hardware = (sll.sll_halen == 6).then(|| std::array::from_fn(|k| sll.sll_addr[k]));
+    Some((hardware, None))
+}
+
+/// No link-level data is read on other Unix hosts.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn link_data(_ifa: &libc::ifaddrs) -> Option<(Option<[u8; 6]>, Option<u32>)> {
+    None
+}
+
+/// An interface's MTU as sysfs has it, on Linux.
+#[cfg(target_os = "linux")]
+fn sysfs_mtu(name: &str) -> Option<u32> {
+    std::fs::read_to_string(format!("/sys/class/net/{name}/mtu"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn sysfs_mtu(_name: &str) -> Option<u32> {
+    None
+}
+
+/// The entries `getifaddrs(3)` gives for the interfaces that are up, in its
+/// order.
+#[cfg(unix)]
+fn walk_ifaddrs() -> Vec<RawEntry> {
     let mut found = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `list` is only read through the pointers getifaddrs gave, and
@@ -56,7 +204,26 @@ pub fn host_ipv4_networks() -> Vec<Ipv4Network> {
         let ifa = unsafe { &*cursor };
         cursor = ifa.ifa_next;
         let up = ifa.ifa_flags & libc::IFF_UP as libc::c_uint != 0;
-        if !up || ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
+        if !up || ifa.ifa_addr.is_null() {
+            continue;
+        }
+        // SAFETY: `ifa_name` is a NUL-terminated string.
+        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
+            .to_string_lossy()
+            .into_owned();
+        if let Some((hardware, mtu)) = link_data(ifa) {
+            // An all-zero address (`lo`'s on Linux) is no address.
+            let hardware = hardware.filter(|mac| mac.iter().any(|&b| b != 0));
+            #[cfg(target_os = "macos")]
+            let hardware = hardware.filter(|mac| *mac != MACOS_PLACEHOLDER_HARDWARE);
+            found.push(RawEntry::Link {
+                name,
+                hardware,
+                mtu,
+            });
+            continue;
+        }
+        if ifa.ifa_netmask.is_null() {
             continue;
         }
         // SAFETY: `ifa_addr` is not NULL (checked above) and points at a
@@ -72,11 +239,8 @@ pub fn host_ipv4_networks() -> Vec<Ipv4Network> {
             let sin = unsafe { &*sa.cast::<libc::sockaddr_in>() };
             Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))
         };
-        found.push(Ipv4Network {
-            // SAFETY: `ifa_name` is a NUL-terminated string.
-            name: unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
-                .to_string_lossy()
-                .into_owned(),
+        found.push(RawEntry::Inet {
+            name,
             address: v4(ifa.ifa_addr),
             netmask: v4(ifa.ifa_netmask),
         });
@@ -87,8 +251,87 @@ pub fn host_ipv4_networks() -> Vec<Ipv4Network> {
     found
 }
 
+/// The IPv4 addresses of the host's interfaces that are up, in the order
+/// `getifaddrs(3)` gives them. Empty where there is no `getifaddrs` (the
+/// Windows host's network is not modelled).
+#[cfg(unix)]
+pub fn host_ipv4_networks() -> Vec<Ipv4Network> {
+    walk_ifaddrs()
+        .into_iter()
+        .filter_map(|entry| match entry {
+            RawEntry::Inet {
+                name,
+                address,
+                netmask,
+            } => Some(Ipv4Network {
+                name,
+                address,
+                netmask,
+            }),
+            RawEntry::Link { .. } => None,
+        })
+        .collect()
+}
+
 #[cfg(not(unix))]
 pub fn host_ipv4_networks() -> Vec<Ipv4Network> {
+    Vec::new()
+}
+
+/// The host's interfaces that are up and have an IPv4 address (the
+/// interface's first, if it has several), loopback ones included, with the
+/// hardware address and MTU the host gives them. Names longer than 15 bytes
+/// are left out: no call can ask for them.
+#[cfg(unix)]
+pub fn host_interfaces() -> Vec<NetInterface> {
+    let entries = walk_ifaddrs();
+    let mut found: Vec<NetInterface> = Vec::new();
+    for entry in &entries {
+        let RawEntry::Inet {
+            name,
+            address,
+            netmask,
+        } = entry
+        else {
+            continue;
+        };
+        if name.len() > 15 || found.iter().any(|i| &i.name == name) {
+            continue;
+        }
+        let link = entries.iter().find_map(|e| match e {
+            RawEntry::Link {
+                name: n,
+                hardware,
+                mtu,
+            } if n == name => Some((*hardware, *mtu)),
+            _ => None,
+        });
+        let loopback = address.octets()[0] == 127;
+        let (hardware, link_mtu) = link.unwrap_or((None, None));
+        let mtu = link_mtu.or_else(|| sysfs_mtu(name)).unwrap_or(if loopback {
+            LOOPBACK_MTU
+        } else {
+            DEFAULT_MTU
+        });
+        found.push(NetInterface {
+            name: name.clone(),
+            address: *address,
+            netmask: *netmask,
+            broadcast: if loopback {
+                Ipv4Addr::UNSPECIFIED
+            } else {
+                broadcast_of(*address, *netmask)
+            },
+            mtu,
+            hardware,
+            address_is_static: loopback,
+        });
+    }
+    found
+}
+
+#[cfg(not(unix))]
+pub fn host_interfaces() -> Vec<NetInterface> {
     Vec::new()
 }
 
@@ -186,5 +429,64 @@ mod tests {
             "getifaddrs lists the loopback interface: {networks:?}"
         );
         assert!(is_local_address(&networks, Ipv4Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn the_loopback_interface_is_lo0_with_no_hardware_or_broadcast_address() {
+        let lo = loopback_interface();
+        assert_eq!(lo.name, "lo0");
+        assert_eq!(lo.address, Ipv4Addr::LOCALHOST);
+        assert_eq!(lo.netmask, Ipv4Addr::new(255, 0, 0, 0));
+        assert_eq!((lo.broadcast, lo.hardware), (Ipv4Addr::UNSPECIFIED, None));
+        assert!(lo.address_is_static);
+        assert!(lo.mtu >= 1500);
+    }
+
+    #[test]
+    fn a_broadcast_address_fills_the_host_bits() {
+        let b = |a: [u8; 4], m: [u8; 4]| broadcast_of(Ipv4Addr::from(a), Ipv4Addr::from(m));
+        assert_eq!(
+            b([192, 168, 1, 20], [255, 255, 255, 0]),
+            Ipv4Addr::new(192, 168, 1, 255)
+        );
+        assert_eq!(
+            b([10, 1, 2, 3], [255, 0, 0, 0]),
+            Ipv4Addr::new(10, 255, 255, 255)
+        );
+        assert_eq!(
+            b([172, 16, 5, 9], [255, 255, 240, 0]),
+            Ipv4Addr::new(172, 16, 15, 255)
+        );
+        // A host route and an interface with no mask have none.
+        assert_eq!(
+            b([10, 0, 0, 1], [255, 255, 255, 255]),
+            Ipv4Addr::UNSPECIFIED
+        );
+        assert_eq!(b([10, 0, 0, 1], [0, 0, 0, 0]), Ipv4Addr::UNSPECIFIED);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_hosts_interfaces_include_loopback_and_what_they_say_is_plausible() {
+        let interfaces = host_interfaces();
+        let lo = interfaces
+            .iter()
+            .find(|i| i.address == Ipv4Addr::LOCALHOST)
+            .unwrap_or_else(|| panic!("no loopback interface in {interfaces:?}"));
+        assert_eq!(lo.hardware, None, "loopback has no hardware address");
+        assert!(lo.address_is_static);
+        for i in &interfaces {
+            assert!(!i.name.is_empty() && i.name.len() <= 15, "{i:?}");
+            assert!(i.mtu >= 576, "an MTU a network can carry: {i:?}");
+            assert!(
+                i.hardware.is_none_or(|mac| mac.iter().any(|&b| b != 0)),
+                "no all-zero hardware address: {i:?}"
+            );
+        }
+        // One entry per interface name.
+        let mut names: Vec<_> = interfaces.iter().map(|i| &i.name).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), interfaces.len());
     }
 }
