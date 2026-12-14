@@ -938,7 +938,7 @@ impl DosState {
         };
         let mut s = Scratch::new(0);
         self.dev_call(vol, action::END, [handle, 0, 0, 0, 0, 0, 0], &mut s);
-        let _ = heap.free(addr);
+        let _ = heap.free(crate::dosfile::file_handle_block(addr));
         true
     }
 
