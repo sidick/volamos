@@ -176,8 +176,9 @@ const SBTC_ERRNOLONGPTR: u32 = 24;
 const SBTC_HERRNOLONGPTR: u32 = 25;
 const SBTC_RELEASESTRPTR: u32 = 29;
 
-/// The `SBTC_HAVE_*` tags, which ask whether an API is there (the Roadshow
-/// SDK's `<libraries/bsdsocket.h>`), and what this library answers: `true`
+/// The `SBTC_HAVE_*` tags, which ask whether an API is there (the numbers are
+/// those of the Roadshow SDK's `netinclude/libraries/bsdsocket.h`, NDK 3.2,
+/// checked against it), and what this library answers: `true`
 /// only when every call the API covers is implemented, so that a program that
 /// probes first neither skips what is here nor calls what isn't. The
 /// calls are listed in the autodoc of each, under "NOTES".
@@ -4353,6 +4354,7 @@ fn socket_base_tag_list_handler<C: Cpu>(
 
         if ti_tag & TAG_USER != 0 {
             let code = (ti_tag >> 1) & 0x3FFF;
+            let have = have_tag(code);
             let by_ref = ti_tag & SBTF_REF != 0;
             let is_set = ti_tag & SBTF_SET != 0;
 
@@ -4491,9 +4493,8 @@ fn socket_base_tag_list_handler<C: Cpu>(
                     };
                     store_tag_value(ctx.mem, tags_ptr, by_ref, buf);
                 }
-                (_, false) if have_tag(code).is_some() => {
-                    let have = have_tag(code).unwrap_or(false);
-                    store_tag_value(ctx.mem, tags_ptr, by_ref, u32::from(have));
+                (_, false) if have.is_some() => {
+                    store_tag_value(ctx.mem, tags_ptr, by_ref, u32::from(have == Some(true)));
                 }
                 // Every other recognized-vs-unrecognized combination
                 // (a GET on a SET-only tag, or a tag code this backend
@@ -8964,6 +8965,21 @@ mod tests {
             (TAG_GETVAL(59) | SBTF_REF, 0),
         ]);
         assert_eq!(rt.memory().read_u32(slot), 1);
+    }
+
+    #[test]
+    fn end_to_end_the_errno_tags_can_be_read_by_value() {
+        // SBTM_GETVAL of the errno and h_errno pointers: the address of the
+        // library's own storage, which then follows the library's errno.
+        let rt = socket_base_tags(&[
+            (TAG_GETVAL(SBTC_ERRNOLONGPTR), 0xDEAD),
+            (TAG_GETVAL(SBTC_HERRNOLONGPTR), 0xDEAD),
+        ]);
+        for i in 0..2 {
+            let ptr = rt.memory().read_u32(0x1_8004 + i * 8);
+            assert_ne!(ptr, 0xDEAD, "tag {i} was answered");
+            assert_ne!(ptr, 0, "tag {i} is the address of storage");
+        }
     }
 
     #[test]

@@ -39,6 +39,15 @@ pub struct ProtocolEntry {
     pub number: i32,
 }
 
+/// `text` as a number if it is only digits: `str::parse` would also take a
+/// leading `+` (`+80/tcp` is no port).
+fn digits<T: std::str::FromStr>(text: &str) -> Option<T> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
 /// The words of `line` before any `#` comment.
 fn words(line: &str) -> Vec<&str> {
     line.split('#')
@@ -63,7 +72,7 @@ pub fn parse_services(text: &str) -> Vec<ServiceEntry> {
             Some(ServiceEntry {
                 name: (*name).to_string(),
                 aliases: words[2..].iter().map(|s| (*s).to_string()).collect(),
-                port: port.parse().ok()?,
+                port: digits(port)?,
                 proto: proto.to_string(),
             })
         })
@@ -80,7 +89,7 @@ pub fn parse_protocols(text: &str) -> Vec<ProtocolEntry> {
             Some(ProtocolEntry {
                 name: (*name).to_string(),
                 aliases: words[2..].iter().map(|s| (*s).to_string()).collect(),
-                number: number.parse().ok()?,
+                number: digits(number)?,
             })
         })
         .collect()
@@ -159,6 +168,7 @@ noproto 80/
 bigport 65536/tcp
 negative -1/tcp
 word  eighty/tcp
+plus +80/tcp
    # only a comment
 ok 1/tcp
 ";

@@ -4117,6 +4117,13 @@ impl<C: Cpu + 'static> Runtime<C> {
         self.dos.libs_dir_override = true;
     }
 
+    /// The `bsdsocket.library` state, for tests that set up what a call
+    /// reads or check what it left.
+    #[cfg(test)]
+    pub(crate) fn bsdsocket_state_mut(&mut self) -> &mut BsdSocketState {
+        &mut self.bsdsocket
+    }
+
     /// Registers `bsdsocket.library` as a real, `OpenLibrary`-able
     /// library on [`BSDSOCKET_LIBRARY_BASE`] -- see [`crate::bsdsocket`]'s
     /// module docs for why this isn't done unconditionally by
@@ -4130,13 +4137,6 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// implement: not found (matching a real bare KS/WB 3.1 system with
     /// no TCP/IP stack installed). `access` says whether the guest's
     /// sockets reach the host's network or only its loopback interface.
-    /// The `bsdsocket.library` state, for tests that set up what a call
-    /// reads or check what it left.
-    #[cfg(test)]
-    pub(crate) fn bsdsocket_state_mut(&mut self) -> &mut BsdSocketState {
-        &mut self.bsdsocket
-    }
-
     pub fn enable_bsdsocket(&mut self, access: crate::bsdsocket::NetAccess) {
         self.bsdsocket.set_access(access);
         crate::bsdsocket::register_bsdsocket_handlers(
