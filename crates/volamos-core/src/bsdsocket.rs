@@ -110,7 +110,10 @@ pub const ENOBUFS: i32 = 55;
 
 // --- <libraries/bsdsocket.h>'s interface query tags (the Roadshow SDK, NDK
 // 3.2), the ones `QueryInterfaceTagList()` answers here, and the values it
-// answers with.
+// answers with. Checked against the SDK's `netinclude/libraries/bsdsocket.h`
+// (`IFQ_BASE` TAG_USER+1900 and each tag's offset, `SM_Up` 3, `IFABT_Unknown`
+// 0, `IFABT_Static` 1), its `include/devices/sana2.h` (`S2WireType_Ethernet`
+// 1) and its `sfd/bsdsocket_lib.sfd` (the registers of the three calls).
 const IFQ_BASE: u32 = TAG_USER + 1900;
 const IFQ_HARDWARE_ADDRESS_SIZE: u32 = IFQ_BASE + 3;
 const IFQ_HARDWARE_ADDRESS: u32 = IFQ_BASE + 4;
@@ -3600,6 +3603,7 @@ fn obtain_interface_list_handler<C: Cpu>(
     ctx.mem
         .write_u32(list + 8, if n > 0 { nodes + (n - 1) * 16 } else { list });
     ctx.mem.write_u8(list + 12, 0); // NT_UNKNOWN
+    ctx.mem.write_u8(list + 13, 0); // the pad byte
     for (i, interface) in interfaces.iter().enumerate() {
         let (i, node) = (i as u32, nodes + i as u32 * 16);
         let name = names + i * 16;

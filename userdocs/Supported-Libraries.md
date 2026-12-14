@@ -780,7 +780,8 @@ error codes and messages).
   hardware address and MTU the host gives them; with `--net=loopback` only
   `lo0` exists, which the list does not name (as in AmiNetXDuo, where the list
   is of the interfaces added to the stack: it is empty, "no interfaces added
-  yet") but a query by name answers. `QueryInterfaceTagList` answers
+  yet") but a query by name answers. An interface that has several IPv4
+  addresses is described by its first, where `In_LocalAddr` knows all of them. `QueryInterfaceTagList` answers
   `IFQ_Address`, `IFQ_NetMask`, `IFQ_BroadcastAddress`,
   `IFQ_DestinationAddress`, `IFQ_MTU`, `IFQ_HardwareMTU`, `IFQ_State`,
   `IFQ_AddressBindType` (`lo0`'s is static; the host does not say for its
