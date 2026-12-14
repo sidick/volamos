@@ -829,6 +829,9 @@ impl DosState {
         let block = heap
             .alloc(&mut *mem, FILE_HANDLE_BLOCK_SIZE)
             .map_err(|_| ERROR_NO_FREE_STORE)?;
+        // A BPTR is the address >> 2: the struct, 4 bytes into the block,
+        // must be longword aligned.
+        debug_assert_eq!(block.wrapping_add(FILE_HANDLE_HEADER) % 4, 0);
         mem.write_u32(block, FILE_HANDLE_USER_SIZE + FILE_HANDLE_HEADER);
         let addr = block.wrapping_add(FILE_HANDLE_HEADER);
         for i in 0..FILE_HANDLE_USER_SIZE {
@@ -1576,8 +1579,8 @@ impl DosState {
     /// `Input()`: returns the guest address of the *currently selected*
     /// input handle (lazily-creating and selecting the default,
     /// stdin-backed one on first use), or an `IoErr()` code if the guest
-    /// heap has no room to create it (extremely unlikely; the struct is
-    /// 44 bytes).
+    /// heap has no room to create it (extremely unlikely; the struct's
+    /// block is [`FILE_HANDLE_BLOCK_SIZE`] bytes).
     pub fn input_addr(
         &mut self,
         heap: &mut GuestHeap,
@@ -2607,7 +2610,7 @@ fn free_dos_object_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
         DOS_FILEHANDLE => {
             ctx.dos.dos_object_filehandles.remove(&addr);
             ctx.dos.handles.remove(&addr);
-            free_dos_block(ctx, file_handle_block(addr))
+            free_dos_block_at(ctx, file_handle_block(addr), addr)
         }
         DOS_EXALLCONTROL | DOS_FIB | DOS_RDARGS => free_dos_block(ctx, addr),
         DOS_STDPKT => free_dos_block(ctx, addr.wrapping_sub(SP_PKT_OFFSET)),
@@ -2635,6 +2638,17 @@ fn free_dos_object_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
 /// Frees one block [`alloc_dos_block`] (or, for `DOS_FILEHANDLE`,
 /// `alloc_file_handle`) allocated.
 fn free_dos_block<C: Cpu>(ctx: &mut HandlerContext<'_, C>, addr: u32) -> Result<(), DispatchError> {
+    free_dos_block_at(ctx, addr, addr)
+}
+
+/// [`free_dos_block`] for a block that is not at the pointer the guest
+/// passed (`guest_ptr`, which a failure names): a `FileHandle`'s, 4 bytes
+/// before it.
+fn free_dos_block_at<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    addr: u32,
+    guest_ptr: u32,
+) -> Result<(), DispatchError> {
     // Before the free, while the extent is still queryable.
     crate::execmem::poison_freed_block(ctx, addr);
     ctx.heap
@@ -2644,7 +2658,7 @@ fn free_dos_block<C: Cpu>(ctx: &mut HandlerContext<'_, C>, addr: u32) -> Result<
             lvo: -234,
             handler_name: "FreeDosObject".to_string(),
             message: format!(
-                "FreeDosObject called on {addr:#010x}, which isn't a currently-live \
+                "FreeDosObject called on {guest_ptr:#010x}, which isn't a currently-live \
              AllocDosObject allocation (never allocated, already freed, or not an \
              AllocDosObject pointer at all): {e}"
             ),
@@ -5374,5 +5388,46 @@ mod tests {
             push_jsr(w, 6, -228); // AllocDosObject() -> the struct
         });
         assert_eq!(object, 0x38, "AllocDosObject(DOS_FILEHANDLE)");
+    }
+
+    #[test]
+    fn end_to_end_an_opened_handle_has_the_size_before_it_and_freedosobject_frees_a_block() {
+        // Open("NIL:") (measured the same on Kickstart): a handle DOS made
+        // for a file the program opened.
+        let name = b"NIL:\0";
+        let mut words = Vec::new();
+        let name_idx = words.len();
+        words.push(move_imm_to_d(1)); // D1 = name (patched below)
+        words.push(0);
+        words.push(0);
+        push_move_imm_to_d(&mut words, 2, MODE_OLDFILE as u32);
+        push_jsr(&mut words, 6, -30); // Open() -> BPTR
+        words.push(0xE588); // lsl.l #2,d0
+        words.extend_from_slice(&[0x2040, 0x2028, 0xFFFC]); // movea.l d0,a0 ; move.l -4(a0),d0
+        words.push(RTS);
+        let name_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
+        patch_imm32(&mut words, name_idx, name_addr);
+        let mut rt = runtime_with_program_and_extra(&words, name_addr, name, None);
+        let mut out = Vec::new();
+        assert_eq!(
+            rt.run(&mut out, None).expect("run should succeed") as u32,
+            0x38
+        );
+
+        // AllocDosObject then FreeDosObject: the block (4 before the handle)
+        // is the one freed, and freeing the handle twice fails loudly.
+        let mut words = Vec::new();
+        push_move_imm_to_d(&mut words, 1, 0); // DOS_FILEHANDLE
+        push_move_imm_to_d(&mut words, 2, 0);
+        push_jsr(&mut words, 6, -228); // AllocDosObject() -> the struct
+        words.push(0x2600); // move.l d0,d3
+        words.push(0x2403); // move.l d3,d2 (FreeDosObject's object)
+        push_move_imm_to_d(&mut words, 1, 0);
+        push_jsr(&mut words, 6, -234); // FreeDosObject(DOS_FILEHANDLE, obj)
+        words.push(RTS);
+        let mut rt = runtime_with_program_and_extra(&words, TRAP_TABLE_END + 0x200, &[], None);
+        let mut out = Vec::new();
+        rt.run(&mut out, None)
+            .expect("freeing a handle AllocDosObject made works");
     }
 }
