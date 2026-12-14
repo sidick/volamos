@@ -720,8 +720,10 @@ error codes and messages).
 - Options: `setsockopt` takes `SO_REUSEADDR`, `SO_KEEPALIVE`, `SO_SNDBUF`,
   `SO_RCVBUF`, `SO_LINGER`, `SO_RCVTIMEO`, `SO_SNDTIMEO` and `TCP_NODELAY`;
   `getsockopt` those and `SO_ERROR` and `SO_TYPE`. Any other option fails
-  with `EOPNOTSUPP`. `SO_EVENTMASK` arms `FD_*` events for
-  `GetSocketEvents` (`FD_CONNECT` is not detected) and `SetSocketSignals`.
+  with `EOPNOTSUPP`. `SO_EVENTMASK` arms `FD_*` events that
+  `GetSocketEvents` drains (`FD_CONNECT` is not detected); `SetSocketSignals`
+  sets the break and event signal masks, and accepts the urgent-data mask
+  without acting on it, as no out-of-band data is detected.
 - Waiting: `WaitSelect`, on `poll(2)` (Unix hosts only).
 - Errors: `Errno`, `SetErrnoPtr`, `SocketBaseTagList`, `vsyslog`.
 - Addresses: `inet_addr`, `inet_aton` and `inet_network` take the 4.3BSD

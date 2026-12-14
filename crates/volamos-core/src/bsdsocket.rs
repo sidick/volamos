@@ -2129,6 +2129,9 @@ fn inet_addr_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
 /// network order. A full four-part address reads as [`inet_addr_handler`]'s
 /// does, confirmed against `bsdsocktest`'s own worked example (`"10.0.0.0"`
 /// -> `0x0a000000`).
+/// `"255.255.255.255"` is the valid network number `0xFFFFFFFF`, which is
+/// also the `INADDR_NONE` error return: a caller can't tell them apart, as
+/// with BSD's and AmiNetXDuo's.
 fn inet_network_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let cp_ptr = ctx.cpu.address_register(AddressRegister(0));
     let parsed = (cp_ptr != 0)
