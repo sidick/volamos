@@ -56,12 +56,14 @@ pub struct NetInterface {
 const LOOPBACK_MTU: u32 = 16384;
 /// What a host interface's MTU is taken to be if the host won't say.
 const DEFAULT_MTU: u32 = 1500;
+/// The name of the loopback interface to a guest, whatever the host calls its own.
+const LOOPBACK_NAME: &str = "lo0";
 
 /// The network of a stack that has only its loopback interface: `lo0`,
 /// `127.0.0.1` with the class A mask. What `--net=loopback` guests have.
 pub fn loopback_network() -> Ipv4Network {
     Ipv4Network {
-        name: "lo0".to_string(),
+        name: LOOPBACK_NAME.to_string(),
         address: Ipv4Addr::LOCALHOST,
         netmask: Ipv4Addr::new(255, 0, 0, 0),
     }
@@ -353,8 +355,16 @@ pub fn host_interfaces() -> Vec<NetInterface> {
             .filter(|&m| m > 0)
             .or_else(|| sysfs_mtu(name).filter(|&m| m > 0))
             .unwrap_or(if loopback { LOOPBACK_MTU } else { DEFAULT_MTU });
+        // The Amiga's loopback interface is `lo0`; Linux's is `lo`. A guest
+        // that asks for `lo0` by name finds the host's loopback under it.
+        let guest_name =
+            if *address == Ipv4Addr::LOCALHOST && !found.iter().any(|i| i.name == LOOPBACK_NAME) {
+                LOOPBACK_NAME.to_string()
+            } else {
+                name.clone()
+            };
         found.push(NetInterface {
-            name: name.clone(),
+            name: guest_name,
             address: *address,
             netmask: *netmask,
             broadcast: if loopback {
@@ -527,6 +537,10 @@ mod tests {
             .iter()
             .find(|i| i.address == Ipv4Addr::LOCALHOST)
             .unwrap_or_else(|| panic!("no loopback interface in {interfaces:?}"));
+        assert_eq!(
+            lo.name, "lo0",
+            "the host's loopback (`lo` on Linux) is lo0 to the guest"
+        );
         assert_eq!(lo.hardware, None, "loopback has no hardware address");
         assert!(lo.address_is_static);
         for i in &interfaces {
