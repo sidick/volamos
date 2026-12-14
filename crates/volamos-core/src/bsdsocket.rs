@@ -1735,6 +1735,31 @@ fn fd_set_store(mem: &mut dyn AddressSpace, addr: u32, set: &[u32]) {
     }
 }
 
+/// Ends `WaitSelect()` for a signal in the caller's mask that is pending,
+/// whether it was at the call or arrived while waiting: the matched bits
+/// are consumed from `tc_SigRecvd` (`recvd` is its value) and reported in
+/// `*signals_ptr`, the call returns 0, and the descriptor sets are emptied.
+/// No socket is ready, and the autodoc has the sets replaced by the ready
+/// subset: a program that tests its sets after a return of 0 must not find
+/// the bits it passed in (`bebbosshd` called a blocking `accept()` on a
+/// listener whose bit was still set).
+fn finish_wait_select_on_signal<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    (recvd, matched, signals_ptr): (u32, u32, u32),
+    nfds: i32,
+    sets: [u32; 3],
+) {
+    ctx.mem
+        .write_u32(ctx.current_task + exectask::TC_SIGRECVD, recvd & !matched);
+    ctx.mem.write_u32(signals_ptr, matched);
+    let empty = vec![0; fd_set_words(nfds)];
+    for ptr in sets {
+        fd_set_store(ctx.mem, ptr, &empty);
+    }
+    ctx.bsdsocket.set_errno(ctx.mem, 0);
+    ctx.cpu.set_data_register(DataRegister(0), 0);
+}
+
 /// `WaitSelect(nfds, readfds, writefds, exceptfds, timeout, signals)`.
 /// `D0` = the number of ready descriptors (summed across all three
 /// sets -- a descriptor ready for both reading and writing counts
@@ -1774,18 +1799,12 @@ fn wait_select_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
             let recvd = ctx.mem.read_u32(ctx.current_task + exectask::TC_SIGRECVD);
             let matched = recvd & requested;
             if matched != 0 {
-                ctx.mem
-                    .write_u32(ctx.current_task + exectask::TC_SIGRECVD, recvd & !matched);
-                ctx.mem.write_u32(signals_ptr, matched);
-                // No socket is ready, and the autodoc has the sets replaced by
-                // the ready subset: a program that tests its sets after a
-                // return of 0 must not find the bits it passed in.
-                let empty = vec![0; fd_set_words(nfds)];
-                for ptr in [readfds_ptr, writefds_ptr, exceptfds_ptr] {
-                    fd_set_store(ctx.mem, ptr, &empty);
-                }
-                ctx.bsdsocket.set_errno(ctx.mem, 0);
-                ctx.cpu.set_data_register(DataRegister(0), 0);
+                finish_wait_select_on_signal(
+                    ctx,
+                    (recvd, matched, signals_ptr),
+                    nfds,
+                    [readfds_ptr, writefds_ptr, exceptfds_ptr],
+                );
                 return Ok(());
             }
         }
@@ -1975,15 +1994,12 @@ fn wait_select_poll<C: Cpu>(
             let recvd = ctx.mem.read_u32(task + exectask::TC_SIGRECVD);
             let matched = recvd & signals_requested;
             if matched != 0 {
-                ctx.mem
-                    .write_u32(task + exectask::TC_SIGRECVD, recvd & !matched);
-                ctx.mem.write_u32(signals_ptr, matched);
-                let empty = vec![0; fd_set_words(nfds)];
-                for ptr in [readfds_ptr, writefds_ptr, exceptfds_ptr] {
-                    fd_set_store(ctx.mem, ptr, &empty);
-                }
-                ctx.bsdsocket.set_errno(ctx.mem, 0);
-                ctx.cpu.set_data_register(DataRegister(0), 0);
+                finish_wait_select_on_signal(
+                    ctx,
+                    (recvd, matched, signals_ptr),
+                    nfds,
+                    [readfds_ptr, writefds_ptr, exceptfds_ptr],
+                );
                 return Ok(());
             }
         }
@@ -5705,7 +5721,7 @@ mod tests {
         push_move_imm_d(&mut words, 0, AF_INET as u32);
         push_move_imm_d(&mut words, 1, SOCK_DGRAM as u32);
         push_move_imm_d(&mut words, 2, 0);
-        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (always 1, first socket)
+        words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (always 0, first socket)
         push_move_imm_a(&mut words, 0, sockaddr_buf);
         push_move_imm_d(&mut words, 1, 16);
         words.extend_from_slice(&jsr_disp16_a6(-36)); // bind(fd, 127.0.0.1:port, 16)
@@ -6534,7 +6550,7 @@ mod tests {
         push_move_imm_d(&mut words, 2, 0);
         words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> D0 = fd (0), never connected
 
-        push_move_imm_d(&mut words, 0, 1);
+        push_move_imm_d(&mut words, 0, 0);
         push_move_imm_d(&mut words, 1, SOL_SOCKET as u32);
         push_move_imm_d(&mut words, 2, SO_EVENTMASK as u32);
         push_move_imm_a(&mut words, 0, eventmask_buf);
@@ -6581,6 +6597,16 @@ mod tests {
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
 
+        // The mask was armed on the socket (descriptor 0): "no events" is
+        // only a result if there was something to report them.
+        assert_eq!(
+            rt.bsdsocket_state_mut()
+                .sockets
+                .get(&0)
+                .map(|e| e.event_mask),
+            Some(FD_READ | FD_WRITE | FD_CONNECT),
+            "SO_EVENTMASK armed on the only socket"
+        );
         assert_eq!(
             code, -1,
             "no event should ever fire on a never-connected socket"
@@ -7443,7 +7469,7 @@ mod tests {
         push_move_imm_d(&mut words, 1, SOCK_STREAM as u32);
         push_move_imm_d(&mut words, 2, 0);
         words.extend_from_slice(&jsr_disp16_a6(-30)); // socket() -> fd 0
-        push_move_imm_d(&mut words, 0, 1);
+        push_move_imm_d(&mut words, 0, 0);
         push_move_imm_d(&mut words, 1, 0x7FFF_FFFF);
         words.extend_from_slice(&jsr_disp16_a6(-264)); // Dup2Socket
         words.push(RTS);
