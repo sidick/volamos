@@ -793,8 +793,10 @@ error codes and messages).
   a value that is not available does. A name that is `NULL` or over 15
   characters is `EINVAL`, one that is no interface `ENXIO`. macOS keeps a Wi-Fi
   interface's real hardware address from programs that are not privileged and
-  gives `02:00:00:00:00:00` in its place, which volamos does not hand on as an
-  address: that interface has none to the guest. The calls that change
+  gives `02:00:00:00:00:00` in its place, which is no address. When the host
+  gives none (that, or a tunnel), volamos makes one up: locally administered
+  (`02:...`), the same on every run for the same host and interface name, and
+  different between interfaces and hosts. `lo0` has none. The calls that change
   interfaces (`AddInterfaceTagList`, `ConfigureInterfaceTagList`,
   `RemoveInterface`) are not implemented.
 - `getnetbyname` and `getnetbyaddr` return `NULL`. `ObtainSocket`,

@@ -5,8 +5,9 @@
 //! What the guest sees depends on [`crate::bsdsocket::NetAccess`]. With the
 //! host's network, its interfaces are the host's, read through
 //! `getifaddrs(3)`: a program that asks "what is my address?" gets a true
-//! answer, and the hardware address is the machine's own, so that network
-//! tools that use it are not told something made up. With only the loopback
+//! answer, and the hardware address is the machine's own where the host gives
+//! it (and a made-up, stable, locally administered one where it does not, as
+//! macOS's Wi-Fi: [`synthetic_hardware_address`]). With only the loopback
 //! interface (`--net=loopback`), it is `lo0` alone, as on a stack that has no
 //! interface added yet (AmiNetXDuo's, whose source the newer calls follow).
 //!
@@ -113,9 +114,43 @@ enum RawEntry {
 /// private, Wi-Fi's: this placeholder, not an address. The real one is shown
 /// by `ifconfig` and `netstat`, which are privileged. A guest that took it for
 /// an address would find every Mac on its network with the same one, so it is
-/// left out: the interface has no hardware address to the guest.
+/// dropped, and [`synthetic_hardware_address`] stands in.
 #[cfg(target_os = "macos")]
 const MACOS_PLACEHOLDER_HARDWARE: [u8; 6] = [2, 0, 0, 0, 0, 0];
+
+/// A hardware address for an interface the host would not give one: stable
+/// (the same for the same host and interface name), locally administered and
+/// unicast (first byte `0x02`, the bits IEEE 802 sets aside for addresses
+/// nobody registered), and different between interfaces and between hosts, so
+/// a guest that needs an address to identify the interface has one that does
+/// not collide with a real card's or with another interface's.
+pub fn synthetic_hardware_address(host: &str, interface: &str) -> [u8; 6] {
+    // FNV-1a over "host\0interface".
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in host
+        .as_bytes()
+        .iter()
+        .chain(&[0])
+        .chain(interface.as_bytes())
+    {
+        hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    let h = hash.to_be_bytes();
+    [0x02, h[3], h[4], h[5], h[6], h[7]]
+}
+
+/// The host's name, for [`synthetic_hardware_address`].
+#[cfg(unix)]
+fn host_name() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is 256 bytes and gethostname writes at most that many.
+    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
+    if !ok {
+        return String::new();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
 
 /// The hardware address and MTU in an `AF_LINK` entry (BSD's and macOS's
 /// `sockaddr_dl`), if it has them. The MTU is `ifi_mtu`, at offset 8 of the
@@ -285,6 +320,7 @@ pub fn host_ipv4_networks() -> Vec<Ipv4Network> {
 #[cfg(unix)]
 pub fn host_interfaces() -> Vec<NetInterface> {
     let entries = walk_ifaddrs();
+    let host = host_name();
     let mut found: Vec<NetInterface> = Vec::new();
     for entry in &entries {
         let RawEntry::Inet {
@@ -308,6 +344,10 @@ pub fn host_interfaces() -> Vec<NetInterface> {
         });
         let loopback = address.octets()[0] == 127;
         let (hardware, link_mtu) = link.unwrap_or((None, None));
+        // The host gave none (macOS Wi-Fi, a tunnel): make one up rather than
+        // leave a guest that wants an address with nothing. Not loopback's.
+        let hardware =
+            hardware.or_else(|| (!loopback).then(|| synthetic_hardware_address(&host, name)));
         // A host that reports an MTU of 0 (some virtual devices) has none to give.
         let mtu = link_mtu
             .filter(|&m| m > 0)
@@ -432,6 +472,20 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_hardware_addresses_are_stable_local_unicast_and_distinct() {
+        let a = synthetic_hardware_address("mac", "en0");
+        assert_eq!(a, synthetic_hardware_address("mac", "en0"), "stable");
+        assert_eq!(a[0] & 0x03, 0x02, "locally administered, unicast");
+        assert_ne!(a, synthetic_hardware_address("mac", "en1"), "per interface");
+        assert_ne!(a, synthetic_hardware_address("other", "en0"), "per host");
+        // The host and interface names are not run together.
+        assert_ne!(
+            synthetic_hardware_address("ab", "c"),
+            synthetic_hardware_address("a", "bc")
+        );
+    }
+
+    #[test]
     fn the_loopback_interface_is_lo0_with_no_hardware_or_broadcast_address() {
         let lo = loopback_interface();
         assert_eq!(lo.name, "lo0");
@@ -478,6 +532,9 @@ mod tests {
         for i in &interfaces {
             assert!(!i.name.is_empty() && i.name.len() <= 15, "{i:?}");
             assert!(i.mtu > 0, "an MTU: {i:?}");
+            // Every interface but loopback has an address, made up if the host
+            // gave none.
+            assert_eq!(i.hardware.is_some(), i.address.octets()[0] != 127, "{i:?}");
             assert!(
                 i.hardware.is_none_or(|mac| mac.iter().any(|&b| b != 0)),
                 "no all-zero hardware address: {i:?}"
