@@ -131,6 +131,27 @@ pub(crate) struct Reply {
     pub data: Vec<u8>,
 }
 
+/// The port of the guest handler behind the handle at `addr` for the calling
+/// task, if it has one ([`DosState::guest_handler_port`]); none for a task
+/// that is not a process, which has no `pr_MsgPort` to be answered at.
+pub(crate) fn handler_port<C: Cpu>(ctx: &HandlerContext<'_, C>, addr: u32) -> Option<u32> {
+    if ctx.mem.read_u8(ctx.current_task + 8) != crate::exectask::NT_PROCESS {
+        return None;
+    }
+    ctx.dos.guest_handler_port(&*ctx.mem, addr)
+}
+
+impl GuestIo {
+    /// Forgets the request of `task`, which has ended with it in flight. The
+    /// packet and buffer are left allocated: the handler still holds them and
+    /// may yet write there.
+    pub(crate) fn abandon(&mut self, tasks: &mut crate::taskswitch::TaskScheduler, task: u32) {
+        if let Some(request) = self.requests.remove(&task) {
+            tasks.unwatch_reply_port(request.reply_port);
+        }
+    }
+}
+
 impl DosState {
     /// The port of the guest handler behind the `FileHandle` at `addr`, if it
     /// has one: a handle this runtime does not manage, whose `fh_Type` is a
@@ -177,8 +198,7 @@ pub(crate) fn transact<C: Cpu>(
         },
     };
     loop {
-        let msg = crate::execlist::get_msg_impl(ctx.mem, request.reply_port);
-        if msg != 0 {
+        if crate::execlist::take_msg_impl(ctx.mem, request.reply_port, request.block) {
             let reply = finish(ctx, request, task, &transfer);
             return Ok(Outcome::Done(Ok(reply)));
         }
@@ -216,10 +236,15 @@ fn start<C: Cpu>(
             (buffer, data.len() as u32)
         }
     };
-    let block = ctx
-        .heap
-        .alloc(&mut *ctx.mem, PACKET_BLOCK_SIZE)
-        .map_err(|_| crate::dosfile::ERROR_NO_FREE_STORE)?;
+    let block = match ctx.heap.alloc(&mut *ctx.mem, PACKET_BLOCK_SIZE) {
+        Ok(block) => block,
+        Err(_) => {
+            if buffer != 0 {
+                let _ = ctx.heap.free(buffer);
+            }
+            return Err(crate::dosfile::ERROR_NO_FREE_STORE);
+        }
+    };
     for i in 0..PACKET_BLOCK_SIZE {
         ctx.mem.write_u8(block + i, 0);
     }

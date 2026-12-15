@@ -258,10 +258,10 @@ pub(crate) fn signal_port_task<M: AddressSpace + ?Sized>(
     port: u32,
 ) {
     // A task waiting for a handler's reply here ([`crate::dosguest`]) is parked
-    // on the scheduler, not signalled.
+    // on the scheduler, so it is woken as well as signalled: the message may
+    // be some other one, which it leaves queued and waits on.
     if let Some(wait) = tasks.reply_waiter(port) {
         tasks.wake_pipe(wait);
-        return;
     }
     if mem.read_u8(port + MP_FLAGS) & PF_ACTION == PA_SOFTINT {
         let node = mem.read_u32(port + MP_SIGTASK);
@@ -348,13 +348,22 @@ pub(crate) fn remove_impl<M: AddressSpace + ?Sized>(mem: &mut M, node: u32) {
     mem.write_u32(succ + LN_PRED, pred);
 }
 
-/// `RemHead` (LVO -258): unlinks and returns the first node of `list`, or
-/// `0` if the list is empty.
-/// `GetMsg`'s work on `port`: the first message queued there, removed, or 0.
-pub(crate) fn get_msg_impl<M: AddressSpace>(mem: &mut M, port: u32) -> u32 {
-    rem_head_impl(mem, port + MP_MSGLIST)
+/// Takes `msg` off `port`'s queue if it is there, and says whether it was;
+/// any other message is left queued.
+pub(crate) fn take_msg_impl<M: AddressSpace>(mem: &mut M, port: u32, msg: u32) -> bool {
+    let mut node = mem.read_u32(port + MP_MSGLIST + LH_HEAD);
+    while mem.read_u32(node + LN_SUCC) != 0 {
+        if node == msg {
+            remove_impl(mem, node);
+            return true;
+        }
+        node = mem.read_u32(node + LN_SUCC);
+    }
+    false
 }
 
+/// `RemHead` (LVO -258): unlinks and returns the first node of `list`, or
+/// `0` if the list is empty.
 fn rem_head_impl<M: AddressSpace>(mem: &mut M, list: u32) -> u32 {
     let node = mem.read_u32(list + LH_HEAD);
     if mem.read_u32(node + LN_SUCC) == 0 {

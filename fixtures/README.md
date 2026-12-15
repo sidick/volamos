@@ -1505,11 +1505,14 @@ Exits 0 if each `Write` returned its own length, 10 otherwise. Used by
 
 A program that is the DOS handler for a `FileHandle` of its own (issue
 #611): it makes a `MsgPort` and a handle whose `fh_Type` is that port and
-`fh_Arg1` is `0x1234`, starts a child process that calls `Write`, `Read`,
+`fh_Arg1` is the address of its own `Input()` handle, starts a child process that calls `Write`, `Read`,
 `WaitForChar`, `SetMode` and `Close` on it, and answers the packets with
 `ReplyPkt()`. Prints what each call returned and what the handler saw
 (`child: Write=5 Read=7 "ABCDEFG" ...`), the same output on a real Kickstart
-3.1. With the argument `self` it `Write`s to the handle in the task that
+3.1. With the argument `system` its client runs `SystemTagList("guesthandler emit")`
+with the handle as `SYS_Input`/`SYS_Output` (the command prints `emitted` and returns 7),
+and it prints the return code and what the handler was written
+(run it from the fixtures directory). With the argument `self` it `Write`s to the handle in the task that
 serves it, which volamos reports as a deadlock (do not run that on a real
 system). Source of truth: `guesthandler.c`, built with m68k-amigaos-gcc by
 `fixtures/build_guesthandler.sh`. Used by

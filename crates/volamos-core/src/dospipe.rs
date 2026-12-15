@@ -365,7 +365,7 @@ pub(crate) fn read<C: Cpu>(
     lvo: i32,
     what: &str,
 ) -> Result<Outcome<Vec<u8>>, DispatchError> {
-    if let Some(port) = ctx.dos.guest_handler_port(ctx.mem, addr) {
+    if let Some(port) = crate::dosguest::handler_port(ctx, addr) {
         return crate::dosguest::read(ctx, addr, port, len, lvo, what);
     }
     let Some(pipe) = ctx.dos.pipe_id(addr) else {
@@ -398,7 +398,7 @@ pub(crate) fn write<C: Cpu>(
     lvo: i32,
     what: &str,
 ) -> Result<Outcome<usize>, DispatchError> {
-    if let Some(port) = ctx.dos.guest_handler_port(ctx.mem, addr) {
+    if let Some(port) = crate::dosguest::handler_port(ctx, addr) {
         return crate::dosguest::write(ctx, addr, port, data, lvo, what);
     }
     let Some(pipe) = ctx.dos.pipe_id(addr) else {
