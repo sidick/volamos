@@ -223,7 +223,7 @@ pub struct Deadlock;
 /// exception frames, `Supervisor()` routines and `tc_Launch` hooks of the
 /// whole system on. `ixemul`'s `sig_launch()` and the signal code it calls run
 /// on it.
-pub const SUPERVISOR_STACK_BYTES: u32 = 16 * 1024;
+pub const SUPERVISOR_STACK_BYTES: u32 = 8 * 1024;
 
 /// A `tc_Launch` call that has been started and not yet finished
 /// ([`crate::execlaunch`]): the task it is for, and where its context frame is.
@@ -295,6 +295,8 @@ pub struct TaskScheduler {
     /// `tc_Launch` hooks run, as exec's one `ssp` is. Set by
     /// `Runtime::new`.
     supervisor_stack: u32,
+    /// The nest counts `ExecBase` was last told ([`Self::nest_counts_if_changed`]).
+    nest_counts_shown: Option<(i8, i8)>,
     /// Set by [`Self::terminate_current`] until the switch it staged is
     /// committed: the task losing the CPU has exited and its `struct
     /// Process` and stack are already freed, so the caller must not read
@@ -428,6 +430,7 @@ impl TaskScheduler {
             launch: None,
             launch_fpu: BTreeMap::new(),
             supervisor_stack: 0,
+            nest_counts_shown: None,
             exiting: false,
             yield_requested: false,
             reschedule_requested: None,
@@ -694,6 +697,16 @@ impl TaskScheduler {
     pub fn begin_launch(&mut self, task: u32, frame: u32) {
         self.switch_hook_active = true;
         self.launch = Some(LaunchInFlight { task, frame });
+    }
+
+    /// [`Self::nest_counts`] if they differ from what `ExecBase` was last told,
+    /// else `None`.
+    pub fn nest_counts_if_changed(&mut self) -> Option<(i8, i8)> {
+        let now = self.nest_counts();
+        (self.nest_counts_shown != Some(now)).then(|| {
+            self.nest_counts_shown = Some(now);
+            now
+        })
     }
 
     /// The running task's `tc_TDNestCnt` and `tc_IDNestCnt` as real exec

@@ -885,8 +885,11 @@ pub(crate) const EXEC_BASE_TDNESTCNT_OFFSET: u32 = 295;
 /// depth minus one inside. `ixemul`'s `setrun()` reads them to decide
 /// whether it may force a task switch (issue #615); the scheduler holds the
 /// real counts.
-pub(crate) fn sync_nest_counts(mem: &mut dyn AddressSpace, tasks: &TaskScheduler) {
-    let (forbid, disable) = tasks.nest_counts();
+pub(crate) fn sync_nest_counts(mem: &mut dyn AddressSpace, tasks: &mut TaskScheduler) {
+    // Only when they changed: this runs after every library call.
+    let Some((forbid, disable)) = tasks.nest_counts_if_changed() else {
+        return;
+    };
     mem.write_u8(
         EXEC_LIBRARY_BASE + EXEC_BASE_IDNESTCNT_OFFSET,
         disable as u8,
@@ -3377,7 +3380,7 @@ fn commit_task_switch<C: Cpu + 'static>(
     crate::cpu::restore(cpu, &snapshot);
     mem.write_u32(EXEC_LIBRARY_BASE + EXEC_BASE_THISTASK_OFFSET, next);
     count_dispatch(mem);
-    sync_nest_counts(mem, tasks);
+    sync_nest_counts(mem, &mut *tasks);
     if let Some(shadow) = mem.shadow_mut() {
         shadow.reset_stack_tracking(sp_lower, sp_upper, snapshot.a[7]);
     }
@@ -4089,7 +4092,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         // task's own.
         let supervisor_stack = heap
             .alloc(&mut mem, SUPERVISOR_STACK_BYTES)
-            .expect("the guest heap has 16 KiB for the supervisor stack (--ram too small?)");
+            .expect("the guest heap has room for the 8 KiB supervisor stack: --ram is too small");
         cpu.set_address_register(
             AddressRegister(7),
             supervisor_stack + SUPERVISOR_STACK_BYTES,
@@ -5815,7 +5818,21 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// `TaskScheduler` switch method reported success (or `yield_to_ready`
     /// returned `true`) without actually recording one to apply -- a
     /// `TaskScheduler` bug, not a reachable runtime condition.
-    fn apply_pending_task_switch(&mut self) {
+    fn apply_pending_task_switch(&mut self) -> Result<(), RuntimeError> {
+        // Real exec has one supervisor stack and never switches a task out of
+        // supervisor mode: a `Wait` or yield made from a `Supervisor()`
+        // routine or an exception handler is refused, loudly (issue #422).
+        // Another task entering supervisor mode would use the stack this
+        // one's frames are on.
+        if self.in_supervisor_mode() && !self.tasks.is_exiting() {
+            return Err(RuntimeError::UnexpectedStop {
+                reason: "a task blocked or yielded in supervisor mode (inside a \
+                         Supervisor() routine or an exception handler), where exec \
+                         never switches tasks"
+                    .to_string(),
+                pc: self.cpu.pc(),
+            });
+        }
         // A new task gets a fresh quantum.
         self.quantum_end = None;
         let pending = self
@@ -5859,7 +5876,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                         Ok(())
                     },
                 );
-                return;
+                return Ok(());
             }
         }
         commit_task_switch(
@@ -5870,6 +5887,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             &mut self.dos,
             pending,
         );
+        Ok(())
     }
 
     /// Exec's trap handler, for an exception that reached the entry stub
@@ -6283,7 +6301,15 @@ impl<C: Cpu + 'static> Runtime<C> {
                     // interrupted about ten times a second even with
                     // nothing else of its own running (measured on
                     // Kickstart 3.1): `LAUNCH_TICK`.
-                    if self.running_task_wants_launch() {
+                    //
+                    // Armed only while a launch could be made (user mode, no
+                    // trampolined call of guest code in progress): a
+                    // deadline left in the past would stop the CPU at every
+                    // batch for as long as a `Supervisor()` routine ran.
+                    if self.running_task_wants_launch()
+                        && !self.in_supervisor_mode()
+                        && !self.continuations.has_pending_for(self.task)
+                    {
                         let due = *self
                             .launch_poll
                             .get_or_insert_with(|| Instant::now() + self.launch_tick);
@@ -6461,7 +6487,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                     // dispatch from there (a `Supervisor()` routine, an
                     // exception handler): the stop is just one more soon.
                     let supervisor = self.in_supervisor_mode();
-                    if quantum_over && !supervisor {
+                    if quantum_over {
                         self.quantum_end = None;
                     }
                     if !supervisor
@@ -6471,7 +6497,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                             quantum_over,
                         )
                     {
-                        self.apply_pending_task_switch();
+                        self.apply_pending_task_switch()?;
                     } else if !supervisor && self.launch_is_due() {
                         self.launch_poll = None;
                         self.relaunch_running_task();
@@ -6634,7 +6660,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                     let call_info = self.table.dispatch(opcode, &mut ctx)?;
                     // `Forbid`/`Permit`/`Disable`/`Enable` and the like
                     // change the nesting `ExecBase` shows.
-                    sync_nest_counts(&mut *ctx.mem, ctx.tasks);
+                    sync_nest_counts(&mut *ctx.mem, &mut *ctx.tasks);
                     if let Some(trace) = trace.as_deref_mut() {
                         trace(&call_info);
                     }
@@ -6670,7 +6696,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                     // applied, which can be deferred behind the
                     // outgoing task's `tc_Switch`.
                     if self.tasks.has_pending_switch() {
-                        self.apply_pending_task_switch();
+                        self.apply_pending_task_switch()?;
                         continue;
                     }
 
@@ -6737,7 +6763,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                     if self.tasks.take_yield_request() {
                         self.tasks.yield_to_ready(&self.cpu, &self.mem);
                         if self.tasks.has_pending_switch() {
-                            self.apply_pending_task_switch();
+                            self.apply_pending_task_switch()?;
                         }
                     }
 
@@ -6752,7 +6778,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                         self.tasks
                             .reschedule_if_outranked(&self.cpu, &self.mem, new_pri);
                         if self.tasks.has_pending_switch() {
-                            self.apply_pending_task_switch();
+                            self.apply_pending_task_switch()?;
                         }
                     }
 
@@ -6764,7 +6790,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                         self.tasks
                             .preempt_if_ready_outranks_or_ties(&self.cpu, &self.mem, allow_tie);
                         if self.tasks.has_pending_switch() {
-                            self.apply_pending_task_switch();
+                            self.apply_pending_task_switch()?;
                         }
                     }
                 }
@@ -7503,6 +7529,52 @@ mod tests {
     }
 
     // --- Tasks run in user mode, with a supervisor stack (issue #422) ---
+
+    /// Real exec has one supervisor stack and never switches a task out of
+    /// supervisor mode, so a blocking call made there is refused instead of
+    /// letting another task run on the stack the first one's frames are on.
+    #[test]
+    fn a_task_that_blocks_in_supervisor_mode_is_refused() {
+        let entry = TRAP_TABLE_END;
+        let words = [
+            0x2C7C,
+            (EXEC_LIBRARY_BASE >> 16) as u16,
+            EXEC_LIBRARY_BASE as u16, // movea.l #EXEC,a6
+            0x203C,
+            0x0010,
+            0x0000, // move.l #$100000,d0
+            0x4EAE,
+            0xFEC2, // jsr -318(a6): Wait
+            RTS,
+        ];
+        let mut mem = FlatMemory::new(0x2_0000);
+        load_words(&mut mem, entry, &words);
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end: entry + 0x100,
+                ..StartConfig::default()
+            },
+        );
+        // Another task for it to switch to.
+        let snapshot = crate::cpu::RegisterSnapshot {
+            d: [0; 8],
+            a: [0; 8],
+            pc: entry,
+            sr: 0,
+            fpu: None,
+        };
+        rt.tasks.spawn_ready(0x7000, snapshot, 0x6000, 0x6800);
+        rt.start_in_supervisor_mode();
+        match rt.run(&mut Vec::new(), None) {
+            Err(RuntimeError::UnexpectedStop { reason, .. }) => {
+                assert!(reason.contains("supervisor mode"), "{reason}");
+            }
+            other => panic!("expected the switch to be refused, got {other:?}"),
+        }
+    }
 
     /// What `MOVE from SR` (allowed in user mode on a 68000) returns to a
     /// program that starts: a user-mode status register on the task's own

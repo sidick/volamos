@@ -454,7 +454,11 @@ fn supervisor_handler<C: Cpu + 'static>(
     // That return address is popped here, not by an `rts` the sanitizer's call
     // stack would see (the generic epilogue is skipped in supervisor mode):
     // the call is over as far as it is concerned.
-    if let Some(shadow) = ctx.mem.shadow_mut() {
+    // (Only if it was made from user mode: a call from supervisor mode is not
+    // one the sanitizer's call stack saw, as its stack is not the tracked one.)
+    if ctx.cpu.sr() & 0x2000 == 0
+        && let Some(shadow) = ctx.mem.shadow_mut()
+    {
         shadow.check_return(sp, return_pc);
     }
     ctx.cpu.set_address_register(AddressRegister(7), caller_sp);
