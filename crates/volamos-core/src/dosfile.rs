@@ -1750,22 +1750,9 @@ fn close_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
     // A handle the guest is the handler for gets `ACTION_END` and its answer
     // (issue #611); the guest made the handle and keeps it.
     if let Some(port) = crate::dosguest::handler_port(ctx, addr) {
-        let (res1, res2) = match crate::dosguest::simple(
-            ctx,
-            addr,
-            port,
-            crate::dosguest::ACTION_END,
-            None,
-            crate::dospipe::dos_lvo("Close"),
-            "Close",
-        )? {
-            crate::dospipe::Outcome::Switched => return Ok(()),
-            crate::dospipe::Outcome::Done(Ok(pair)) => pair,
-            crate::dospipe::Outcome::Done(Err(code)) => (0, code as u32),
-        };
-        ctx.dos.set_io_err(res2 as i32);
-        ctx.cpu
-            .set_data_register(DataRegister(0), if res1 != 0 { DOSTRUE } else { DOSFALSE });
+        ctx.dos.ungetc_buf.remove(&addr);
+        ctx.dos.last_getc.remove(&addr);
+        crate::dosguest::bool_call(ctx, addr, port, crate::dosguest::ACTION_END, None, "Close")?;
         return Ok(());
     }
     let ok = crate::dospipe::close(ctx, addr);
@@ -2141,22 +2128,14 @@ fn set_mode_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
         && let Some(port) = crate::dosguest::handler_port(ctx, addr_from_bptr(bptr))
     {
         let addr = addr_from_bptr(bptr);
-        let (res1, res2) = match crate::dosguest::simple(
+        crate::dosguest::bool_call(
             ctx,
             addr,
             port,
             crate::dosguest::ACTION_SCREEN_MODE,
             Some(mode as u32),
-            crate::dospipe::dos_lvo("SetMode"),
             "SetMode",
-        )? {
-            crate::dospipe::Outcome::Switched => return Ok(()),
-            crate::dospipe::Outcome::Done(Ok(pair)) => pair,
-            crate::dospipe::Outcome::Done(Err(code)) => (0, code as u32),
-        };
-        ctx.dos.set_io_err(res2 as i32);
-        ctx.cpu
-            .set_data_register(DataRegister(0), if res1 != 0 { DOSTRUE } else { DOSFALSE });
+        )?;
         return Ok(());
     }
     ctx.dos.set_io_err(0);
@@ -2208,22 +2187,14 @@ fn wait_for_char_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
         && let Some(port) = crate::dosguest::handler_port(ctx, addr_from_bptr(bptr))
     {
         let addr = addr_from_bptr(bptr);
-        let (res1, res2) = match crate::dosguest::simple(
+        crate::dosguest::bool_call(
             ctx,
             addr,
             port,
             crate::dosguest::ACTION_WAIT_CHAR,
             Some(timeout_us),
-            crate::dospipe::dos_lvo("WaitForChar"),
             "WaitForChar",
-        )? {
-            crate::dospipe::Outcome::Switched => return Ok(()),
-            crate::dospipe::Outcome::Done(Ok(pair)) => pair,
-            crate::dospipe::Outcome::Done(Err(code)) => (0, code as u32),
-        };
-        ctx.dos.set_io_err(res2 as i32);
-        ctx.cpu
-            .set_data_register(DataRegister(0), if res1 != 0 { DOSTRUE } else { DOSFALSE });
+        )?;
         return Ok(());
     }
     ctx.dos.set_io_err(0);

@@ -135,7 +135,7 @@ pub(crate) struct Reply {
 /// task, if it has one ([`DosState::guest_handler_port`]); none for a task
 /// that is not a process, which has no `pr_MsgPort` to be answered at.
 pub(crate) fn handler_port<C: Cpu>(ctx: &HandlerContext<'_, C>, addr: u32) -> Option<u32> {
-    if ctx.mem.read_u8(ctx.current_task + 8) != crate::exectask::NT_PROCESS {
+    if ctx.mem.read_u8(ctx.current_task + LN_TYPE) != crate::exectask::NT_PROCESS {
         return None;
     }
     ctx.dos.guest_handler_port(&*ctx.mem, addr)
@@ -387,4 +387,33 @@ pub(crate) fn simple<C: Cpu>(
         Outcome::Done(Err(code)) => Outcome::Done(Err(code)),
         Outcome::Done(Ok(reply)) => Outcome::Done(Ok((reply.res1, reply.res2))),
     })
+}
+
+/// A call the handler answers yes or no (`Close`, `SetMode`, `WaitForChar`):
+/// sends `action`, then sets `IoErr()` from `dp_Res2` and `D0` to `DOSTRUE`
+/// or `DOSFALSE` from `dp_Res1`. With the task parked, returns at once; the
+/// call is entered again when the reply is in.
+pub(crate) fn bool_call<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    addr: u32,
+    port: u32,
+    action: u32,
+    arg1: Option<u32>,
+    name: &str,
+) -> Result<(), DispatchError> {
+    let lvo = crate::dospipe::dos_lvo(name);
+    let (res1, res2) = match simple(ctx, addr, port, action, arg1, lvo, name)? {
+        Outcome::Switched => return Ok(()),
+        Outcome::Done(Ok(pair)) => pair,
+        Outcome::Done(Err(code)) => (0, code as u32),
+    };
+    ctx.dos.set_io_err(res2 as i32);
+    let result = if res1 != 0 {
+        crate::dosfile::DOSTRUE
+    } else {
+        crate::dosfile::DOSFALSE
+    };
+    ctx.cpu
+        .set_data_register(crate::cpu::DataRegister(0), result);
+    Ok(())
 }
