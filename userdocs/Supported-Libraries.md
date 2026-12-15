@@ -93,6 +93,20 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   (`FGetC`/`FGets`/`FRead`/`FPutC`/`FWrite`/`FPuts`/`PutStr`/`Printf`/...)
   alike. There are no buffer-size/flag suffixes on the name and no
   `MODE_READWRITE`.
+- A `FileHandle` the program made itself, whose `fh_Type` is a `MsgPort`
+  it serves, is a handle with a guest DOS handler behind it, as on a real
+  system (`bebbosshd` does this for the streams of the command it runs).
+  `Read`, `Write` (and the buffered calls that use them), `WaitForChar`,
+  `SetMode` and `Close` on it send `ACTION_READ`, `ACTION_WRITE`,
+  `ACTION_WAIT_CHAR`, `ACTION_SCREEN_MODE` and `ACTION_END` to that port and
+  block the calling task until the handler answers with `ReplyPkt()` (or its
+  own `PutMsg()`), with `dp_Arg1` = `fh_Arg1`, the buffer and length in
+  `dp_Arg2`/`dp_Arg3`, and `dp_Port` the calling process's `pr_MsgPort`, so a
+  handler that tells clients apart by it can. A handler that is the caller's
+  own task is a reported deadlock, not a hang. `Seek`, `Flush` and the other
+  packets are not sent, and `Close` does not free the handle (the program
+  made it). Checked against Kickstart 3.1 in Copperline with
+  `fixtures/guesthandler`.
 - `SystemTagList` with `SYS_Asynch`, as libnix's `popen()` uses it:
   the command runs as a process of its own *inside* the same run, so it
   can share `PIPE:` channels with the caller. It gets `SYS_Input`/

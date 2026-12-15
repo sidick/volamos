@@ -687,6 +687,8 @@ pub struct DosState {
     pub(crate) pipes: HashMap<String, crate::dospipe::PipeChannel>,
     /// The id the next channel created gets.
     pub(crate) next_pipe_id: u32,
+    /// Packets in flight to handlers the guest runs ([`crate::dosguest`]).
+    pub(crate) guest_io: crate::dosguest::GuestIo,
     /// How many bytes of its data a blocked `Write` on a pipe has
     /// already put in the buffer, keyed by `(task, handle address)` --
     /// the call is re-entered from scratch when it wakes, and must carry
@@ -752,6 +754,7 @@ impl DosState {
             dos_object_filehandles: HashSet::new(),
             pipes: HashMap::new(),
             next_pipe_id: 0,
+            guest_io: crate::dosguest::GuestIo::default(),
             pipe_write_progress: HashMap::new(),
             process_seglists: HashMap::new(),
             resident_head: 0,
@@ -1725,6 +1728,27 @@ fn open_from_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
 fn close_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let addr = addr_from_bptr(bptr);
+    // A handle the guest is the handler for gets `ACTION_END` and its answer
+    // (issue #611); the guest made the handle and keeps it.
+    if let Some(port) = ctx.dos.guest_handler_port(ctx.mem, addr) {
+        let (res1, res2) = match crate::dosguest::simple(
+            ctx,
+            addr,
+            port,
+            crate::dosguest::ACTION_END,
+            None,
+            crate::dospipe::dos_lvo("Close"),
+            "Close",
+        )? {
+            crate::dospipe::Outcome::Switched => return Ok(()),
+            crate::dospipe::Outcome::Done(Ok(pair)) => pair,
+            crate::dospipe::Outcome::Done(Err(code)) => (0, code as u32),
+        };
+        ctx.dos.set_io_err(res2 as i32);
+        ctx.cpu
+            .set_data_register(DataRegister(0), if res1 != 0 { DOSTRUE } else { DOSFALSE });
+        return Ok(());
+    }
     let ok = crate::dospipe::close(ctx, addr);
     if !ok {
         ctx.dos.set_io_err(ERROR_INVALID_LOCK);
@@ -2093,6 +2117,29 @@ fn is_interactive_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
 fn set_mode_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let mode = ctx.cpu.data_register(DataRegister(2)) as i32;
+    // A guest handler decides what a screen mode means (issue #611).
+    if bptr != 0
+        && let Some(port) = ctx.dos.guest_handler_port(ctx.mem, addr_from_bptr(bptr))
+    {
+        let addr = addr_from_bptr(bptr);
+        let (res1, res2) = match crate::dosguest::simple(
+            ctx,
+            addr,
+            port,
+            crate::dosguest::ACTION_SCREEN_MODE,
+            Some(mode as u32),
+            crate::dospipe::dos_lvo("SetMode"),
+            "SetMode",
+        )? {
+            crate::dospipe::Outcome::Switched => return Ok(()),
+            crate::dospipe::Outcome::Done(Ok(pair)) => pair,
+            crate::dospipe::Outcome::Done(Err(code)) => (0, code as u32),
+        };
+        ctx.dos.set_io_err(res2 as i32);
+        ctx.cpu
+            .set_data_register(DataRegister(0), if res1 != 0 { DOSTRUE } else { DOSFALSE });
+        return Ok(());
+    }
     ctx.dos.set_io_err(0);
     let mut result = DOSTRUE;
     if bptr != 0 && ctx.dos.is_host_console(addr_from_bptr(bptr)) {
@@ -2136,6 +2183,30 @@ fn set_mode_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
 fn wait_for_char_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let timeout_us = ctx.cpu.data_register(DataRegister(2));
+    // Whether a key can be read from a guest handler's stream is its question
+    // to answer (issue #611).
+    if bptr != 0
+        && let Some(port) = ctx.dos.guest_handler_port(ctx.mem, addr_from_bptr(bptr))
+    {
+        let addr = addr_from_bptr(bptr);
+        let (res1, res2) = match crate::dosguest::simple(
+            ctx,
+            addr,
+            port,
+            crate::dosguest::ACTION_WAIT_CHAR,
+            Some(timeout_us),
+            crate::dospipe::dos_lvo("WaitForChar"),
+            "WaitForChar",
+        )? {
+            crate::dospipe::Outcome::Switched => return Ok(()),
+            crate::dospipe::Outcome::Done(Ok(pair)) => pair,
+            crate::dospipe::Outcome::Done(Err(code)) => (0, code as u32),
+        };
+        ctx.dos.set_io_err(res2 as i32);
+        ctx.cpu
+            .set_data_register(DataRegister(0), if res1 != 0 { DOSTRUE } else { DOSFALSE });
+        return Ok(());
+    }
     ctx.dos.set_io_err(0);
     let mut ready = false;
     if bptr != 0 {

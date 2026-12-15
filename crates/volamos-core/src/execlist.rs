@@ -257,6 +257,12 @@ pub(crate) fn signal_port_task<M: AddressSpace + ?Sized>(
     tasks: &mut crate::taskswitch::TaskScheduler,
     port: u32,
 ) {
+    // A task waiting for a handler's reply here ([`crate::dosguest`]) is parked
+    // on the scheduler, not signalled.
+    if let Some(wait) = tasks.reply_waiter(port) {
+        tasks.wake_pipe(wait);
+        return;
+    }
     if mem.read_u8(port + MP_FLAGS) & PF_ACTION == PA_SOFTINT {
         let node = mem.read_u32(port + MP_SIGTASK);
         if node != 0 {
@@ -344,6 +350,11 @@ pub(crate) fn remove_impl<M: AddressSpace + ?Sized>(mem: &mut M, node: u32) {
 
 /// `RemHead` (LVO -258): unlinks and returns the first node of `list`, or
 /// `0` if the list is empty.
+/// `GetMsg`'s work on `port`: the first message queued there, removed, or 0.
+pub(crate) fn get_msg_impl<M: AddressSpace>(mem: &mut M, port: u32) -> u32 {
+    rem_head_impl(mem, port + MP_MSGLIST)
+}
+
 fn rem_head_impl<M: AddressSpace>(mem: &mut M, list: u32) -> u32 {
     let node = mem.read_u32(list + LH_HEAD);
     if mem.read_u32(node + LN_SUCC) == 0 {
