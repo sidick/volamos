@@ -231,9 +231,9 @@ pub(crate) fn enter_tc_launch<C: Cpu>(
     let base = match tasks.launch_stack() {
         Some(base) => base,
         None => {
-            let base = heap
-                .alloc(mem, LAUNCH_STACK_BYTES)
-                .expect("the guest heap has room for the tc_Launch supervisor stack");
+            let base = heap.alloc(mem, LAUNCH_STACK_BYTES).expect(
+                "the guest heap has 16 KiB for the tc_Launch supervisor stack (--ram too small?)",
+            );
             tasks.set_launch_stack(base);
             base
         }
@@ -248,7 +248,13 @@ pub(crate) fn enter_tc_launch<C: Cpu>(
         shadow.update_stack_pointer(sp);
     }
     cpu.set_pc(tc_launch);
-    tasks.begin_launch(next, frame, snapshot.fpu);
+    // The null FPU frame does not hold the registers: kept on the side, and
+    // put back whenever the frame is restored, which is after a handler has
+    // run on the `ixemul` signal path.
+    if let Some(fpu) = snapshot.fpu {
+        tasks.save_launch_fpu(next, frame, fpu);
+    }
+    tasks.begin_launch(next, frame);
 }
 
 /// The handler bound to [`LAUNCH_RETURN_STUB_ADDR`]: `tc_Launch` returned.
@@ -303,10 +309,8 @@ fn restore_context<C: Cpu + 'static>(
     let sr = ctx.mem.read_u16(at.wrapping_add(4));
     at = at.wrapping_add(6);
     // The FPU registers go back with the frame they belong to.
-    let fpu: Option<FpuState> = match ctx.tasks.end_launch() {
-        Some(launch) if launch.frame == frame => launch.fpu,
-        _ => None,
-    };
+    ctx.tasks.end_launch();
+    let fpu: Option<FpuState> = ctx.tasks.take_launch_fpu(ctx.current_task, frame);
 
     // The status register first: with the supervisor bit it changes, the CPU
     // swaps to the other stack pointer, which the stack is then set on.

@@ -5679,10 +5679,11 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// Whether the running task has a `tc_Launch` to call
     /// ([`LAUNCH_TICK`]) and none is in progress.
     fn running_task_wants_launch(&self) -> bool {
-        self.tasks.launch_in_flight().is_none()
-            && !self.tasks.switch_hook_in_flight()
-            && self.mem.read_u8(self.task + exectask::TC_FLAGS) & exectask::TF_LAUNCH != 0
+        // The flag first: almost no task has one, and this runs at every call.
+        self.mem.read_u8(self.task + exectask::TC_FLAGS) & exectask::TF_LAUNCH != 0
             && self.mem.read_u32(self.task + exectask::TC_LAUNCH_OFFSET) != 0
+            && self.tasks.launch_in_flight().is_none()
+            && !self.tasks.switch_hook_in_flight()
     }
 
     /// Whether the running task is inside a `Supervisor()` routine whose frame
@@ -6419,13 +6420,17 @@ impl<C: Cpu + 'static> Runtime<C> {
                         exectask::fold_pending_host_break(&mut self.mem, &mut self.tasks);
                     }
                     let quantum_over = self.quantum_end.is_some_and(|end| Instant::now() >= end);
+                    // Not out of a `Supervisor()` routine, as real exec
+                    // does not (`TaskScheduler::in_supervisor_routine`):
+                    // the task keeps the CPU and starts a new slice. Left
+                    // over instead, the next stop would switch it out the
+                    // instant the routine ends, and `ixemul` then reached
+                    // `tc_Launch` in a state exec never gives it (seen as
+                    // about one run in six failing, against none).
+                    let in_routine = self.in_supervisor_routine();
                     if quantum_over {
                         self.quantum_end = None;
                     }
-                    // Not out of a `Supervisor()` routine, as real exec
-                    // does not (`TaskScheduler::in_supervisor_routine`):
-                    // the quantum stays over, and the next stop is soon.
-                    let in_routine = self.in_supervisor_routine();
                     if !in_routine
                         && self.tasks.preempt_if_ready_outranks_or_ties(
                             &self.cpu,
@@ -6640,8 +6645,9 @@ impl<C: Cpu + 'static> Runtime<C> {
 
                     // A continuation just ran that was pushed via
                     // `ContinuationStack::trampoline_now` (issue #237's
-                    // task-switch commit, possibly chained into a
-                    // `tc_Launch` call) -- it already set `pc`/`sp` to
+                    // task-switch commit after a `tc_Switch` call), or one
+                    // of the `tc_Launch` stubs ([`crate::execlaunch`]) --
+                    // it already set `pc`/`sp` to
                     // the exact correct resume state itself, so there is
                     // nothing left on the guest stack for the generic
                     // epilogue below to correctly pop. Unlike the check
