@@ -6786,6 +6786,37 @@ mod tests {
     }
 
     #[test]
+    fn the_fetch_fill_cost_is_installed_for_the_68040_family_alone() {
+        // m68k 0.19's 68020 and 68030 would add a reported stall as bus wait
+        // states, which a 16-byte line fill is not: only the 68040 family
+        // (the one whose table assumes every fetch hits) gets the cost, and
+        // only with both --cache and --mem-wait.
+        let installed = |cpu, cache, model: Option<MemWaitModel>| {
+            let mut mem = FlatMemory::new(4096);
+            enable_fetch_stall_for_cpu(&mut mem, cpu, cache, model);
+            mem.fetch_fill_clocks() > 0.0
+        };
+        for cpu in [CpuType::M68040, CpuType::M68LC040, CpuType::M68EC040] {
+            assert!(installed(cpu, true, Some(a3640_model())), "{cpu:?}");
+            assert!(
+                !installed(cpu, false, Some(a3640_model())),
+                "{cpu:?}: no --cache"
+            );
+            assert!(!installed(cpu, true, None), "{cpu:?}: no --mem-wait");
+        }
+        for cpu in [
+            CpuType::M68000,
+            CpuType::M68020,
+            CpuType::M68EC020,
+            CpuType::M68030,
+            CpuType::M68EC030,
+            CpuType::M68060,
+        ] {
+            assert!(!installed(cpu, true, Some(a3640_model())), "{cpu:?}");
+        }
+    }
+
+    #[test]
     fn mem_wait_without_clock_mhz_is_rejected() {
         // Same posture as --clock-mhz + --jit: an unusable combination
         // fails loudly instead of silently modeling nothing.
