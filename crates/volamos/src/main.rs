@@ -2493,7 +2493,9 @@ fn check_mem_wait_clock_mhz(
 /// 4 KiB, four-way set-associative, 16-byte-line instruction cache --
 /// because pricing a fill needs a real line, not the 4-byte residency
 /// approximation the other models use. A no-op for every other part
-/// (the crate's 020/030/060 models take cache residency themselves) and
+/// (the crate's 020/030/060 models take cache residency themselves, and
+/// since m68k 0.19 the 020/030 would add a reported stall as bus wait
+/// states, which a line-fill cost is not) and
 /// without both flags: the fill cost is `--mem-wait`'s read-line figure,
 /// so without it there is nothing to charge, and `--cache` stays the
 /// residency-only model it was.
