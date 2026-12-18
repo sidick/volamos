@@ -511,7 +511,11 @@ impl M68kCpu {
     /// state that this otherwise non-cycle-accurate runtime never
     /// needed before. Opt-in, for benchmarking only.
     pub fn set_clock_mhz(&mut self, mhz: Option<f64>) {
-        self.clock_hz = mhz.map(|mhz| mhz * 1_000_000.0);
+        // A rate that is not a positive number is no rate: the CPU's cycle
+        // path and the run clock must agree on whether time is emulated.
+        self.clock_hz = mhz
+            .filter(|mhz| mhz.is_finite() && *mhz > 0.0)
+            .map(|mhz| mhz * 1_000_000.0);
         self.clock.set_hz(self.clock_hz);
     }
 

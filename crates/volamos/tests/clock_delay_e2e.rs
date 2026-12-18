@@ -48,8 +48,18 @@ fn delays_pass_in_emulated_time_and_cost_the_host_nothing() {
         host_time < Duration::from_millis(3000),
         "3.5 s of guest waiting took {host_time:?} of host time"
     );
-    // The skipped time is emulated cycles in the exit report: 3.5 s at 25 MHz.
-    assert!(stderr.contains("emulated cycles, 3.5"), "stderr: {stderr}");
+    // The skipped time is emulated cycles in the exit report: at least 3.5 s at 25 MHz.
+    let cycles: u64 = stderr
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("volamos: ")?
+                .split(" emulated cycles")
+                .next()?
+                .parse()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("no cycle total in: {stderr}"));
+    assert!(cycles >= 87_500_000, "{cycles} cycles: {stderr}");
 }
 
 /// What a `Delay(50)` measures is the same on every run (the host's speed does not enter

@@ -42,6 +42,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+/// How far ahead emulated time is allowed to reach (a century): a bound that
+/// no `Instant` arithmetic can overflow, for a guest that waits for years.
+const FAR: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+
 /// See the module docs.
 #[derive(Clone, Debug)]
 pub struct RunClock(Arc<Shared>);
@@ -111,7 +115,12 @@ impl RunClock {
                     .cycles
                     .load(Ordering::Relaxed)
                     .saturating_add(self.idle_cycles());
-                self.0.base + Duration::from_secs_f64(cycles as f64 / hz)
+                // Saturating: a guest can ask to wait for 2^32 seconds, and
+                // neither the `Duration` nor the `Instant` may overflow.
+                let span = Duration::try_from_secs_f64(cycles as f64 / hz)
+                    .unwrap_or(FAR)
+                    .min(FAR);
+                self.0.base + span
             }
         }
     }
@@ -130,9 +139,18 @@ impl RunClock {
                 // Rounded up, so that the clock has reached the deadline
                 // afterwards and `now() >= deadline` holds.
                 let cycles = ((deadline - now).as_secs_f64() * hz).ceil() as u64;
-                self.0
-                    .idle_cycles
-                    .fetch_add(cycles.max(1), Ordering::Relaxed);
+                let cycles = cycles.max(1);
+                // A saturating add (the std `fetch_update` is being renamed).
+                let idle = &self.0.idle_cycles;
+                let mut seen = idle.load(Ordering::Relaxed);
+                while let Err(now) = idle.compare_exchange_weak(
+                    seen,
+                    seen.saturating_add(cycles),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    seen = now;
+                }
             }
         }
     }
@@ -190,6 +208,18 @@ mod tests {
         // A deadline already past is no wait.
         clock.sleep_until(start);
         assert_eq!(clock.idle_cycles(), idle);
+    }
+
+    #[test]
+    fn a_wait_of_years_saturates_instead_of_overflowing() {
+        let clock = RunClock::host();
+        clock.set_hz(Some(25_000_000.0));
+        let start = clock.now();
+        // About 136 years: more than the clock is allowed to reach.
+        clock.sleep_until(start + Duration::from_secs(u64::from(u32::MAX) * 2));
+        clock.sleep_until(start + Duration::from_secs(u64::from(u32::MAX) * 2));
+        assert!(clock.now() > start + Duration::from_secs(365 * 24 * 3600));
+        assert!(clock.idle_cycles() > 0);
     }
 
     #[test]

@@ -495,9 +495,10 @@ pub trait Cpu {
 
     /// The clock the run's guest-visible waiting is measured against
     /// ([`crate::runclock`]): the host's unless `--clock-mhz` made it the
-    /// emulated one. Every call returns a handle on the same clock, so the
-    /// timers and the run loop share it with the backend that publishes the
-    /// cycles.
+    /// emulated one. A backend with an emulated clock returns handles on the
+    /// same one every time, so the timers and the run loop share it with the
+    /// backend that publishes the cycles; one without returns a fresh host
+    /// clock, which is the same thing.
     fn run_clock(&self) -> crate::runclock::RunClock {
         crate::runclock::RunClock::host()
     }

@@ -2302,9 +2302,17 @@ fn wait_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
             && crate::hostterm::stdin_is_raw()
         {
             let deadline = ctx.timers.earliest_deadline();
-            if deadline.is_none_or(|d| ctx.timers.now() < d)
-                && crate::hostterm::wait_for_console_input_until(deadline)
-            {
+            // Under `--clock-mhz` the deadline is in emulated time, which the
+            // terminal wait (a host-time poll) cannot be given, and which does
+            // not pass while the guest waits: skip it and let the timer fire,
+            // the clock jumping to it. With no timer pending there is
+            // nothing to fire and the console is the only thing that can wake
+            // the task, on the host's time.
+            let wait_on_console = match deadline {
+                None => true,
+                Some(d) => !ctx.timers.is_emulated() && ctx.timers.now() < d,
+            };
+            if wait_on_console && crate::hostterm::wait_for_console_input_until(deadline) {
                 crate::hostterm::pump_console_breaks_now();
                 fold_pending_host_break(ctx.mem, ctx.tasks);
                 continue;
@@ -3251,6 +3259,11 @@ impl PendingTimers {
     /// ([`crate::cpu::Cpu::run_clock`]).
     pub(crate) fn set_clock(&mut self, clock: crate::runclock::RunClock) {
         self.clock = clock;
+    }
+
+    /// Whether the run's clock is the emulated one (`--clock-mhz`).
+    pub(crate) fn is_emulated(&self) -> bool {
+        self.clock.is_emulated()
     }
 
     /// The time now on this run's clock ([`crate::runclock`]): what every
