@@ -164,6 +164,9 @@ pub struct WavSink {
     rate: u32,
     data_bytes: u64,
     since_patch: u64,
+    /// The first write that failed (the disk is full, say), reported by
+    /// [`AudioSink::finish`] since [`AudioSink::submit`] cannot.
+    failed: Option<io::Error>,
 }
 
 impl WavSink {
@@ -177,6 +180,7 @@ impl WavSink {
             rate: 0,
             data_bytes: 0,
             since_patch: 0,
+            failed: None,
         })
     }
 
@@ -221,23 +225,43 @@ impl AudioSink for WavSink {
     }
 
     fn submit(&mut self, samples: &[i16]) {
+        if self.failed.is_some() {
+            return;
+        }
         let mut bytes = Vec::with_capacity(samples.len() * 2);
         for sample in samples {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
-        if self.out.write_all(&bytes).is_err() {
+        if let Err(error) = self.out.write_all(&bytes) {
+            self.failed = Some(error);
             return;
         }
         self.data_bytes += bytes.len() as u64;
         self.since_patch += bytes.len() as u64;
         if self.rate != 0 && self.since_patch >= u64::from(self.rate) * 4 {
             self.since_patch = 0;
-            let _ = self.patch();
+            if let Err(error) = self.patch() {
+                self.failed = Some(error);
+            }
         }
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        self.patch()
+        let patched = self.patch();
+        match self.failed.take() {
+            Some(error) => Err(error),
+            None => patched,
+        }
+    }
+}
+
+impl Drop for WavSink {
+    /// A sink dropped without [`AudioSink::finish`], when a run ends in an
+    /// error, still leaves a file with its sizes in the header.
+    fn drop(&mut self) {
+        if self.failed.is_none() {
+            let _ = self.patch();
+        }
     }
 }
 
@@ -505,7 +529,14 @@ fn alloc_audio_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
         ctx.cpu.set_data_register(DataRegister(0), AHISF_ERROR);
         return Ok(());
     }
-    let (_, rate) = nearest_rate(ctx.mem.read_u32(ac + AC_MIX_FREQ));
+    // Once the sink has started at a rate it keeps it (a WAV file has one),
+    // and a later allocation is rounded to that rate: "the nearest value
+    // that your hardware supports" is, for it, just the one.
+    let rate = if ctx.dos.audio.started {
+        ctx.dos.audio.stats.rate
+    } else {
+        nearest_rate(ctx.mem.read_u32(ac + AC_MIX_FREQ)).1
+    };
     ctx.mem.write_u32(ac + AC_MIX_FREQ, rate);
     ctx.dos.audio.alloc = Some(Alloc { ac });
     ctx.cpu.set_data_register(
@@ -577,8 +608,11 @@ fn start_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
 
 fn start_pump<C: Cpu>(ctx: &mut HandlerContext<'_, C>, ac: u32) -> u32 {
     // A pump still winding down from an earlier Stop is let go: it finds
-    // itself stale at its next wake and ends.
+    // itself stale at its next wake and ends, and its buffer is freed now.
     stop_pump(ctx);
+    if let Some(old) = ctx.dos.audio.pump.take() {
+        let _ = ctx.heap.free(old.block);
+    }
     let rate = ctx.mem.read_u32(ac + AC_MIX_FREQ);
     let size = ctx.mem.read_u32(ac + AC_BUFF_SIZE);
     if rate == 0 || size == 0 {
@@ -898,8 +932,12 @@ fn finish_pass<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
     let audio = &mut ctx.dos.audio;
     let pump = audio.pump.as_mut().expect("pass_ac found it");
     let frames = pump.frames;
+    // A pass of no frames (the host left `ahiac_BuffSamples` at 0) would be
+    // due at once, again and again, and the pump would never let another task
+    // run: it takes at least a millisecond.
     let period =
-        Duration::from_nanos((u128::from(frames) * 1_000_000_000 / u128::from(rate)) as u64);
+        Duration::from_nanos((u128::from(frames) * 1_000_000_000 / u128::from(rate)) as u64)
+            .max(Duration::from_millis(1));
     let due = pump.next.unwrap_or(now);
     if now > due + period {
         audio.stats.late_passes += 1;
@@ -1020,6 +1058,37 @@ mod tests {
             &bytes[44..],
             &[1, 0, 255, 255, 0, 1, 0, 255, 255, 127, 0, 128]
         );
+    }
+
+    #[test]
+    fn a_wav_sink_dropped_without_finish_still_leaves_a_sized_file() {
+        let dir = std::env::temp_dir().join(format!("volamos-wav-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("drop.wav");
+        let mut sink = WavSink::create(&path).unwrap();
+        sink.start(8000).unwrap();
+        sink.submit(&[1, 2, 3, 4]);
+        drop(sink);
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 8);
+        assert_eq!(bytes.len(), 44 + 8);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_wav_sink_that_cannot_write_says_so_when_it_finishes() {
+        // /dev/full accepts the open and fails every write.
+        let mut sink = WavSink {
+            path: PathBuf::from("/dev/full"),
+            out: BufWriter::new(File::create("/dev/full").unwrap()),
+            rate: 8000,
+            data_bytes: 0,
+            since_patch: 0,
+            failed: None,
+        };
+        sink.submit(&vec![0i16; 1 << 16]);
+        assert!(sink.finish().is_err());
     }
 
     #[test]

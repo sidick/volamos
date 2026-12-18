@@ -234,8 +234,10 @@ int main(void)
 
     /* The driver can be allocated again once freed. */
     ac2->ahiac_MixFreq = 22050;
-    printf("AllocAudio after FreeAudio: error=%d\n",
+    printf("AllocAudio after FreeAudio: error=%d",
            !!(AHIsub_AllocAudio(NULL, ac2) & AHISF_ERROR));
+    /* The sink runs at the first rate, so asking for 22050 Hz again gets that. */
+    printf(", asked 22050 Hz, got %lu\n", (unsigned long)ac2->ahiac_MixFreq);
     AHIsub_FreeAudio(ac2);
     CloseLibrary(AHIsubBase);
     FreeVec(ac);

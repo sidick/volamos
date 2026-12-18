@@ -56,7 +56,7 @@ passes: player ok, pre-timer ok, mixer ok, post-timer ok
 third pass skipped: yes
 frames mixed: 21609
 passes 50
-AllocAudio after FreeAudio: error=0
+AllocAudio after FreeAudio: error=0, asked 22050 Hz, got 44100
 ";
 
 /// The samples the fixture's mixer writes: left `i * 97 % 20001 - 10000`, right the
