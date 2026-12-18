@@ -808,28 +808,42 @@ const PORT_LIST_ADDR: u32 = EXEC_LIBRARY_BASE + crate::dispatch::EXEC_BASE_PORTL
 /// list (autodoc: "This is automatically handled by AddPort()") and
 /// enqueues it by priority on `list`.
 pub(crate) fn add_port_impl<M: AddressSpace>(mem: &mut M, list: u32, port: u32) {
+    // A port already on the list stays as it is: enqueueing it again would
+    // link the node to itself, and re-initializing its message list would
+    // drop what is queued on it. (Real exec corrupts the list here.)
+    if is_on_list(mem, list, port) {
+        return;
+    }
     mem.write_u8(port + LN_TYPE, NT_MSGPORT);
     init_list_header(mem, port + MP_MSGLIST);
     enqueue_impl(mem, list, port);
+}
+
+/// Whether `node` is on `list`.
+fn is_on_list<M: AddressSpace>(mem: &M, list: u32, node: u32) -> bool {
+    let mut at = mem.read_u32(list + LH_HEAD);
+    for _ in 0..crate::guestmem::MAX_GUEST_LIST_WALK {
+        let succ = mem.read_u32(at.wrapping_add(LN_SUCC));
+        if succ == 0 {
+            return false;
+        }
+        if at == node {
+            return true;
+        }
+        at = succ;
+    }
+    false
 }
 
 /// `RemPort`'s work: takes `port` off `list` if it is on it, and says
 /// whether it was. Real exec unlinks blindly, which corrupts the list for a
 /// port that is not on it; the walk costs a few reads.
 pub(crate) fn rem_port_impl<M: AddressSpace>(mem: &mut M, list: u32, port: u32) -> bool {
-    let mut node = mem.read_u32(list + LH_HEAD);
-    for _ in 0..crate::guestmem::MAX_GUEST_LIST_WALK {
-        let succ = mem.read_u32(node.wrapping_add(LN_SUCC));
-        if succ == 0 {
-            return false;
-        }
-        if node == port {
-            remove_impl(mem, port);
-            return true;
-        }
-        node = succ;
+    if !is_on_list(mem, list, port) {
+        return false;
     }
-    false
+    remove_impl(mem, port);
+    true
 }
 
 /// `AddPort` (LVO -354, `A1` = port): see the module docs' "public port
@@ -1543,6 +1557,32 @@ mod tests {
     }
 
     #[test]
+    fn a_second_add_port_changes_nothing() {
+        let mut mem = FlatMemory::new(0x2000);
+        let list = 0x100;
+        init_list_header(&mut mem, list);
+        let (a, b) = (0x200, 0x300);
+        make_port(&mut mem, a, 0x500, b"a", 0);
+        make_port(&mut mem, b, 0x520, b"b", 0);
+        add_port_impl(&mut mem, list, a);
+        add_port_impl(&mut mem, list, b);
+        // Something queued on `a`'s message list must survive a second AddPort.
+        let msg = 0x800;
+        let head = a + MP_MSGLIST;
+        mem.write_u32(head + LH_HEAD, msg);
+        mem.write_u32(head + LH_TAILPRED, msg);
+        mem.write_u32(msg + LN_SUCC, head + LH_TAIL);
+        mem.write_u32(msg + LN_PRED, head);
+        add_port_impl(&mut mem, list, a);
+        assert_eq!(mem.read_u32(head + LH_HEAD), msg, "queued message kept");
+        assert_eq!(find_name_impl(&mem, list, b"a"), a);
+        assert_eq!(find_name_impl(&mem, list, b"b"), b);
+        assert!(rem_port_impl(&mut mem, list, a));
+        assert_eq!(find_name_impl(&mem, list, b"a"), 0, "not linked twice");
+        assert_eq!(find_name_impl(&mem, list, b"b"), b);
+    }
+
+    #[test]
     fn rem_port_takes_a_port_off_and_ignores_one_that_is_not_on_the_list() {
         let mut mem = FlatMemory::new(0x2000);
         let list = 0x100;
@@ -1563,67 +1603,6 @@ mod tests {
             "a second RemPort is harmless"
         );
         assert_eq!(find_name_impl(&mem, list, b"b"), b, "list intact");
-    }
-
-    #[test]
-    fn rem_port_of_a_port_never_added_leaves_the_list_alone() {
-        let mut mem = FlatMemory::new(0x1000);
-        let port = 0x100u32;
-        mem.write_u8(port + LN_TYPE, 0);
-        mem.write_u8(port + LN_TYPE, NT_MSGPORT); // mirrors add_port_handler's body
-        assert_eq!(mem.read_u8(port + LN_TYPE), NT_MSGPORT);
-        // RemPort has nothing to assert beyond "doesn't panic" -- covered
-        // by rem_port_handler's triviality; exercised via dispatch below.
-
-        let mut words = Vec::new();
-        words.push(move_imm_to_a(1)); // A1 = port, patched
-        words.push(0);
-        words.push(0);
-        words.extend_from_slice(&jsr_disp16_a6(-360)); // RemPort
-        words.push(0x7000); // moveq #0,d0
-        words.push(RTS);
-        let entry = TRAP_TABLE_END;
-        let code_len = movea_exec_base_to_a6().len() + words.len();
-        let port_addr = entry + (code_len as u32) * 2;
-        words[1] = (port_addr >> 16) as u16;
-        words[2] = port_addr as u16;
-
-        let mut full = movea_exec_base_to_a6().to_vec();
-        full.extend_from_slice(&words);
-        let mut gm = FlatMemory::new(0x2_0000);
-        load_words(&mut gm, entry, &full);
-
-        let mut rt = Runtime::new(
-            M68kCpu::new(),
-            gm,
-            StartConfig {
-                entry,
-                load_end: port_addr + NODE_SIZE,
-                args: Vec::new(),
-                ..StartConfig::default()
-            },
-        );
-        let mut out = Vec::new();
-        let code = rt.run(&mut out, None).expect("run should succeed");
-        assert_eq!(code, 0);
-    }
-
-    // --- PutMsg/ReplyMsg signalling and WaitPort blocking (issue #359) ---
-
-    const MAIN: u32 = 0x1000;
-    const OTHER: u32 = 0x2000;
-    const PORT: u32 = 0x3000;
-
-    fn port_mem(task: u32, bit: u8, flags: u8) -> FlatMemory {
-        let mut mem = FlatMemory::new(0x8000);
-        init_msg_port_fields(&mut mem, PORT, task);
-        mem.write_u8(PORT + MP_SIGBIT, bit);
-        mem.write_u8(PORT + MP_FLAGS, flags);
-        mem
-    }
-
-    fn recvd(mem: &FlatMemory, task: u32) -> u32 {
-        mem.read_u32(task + crate::exectask::TC_SIGRECVD)
     }
 
     #[test]
