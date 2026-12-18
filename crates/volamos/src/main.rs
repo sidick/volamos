@@ -3540,7 +3540,8 @@ fn audio_sink_name(opts: &Options) -> &'static str {
     match (opts.audio_wav.is_some(), opts.audio_live) {
         (true, true) => "wav+host",
         (false, true) => "host",
-        _ => "wav",
+        (true, false) => "wav",
+        (false, false) => "none",
     }
 }
 

@@ -48,6 +48,9 @@ pub struct LiveRing {
     capacity: usize,
     prefill: usize,
     playing: bool,
+    /// Playback has started at least once, so waiting for the buffer is a
+    /// gap and not the start.
+    started_once: bool,
     starved: bool,
     /// The driver has delivered its last buffer: running dry after that is
     /// the end of the audio, not an underrun.
@@ -66,6 +69,7 @@ impl LiveRing {
             capacity: (rate_f * CAPACITY_SECONDS).ceil() as usize,
             prefill: (rate_f * PREFILL_SECONDS).ceil() as usize,
             playing: false,
+            started_once: false,
             starved: false,
             ended: false,
             counters: LiveCounters::default(),
@@ -93,15 +97,28 @@ impl LiveRing {
         if !self.playing {
             if self.frames.len() < self.prefill {
                 out.fill([0.0; 2]);
+                // Waiting for the buffer to refill after it ran dry is
+                // silence played where audio was due.
+                if self.started_once && !self.ended {
+                    self.counters.underrun_frames += out.len() as u64;
+                }
                 return;
             }
             self.playing = true;
+            self.started_once = true;
         }
         let step = f64::from(self.rate) / f64::from(device_rate.max(1));
         let to_f32 = |s: i16| f32::from(s) / 32768.0;
         for frame in out.iter_mut() {
-            // Interpolating between frames[0] and frames[1] needs both.
+            // Interpolating between frames[0] and frames[1] needs both; the
+            // last frame of the audio is played as it is.
             if self.frames.len() < 2 {
+                if self.ended
+                    && let Some(last) = self.frames.pop_front()
+                {
+                    *frame = [to_f32(last[0]), to_f32(last[1])];
+                    continue;
+                }
                 *frame = [0.0; 2];
                 if !self.ended {
                     if !self.starved {
@@ -109,6 +126,9 @@ impl LiveRing {
                         self.counters.underruns += 1;
                     }
                     self.counters.underrun_frames += 1;
+                    // Played again only once it has refilled, so a driver
+                    // that is a little late is one gap and not a stutter.
+                    self.playing = false;
                 }
                 continue;
             }
@@ -230,10 +250,44 @@ mod tests {
         // More missing frames in the same run are the same underrun.
         ring.pull(&mut out, 1000);
         assert_eq!(ring.counters().underruns, 1);
-        // Fed again, and starved again: a second one.
+        // Fed again past the prefill, and starved again: a second one.
         ring.push(&ramp(60));
         ring.pull(&mut out, 1000);
         assert_eq!(ring.counters().underruns, 2);
+    }
+
+    #[test]
+    fn after_running_dry_it_waits_for_the_buffer_to_refill_instead_of_stuttering() {
+        let mut ring = LiveRing::new(1000);
+        ring.push(&ramp(60));
+        let mut out = [[0.0f32; 2]; 100];
+        ring.pull(&mut out, 1000); // runs dry: one underrun
+        assert_eq!(ring.counters().underruns, 1);
+        // A little arrives, under the 50-frame prefill: it is held, silence is
+        // played, and that is not another underrun.
+        ring.push(&[1000i16; 60]); // 30 frames
+        let mut quiet = [[1.0f32; 2]; 10];
+        ring.pull(&mut quiet, 1000);
+        assert!(quiet.iter().all(|f| *f == [0.0, 0.0]));
+        assert_eq!(ring.counters().underruns, 1);
+        // Once it has refilled, it plays again.
+        ring.push(&[1000i16; 60]); // 30 more
+        let mut again = [[0.0f32; 2]; 4];
+        ring.pull(&mut again, 1000);
+        assert!((again[1][0] - 1000.0 / 32768.0).abs() < 1e-6, "{again:?}");
+    }
+
+    #[test]
+    fn the_last_frame_of_the_audio_is_played() {
+        let mut ring = LiveRing::new(1000);
+        ring.push(&ramp(3));
+        ring.set_ended(true);
+        let mut out = [[0.0f32; 2]; 4];
+        ring.pull(&mut out, 1000);
+        // Frames 0, 1 and 2 of the ramp, then silence.
+        assert!((out[2][0] - 2.0 / 32768.0).abs() < 1e-7, "{out:?}");
+        assert_eq!(out[3], [0.0, 0.0]);
+        assert_eq!(ring.buffered(), 0);
     }
 
     #[test]

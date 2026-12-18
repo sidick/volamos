@@ -168,20 +168,40 @@ pub trait AudioSink: Send {
 /// every buffer.
 pub struct TeeSink {
     sinks: Vec<Box<dyn AudioSink>>,
+    /// What the sinks that failed to start said: they are dropped, the others
+    /// carry on, and [`AudioSink::finish`] reports these.
+    failed: Vec<String>,
 }
 
 impl TeeSink {
     /// A sink that feeds all of `sinks`.
     pub fn new(sinks: Vec<Box<dyn AudioSink>>) -> Self {
-        Self { sinks }
+        Self {
+            sinks,
+            failed: Vec::new(),
+        }
     }
 }
 
 impl AudioSink for TeeSink {
     fn start(&mut self, rate: u32) -> io::Result<()> {
-        // All are started, so none is left half set up; the first error wins.
-        let results: Vec<io::Result<()>> = self.sinks.iter_mut().map(|s| s.start(rate)).collect();
-        results.into_iter().collect()
+        // A sink that cannot start (no audio device, say) is left out and
+        // said so; the others carry on, so a WAV file is still made.
+        let mut kept = Vec::new();
+        for mut sink in std::mem::take(&mut self.sinks) {
+            match sink.start(rate) {
+                Ok(()) => kept.push(sink),
+                Err(error) => {
+                    eprintln!("volamos: audio: {error}");
+                    self.failed.push(error.to_string());
+                }
+            }
+        }
+        self.sinks = kept;
+        if self.sinks.is_empty() {
+            return Err(io::Error::other(self.failed.join("; ")));
+        }
+        Ok(())
     }
 
     fn submit(&mut self, samples: &[i16]) {
@@ -191,8 +211,17 @@ impl AudioSink for TeeSink {
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        let results: Vec<io::Result<()>> = self.sinks.iter_mut().map(|s| s.finish()).collect();
-        results.into_iter().collect()
+        let mut errors = std::mem::take(&mut self.failed);
+        for sink in &mut self.sinks {
+            if let Err(error) = sink.finish() {
+                errors.push(error.to_string());
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(errors.join("; ")))
+        }
     }
 
     fn input_ended(&mut self, ended: bool) {
@@ -768,9 +797,6 @@ fn stop_pump<C: Cpu>(ctx: &mut HandlerContext<'_, C>) {
     {
         pump.stopping = true;
         let task = pump.task;
-        if let Some(sink) = ctx.dos.audio.sink.as_mut() {
-            sink.input_ended(true);
-        }
         ctx.timers.remove_delay(task);
         ctx.tasks.wake_task(task);
     }
@@ -891,6 +917,11 @@ fn retire_pump<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32) {
         && let Some(pump) = ctx.dos.audio.pump.take()
     {
         let _ = ctx.heap.free(pump.block);
+        // The last buffer is delivered: a device that runs dry now has
+        // reached the end of the audio.
+        if let Some(sink) = ctx.dos.audio.sink.as_mut() {
+            sink.input_ended(true);
+        }
     }
 }
 
@@ -1129,19 +1160,36 @@ mod tests {
             fail_start: false,
         };
         let mut tee = TeeSink::new(vec![Box::new(a), Box::new(b)]);
-        // The first sink failing to start does not stop the second from starting.
-        assert!(tee.start(44100).is_err());
+        // The first sink failing to start leaves it out; the second carries on,
+        // and the failure is reported at the end.
+        tee.start(44100).unwrap();
         tee.submit(&[1, 2, 3, 4]);
         tee.input_ended(true);
-        tee.finish().unwrap();
-        let expected = ["start 44100", "submit 4", "ended true", "finish"];
-        assert_eq!(*a_log.lock().unwrap(), expected);
-        assert_eq!(*b_log.lock().unwrap(), expected);
+        let error = tee.finish().unwrap_err();
+        assert!(error.to_string().contains("no device"), "{error}");
+        assert_eq!(*a_log.lock().unwrap(), ["start 44100"]);
+        assert_eq!(
+            *b_log.lock().unwrap(),
+            ["start 44100", "submit 4", "ended true", "finish"]
+        );
+        // Only the sink still in the tee counts.
         let c = tee.counters();
         assert_eq!(
             (c.underruns, c.underrun_frames, c.overruns, c.overrun_frames),
-            (3, 15, 3, 7)
+            (2, 5, 3, 7)
         );
+    }
+
+    #[test]
+    fn a_tee_whose_sinks_all_fail_to_start_fails() {
+        let log = std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default();
+        let only = Recorder {
+            log,
+            counters: SinkCounters::default(),
+            fail_start: true,
+        };
+        let mut tee = TeeSink::new(vec![Box::new(only)]);
+        assert!(tee.start(8000).is_err());
     }
 
     #[test]
