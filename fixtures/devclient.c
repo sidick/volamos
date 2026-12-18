@@ -49,6 +49,11 @@ int main(void)
     CloseDevice((struct IORequest *)b);
     check("expunged after the last close", FindName(&SysBase->DeviceList, "test.device") == NULL);
 
+    check("open by path loads it", OpenDevice("DEVS:test.device", 0, (struct IORequest *)a, 0) == 0);
+    check("open by name finds the same device", OpenDevice("test.device", 0, (struct IORequest *)b, 0) == 0 && b->io_Device == a->io_Device);
+    CloseDevice((struct IORequest *)a);
+    CloseDevice((struct IORequest *)b);
+
     check("a second load works", OpenDevice("test.device", 0, (struct IORequest *)a, 0) == 0);
     CloseDevice((struct IORequest *)a);
 

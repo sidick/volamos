@@ -692,9 +692,16 @@ impl OpenKind {
     fn key(self, name: &str) -> String {
         match self {
             OpenKind::Library => name.to_string(),
-            OpenKind::Device { .. } => device_key(name),
+            OpenKind::Device { .. } => device_key(device_leaf(name)),
         }
     }
+}
+
+/// A device's name as `DeviceList` knows it: the part of what `OpenDevice`
+/// was given after any volume or directory (`DEVS:x.device` is `x.device`),
+/// so that opening by path and by bare name find the same loaded device.
+fn device_leaf(name: &str) -> &str {
+    name.rsplit([':', '/']).next().unwrap_or(name)
 }
 
 /// The key a loaded device is kept under in the library registry.
@@ -1182,7 +1189,7 @@ pub fn open_device<C: Cpu>(
     ioreq: u32,
     flags: u32,
 ) -> Result<DeviceOpen, DispatchError> {
-    let key = device_key(name);
+    let key = device_key(device_leaf(name));
     if let Some((base, LibraryKind::Loaded)) = ctx.registry.lookup(&key) {
         let caller_a6 = ctx.cpu.address_register(AddressRegister(6));
         start_device_open(ctx, name, base, unit, ioreq, flags, caller_a6)?;
@@ -1674,6 +1681,7 @@ fn rem_library_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     let Some(name) = ctx
         .registry
         .loaded_library_by_base(base)
+        .filter(|name| !name.starts_with(DEVICE_KEY_PREFIX))
         .map(str::to_string)
     else {
         return Ok(());

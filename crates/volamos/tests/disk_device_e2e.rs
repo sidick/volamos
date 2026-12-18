@@ -55,7 +55,7 @@ fn a_device_loads_opens_closes_and_expunges() {
     let (stdout, stderr, ok) = run_client(&dir.0);
     assert!(ok, "stdout: {stdout}\nstderr: {stderr}");
     assert!(!stdout.contains("FAILED"), "{stdout}");
-    assert_eq!(stdout.matches(": ok").count(), 15, "{stdout}");
+    assert_eq!(stdout.matches(": ok").count(), 17, "{stdout}");
     assert!(
         stderr.contains("device \"test.device\" unit 0 -> opened (loaded from disk)"),
         "{stderr}"

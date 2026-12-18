@@ -1226,8 +1226,9 @@ fn create_task<M: AddressSpace>(
     Some(task)
 }
 
-/// Gives a new process's `pr_MsgPort` a real signal bit, as dos.library's
-/// process startup does with an `AllocSignal(-1)` (the highest free bit):
+/// Gives a new process's `pr_MsgPort` a real signal bit (the highest free
+/// one, as `AllocSignal(-1)` picks; which bit real dos.library picks is not
+/// verified, and nothing but "a bit a `PutMsg` can raise" is relied on):
 /// a process that waits on its own port, as ARI's `ahi.device` puller does
 /// (`1 << pr_MsgPort.mp_SigBit` in its `Wait`, a `PutMsg` to
 /// `&process->pr_MsgPort` from its opener), needs a bit that a `PutMsg` can

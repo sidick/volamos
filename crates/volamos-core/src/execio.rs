@@ -474,9 +474,10 @@ fn is_complete<M: AddressSpace + ?Sized>(mem: &M, ioreq: u32) -> bool {
 /// `exec.library`'s `OpenDevice` (LVO -444: `A0` = device name, `D0` =
 /// unit, `A1` = `struct IORequest*`, `D1` = flags). `D0` = `io_Error`.
 ///
-/// Calls the named device's `Open`; a name no device is registered under
-/// fails with `IOERR_OPENFAIL`, "device/unit failed to open", what real
-/// exec reports for a device it cannot find. `timer.device` and
+/// Calls the named device's `Open`; a name that is not one of ours is looked
+/// for on disk, `DEVS:<name>` ([`crate::execlib::open_device`]), and fails
+/// with `IOERR_OPENFAIL`, "device/unit failed to open", what real exec
+/// reports for a device it cannot find. `timer.device` and
 /// `console.device`'s library unit open (see their drivers); every other
 /// device is one this runtime genuinely can't back (a console window, a
 /// serial port...), the same "no real handler processes" scope boundary
@@ -528,7 +529,8 @@ fn open_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 
 /// `exec.library`'s `CloseDevice` (LVO -450: `A1` = `struct
 /// IORequest*`). No return value. Calls the device's `Close` if
-/// `io_Device` is a registered device, and is a no-op otherwise: real
+/// `io_Device` is a registered device or one loaded from disk
+/// ([`crate::execlib::begin_close_device`]), and is a no-op otherwise: real
 /// callers close a request whose `OpenDevice` failed (the real `C:/Date`
 /// does exactly that on its own failure path). After the device's `Close`,
 /// `io_Device` and `io_Unit` are set to -1, as AROS's
