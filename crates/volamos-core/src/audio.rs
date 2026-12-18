@@ -131,6 +131,21 @@ const AC_POST_TIMER: u32 = 76;
 /// `struct Hook`'s `h_Entry`.
 const HOOK_ENTRY: u32 = 8;
 
+/// What a sink counted that the listener would notice: audio the device
+/// wanted and the driver had not delivered, and audio the driver delivered
+/// that did not fit. A file has neither.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SinkCounters {
+    /// Runs of missing frames, played as silence.
+    pub underruns: u64,
+    /// The frames of silence in them.
+    pub underrun_frames: u64,
+    /// Buffers that were dropped for want of room.
+    pub overruns: u64,
+    /// The frames dropped in them.
+    pub overrun_frames: u64,
+}
+
 /// Where the audio goes: what the driver's "hardware" is.
 pub trait AudioSink: Send {
     /// Playback starts at `rate` Hz, 16-bit stereo.
@@ -139,6 +154,64 @@ pub trait AudioSink: Send {
     fn submit(&mut self, samples: &[i16]);
     /// Playback is over for good: flush and close.
     fn finish(&mut self) -> io::Result<()>;
+    /// What was counted so far; nothing, for a sink that cannot fall behind.
+    fn counters(&self) -> SinkCounters {
+        SinkCounters::default()
+    }
+    /// The driver has stopped (`ended`) or started again (`!ended`): a device
+    /// that runs dry after the last buffer has reached the end of the audio,
+    /// not fallen behind. A file does not care.
+    fn input_ended(&mut self, _ended: bool) {}
+}
+
+/// Several sinks at once (`--audio` and `--audio-wav` together): each gets
+/// every buffer.
+pub struct TeeSink {
+    sinks: Vec<Box<dyn AudioSink>>,
+}
+
+impl TeeSink {
+    /// A sink that feeds all of `sinks`.
+    pub fn new(sinks: Vec<Box<dyn AudioSink>>) -> Self {
+        Self { sinks }
+    }
+}
+
+impl AudioSink for TeeSink {
+    fn start(&mut self, rate: u32) -> io::Result<()> {
+        // All are started, so none is left half set up; the first error wins.
+        let results: Vec<io::Result<()>> = self.sinks.iter_mut().map(|s| s.start(rate)).collect();
+        results.into_iter().collect()
+    }
+
+    fn submit(&mut self, samples: &[i16]) {
+        for sink in &mut self.sinks {
+            sink.submit(samples);
+        }
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        let results: Vec<io::Result<()>> = self.sinks.iter_mut().map(|s| s.finish()).collect();
+        results.into_iter().collect()
+    }
+
+    fn input_ended(&mut self, ended: bool) {
+        for sink in &mut self.sinks {
+            sink.input_ended(ended);
+        }
+    }
+
+    fn counters(&self) -> SinkCounters {
+        self.sinks.iter().fold(SinkCounters::default(), |sum, s| {
+            let c = s.counters();
+            SinkCounters {
+                underruns: sum.underruns + c.underruns,
+                underrun_frames: sum.underrun_frames + c.underrun_frames,
+                overruns: sum.overruns + c.overruns,
+                overrun_frames: sum.overrun_frames + c.overrun_frames,
+            }
+        })
+    }
 }
 
 /// Discards everything: audio with nowhere to go.
@@ -280,6 +353,9 @@ pub struct AudioStats {
     pub late_passes: u64,
     /// Passes whose buffer was not 16-bit stereo, played as silence.
     pub format_errors: u64,
+    /// What the sink counted: audio the device wanted and the driver had not
+    /// delivered (silence played), and audio that did not fit.
+    pub sink: SinkCounters,
     /// The sink failed to start.
     pub sink_error: Option<String>,
 }
@@ -348,10 +424,11 @@ impl AudioState {
     /// Ends the audio: closes the sink and returns the stats. The sink's
     /// error, if it failed to close, is in [`AudioStats::sink_error`].
     pub fn finish(&mut self) -> AudioStats {
-        if let Some(mut sink) = self.sink.take()
-            && let Err(error) = sink.finish()
-        {
-            self.stats.sink_error = Some(error.to_string());
+        if let Some(mut sink) = self.sink.take() {
+            if let Err(error) = sink.finish() {
+                self.stats.sink_error = Some(error.to_string());
+            }
+            self.stats.sink = sink.counters();
         }
         self.enabled = false;
         self.stats.clone()
@@ -652,9 +729,15 @@ fn start_pump<C: Cpu>(ctx: &mut HandlerContext<'_, C>, ac: u32) -> u32 {
         if let Some(sink) = audio.sink.as_mut()
             && let Err(error) = sink.start(rate)
         {
+            // Said now: the program goes on without sound, and the exit
+            // report is a long way off.
+            eprintln!("volamos: audio: {error}");
             audio.stats.sink_error = Some(error.to_string());
         }
         audio.stats.rate = rate;
+    }
+    if let Some(sink) = audio.sink.as_mut() {
+        sink.input_ended(false);
     }
     audio.pump = Some(Pump {
         task,
@@ -685,6 +768,9 @@ fn stop_pump<C: Cpu>(ctx: &mut HandlerContext<'_, C>) {
     {
         pump.stopping = true;
         let task = pump.task;
+        if let Some(sink) = ctx.dos.audio.sink.as_mut() {
+            sink.input_ended(true);
+        }
         ctx.timers.remove_delay(task);
         ctx.tasks.wake_task(task);
     }
@@ -983,6 +1069,79 @@ mod tests {
         ] {
             assert_eq!(canonical_library_name(name), None, "{name}");
         }
+    }
+
+    /// Records what it is given, to see a tee's fan-out.
+    #[derive(Default)]
+    struct Recorder {
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        counters: SinkCounters,
+        fail_start: bool,
+    }
+
+    impl AudioSink for Recorder {
+        fn start(&mut self, rate: u32) -> io::Result<()> {
+            self.log.lock().unwrap().push(format!("start {rate}"));
+            if self.fail_start {
+                return Err(io::Error::other("no device"));
+            }
+            Ok(())
+        }
+        fn submit(&mut self, samples: &[i16]) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("submit {}", samples.len()));
+        }
+        fn finish(&mut self) -> io::Result<()> {
+            self.log.lock().unwrap().push("finish".to_string());
+            Ok(())
+        }
+        fn counters(&self) -> SinkCounters {
+            self.counters
+        }
+        fn input_ended(&mut self, ended: bool) {
+            self.log.lock().unwrap().push(format!("ended {ended}"));
+        }
+    }
+
+    #[test]
+    fn a_tee_gives_every_sink_everything_and_adds_up_their_counters() {
+        let (a_log, b_log) = (Default::default(), Default::default());
+        let a = Recorder {
+            log: std::sync::Arc::clone(&a_log),
+            counters: SinkCounters {
+                underruns: 1,
+                underrun_frames: 10,
+                overruns: 0,
+                overrun_frames: 0,
+            },
+            fail_start: true,
+        };
+        let b = Recorder {
+            log: std::sync::Arc::clone(&b_log),
+            counters: SinkCounters {
+                underruns: 2,
+                underrun_frames: 5,
+                overruns: 3,
+                overrun_frames: 7,
+            },
+            fail_start: false,
+        };
+        let mut tee = TeeSink::new(vec![Box::new(a), Box::new(b)]);
+        // The first sink failing to start does not stop the second from starting.
+        assert!(tee.start(44100).is_err());
+        tee.submit(&[1, 2, 3, 4]);
+        tee.input_ended(true);
+        tee.finish().unwrap();
+        let expected = ["start 44100", "submit 4", "ended true", "finish"];
+        assert_eq!(*a_log.lock().unwrap(), expected);
+        assert_eq!(*b_log.lock().unwrap(), expected);
+        let c = tee.counters();
+        assert_eq!(
+            (c.underruns, c.underrun_frames, c.overruns, c.overrun_frames),
+            (3, 15, 3, 7)
+        );
     }
 
     #[test]
