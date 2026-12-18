@@ -400,51 +400,68 @@ pub struct VirtualFilesDir {
 /// Writes `files` (an Amiga path `NAME:dir/file` and its contents) into a new
 /// private host directory, read-only, laid out as [`VirtualFiles`] says.
 pub fn write_virtual_files(files: &[(&str, &[u8])]) -> std::io::Result<VirtualFilesDir> {
+    write_virtual_files_in(&std::env::temp_dir(), files)
+}
+
+/// [`write_virtual_files`] in the host directory `parent`.
+fn write_virtual_files_in(
+    parent: &Path,
+    files: &[(&str, &[u8])],
+) -> std::io::Result<VirtualFilesDir> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!(
+    let invalid = |reason: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, reason);
+    // Every path is checked before anything is made, so a bad one leaves no
+    // directory behind.
+    let mut layout: Vec<Vec<&str>> = Vec::new();
+    for (amiga_path, _) in files {
+        let Some((_, rest)) = amiga_path.split_once(':') else {
+            return Err(invalid(format!(
+                "virtual file '{amiga_path}' has no volume or assign name"
+            )));
+        };
+        let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
+        if parts.is_empty() {
+            return Err(invalid(format!(
+                "virtual file '{amiga_path}' names no file"
+            )));
+        }
+        if let Some(part) = parts.iter().find(|part| !is_safe_component(part)) {
+            return Err(invalid(format!(
+                "virtual file '{amiga_path}' has an unusable component '{part}'"
+            )));
+        }
+        layout.push(parts);
+    }
+    let root = parent.join(format!(
         "volamos-virtual-{}-{}",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    fs::create_dir_all(&root)?;
-    let mut paths = Vec::new();
-    for (amiga_path, contents) in files {
-        let Some((_, rest)) = amiga_path.split_once(':') else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("virtual file '{amiga_path}' has no volume or assign name"),
-            ));
-        };
-        let mut host = root.clone();
-        for part in rest.split('/').filter(|part| !part.is_empty()) {
-            if !is_safe_component(part) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("virtual file '{amiga_path}' has an unusable component '{part}'"),
-                ));
+    let write = || -> std::io::Result<()> {
+        fs::create_dir_all(&root)?;
+        for ((_, contents), parts) in files.iter().zip(&layout) {
+            let host = parts
+                .iter()
+                .fold(root.clone(), |path, part| path.join(part));
+            if let Some(parent) = host.parent() {
+                fs::create_dir_all(parent)?;
             }
-            host.push(part);
+            fs::write(&host, contents)?;
+            let mut permissions = fs::metadata(&host)?.permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&host, permissions)?;
         }
-        if host == root {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("virtual file '{amiga_path}' names no file"),
-            ));
-        }
-        if let Some(parent) = host.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&host, contents)?;
-        let mut permissions = fs::metadata(&host)?.permissions();
-        permissions.set_readonly(true);
-        fs::set_permissions(&host, permissions)?;
-        paths.push((*amiga_path).to_string());
+        Ok(())
+    };
+    if let Err(error) = write() {
+        let _ = fs::remove_dir_all(&root);
+        return Err(error);
     }
     Ok(VirtualFilesDir {
         files: VirtualFiles {
             root: Some(root.clone()),
-            paths,
+            paths: files.iter().map(|(path, _)| (*path).to_string()).collect(),
         },
         root,
     })
@@ -992,7 +1009,9 @@ impl Vfs {
             return None;
         }
         for virtual_path in &self.config.virtual_files.paths {
-            let (volume, rest) = virtual_path.split_once(':')?;
+            let Some((volume, rest)) = virtual_path.split_once(':') else {
+                continue;
+            };
             if !volume.eq_ignore_ascii_case(&vol_name) {
                 continue;
             }
@@ -1642,6 +1661,50 @@ mod tests {
         );
         assert!(!vfs.is_read_only(&tmp.path().join("Devs/new")));
         let _ = fs::remove_dir_all(&generated.root);
+    }
+
+    #[test]
+    fn a_malformed_virtual_entry_does_not_hide_the_ones_after_it() {
+        let tmp = TempDir::new("virtual-malformed");
+        let (mut vfs, generated) = virtual_vfs(&tmp, "SYS:");
+        let mut files = generated.files.clone();
+        files.paths.insert(0, "no-colon-here".to_string());
+        vfs.config.virtual_files = files;
+        assert!(
+            vfs.resolve("DEVS:AudioModes/VOLAMOS", ResolveMode::MustExist)
+                .is_ok()
+        );
+        let _ = fs::remove_dir_all(&generated.root);
+    }
+
+    #[test]
+    fn a_refused_set_of_virtual_files_leaves_no_directory_behind() {
+        let tmp = TempDir::new("virtual-refused");
+        let result = write_virtual_files_in(
+            tmp.path(),
+            &[
+                ("DEVS:ok/file", b"x".as_slice()),
+                ("DEVS:bad/../file", b"x".as_slice()),
+            ],
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_dir(tmp.path()).unwrap().count(),
+            0,
+            "left something behind"
+        );
+        // And one that fails while writing (a file where a directory is
+        // needed) removes what it had made.
+        let result = write_virtual_files_in(
+            tmp.path(),
+            &[("DEVS:a", b"x".as_slice()), ("DEVS:a/b", b"x".as_slice())],
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_dir(tmp.path()).unwrap().count(),
+            0,
+            "left something behind"
+        );
     }
 
     #[test]
