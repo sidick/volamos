@@ -1605,6 +1605,24 @@ mod tests {
         assert_eq!(find_name_impl(&mem, list, b"b"), b, "list intact");
     }
 
+    // --- PutMsg/ReplyMsg signalling and WaitPort blocking (issue #359) ---
+
+    const MAIN: u32 = 0x1000;
+    const OTHER: u32 = 0x2000;
+    const PORT: u32 = 0x3000;
+
+    fn port_mem(task: u32, bit: u8, flags: u8) -> FlatMemory {
+        let mut mem = FlatMemory::new(0x8000);
+        init_msg_port_fields(&mut mem, PORT, task);
+        mem.write_u8(PORT + MP_SIGBIT, bit);
+        mem.write_u8(PORT + MP_FLAGS, flags);
+        mem
+    }
+
+    fn recvd(mem: &FlatMemory, task: u32) -> u32 {
+        mem.read_u32(task + crate::exectask::TC_SIGRECVD)
+    }
+
     #[test]
     fn put_msg_signals_the_ports_task_with_its_sigbit_359() {
         let mut mem = port_mem(MAIN, 20, PA_SIGNAL);
