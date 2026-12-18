@@ -492,6 +492,15 @@ pub trait Cpu {
     fn clock_hz(&self) -> Option<f64> {
         None
     }
+
+    /// The clock the run's guest-visible waiting is measured against
+    /// ([`crate::runclock`]): the host's unless `--clock-mhz` made it the
+    /// emulated one. Every call returns a handle on the same clock, so the
+    /// timers and the run loop share it with the backend that publishes the
+    /// cycles.
+    fn run_clock(&self) -> crate::runclock::RunClock {
+        crate::runclock::RunClock::host()
+    }
 }
 
 /// A task's FPU registers: eight 80-bit extended values (`sign_exp` and

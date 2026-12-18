@@ -351,6 +351,10 @@ pub struct M68kCpu {
     /// backend's behavior before issue #102: no cycle counting at all,
     /// `run_batch` as always.
     clock_hz: Option<f64>,
+    /// The run's clock ([`crate::runclock`]): emulated time under
+    /// `--clock-mhz`, which this publishes the cycle count to after every
+    /// batch and which adds the idle time skipped while every task waits.
+    clock: crate::runclock::RunClock,
     /// Real m68k cycles consumed so far by [`Self::run_via_cycles`] --
     /// see [`Cpu::emulated_cycles`]. Only advanced while
     /// [`Self::clock_hz`] is `Some`; stays `0` otherwise, matching
@@ -508,6 +512,7 @@ impl M68kCpu {
     /// needed before. Opt-in, for benchmarking only.
     pub fn set_clock_mhz(&mut self, mhz: Option<f64>) {
         self.clock_hz = mhz.map(|mhz| mhz * 1_000_000.0);
+        self.clock.set_hz(self.clock_hz);
     }
 
     /// Flips the `m68k` crate's `CpuCore::emulate_unimplemented_060` flag
@@ -628,6 +633,7 @@ impl M68kCpu {
             core,
             jit: false,
             clock_hz: None,
+            clock: crate::runclock::RunClock::host(),
             cycles: 0,
             instructions: 0,
             limits: None,
@@ -734,7 +740,7 @@ impl M68kCpu {
         }
         if self.allowance == 0 {
             if let Some(deadline) = self.preempt_deadline
-                && std::time::Instant::now() >= deadline
+                && self.clock.now() >= deadline
             {
                 return Err(BatchStop::Preempt);
             }
@@ -1323,6 +1329,7 @@ impl M68kCpu {
             // `FlatMemory` and this -- the owner of the cycle total --
             // folds it in. So does the charge for misaligned accesses.
             self.cycles = self.cycles.saturating_add(mem.take_mem_timing_clocks());
+            self.clock.publish_cycles(self.cycles);
             self.instructions = self
                 .instructions
                 .saturating_add(u64::from(result.instructions));
@@ -1692,7 +1699,9 @@ impl Cpu for M68kCpu {
     }
 
     fn emulated_cycles(&self) -> u64 {
-        self.cycles
+        // The idle time skipped while every task waited is emulated time
+        // too ([`crate::runclock`]).
+        self.cycles.saturating_add(self.clock.idle_cycles())
     }
 
     fn emulated_instructions(&self) -> u64 {
@@ -1718,6 +1727,10 @@ impl Cpu for M68kCpu {
 
     fn clock_hz(&self) -> Option<f64> {
         self.clock_hz
+    }
+
+    fn run_clock(&self) -> crate::runclock::RunClock {
+        self.clock.clone()
     }
 }
 
