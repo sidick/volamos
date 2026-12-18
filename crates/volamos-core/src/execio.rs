@@ -499,7 +499,19 @@ fn open_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     ctx.mem.write_u8(ioreq + LN_TYPE, NT_REPLYMSG);
     let error = match ctx.devices.by_name(&name) {
         Some(driver) => (driver.open)(ctx, ioreq, unit, flags)?,
-        None => IOERR_OPENFAIL,
+        // Not one of ours: a device on disk (issue #629), whose load, init
+        // and `Open` are a state machine of guest calls that finishes the
+        // call, `D0` and `io_Error` and all.
+        None => match crate::execlib::open_device(
+            ctx,
+            &String::from_utf8_lossy(&name),
+            unit,
+            ioreq,
+            flags,
+        )? {
+            crate::execlib::DeviceOpen::Started => return Ok(()),
+            crate::execlib::DeviceOpen::NotFound => IOERR_OPENFAIL,
+        },
     };
     if error != 0 {
         // A failed open leaves no device behind: I/O on the request then
@@ -525,6 +537,15 @@ fn open_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 fn close_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let ioreq = ctx.cpu.address_register(AddressRegister(1));
     let device = ctx.mem.read_u32(ioreq + IO_DEVICE_OFFSET);
+    // A device loaded from disk: its own `Close`, then the request is unbound.
+    if let Some(key) = ctx
+        .registry
+        .loaded_library_by_base(device)
+        .filter(|key| key.starts_with(crate::execlib::DEVICE_KEY_PREFIX))
+        .map(str::to_string)
+    {
+        return crate::execlib::begin_close_device(ctx, &key, device, ioreq);
+    }
     if let Some(driver) = ctx.devices.by_base(device) {
         (driver.close)(ctx, ioreq)?;
         ctx.mem.write_u32(ioreq + IO_DEVICE_OFFSET, u32::MAX);
