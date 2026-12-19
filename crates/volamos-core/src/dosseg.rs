@@ -1783,7 +1783,15 @@ fn strip_redirections(line: &[u8]) -> Result<Option<Redirected>, i32> {
                 if end == i {
                     return Err(crate::dosargs::ERROR_REQUIRED_ARG_MISSING);
                 }
-                let name = guest_name(&line[i..end]).trim_matches('"').to_string();
+                // A quoted name is read as `ReadItem` reads one (its `*`
+                // escapes undone), as the command's own name is.
+                let word = &line[i..end];
+                let name = match crate::dosargs::read_quoted_item(word) {
+                    Some((bytes, used)) if word.starts_with(b"\"") && used == word.len() => {
+                        guest_name(&bytes)
+                    }
+                    _ => guest_name(word).trim_matches('"').to_string(),
+                };
                 i = end;
                 let redirect = if name.eq_ignore_ascii_case("NIL:") {
                     Redirect::Nil
@@ -3638,10 +3646,13 @@ mod tests {
         assert_eq!(r.output, file("out", false));
         let r = redirected("cmd >one >two").unwrap();
         assert_eq!(r.output, file("two", false));
-        // A quoted name keeps its spaces and loses its quotes.
+        // A quoted name keeps its spaces and loses its quotes, and its `*`
+        // escapes are undone.
         let r = redirected(r#"cmd >"my file""#).unwrap();
         assert_eq!(r.output, file("my file", false));
         assert_eq!(r.command, b"cmd");
+        let r = redirected(r#"cmd >"a*"b""#).unwrap();
+        assert_eq!(r.output, file(r#"a"b"#, false));
     }
 
     #[test]

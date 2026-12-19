@@ -149,8 +149,8 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `>`). A redirected command runs as a process of the same run, like the
   guest-handler case above, and the caller waits for it (`Execute()` answers
   `DOSTRUE` once it ran, whatever it returned). A name missing after an operator
-  fails the call with `-1` and `IoErr` 116, and a file that cannot be opened with
-  its own error. Only redirection: `;`, `if` and the Shell's other line syntax
+  fails `SystemTagList()` with `-1` and `IoErr` 116 (`Execute()` with `DOSFALSE`), and
+  a file that cannot be opened fails it with its own error. Only redirection: `;`, `if` and the Shell's other line syntax
   are not parsed.
 - Locks and directory traversal: `Lock`/`UnLock`/`DupLock`/
   `DupLockFromFH`/`OpenFromLock`/`Examine`/`ExamineFH`/`ExNext`/`ExAll`/
