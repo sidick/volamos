@@ -319,25 +319,21 @@ pub const LVO_PUTSTR: i32 = -948;
 ///                     handlers register LVOs as negative as -1356 off
 ///                     DOS_LIBRARY_BASE; 0x0C00 - 1356 = 0x06CC)
 /// 0x0C00             DOS_LIBRARY_BASE
-/// 0x0C00 .. 0x0FAC   headroom above dos.library's jump table, below
+/// 0x0C00 .. 0x0DB4   headroom above dos.library's jump table, below
 ///                     utility.library's
-/// 0x0FAC .. 0x1000   utility.library's registered LVOs (T17: lowest is
-///                     ToLower at -180 = 0x1000 - 180 = 0x0FAC; ordinary
-///                     headroom below that for any future utility.
-///                     library addition down to about -1024 before it
-///                     would reach dos.library's region)
-/// 0x1000             UTILITY_LIBRARY_BASE
-/// 0x1000 .. 0x104E   headroom above utility.library's jump table, below
-///                     exec.library's (0x104E - 0x1000 = 0x4E bytes --
-///                     enough that the two bases' negative-offset ranges
-///                     never overlap, though this is the tightest gap in
-///                     the map, worth rechecking if either library's
-///                     lowest LVO grows more negative)
-/// 0x104E .. 0x1300   exec.library's registered LVOs (T16 pushed the
-///                     lowest down to FreeVec at -690 = 0x1300 - 690 =
-///                     0x104E; T12's OpenLibrary/OldOpenLibrary/
-///                     CloseLibrary sit at -552/-408/-414, all above
-///                     that)
+/// 0x0DB4 .. 0x0F40   utility.library's LVOs (the whole table, down to
+///                     -396; the lowest registered is well above that)
+/// 0x0F40             UTILITY_LIBRARY_BASE
+/// 0x0F40 .. 0x0F62   utility.library's `struct Library` header
+/// 0x0F62 .. 0x0FCA   headroom, below exec.library's lowest registered
+///                     LVO (`VNewRawDoFmt` at -822 = 0x1300 - 822 =
+///                     0x0FCA, with `TaggedOpenLibrary` at -810 = 0x0FD6).
+///                     utility.library's base used to be 0x1000, whose
+///                     -42 and -54 were those two: `PackBoolTags` ran
+///                     `TaggedOpenLibrary` and returned 0, silently, until
+///                     it was registered and the overlap test caught it.
+///                     Re-check when either library registers deeper LVOs
+/// 0x0FCA .. 0x1300   exec.library's registered LVOs
 /// 0x1300             EXEC_LIBRARY_BASE
 /// 0x1300 .. 0x147A   headroom (below the real struct ExecBase's LibList)
 /// 0x147A .. 0x1488   ExecBase.LibList (a real struct List -- see
@@ -387,14 +383,15 @@ pub const EXEC_LIBRARY_BASE: u32 = 0x1300;
 
 /// Fake `utility.library` base address (T17). Chosen inside the gap
 /// between `dos.library`'s registered LVOs (ending at [`DOS_LIBRARY_BASE`]
-/// = `0x0C00`) and `exec.library`'s lowest registered LVO (`FreeVec` at
-/// `EXEC_LIBRARY_BASE - 690 = 0x104E`) -- see [`EXEC_LIBRARY_BASE`]'s doc
-/// for the full reserved-region memory map. `0x1000` leaves `0x400` bytes
-/// of headroom below it (room for `utility.library` LVOs down to about
-/// `-1024` before ever reaching `dos.library`'s region) and `0x4E` bytes
-/// above it before `exec.library`'s lowest LVO -- collision-free against
-/// both neighbors as currently registered.
-pub const UTILITY_LIBRARY_BASE: u32 = 0x1000;
+/// = `0x0C00`) and `exec.library`'s lowest registered LVO (`VNewRawDoFmt`
+/// at `EXEC_LIBRARY_BASE - 822 = 0x0FCA`) -- see [`EXEC_LIBRARY_BASE`]'s
+/// doc for the full reserved-region memory map. `0x0F40` leaves `0x340`
+/// bytes of room below it (the whole `utility.library` table is `0x18C`
+/// bytes) and its `0x22`-byte header ends well short of exec's lowest
+/// LVO. It was `0x1000`, where exec's `TaggedOpenLibrary` and
+/// `VNewRawDoFmt` were `utility.library`'s `PackBoolTags` and
+/// `FilterTagChanges` slots.
+pub const UTILITY_LIBRARY_BASE: u32 = 0x0F40;
 
 /// The `volamos.audio` AHI driver's library base ([`crate::audio`]), in a
 /// `0x200` chunk of its own, `0x4204`..`0x4404`, past [`BSDSOCKET_LIBRARY_BASE`]'s:
