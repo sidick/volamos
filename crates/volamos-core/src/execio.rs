@@ -402,12 +402,15 @@ pub(crate) fn register_device<C: Cpu + 'static>(
 }
 
 /// The driver for `ioreq`'s `io_Device`, or a loud error naming `call`.
-fn driver_for<C: Cpu>(
+fn driver_for<C: Cpu + 'static>(
     ctx: &HandlerContext<'_, C>,
     ioreq: u32,
     call: IoCall,
 ) -> Result<DeviceDriver<C>, DispatchError> {
     let device = ctx.mem.read_u32(ioreq + IO_DEVICE_OFFSET);
+    if loaded_device(ctx, device) {
+        return Ok(guest_driver(device));
+    }
     ctx.devices.by_base(device).ok_or_else(|| {
         call.fail(format!(
             "request {ioreq:#010x} (command {}) has io_Device {device:#010x}, which is not an \
@@ -417,12 +420,90 @@ fn driver_for<C: Cpu>(
     })
 }
 
+/// Whether `base` is a device loaded from disk (or added with `AddDevice`):
+/// one whose vectors are guest code ([`crate::execlib::open_device`]).
+fn loaded_device<C: Cpu>(ctx: &HandlerContext<'_, C>, base: u32) -> bool {
+    ctx.registry
+        .loaded_library_by_base(base)
+        .is_some_and(|key| key.starts_with(crate::execlib::DEVICE_KEY_PREFIX))
+}
+
+/// The driver for a loaded device: its work is done by calling the device's
+/// own `BeginIO` (`base - 30`) and `AbortIO` (`base - 36`) vectors, and
+/// requests are waited for like any kept request ([`wait_for_reply`]). `Open`
+/// and `Close` never come through here
+/// ([`crate::execlib::open_device`]/[`crate::execlib::begin_close_device`]).
+fn guest_driver<C: Cpu + 'static>(base: u32) -> DeviceDriver<C> {
+    DeviceDriver {
+        name: "loaded device",
+        base,
+        open: |_, _, _, _| Ok(IOERR_OPENFAIL),
+        close: |_, _| Ok(()),
+        begin_io: guest_begin_io::<C>,
+        abort_io: |_, _| Ok(0),
+        wait_io: wait_for_reply::<C>,
+    }
+}
+
+/// Calls a loaded device's `BeginIO` vector with `A1` = the request and `A6`
+/// = the device, on the caller's own stack and task, as exec's `DoIO` and
+/// `SendIO` do. The device decides everything after that: it completes the
+/// request inline (leaving `IOF_QUICK` set if the caller asked for it) or
+/// replies it later, from wherever it likes, with `ReplyMsg`. So this
+/// returns [`BeginIo::Blocked`] -- the caller has nothing more to do to the
+/// request or the CPU -- and the continuation after the vector's `RTS` finishes the call.
+///
+/// `DoIO` then waits unless the device left the request quick. That wait can
+/// block, which a continuation cannot (its `trap_pc` is the continuation
+/// stub), so the continuation arranges for the call itself to run again:
+/// it records the task as waiting on the request, as `DoIO`'s own
+/// re-trap protocol does, and pushes `DoIO`'s stub address as one more
+/// return address, so the post-dispatch `rts` re-enters the `DoIO` trap with
+/// the stack as it was on entry. That second `DoIO` finds the waiter and goes
+/// straight to `WaitIO`'s body.
+fn guest_begin_io<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+    ioreq: u32,
+    call: IoCall,
+) -> Result<BeginIo, DispatchError> {
+    let base = ctx.mem.read_u32(ioreq + IO_DEVICE_OFFSET);
+    let caller_a6 = ctx.cpu.address_register(AddressRegister(6));
+    let retrap_pc = ctx.trap_pc;
+    let waits = call.is_do_io();
+    ctx.cpu.set_address_register(AddressRegister(1), ioreq);
+    ctx.cpu.set_address_register(AddressRegister(6), base);
+    ctx.continuations.trampoline(
+        ctx.cpu,
+        ctx.mem,
+        base.wrapping_sub(30),
+        move |ctx: &mut HandlerContext<'_, C>| {
+            ctx.cpu.set_address_register(AddressRegister(1), ioreq);
+            ctx.cpu.set_address_register(AddressRegister(6), caller_a6);
+            if !waits {
+                return Ok(());
+            }
+            if ctx.mem.read_u8(ioreq + IO_FLAGS_OFFSET) & IOF_QUICK != 0 {
+                let error = ctx.mem.read_u8(ioreq + IO_ERROR_OFFSET) as i8;
+                ctx.cpu
+                    .set_data_register(DataRegister(0), error as i32 as u32);
+                return Ok(());
+            }
+            ctx.timers.set_waiter(ctx.current_task, ioreq);
+            let sp = ctx.cpu.address_register(AddressRegister(7)).wrapping_sub(4);
+            ctx.mem.write_u32(sp, retrap_pc);
+            ctx.cpu.set_address_register(AddressRegister(7), sp);
+            Ok(())
+        },
+    );
+    Ok(BeginIo::Blocked)
+}
+
 /// Hands `ioreq` to its device (the `BeginIO` every submission path
 /// shares: exec's `DoIO`/`SendIO` and the `-30` vector). Marks it active
 /// (`NT_MESSAGE`, `exec.doc` `DoIO`), and replies it if the driver
 /// finished it but the request was not quick. `io_Flags` is whatever the
 /// caller set.
-pub(crate) fn begin_io<C: Cpu>(
+pub(crate) fn begin_io<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
     ioreq: u32,
     call: IoCall,
@@ -588,7 +669,7 @@ fn do_io_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<()
 /// IORequest will be set to zero before the request is sent") and begins
 /// the request; the device replies it to `mn_ReplyPort`, at once if it
 /// completed at once.
-fn send_io_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+fn send_io_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     const CALL: IoCall = IoCall::exec(-462, "SendIO");
     let ioreq = ctx.cpu.address_register(AddressRegister(1));
     ctx.mem.write_u8(ioreq + IO_FLAGS_OFFSET, 0);
@@ -762,8 +843,28 @@ fn check_io_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
 /// `removable.c`), so `D0` is whatever the device returns. The device
 /// replies an aborted request with `IOERR_ABORTED`; one that already
 /// completed is left alone.
-fn abort_io_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+fn abort_io_handler<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let ioreq = ctx.cpu.address_register(AddressRegister(1));
+    let device = ctx.mem.read_u32(ioreq + IO_DEVICE_OFFSET);
+    if loaded_device(ctx, device) {
+        // "A thin jump into the device's own AbortIO vector": the device
+        // answers in D0 and replies the request itself.
+        let caller_a6 = ctx.cpu.address_register(AddressRegister(6));
+        ctx.cpu.set_address_register(AddressRegister(6), device);
+        ctx.continuations.trampoline(
+            ctx.cpu,
+            ctx.mem,
+            device.wrapping_sub(36),
+            move |ctx: &mut HandlerContext<'_, C>| {
+                ctx.cpu.set_address_register(AddressRegister(1), ioreq);
+                ctx.cpu.set_address_register(AddressRegister(6), caller_a6);
+                Ok(())
+            },
+        );
+        return Ok(());
+    }
     let driver = driver_for(ctx, ioreq, IoCall::exec(-480, "AbortIO"))?;
     let result = (driver.abort_io)(ctx, ioreq)?;
     ctx.cpu.set_data_register(DataRegister(0), result);
