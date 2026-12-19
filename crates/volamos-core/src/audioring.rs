@@ -173,6 +173,11 @@ impl LiveRing {
         self.ended = ended;
         if ended {
             self.playing = true;
+            // Audio shorter than the prefill is played from here, never
+            // through the prefill gate that sets this otherwise.
+            if !self.frames.is_empty() {
+                self.started_once = true;
+            }
         }
     }
 
@@ -335,6 +340,15 @@ mod tests {
         ring.set_ended(true);
         ring.pull(&mut out, 1000);
         assert!(out[1][0] > 0.0, "{:?}", out[1]);
+    }
+
+    #[test]
+    fn audio_shorter_than_the_prefill_counts_as_played_once_it_ends() {
+        let mut ring = LiveRing::new(1000);
+        ring.push(&ramp(10));
+        assert!(!ring.has_played());
+        ring.set_ended(true);
+        assert!(ring.has_played());
     }
 
     #[test]
