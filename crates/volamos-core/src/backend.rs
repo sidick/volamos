@@ -1251,10 +1251,9 @@ impl M68kCpu {
     /// `run_batch`'s `u32::MAX`-as-"unbounded" convention, so there is
     /// no single call that can express "run until something interesting
     /// happens" the way the JIT path's batch size does. Each call is
-    /// simply capped at `i32::MAX / 2` cycles instead (a hair over a
-    /// minute and three quarters of emulated time at a generous 10 MHz,
-    /// longer than a guest instruction sequence between two library-call
-    /// traps usually takes, and in any case just a batch boundary) and re-issued on
+    /// simply capped at `i32::MAX / 2` cycles instead (a hair under a
+    /// minute and three quarters of emulated time at a generous 10 MHz;
+    /// a longer run is just several batches) and re-issued on
     /// `BudgetExhausted`, exactly mirroring how [`Cpu::run`]'s
     /// `run_batch` loop already treats its own `BudgetExhausted` exit as
     /// "nothing happened yet, keep going".
@@ -1300,10 +1299,13 @@ impl M68kCpu {
 
         // Half of `i32::MAX`, not all of it: the crate finishes the instruction
         // that exhausts the budget, so `cycles_remaining` ends a few cycles
-        // *below* zero, and the batch's cycle count (`initial - remaining`)
-        // would overflow an `i32` and read as negative. `max(0)` below then
-        // made the whole batch free: a program that ran 2^31 cycles with no
-        // library call lost all of them (issue #621).
+        // *below* zero, and the batch's count (`initial - remaining`) does not
+        // fit an `i32`. m68k 0.18.4 wrapped it negative, so `max(0)` below made
+        // the whole batch free (a program that ran 2^31 cycles with no library
+        // call lost all of them, issue #621); 0.19.0 saturates, which drops
+        // only the overshoot, up to one instruction's cycles, from the total
+        // and from `ReadEClock`. With room to spare neither can happen and
+        // the total is exact.
         const CYCLE_BUDGET: i32 = i32::MAX / 2;
 
         let (read, write) = misaligned_costs(self.core.cpu_type);
@@ -3317,8 +3319,9 @@ mod tests {
 
     /// A program that runs more than one batch of cycles without a library call (and
     /// more than the `i32::MAX` a batch once was) loses none of them (issue #621): the
-    /// crate finishes the instruction that exhausts a batch, whose count then
-    /// overflowed an `i32`, read as negative and was dropped, the whole batch with it.
+    /// crate finishes the instruction that exhausts a batch, whose count then does not
+    /// fit an `i32` (m68k 0.18.4 wrapped it negative and the whole batch was dropped;
+    /// 0.19.0 saturates and drops the overshoot, which this test, being exact, sees).
     /// The total is exactly the loop's own cost per iteration times its iterations.
     #[test]
     fn clock_mhz_mode_loses_no_cycles_when_a_batch_runs_out_of_budget() {
