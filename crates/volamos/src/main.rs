@@ -3512,7 +3512,8 @@ fn failure_detail(
     }
 }
 
-/// Whether `--audio` or `--audio-wav` can be honoured with the options given.
+/// Whether `--audio` can be honoured with the options given (`--audio-wav` and
+/// `--audio-stems` always can).
 fn check_audio(opts: &Options) -> Result<(), String> {
     if !opts.audio_live {
         return Ok(());
@@ -3535,8 +3536,8 @@ fn check_audio(opts: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// The sink `--audio` and `--audio-wav` ask for: the WAV file, the host
-/// device, or both; `None` for neither.
+/// The sink `--audio`, `--audio-wav` and `--audio-stems` ask for: the WAV file,
+/// the stem files, the host device, or several; `None` for none.
 fn make_audio_sink(
     opts: &Options,
 ) -> Result<Option<Box<dyn volamos_core::audio::AudioSink>>, String> {
@@ -3625,7 +3626,7 @@ fn report_audio(opts: &Options, audio: &volamos_core::audio::AudioStats) {
     }
 }
 
-/// `--report-json`'s `audio` section: `null` without `--audio` or `--audio-wav`.
+/// `--report-json`'s `audio` section: `null` without `--audio`, `--audio-wav` or `--audio-stems`.
 fn audio_json(opts: &Options, audio: &volamos_core::audio::AudioStats) -> report::Json {
     use report::Json;
     if !audio_requested(opts) {
@@ -5766,7 +5767,7 @@ fn main() -> ExitCode {
                 opts.virtual_files = dir.files;
             }
             Err(error) => {
-                let msg = format!("--audio-wav: {error}");
+                let msg = format!("audio mode file: {error}");
                 eprintln!("volamos: {msg}");
                 report::write_config_error(i32::from(RUNTIME_ERROR_EXIT_CODE), msg);
                 return ExitCode::from(RUNTIME_ERROR_EXIT_CODE);

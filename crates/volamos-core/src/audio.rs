@@ -267,9 +267,6 @@ impl AudioSink for NullSink {
     }
 }
 
-/// Writes a 16-bit stereo PCM WAV file. The header is patched with the
-/// final sizes at [`AudioSink::finish`] and every second of audio, so a run
-/// that is killed leaves a file a player can open.
 /// `--audio-stems DIR`: the audio as `master.wav` (everything the driver
 /// played) and one `source-N.wav` for each time the driver was started
 /// ([`AudioSink::begin_source`]; N from 1), the way Copperline writes
@@ -290,6 +287,8 @@ pub struct StemSink {
     /// Interleaved samples submitted so far: what a new source's file is
     /// padded with first.
     samples: u64,
+    /// Zeros for the files of sources that are not playing, reused.
+    silence: Vec<i16>,
     failed: Option<String>,
 }
 
@@ -308,6 +307,7 @@ impl StemSink {
             current: None,
             rate: 0,
             samples: 0,
+            silence: Vec::new(),
             failed: None,
         })
     }
@@ -324,8 +324,9 @@ impl StemSink {
 
 impl AudioSink for StemSink {
     fn start(&mut self, rate: u32) -> io::Result<()> {
+        self.master.start(rate)?;
         self.rate = rate;
-        self.master.start(rate)
+        Ok(())
     }
 
     fn begin_source(&mut self) {
@@ -362,6 +363,7 @@ impl AudioSink for StemSink {
             }
             Err(error) => {
                 self.current = None;
+                let _ = std::fs::remove_file(&path);
                 self.fail(format!("{}: {error}", path.display()));
             }
         }
@@ -370,13 +372,17 @@ impl AudioSink for StemSink {
     fn submit(&mut self, samples: &[i16]) {
         self.master.submit(samples);
         self.samples += samples.len() as u64;
-        let silence = vec![0i16; samples.len()];
+        if self.sources.len() > 1 {
+            // Only built when another source's file has to be kept in step.
+            self.silence.clear();
+            self.silence.resize(samples.len(), 0);
+        }
         for (index, source) in self.sources.iter_mut().enumerate() {
-            source.submit(if Some(index) == self.current {
-                samples
+            if Some(index) == self.current {
+                source.submit(samples);
             } else {
-                &silence
-            });
+                source.submit(&self.silence);
+            }
         }
     }
 
@@ -399,6 +405,9 @@ impl AudioSink for StemSink {
     }
 }
 
+/// Writes a 16-bit stereo PCM WAV file. The header is patched with the
+/// final sizes at [`AudioSink::finish`] and every second of audio, so a run
+/// that is killed leaves a file a player can open.
 pub struct WavSink {
     path: PathBuf,
     out: BufWriter<File>,

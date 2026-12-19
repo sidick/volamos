@@ -2116,7 +2116,10 @@ Copperline does:
 Every file is as long as the master and lined up with it. A source's file is
 silent wherever the master holds another source's audio, so the sources sum to
 the master. A program that starts the driver once, as most do, gets
-`source-1.wav` equal to `master.wav`.
+`source-1.wav` equal to `master.wav`. Only the files this run writes are
+touched: leftover `source-N.wav` files from an earlier run in the same `DIR`
+are not removed. The files are at the rate of the first start; a later start
+at a different rate is played at that first rate, as it is for `--audio-wav`.
 
 ```sh
 volamos --audio-stems stems/ --clock-mhz 25 --cpu 68020 ari-or-an-ahi-program
