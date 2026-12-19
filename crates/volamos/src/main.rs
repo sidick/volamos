@@ -342,6 +342,9 @@ struct Options {
     /// `--audio-wav FILE` (issue #629): the top-level program's audio goes
     /// to this WAV file, through the built-in `volamos.audio` AHI driver.
     audio_wav: Option<PathBuf>,
+    /// `--audio-stems DIR` (issue #629): `master.wav` and a file per source in
+    /// this directory ([`volamos_core::audio::StemSink`]).
+    audio_stems: Option<PathBuf>,
     /// `--audio` (issue #629): the audio is played through the host's audio
     /// device. Needs the `host-audio` build feature.
     audio_live: bool,
@@ -1487,6 +1490,24 @@ struct Cli {
                       reference."
     )]
     audio_wav: Option<PathBuf>,
+
+    /// Write the program's audio as stem files into DIR: master.wav and one source-N.wav per
+    /// start of the audio driver
+    #[arg(
+        long = "audio-stems",
+        value_name = "DIR",
+        help_heading = "Audio",
+        long_help = "Like --audio-wav, but writes into DIR (created if needed) `master.wav`, \
+                      everything the built-in `volamos.audio` driver played, and one \
+                      `source-N.wav` (N from 1) for each time the driver was started, as \
+                      Copperline writes stems. Every file is as long as the master and \
+                      time-aligned with it, a source's silent wherever the master holds \
+                      another source's audio, so the sources sum to the master. A source is \
+                      a start of the driver, not a channel: `ahi.device` mixes a program's \
+                      channels before the driver sees them. Can be combined with --audio \
+                      and --audio-wav. CLI-only. See the CLI reference."
+    )]
+    audio_stems: Option<PathBuf>,
 
     /// Write a machine-readable report of the run to FILE at exit (JSON)
     #[arg(
@@ -2903,6 +2924,7 @@ fn resolve(
         gdbserver_nowait: false,
         report_json: None,
         audio_wav: None,
+        audio_stems: None,
         audio_live: false,
         virtual_files: Default::default(),
         profile: None,
@@ -3524,6 +3546,11 @@ fn make_audio_sink(
             .map_err(|e| format!("--audio-wav {}: {e}", path.display()))?;
         sinks.push(Box::new(sink));
     }
+    if let Some(dir) = &opts.audio_stems {
+        let sink = volamos_core::audio::StemSink::create(dir)
+            .map_err(|e| format!("--audio-stems {}: {e}", dir.display()))?;
+        sinks.push(Box::new(sink));
+    }
     #[cfg(feature = "host-audio")]
     if opts.audio_live {
         sinks.push(Box::new(volamos_core::hostaudio::HostSink::new()));
@@ -3535,9 +3562,15 @@ fn make_audio_sink(
     })
 }
 
+/// Whether any of `--audio`, `--audio-wav` and `--audio-stems` was given.
+fn audio_requested(opts: &Options) -> bool {
+    opts.audio_wav.is_some() || opts.audio_stems.is_some() || opts.audio_live
+}
+
 /// What the audio went to, for the reports: `wav`, `host`, or `wav+host`.
 fn audio_sink_name(opts: &Options) -> &'static str {
-    match (opts.audio_wav.is_some(), opts.audio_live) {
+    let file = opts.audio_wav.is_some() || opts.audio_stems.is_some();
+    match (file, opts.audio_live) {
         (true, true) => "wav+host",
         (false, true) => "host",
         (true, false) => "wav",
@@ -3551,6 +3584,9 @@ fn report_audio(opts: &Options, audio: &volamos_core::audio::AudioStats) {
     let mut to = Vec::new();
     if let Some(path) = &opts.audio_wav {
         to.push(path.display().to_string());
+    }
+    if let Some(dir) = &opts.audio_stems {
+        to.push(format!("{}/ (stems)", dir.display()));
     }
     if opts.audio_live {
         to.push("the host audio device".to_string());
@@ -3592,7 +3628,7 @@ fn report_audio(opts: &Options, audio: &volamos_core::audio::AudioStats) {
 /// `--report-json`'s `audio` section: `null` without `--audio` or `--audio-wav`.
 fn audio_json(opts: &Options, audio: &volamos_core::audio::AudioStats) -> report::Json {
     use report::Json;
-    if opts.audio_wav.is_none() && !opts.audio_live {
+    if !audio_requested(opts) {
         return Json::Null;
     }
     Json::object([
@@ -3600,6 +3636,12 @@ fn audio_json(opts: &Options, audio: &volamos_core::audio::AudioStats) -> report
         (
             "file",
             Json::opt(opts.audio_wav.as_ref(), |p| {
+                Json::str(p.display().to_string())
+            }),
+        ),
+        (
+            "stems_dir",
+            Json::opt(opts.audio_stems.as_ref(), |p| {
                 Json::str(p.display().to_string())
             }),
         ),
@@ -5040,7 +5082,7 @@ fn run(opts: &Options) -> Result<i32, String> {
     }
     report_stack_usage(&runtime);
     let audio = runtime.finish_audio();
-    if opts.audio_wav.is_some() || opts.audio_live {
+    if audio_requested(opts) {
         report_audio(opts, &audio);
     }
     if report::active() {
@@ -5629,6 +5671,7 @@ fn main() -> ExitCode {
     let gdbserver_nowait = cli.gdbserver_nowait;
     let report_json = cli.report_json.take();
     let audio_wav = cli.audio_wav.take();
+    let audio_stems = cli.audio_stems.take();
     let audio_live = cli.audio;
     let profile = cli.profile.take();
     let coverage = cli.coverage.take();
@@ -5704,13 +5747,14 @@ fn main() -> ExitCode {
     };
     opts.report_json = report_json;
     opts.audio_wav = audio_wav;
+    opts.audio_stems = audio_stems;
     opts.audio_live = audio_live;
     if let Err(msg) = check_audio(&opts) {
         eprintln!("volamos: {msg}");
         report::write_config_error(i32::from(RUNTIME_ERROR_EXIT_CODE), msg);
         return ExitCode::from(RUNTIME_ERROR_EXIT_CODE);
     }
-    if opts.audio_wav.is_some() || opts.audio_live {
+    if audio_requested(&opts) {
         // The audio mode file, a virtual `DEVS:AudioModes/VOLAMOS`, in a
         // directory removed with the run's other temporary ones.
         match volamos_core::vfs::write_virtual_files(&[(
@@ -7237,6 +7281,7 @@ mod tests {
             "--cpu-library",
             "--report-json",
             "--audio-wav",
+            "--audio-stems",
             "--profile",
             "--coverage",
             "--geiger-profile",
