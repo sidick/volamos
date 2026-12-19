@@ -28,7 +28,8 @@ fn a_task_in_wait_select_does_not_starve_the_others() {
         "child: waiting for a signal\n\
          main: ran while the child waits\n\
          child: woken by the signal\n\
-         child: timed out\n\
+         child: timed out after its whole timeout\n\
+         child: Delay waited\n\
          main: lone timeout\n"
     );
     assert!(

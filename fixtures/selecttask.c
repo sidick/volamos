@@ -35,6 +35,15 @@ static LONG wait_select(struct Library *base, LONG nfds, struct tv *timeout, ULO
     return d0;
 }
 
+/* Time now in 1/50 s, from DateStamp. */
+static LONG ticks(void)
+{
+    struct DateStamp ds;
+
+    DateStamp(&ds);
+    return ds.ds_Minute * 3000 + ds.ds_Tick;
+}
+
 static char trace[512];
 static volatile int done, waiting;
 static struct Process *child_proc;
@@ -49,8 +58,8 @@ static void child(void)
 {
     struct Library *sock = OpenLibrary("bsdsocket.library", 4);
     ULONG sigs = SIGBREAKF_CTRL_E;
-    struct tv tv = {0, 50000};
-    LONG rc;
+    struct tv tv = {0, 200000};
+    LONG rc, t0;
 
     if (!sock) {
         note("child: no bsdsocket.library");
@@ -61,9 +70,16 @@ static void child(void)
     waiting = 1;
     rc = wait_select(sock, 0, NULL, &sigs);
     note(rc == 0 && (sigs & SIGBREAKF_CTRL_E) ? "child: woken by the signal" : "child: WRONG wake");
+    /* After a wake by signal, a timed call waits its whole timeout (200 ms is 10 ticks)... */
     sigs = 0;
+    t0 = ticks();
     rc = wait_select(sock, 0, &tv, &sigs);
-    note(rc == 0 ? "child: timed out" : "child: WRONG timeout result");
+    note(rc == 0 && ticks() - t0 >= 9 ? "child: timed out after its whole timeout"
+                                        : "child: WRONG timeout result");
+    /* ... and so does a Delay (5 ticks): no entry of the WaitSelect is left to cut it short. */
+    t0 = ticks();
+    Delay(5);
+    note(ticks() - t0 >= 4 ? "child: Delay waited" : "child: WRONG Delay");
     CloseLibrary(sock);
     done = 1;
 }

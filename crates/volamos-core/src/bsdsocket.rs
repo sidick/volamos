@@ -590,6 +590,12 @@ impl BsdSocketState {
         self.dtablesize.min(FD_SET_BYTES * 8)
     }
 
+    /// Forgets a task that has gone: the timeout of a `WaitSelect` it was
+    /// parked in must not become a new task's at the same address.
+    pub(crate) fn forget_task(&mut self, task: u32) {
+        self.select_deadlines.remove(&task);
+    }
+
     pub fn new() -> Self {
         Self {
             sockets: HashMap::new(),
@@ -1843,6 +1849,21 @@ fn finish_wait_select_on_signal<C: Cpu>(
 fn wait_select_handler<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
+    let parked = wait_select_body(ctx);
+    // Finished or failed, by whichever path: the timeout and the slice's timer
+    // entry are spent. Parked: the call comes back for them.
+    if !matches!(parked, Ok(true)) {
+        let task = ctx.current_task;
+        ctx.bsdsocket.select_deadlines.remove(&task);
+        ctx.timers.remove_delay(task);
+    }
+    parked.map(|_| ())
+}
+
+/// [`wait_select_handler`]'s call; `Ok(true)` when it parked the task.
+fn wait_select_body<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<bool, DispatchError> {
     let nfds = ctx.cpu.data_register(DataRegister(0)) as i32;
     let readfds_ptr = ctx.cpu.address_register(AddressRegister(0));
     let writefds_ptr = ctx.cpu.address_register(AddressRegister(1));
@@ -1864,12 +1885,12 @@ fn wait_select_handler<C: Cpu + 'static>(
                     nfds,
                     [readfds_ptr, writefds_ptr, exceptfds_ptr],
                 );
-                return Ok(());
+                return Ok(false);
             }
         }
     }
 
-    let parked = wait_select_poll(
+    wait_select_poll(
         ctx,
         nfds,
         readfds_ptr,
@@ -1877,12 +1898,7 @@ fn wait_select_handler<C: Cpu + 'static>(
         exceptfds_ptr,
         timeout_ptr,
         signals_ptr,
-    );
-    // Finished (or failed): the timeout is spent. Parked: the call comes back.
-    if !matches!(parked, Ok(true)) {
-        ctx.bsdsocket.select_deadlines.remove(&ctx.current_task);
-    }
-    parked.map(|_| ())
+    )
 }
 
 /// How long [`wait_select_poll`] waits before it looks at its descriptors,
@@ -2105,18 +2121,15 @@ fn wait_select_poll<C: Cpu + 'static>(
         {
             return Ok(true);
         }
-        // No other task can run. Something else due before the slice ends
-        // may change that.
-        if ctx
+        // No other task can run. Wait for the descriptors until something else
+        // falls due (another task's timer: it may make a task ready) or the
+        // slice ends, whichever is first; then let the clock catch up (under
+        // `--clock-mhz`, it advances emulated time by what really passed).
+        let wake = ctx
             .timers
-            .fire_earliest_bounded(ctx.mem, ctx.tasks, slice_end)
-        {
-            continue;
-        }
-        // Nothing else can progress: wait for the descriptors for the rest of
-        // the slice, then let the clock catch up (under `--clock-mhz`, it
-        // advances emulated time).
-        let left = slice_end.saturating_duration_since(ctx.timers.now());
+            .earliest_deadline_but_delay_of(task)
+            .map_or(slice_end, |other| other.min(slice_end));
+        let left = wake.saturating_duration_since(ctx.timers.now());
         let left_ms = left.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
         let polled =
             unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, left_ms) };
@@ -2124,8 +2137,11 @@ fn wait_select_poll<C: Cpu + 'static>(
             ctx.timers.remove_delay(task);
             break polled;
         }
-        ctx.timers.sleep_until(slice_end);
-        ctx.timers.remove_delay(task);
+        ctx.timers.sleep_until(wake);
+        ctx.timers.fire_due(ctx.mem, ctx.tasks);
+        if wake >= slice_end {
+            ctx.timers.remove_delay(task);
+        }
     };
 
     if signals_ptr != 0 {
