@@ -24,8 +24,8 @@
 //! ([`crate::vfs::VirtualFiles`]) naming it, so that AHI and ARI see one
 //! mode, 16-bit stereo, [`MODE_ID`].
 //!
-//! It mixes with AHI's routines (`AHISF_MIXING`), takes 16-bit stereo
-//! (`AHISF_KNOWSTEREO`) and leaves the timing to the host (`AHISF_TIMING`:
+//! It mixes with AHI's routines (`AHISF_MIXING`), takes 16-bit stereo or
+//! mono (`AHIST_S16S`, or `AHIST_M16S`, which is played on both channels; `AHISF_KNOWSTEREO`) and leaves the timing to the host (`AHISF_TIMING`:
 //! the host computes the buffer length from the player frequency). No
 //! hi-fi, recording, effects or per-channel mixing in this version.
 //!
@@ -94,6 +94,9 @@ const AHIE_OK: u32 = 0;
 const AHIE_NOMEM: u32 = 1;
 const AHIE_UNKNOWN: u32 = 5;
 const AHIS_UNKNOWN: u32 = !0;
+/// `ahiac_BuffType`: 16-bit mono (AHI mixes this when it takes the mode for
+/// mono, as stock `ahi.device` 4.18 does for a single channel) and 16-bit stereo.
+const AHIST_M16S: u32 = 1;
 const AHIST_S16S: u32 = 3;
 const AHIDB_BITS: u32 = 0x8000_006e;
 const AHIDB_RECORD: u32 = 0x8000_0072;
@@ -1156,7 +1159,7 @@ fn mix<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
     };
     let skip = ctx.cpu.data_register(DataRegister(0)) & 0xFFFF != 0;
     let wanted = ctx.mem.read_u32(ac + AC_BUFF_SAMPLES);
-    let format_ok = ctx.mem.read_u32(ac + AC_BUFF_TYPE) == AHIST_S16S;
+    let format_ok = matches!(ctx.mem.read_u32(ac + AC_BUFF_TYPE), AHIST_M16S | AHIST_S16S);
     let pump = ctx.dos.audio.pump.as_mut().expect("pass_ac found it");
     let frames = wanted.min(pump.capacity_frames);
     pump.frames = frames;
@@ -1210,9 +1213,20 @@ fn finish_pass<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
     }
     pump.next = Some(due + period);
     let buffer = pump.buffer;
-    let samples: Vec<i16> = (0..frames * 2)
-        .map(|i| ctx.mem.read_u16(buffer + 2 * i) as i16)
-        .collect();
+    // A mono mix (16-bit samples, one per frame) plays on both channels.
+    let mono = ctx.mem.read_u32(ac + AC_BUFF_TYPE) == AHIST_M16S;
+    let samples: Vec<i16> = if mono {
+        (0..frames)
+            .flat_map(|i| {
+                let sample = ctx.mem.read_u16(buffer + 2 * i) as i16;
+                [sample, sample]
+            })
+            .collect()
+    } else {
+        (0..frames * 2)
+            .map(|i| ctx.mem.read_u16(buffer + 2 * i) as i16)
+            .collect()
+    };
     let audio = &mut ctx.dos.audio;
     if let Some(sink) = audio.sink.as_mut() {
         sink.submit(&samples);
