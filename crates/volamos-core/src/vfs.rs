@@ -377,8 +377,9 @@ pub struct VfsConfig {
 /// resolves to the generated file or directory instead of failing:
 /// [`Vfs::resolve_with_amiga_path`]. So a real file always wins, and a
 /// directory the host has (a `DEVS:AudioModes` of its own) is not merged with
-/// the generated one for lookups, and a listing of it adds the generated
-/// entries ([`Vfs::virtual_children`]) the host does not already have. Only the spelling given here is covered (`DEVS:...`, not
+/// the generated one for lookups, and a listing of a lock on it adds the
+/// generated entries ([`Vfs::virtual_children`]) the host does not already
+/// have. Only the spelling given here is covered (`DEVS:...`, not
 /// `SYS:Devs/...`), case-insensitively. The root is read-only to the guest.
 #[derive(Debug, Clone, Default)]
 pub struct VirtualFiles {
