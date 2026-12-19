@@ -1167,7 +1167,7 @@ and whose "hardware" is the WAV file or the host's audio device. Without a flag,
 - **An AHI program.** `ahi.device` itself loads from `DEVS:` (see
   [exec.library](#execlibrary)), so a program that plays through it works with
   this driver behind it: ARI's `ahi.device` plays into `--audio-wav` or
-  `--audio` that way The stock
+  `--audio` that way. The stock
   `ahi.device` 4.18 works too, with a real `iffparse.library` (it parses its mode files
   with it) in `LIBS:`: volamos has no `iffparse.library` of its own, but loads a disk
   one like any other.

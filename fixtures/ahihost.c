@@ -217,7 +217,8 @@ int main(int argc, char **argv)
     ac->ahiac_MinBuffSamples = samples;
     ac->ahiac_MaxBuffSamples = samples;
     ac->ahiac_BuffType = mono ? AHIST_M16S : AHIST_S16S;
-    ac->ahiac_BuffSize = samples * 4 + 80;
+    /* What a host sets: the bytes of its buffer, two a frame for mono. */
+    ac->ahiac_BuffSize = samples * (mono ? 2 : 4) + 80;
     ac->ahiac_MixerFunc = &mixer;
     ac->ahiac_PreTimer = (BOOL (*)(void))pretimer_entry;
     ac->ahiac_PostTimer = (void (*)(void))posttimer_entry;
