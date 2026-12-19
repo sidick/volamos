@@ -319,21 +319,24 @@ pub const LVO_PUTSTR: i32 = -948;
 ///                     handlers register LVOs as negative as -1356 off
 ///                     DOS_LIBRARY_BASE; 0x0C00 - 1356 = 0x06CC)
 /// 0x0C00             DOS_LIBRARY_BASE
-/// 0x0C00 .. 0x0DB4   headroom above dos.library's jump table, below
-///                     utility.library's
-/// 0x0DB4 .. 0x0F40   utility.library's LVOs (the whole table, down to
-///                     -396; the lowest registered is well above that)
-/// 0x0F40             UTILITY_LIBRARY_BASE
-/// 0x0F40 .. 0x0F62   utility.library's `struct Library` header
-/// 0x0F62 .. 0x0FCA   headroom, below exec.library's lowest registered
-///                     LVO (`VNewRawDoFmt` at -822 = 0x1300 - 822 =
-///                     0x0FCA, with `TaggedOpenLibrary` at -810 = 0x0FD6).
-///                     utility.library's base used to be 0x1000, whose
-///                     -42 and -54 were those two: `PackBoolTags` ran
-///                     `TaggedOpenLibrary` and returned 0, silently, until
-///                     it was registered and the overlap test caught it.
-///                     Re-check when either library registers deeper LVOs
-/// 0x0FCA .. 0x1300   exec.library's registered LVOs
+/// 0x0C00 .. 0x0CD4   dos.library's header, `dl_TimeReq` and its timer
+///                     request, and headroom
+/// 0x0CD4 .. 0x0E60   utility.library's LVOs (the whole table, down to
+///                     -396 = 0x0CD4)
+/// 0x0E60             UTILITY_LIBRARY_BASE
+/// 0x0E60 .. 0x0E82   utility.library's `struct Library` header
+/// 0x0E82 .. 0x0EE0   headroom, below exec.library's whole LVO table (its
+///                     deepest, `NewAddTask`, is -1056 = 0x1300 - 1056 =
+///                     0x0EE0, registered or not). utility.library's base
+///                     used to be 0x1000, where exec's `TaggedOpenLibrary`
+///                     (-810) and `VNewRawDoFmt` (-822) were the slots of
+///                     `PackBoolTags` (-42) and `FilterTagChanges` (-54):
+///                     `PackBoolTags` ran `TaggedOpenLibrary` and returned
+///                     0, silently, until it was registered and
+///                     `vectors_stay_clear_of_each_other_and_of_library_headers`
+///                     caught it. Keep the two tables apart, registered or
+///                     not, so a missing function names itself
+/// 0x0EE0 .. 0x1300   exec.library's LVOs
 /// 0x1300             EXEC_LIBRARY_BASE
 /// 0x1300 .. 0x147A   headroom (below the real struct ExecBase's LibList)
 /// 0x147A .. 0x1488   ExecBase.LibList (a real struct List -- see
@@ -385,13 +388,13 @@ pub const EXEC_LIBRARY_BASE: u32 = 0x1300;
 /// between `dos.library`'s registered LVOs (ending at [`DOS_LIBRARY_BASE`]
 /// = `0x0C00`) and `exec.library`'s lowest registered LVO (`VNewRawDoFmt`
 /// at `EXEC_LIBRARY_BASE - 822 = 0x0FCA`) -- see [`EXEC_LIBRARY_BASE`]'s
-/// doc for the full reserved-region memory map. `0x0F40` leaves `0x340`
-/// bytes of room below it (the whole `utility.library` table is `0x18C`
-/// bytes) and its `0x22`-byte header ends well short of exec's lowest
-/// LVO. It was `0x1000`, where exec's `TaggedOpenLibrary` and
-/// `VNewRawDoFmt` were `utility.library`'s `PackBoolTags` and
+/// doc for the full reserved-region memory map. `0x0E60` puts the whole
+/// `utility.library` table (`0x18C` bytes, `0x0CD4`..) and its `0x22`-byte
+/// header between `dos.library`'s and `exec.library`'s, whose table, registered
+/// or not, ends at `0x0EE0`. It was `0x1000`, where exec's `TaggedOpenLibrary`
+/// and `VNewRawDoFmt` were `utility.library`'s `PackBoolTags` and
 /// `FilterTagChanges` slots.
-pub const UTILITY_LIBRARY_BASE: u32 = 0x0F40;
+pub const UTILITY_LIBRARY_BASE: u32 = 0x0E60;
 
 /// The `volamos.audio` AHI driver's library base ([`crate::audio`]), in a
 /// `0x200` chunk of its own, `0x4204`..`0x4404`, past [`BSDSOCKET_LIBRARY_BASE`]'s:
@@ -457,7 +460,7 @@ pub(crate) const DOS_DL_TIMEREQ_OFFSET: u32 = 58;
 
 /// Guest address of a small, permanently-resident fake `timerequest`
 /// pointed to by `dl_TimeReq` (see [`DOS_DL_TIMEREQ_OFFSET`]) -- carved
-/// from the same `0x0C00`..`0x0FAC` headroom [`UTILITY_LIBRARY_BASE`]'s
+/// from the same `0x0C00`..`0x0CD4` headroom [`UTILITY_LIBRARY_BASE`]'s
 /// doc describes between `dos.library`'s base and `utility.library`'s
 /// own jump table, well clear of both. Only its `io_Device` field (at
 /// [`DOS_TIMEREQ_IO_DEVICE_OFFSET`]) is ever read -- real guest code

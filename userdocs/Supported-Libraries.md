@@ -706,7 +706,7 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `CloneTagItems`, `RefreshTagItemClones`, `TagInArray`, `PackStructureTags`,
   `UnpackStructureTags`, the named-object calls, `CallHookPkt`, `GetUniqueID`,
   `Strlcpy`/`Strlcat`, `VSNPrintf` and `SetMem`: a program that calls one stops with
-  an "unimplemented" error naming it.
+  "unhandled library call: utility.library/NAME ... is not implemented".
 - `Stricmp`/`Strnicmp`/`ToUpper`/`ToLower`.
 - 32-bit math helpers: `SMult32`/`UMult32`/`SDivMod32`/`UDivMod32`, and
   the 64-bit products `SMult64`/`UMult64`, which return the exact
