@@ -39,6 +39,21 @@
 //! device's `BeginIO` patches only direct callers of the vector. No
 //! program seen so far patches a host device.
 //!
+//! # Devices loaded from disk
+//!
+//! A device `OpenDevice` loaded from `DEVS:` (`crate::execlib::open_device`)
+//! has no driver of its own: [`driver_for`] makes one whose `BeginIO` is
+//! [`guest_begin_io`], which calls the device's own `BeginIO` vector (`-30`)
+//! on the caller's stack, and `AbortIO` calls the `-36` vector. The device
+//! completes or keeps the request exactly as it would on real exec, and
+//! replies with `ReplyMsg` from wherever it likes. `DoIO`'s wait cannot be
+//! done in the continuation after the vector returns (a continuation cannot
+//! block: its `trap_pc` is the continuation stub), so when the request is
+//! neither quick nor replied the continuation records the task as a waiter
+//! and pushes `DoIO`'s own trap address as one more return address: the
+//! post-dispatch `rts` then re-enters `DoIO` with the stack as it was on
+//! entry, and that second `DoIO` finds the waiter and waits in the usual way.
+//!
 //! # The I/O model: complete at once, reply at once
 //!
 //! Exec's contract (NDK 3.2 `exec.doc`, `DoIO`/`SendIO`/`WaitIO`/
@@ -440,7 +455,13 @@ fn guest_driver<C: Cpu + 'static>(base: u32) -> DeviceDriver<C> {
         open: |_, _, _, _| Ok(IOERR_OPENFAIL),
         close: |_, _| Ok(()),
         begin_io: guest_begin_io::<C>,
-        abort_io: |_, _| Ok(0),
+        // `abort_io_handler` calls a loaded device's vector itself, since
+        // it must trampoline; nothing else asks a driver to abort.
+        abort_io: |_, ioreq| {
+            Err(IoCall::exec(-480, "AbortIO").fail(format!(
+                "request {ioreq:#010x}: a loaded device's AbortIO is a guest vector, not a driver function"
+            )))
+        },
         wait_io: wait_for_reply::<C>,
     }
 }
@@ -482,7 +503,15 @@ fn guest_begin_io<C: Cpu + 'static>(
             if !waits {
                 return Ok(());
             }
-            if ctx.mem.read_u8(ioreq + IO_FLAGS_OFFSET) & IOF_QUICK != 0 {
+            // Done inline: still quick, or replied before BeginIO returned
+            // (not quick, but already `NT_REPLYMSG`). Real `WaitIO` checks
+            // `ln_Type` first, takes the reply off the port and leaves the
+            // port's signal bit as it found it; going through `wait_io`'s
+            // re-trap would clear that bit as if this call had slept.
+            if ctx.mem.read_u8(ioreq + IO_FLAGS_OFFSET) & IOF_QUICK != 0
+                || ctx.mem.read_u8(ioreq + LN_TYPE) == NT_REPLYMSG
+            {
+                take_reply_off_port(ctx.mem, ioreq);
                 let error = ctx.mem.read_u8(ioreq + IO_ERROR_OFFSET) as i8;
                 ctx.cpu
                     .set_data_register(DataRegister(0), error as i32 as u32);

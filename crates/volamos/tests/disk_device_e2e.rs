@@ -80,7 +80,7 @@ fn io_to_a_loaded_device_runs_its_own_vectors() {
     let (stdout, stderr, ok) = run_fixture(&dir.0, "devio");
     assert!(ok, "stdout: {stdout}\nstderr: {stderr}");
     assert!(!stdout.contains("FAILED"), "{stdout}");
-    assert_eq!(stdout.matches(": ok").count(), 14, "{stdout}");
+    assert_eq!(stdout.matches(": ok").count(), 18, "{stdout}");
 }
 
 /// With nothing in `DEVS:`, even the first open fails, and the client reports it.

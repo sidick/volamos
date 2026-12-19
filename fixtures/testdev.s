@@ -17,6 +17,9 @@
 ;   CMD_HOLD     kept: IOF_QUICK cleared, not replied until a CMD_RELEASE or an
 ;                AbortIO (which replies it with IOERR_ABORTED).
 ;   CMD_RELEASE  replies the held request (io_Error 0), then completes itself.
+;   CMD_REPLYNOW replies at once even if the caller asked for quick I/O (clearing
+;                IOF_QUICK first), as a device that always queues to its own task
+;                and answers before BeginIO returns.
 ; Anything else is IOERR_NOCMD (-3).
 ;
 ; Regenerating: vasmm68k_mot -Fhunkexe -nosym -o fixtures/testdev fixtures/testdev.s
@@ -37,6 +40,7 @@ _LVOReplyMsg           equ     -378
 CMD_ECHO               equ     100
 CMD_HOLD               equ     101
 CMD_RELEASE            equ     102
+CMD_REPLYNOW           equ     103
 IO_DEVICE_OFFSET       equ     20
 IO_UNIT_OFFSET         equ     24
 IO_ERROR_OFFSET        equ     31
@@ -126,12 +130,18 @@ BeginIOFunc:
         beq.s   DoHold
         cmp.w   #CMD_RELEASE,d0
         beq.s   DoRelease
+        cmp.w   #CMD_REPLYNOW,d0
+        beq.s   DoReplyNow
         move.b  #-3,IO_ERROR_OFFSET(a1)         ; IOERR_NOCMD
         bra.s   Complete
 
 DoEcho:
         move.l  IO_LENGTH_OFFSET(a1),IO_ACTUAL_OFFSET(a1)
         bra.s   Complete
+
+DoReplyNow:
+        bclr    #0,IO_FLAGS_OFFSET(a1)
+        bra.s   Reply
 
 DoHold:
         bclr    #0,IO_FLAGS_OFFSET(a1)          ; kept: not quick any more

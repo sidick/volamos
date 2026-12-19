@@ -14,6 +14,7 @@
 #define CMD_ECHO 100
 #define CMD_HOLD 101
 #define CMD_RELEASE 102
+#define CMD_REPLYNOW 103
 
 static int failures;
 
@@ -60,10 +61,11 @@ int main(void)
     struct IOStdReq *b = new_req(port, CMD_HOLD);
     struct IOStdReq *c = new_req(port, CMD_RELEASE);
     struct IOStdReq *bad = new_req(port, 999);
+    struct IOStdReq *now = new_req(port, CMD_REPLYNOW);
     struct MsgPort *cport = new_port();
     struct IOStdReq *crel = new_req(cport, CMD_RELEASE);
 
-    if (!a || !b || !c || !bad || !crel) {
+    if (!a || !b || !c || !bad || !now || !crel) {
         printf("setup failed\n");
         return 20;
     }
@@ -94,6 +96,16 @@ int main(void)
     AbortIO((struct IORequest *)b);
     check("WaitIO after AbortIO is IOERR_ABORTED", WaitIO((struct IORequest *)b) == IOERR_ABORTED);
 
+    /* A device that replies inside BeginIO although the DoIO was not asked to
+     * wait: the call must not consume the port's signal, which an earlier
+     * reply (still on the port) is also owed. */
+    a->io_Length = 1;
+    SendIO((struct IORequest *)a);
+    check("DoIO of an inline-replied request returns 0", DoIO((struct IORequest *)now) == 0);
+    check("the earlier reply's signal is still set", (SetSignal(0, 0) & (1UL << port->mp_SigBit)) != 0);
+    check("WaitIO of the earlier request", WaitIO((struct IORequest *)a) == 0);
+    check("nothing is left on the port", GetMsg(port) == NULL);
+
     /* A command the device does not know. */
     check("unknown command is IOERR_NOCMD", DoIO((struct IORequest *)bad) == IOERR_NOCMD);
 
@@ -111,6 +123,7 @@ int main(void)
     CloseDevice((struct IORequest *)b);
     CloseDevice((struct IORequest *)c);
     CloseDevice((struct IORequest *)bad);
+    CloseDevice((struct IORequest *)now);
     CloseDevice((struct IORequest *)crel);
     return failures ? 10 : 0;
 }
