@@ -162,7 +162,10 @@ An Amiga path is `[Vol:]component[/component...]`:
   friends) are canonical: parent steps collapsed, and named from the
   volume the object is on, in its configured spelling, as on an Amiga:
   a lock on `C:` is `SYS:C`, and one on `PROGDIR:` names the program's
-  directory.
+  directory. A path that starts with a volume keeps it, also when
+  another volume maps the same host directory. An object on a mounted
+  disk image is named from its device name, as above, and a file the
+  runtime generates keeps the path it was reached by.
 
 ## Mapping a volume directly: `-V`
 
