@@ -932,21 +932,28 @@ impl DosState {
         Ok(target.to_string_lossy().into_owned().into_bytes())
     }
 
-    /// `NameFromLock(lock)`: the absolute Amiga path that produced
-    /// `lock` (`lock == 0` resolves to the literal string `"SYS:"`,
-    /// matching the RKRM's own documented quirk for the `ZERO` lock --
-    /// see the module docs). Fails with [`ERROR_INVALID_LOCK`] if
-    /// `addr != 0` isn't a currently-open lock.
+    /// `NameFromLock(lock)`: the object's absolute name on its volume, as
+    /// AmigaDOS gives it, so a lock taken through an assign (`C:`,
+    /// `PROGDIR:`) is named from the volume the assign points into
+    /// (`SYS:C`). A lock outside every host volume, such as one on a
+    /// mounted disk image, keeps the Amiga path that produced it.
+    /// `lock == 0` resolves to the literal string `"SYS:"`, matching the
+    /// RKRM's own documented quirk for the `ZERO` lock -- see the module
+    /// docs. Fails with [`ERROR_INVALID_LOCK`] if `addr != 0` isn't a
+    /// currently-open lock.
     pub fn name_from_lock(&self, addr: u32) -> Result<String, i32> {
         if addr == 0 {
             return Ok("SYS:".to_string());
         }
-        Ok(self
-            .locks
-            .get(&addr)
-            .ok_or(ERROR_INVALID_LOCK)?
-            .amiga_path
-            .clone())
+        let entry = self.locks.get(&addr).ok_or(ERROR_INVALID_LOCK)?;
+        if let Some(name) = self
+            .vfs
+            .as_ref()
+            .and_then(|vfs| vfs.amiga_path_for_host_dir(&entry.host_path))
+        {
+            return Ok(name);
+        }
+        Ok(entry.amiga_path.clone())
     }
 
     /// `ParentDir(lock)`: a [`SHARED_LOCK`] on the parent directory of
@@ -2457,6 +2464,31 @@ mod tests {
         let bptr = dos.lock(&mut heap, &mut mem, "work", SHARED_LOCK).unwrap();
         let addr = addr_from_bptr(bptr);
         assert_eq!(dos.name_from_lock(addr).unwrap(), "SYS:work");
+    }
+
+    #[test]
+    fn name_from_lock_names_a_lock_through_an_assign_from_its_volume() {
+        let tmp = TempDir::new("namefromlock-assign");
+        fs::create_dir_all(tmp.path().join("work/sub")).unwrap();
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x4000);
+        let vfs = Vfs::new(VfsConfig {
+            volumes: vec![("SYS".to_string(), tmp.path().to_path_buf())],
+            assigns: vec![("MYDIR".to_string(), vec!["SYS:work".to_string()])],
+            auto_assign_root: None,
+            cwd: "SYS:".to_string(),
+            ..Default::default()
+        })
+        .expect("build vfs");
+        let mut dos = DosState::new(Some(vfs));
+        for (name, want) in [("MYDIR:", "SYS:work"), ("MYDIR:sub", "SYS:work/sub")] {
+            let bptr = dos.lock(&mut heap, &mut mem, name, SHARED_LOCK).unwrap();
+            assert_eq!(
+                dos.name_from_lock(addr_from_bptr(bptr)).unwrap(),
+                want,
+                "{name}"
+            );
+        }
     }
 
     #[test]
