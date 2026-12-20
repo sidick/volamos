@@ -519,15 +519,15 @@ fn build_library(
             resident.id_string_ptr,
         );
     }
-    if structure != 0 {
-        if let Err(e) = init_struct(mem, structure, base, 0) {
-            // The block is not a library yet and nobody holds its address:
-            // without this a guest that keeps opening a library with a
-            // malformed `InitStruct` table leaks one base per open until the
-            // heap is gone.
-            let _ = heap.free(alloc_addr);
-            return Err(MakeLibraryError::InitStruct(e));
-        }
+    if structure != 0
+        && let Err(e) = init_struct(mem, structure, base, 0)
+    {
+        // The block is not a library yet and nobody holds its address:
+        // without this a guest that keeps opening a library with a
+        // malformed `InitStruct` table leaks one base per open until the
+        // heap is gone.
+        let _ = heap.free(alloc_addr);
+        return Err(MakeLibraryError::InitStruct(e));
     }
     mem.write_u16(base.wrapping_add(LIB_NEGSIZE_OFFSET), negsize as u16);
     mem.write_u16(base.wrapping_add(LIB_POSSIZE_OFFSET), d_size as u16);
