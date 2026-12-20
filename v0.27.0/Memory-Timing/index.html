@@ -1,0 +1,1411 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="A Rust-native, Wine-style runtime for classic AmigaOS m68k CLI binaries">
+      
+      
+      
+        <link rel="canonical" href="https://sidick.github.io/volamos/v0.27.0/Memory-Timing/">
+      
+      
+        <link rel="prev" href="../Supported-Libraries/">
+      
+      
+        <link rel="next" href="../Differences-from-vamos/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>Memory Timing Figures - volamos</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#memory-timing-figures" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="volamos" class="md-header__button md-logo" aria-label="volamos" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            volamos
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Memory Timing Figures
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/sidick/volamos" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    sidick/volamos
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="volamos" class="md-nav__button md-logo" aria-label="volamos" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    volamos
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/sidick/volamos" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    sidick/volamos
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Getting going
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Getting going
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Installation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Installation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Getting-Started/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Getting Started
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Using volamos
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Using volamos
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../CLI-Reference/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    CLI Reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration Files
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Keyboard/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Keyboard and Terminal Input
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Volumes-and-Assigns/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Volumes and Assigns
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Supported-Libraries/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Supported Libraries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Memory Timing Figures
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Memory Timing Figures
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#where-the-presets-come-from" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Where the presets come from
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Where the presets come from">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#chip-ram-is-not-a-line-fill" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Chip RAM is not a line fill
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-estimate" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The estimate
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#measuring-your-own-machine" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Measuring your own machine
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Measuring your own machine">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#reading-the-output" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reading the output
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-happens-to-a-report" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What happens to a report
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#limits-of-the-probe" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Limits of the probe
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#known-gaps" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Known gaps
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Differences-from-vamos/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Differences from vamos
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../SAS-C-Debug-Format/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    SAS/C Debug Information
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Examples/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Examples
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Help
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Help
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Building-from-Source/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Building from Source
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../Changelog/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Changelog
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#where-the-presets-come-from" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Where the presets come from
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Where the presets come from">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#chip-ram-is-not-a-line-fill" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Chip RAM is not a line fill
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-estimate" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The estimate
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#measuring-your-own-machine" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Measuring your own machine
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Measuring your own machine">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#reading-the-output" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reading the output
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-happens-to-a-report" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What happens to a report
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#limits-of-the-probe" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Limits of the probe
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#known-gaps" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Known gaps
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+    <a href="https://github.com/sidick/volamos/edit/main/userdocs/Memory-Timing.md" title="Edit this page" class="md-content__button md-icon" rel="edit">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10 20H6V4h7v5h5v3.1l2-2V8l-6-6H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h4zm10.2-7c.1 0 .3.1.4.2l1.3 1.3c.2.2.2.6 0 .8l-1 1-2.1-2.1 1-1c.1-.1.2-.2.4-.2m0 3.9L14.1 23H12v-2.1l6.1-6.1z"/></svg>
+    </a>
+  
+  
+
+
+<h1 id="memory-timing-figures">Memory timing figures<a class="headerlink" href="#memory-timing-figures" title="Permanent link">&para;</a></h1>
+<p><a href="../CLI-Reference/#-mem-wait-spec"><code>--mem-wait</code></a> charges what memory costs on
+a real Amiga, so it needs figures for that memory. This page says where the
+built-in ones come from, which of them are measured and which are not, and
+how to send in measurements of your own machine, which is the most useful
+thing anyone with a real Amiga can do for it.</p>
+<h2 id="where-the-presets-come-from">Where the presets come from<a class="headerlink" href="#where-the-presets-come-from" title="Permanent link">&para;</a></h2>
+<p>Every figure is a time in nanoseconds. volamos turns it into CPU clocks at
+<a href="../CLI-Reference/#-clock-mhz-n"><code>--clock-mhz</code></a>, because memory on a bus costs
+the same time whatever the CPU's clock is.</p>
+<table>
+<thead>
+<tr>
+<th>Preset</th>
+<th style="text-align: right;">Read</th>
+<th style="text-align: right;">Write</th>
+<th>Per</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>a3640</code></td>
+<td style="text-align: right;">1304 ns</td>
+<td style="text-align: right;">368 ns</td>
+<td>16-byte line</td>
+<td>measured: A4000 motherboard RAM, 25 MHz A3640 (68040)</td>
+</tr>
+<tr>
+<td><code>zorro3</code></td>
+<td style="text-align: right;">2132 ns</td>
+<td style="text-align: right;">524 ns</td>
+<td>16-byte line</td>
+<td>measured: Zorro III RAM, same machine</td>
+</tr>
+<tr>
+<td><code>chip</code></td>
+<td style="text-align: right;">3416 ns</td>
+<td style="text-align: right;">856 ns</td>
+<td>16-byte line</td>
+<td>measured: chip RAM, same machine, <strong>cacheable</strong></td>
+</tr>
+<tr>
+<td><code>a4000-030-chip</code></td>
+<td style="text-align: right;">1134 ns</td>
+<td style="text-align: right;">568 ns</td>
+<td>one access</td>
+<td>measured: chip RAM, 25 MHz 68030 board in an A4000</td>
+</tr>
+<tr>
+<td><code>a3640-chip-est</code></td>
+<td style="text-align: right;">1422 ns</td>
+<td style="text-align: right;">856 ns</td>
+<td>one access</td>
+<td><strong>estimate</strong> (read), measured (write): chip RAM through a 68040/68060 card</td>
+</tr>
+</tbody>
+</table>
+<p>The first three, and the measured figures in the others, are from
+Copperline's <code>timing-test/accelprobe.asm</code>, run on real A4000s by its author
+(two byte-identical captures from the A3640, one from the 68030 board). That
+probe times a longword read or write every 16 bytes over a block of RAM, so a
+read in a cached region is one line fill. It ran with the MMU off, which on a
+68040 or 68060 means cacheable write-through.</p>
+<h3 id="chip-ram-is-not-a-line-fill">Chip RAM is not a line fill<a class="headerlink" href="#chip-ram-is-not-a-line-fill" title="Permanent link">&para;</a></h3>
+<p>Real chip RAM is cache-inhibited: the custom chips write it by DMA, so
+<code>68040.library</code> and <code>68060.library</code> map it that way. An access to it is one
+bus access, with no line to share, so what a program pays is per access. The
+<code>chip</code> preset above is the cost of a line fill over the 68040 card's bridge,
+which is a different number, so it is only right for the model that bills
+chip RAM through the cache (the default, without a class). To cost chip RAM
+as chip RAM, use a per-access figure with the <code>chip=</code> class (the two
+per-access presets are for chip RAM only: nothing has been measured for slow
+RAM, so give <code>slow=</code> a figure of your own):</p>
+<div class="highlight"><pre><span></span><code>volamos<span class="w"> </span>--cpu<span class="w"> </span><span class="m">68040</span><span class="w"> </span>--clock-mhz<span class="w"> </span><span class="m">25</span><span class="w"> </span>--mem-wait<span class="w"> </span>a3640,chip<span class="o">=</span>a3640-chip-est<span class="w"> </span>./bench
+</code></pre></div>
+<h3 id="the-estimate">The estimate<a class="headerlink" href="#the-estimate" title="Permanent link">&para;</a></h3>
+<p>Nobody has measured one cache-inhibited chip <em>read</em> on a 68040 or 68060, so
+<code>a3640-chip-est</code> builds its read figure from two measurements that were made:</p>
+<ul>
+<li>the 68030 board in the same A4000 reads one chip longword in <strong>1134 ns</strong>,
+  with no bridge in the way;</li>
+<li>the 68040 card's bridge adds <strong>288 ns</strong> to a store (856 ns against the
+  030's 568 ns), and the 68060 card's is the same within 1%.</li>
+</ul>
+<p>Adding the bridge's extra time to the 030's read gives <strong>1422 ns</strong>. Its write
+figure, 856 ns, is not an estimate: a write-through store is one bus write.</p>
+<p>That is a guess that the bridge costs a read what it costs a write. The
+range around it is a judgement, not an error bar: one access can't cost more
+than the 3416 ns it takes to fill a whole line over the same bridge, and the
+low end, 1134 ns, assumes the bridge doesn't make a read quicker than the
+030's direct slot does. Treat a run that depends on chip reads accordingly,
+and prefer your own measurement if you have a machine.</p>
+<h2 id="measuring-your-own-machine">Measuring your own machine<a class="headerlink" href="#measuring-your-own-machine" title="Permanent link">&para;</a></h2>
+<p>You need a real Amiga (or one of the accurate FPGA or emulated machines, with
+the caveat below), Kickstart 2.0 or later, and the <code>memprobe</code> program in
+<a href="https://github.com/sidick/volamos/tree/main/tools/memprobe"><code>tools/memprobe</code></a>.
+It times 32-bit reads and writes over a 64 KiB block in <strong>every region exec
+knows about</strong> (chip, slow, Zorro II and III fast, motherboard, CPU-card RAM),
+takes the loop's own cost off, and prints nanoseconds per access.</p>
+<ol>
+<li><strong>Get it.</strong> Build it with <code>tools/memprobe/build.sh</code> (needs
+   <code>m68k-amigaos-gcc</code>) or compile <code>memprobe.c</code> with SAS/C or a native gcc:
+   it uses only <code>exec</code>, <code>timer.device</code> and <code>stdio</code>. Copy it to the Amiga.</li>
+<li><strong>Boot normally.</strong> The numbers depend on how the CPU libraries map memory,
+   so boot the way you really use the machine: your normal
+   <code>Startup-Sequence</code>, with <code>SetPatch</code> and the 68040/68060 library installed.
+   The program prints <code>icache=on dcache=on</code> when the caches are on; a run with
+   them off measures the wrong thing, so tell it apart in your report.</li>
+<li><strong>Quiet the machine.</strong> Run from a CLI with nothing else going on: no disk
+   or network activity, no demo in the background. Use your normal display
+   mode, because chip RAM is shared with the display DMA and that is part of
+   what a program pays.</li>
+<li><strong>Run it three times</strong> and keep the output of each:
+   <code>memprobe &gt;RAM:run1.txt</code>. The three should agree within a few percent; if
+   one doesn't, something was happening in it.</li>
+<li><strong>Send it in.</strong> Open an issue with
+   <a href="https://github.com/sidick/volamos/issues/new?template=memory-timing.yml">the memory timing form</a>
+   and paste the three outputs. Say what the program can't know: the CPU's
+   clock in MHz, the model and any accelerator or RAM boards, and which
+   <code>.library</code> or <code>SetPatch</code> version is in use.</li>
+</ol>
+<h3 id="reading-the-output">Reading the output<a class="headerlink" href="#reading-the-output" title="Permanent link">&para;</a></h3>
+<div class="highlight"><pre><span></span><code>region=1 name="chip memory" class="chip" lower=00000420 upper=00200000 attr=0703 pri=-10
+  r4=1420 r16=1418 w4=861 w16=856 wb16=0   (ns per access)
+</code></pre></div>
+<ul>
+<li><strong><code>r4</code> and <code>r16</code> close together, <code>w4</code> and <code>w16</code> close together:</strong> the region
+  is cache-inhibited, as chip and slow RAM are. <code>r4</code> and <code>w4</code> are one bus
+  access: the figures for <code>chip=</code> and <code>slow=</code>.</li>
+<li><strong><code>r16</code> far above <code>r4</code>:</strong> a cached region (fast RAM on a 68030, 68040 or
+  68060). <code>r16</code> is a line fill, the same kind of figure as the <code>a3640</code>
+  preset; <code>wb16</code> is what writing a dirty line back costs.</li>
+</ul>
+<p>Use your figures straight away, no waiting for a release:</p>
+<div class="highlight"><pre><span></span><code>volamos<span class="w"> </span>--cpu<span class="w"> </span><span class="m">68040</span><span class="w"> </span>--clock-mhz<span class="w"> </span><span class="m">25</span><span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--mem-wait<span class="w"> </span>1304ns,368ns,chip<span class="o">=</span>1420ns/860ns,z3<span class="o">=</span>2132ns/524ns<span class="w"> </span>./bench
+</code></pre></div>
+<p>The cost of all memory and the <code>fast=</code>, <code>accel=</code> and <code>z3=</code> figures are per
+line (<code>r16</code> and <code>wb16</code>); <code>chip=</code> and <code>slow=</code> are per access (<code>r4</code> and <code>w4</code>).
+Nanoseconds are converted at <code>--clock-mhz</code>, which is right for memory on the
+motherboard or a Zorro card and for chip RAM. RAM on a CPU card is
+synchronous with the CPU, so its cost in clocks is fixed: give that as clocks
+instead (nanoseconds times the card's MHz, divided by 1000).</p>
+<h3 id="what-happens-to-a-report">What happens to a report<a class="headerlink" href="#what-happens-to-a-report" title="Permanent link">&para;</a></h3>
+<p>A measurement from a machine nobody has probed becomes a preset, named for
+the machine, with its provenance in this page like the ones above. One that
+disagrees with a measured figure here is as useful as one that adds a
+machine, because it says which figure was a property of the board and which
+of the setup.</p>
+<h3 id="limits-of-the-probe">Limits of the probe<a class="headerlink" href="#limits-of-the-probe" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>It is a guest program.</strong> It measures what a user-mode program pays under
+  the OS, which is what <code>--mem-wait</code> models, and not the raw bus.</li>
+<li><strong>An emulator's numbers are the emulator's.</strong> Copperline, WinUAE and the
+  like model memory timing to some degree, so a report from one is worth
+  sending, labelled as the emulator it came from; it is a first estimate, not
+  a measurement of silicon, and a figure from real hardware replaces it.
+  Copperline is calibrated against real A4000 captures, and is tick-exact for
+  chip RAM on the 68030 board, but its own notes list where it is not: it
+  bills all fast RAM at the CPU clock, and the chip bridge of a 68040/68060
+  card is about three times too fast. <code>memprobe</code> on Copperline's A4000 with a
+  68040 reads chip RAM in about 610 ns and writes it in about 325 ns, against
+  856 ns for a store on the real A3640, so for those regions the emulator's
+  figures sit below the hardware's, and that is why <code>a3640-chip-est</code> is built
+  from the real captures and not from it.</li>
+<li><strong>Chip RAM depends on the display.</strong> It is shared with video DMA, so
+  expect it to vary with screen mode and depth. A plain Workbench screen in
+  the mode you normally use is the useful number.</li>
+<li><strong>It times reads and writes of longwords.</strong> Byte and word accesses, and
+  the 68060's store buffer, are not separated out.</li>
+</ul>
+<h2 id="known-gaps">Known gaps<a class="headerlink" href="#known-gaps" title="Permanent link">&para;</a></h2>
+<ul>
+<li>The copyback write figure (<a href="https://github.com/sidick/volamos/issues/584">#584</a>): <code>accelprobe</code> measured stores as write-through
+  (MMU off), so <code>a3640</code>'s 368 ns is the cost of one store. <code>--mem-wait</code>
+  charges that figure for a dirty line's write-back on a 68040 or 68060,
+  which is a burst of four longwords. <code>memprobe</code>'s <code>wb16</code> measures the
+  write-back under the real mapping and will settle it.</li>
+<li>No figures for a 68060 reading chip RAM cache-inhibited, for slow
+  (trapdoor) RAM on any CPU, or for the 68030 reading Zorro III or
+  motherboard RAM a line at a time.</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../Supported-Libraries/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Supported Libraries">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Supported Libraries
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../Differences-from-vamos/" class="md-footer__link md-footer__link--next" aria-label="Next: Differences from vamos">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Differences from vamos
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11v2h12l-5.5 5.5 1.42 1.42L19.84 12l-7.92-7.92L10.5 5.5 16 11z"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+    <div class="md-copyright__highlight">
+      volamos — a Rust-native runtime for classic AmigaOS m68k CLI binaries. MIT OR Apache-2.0.
+    </div>
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.sections", "navigation.footer", "content.action.edit", "content.code.copy"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
