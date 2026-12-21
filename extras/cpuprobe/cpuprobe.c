@@ -44,7 +44,9 @@ static FILE *out;
 #define SERPER (*(volatile unsigned short *)0xDFF032)
 #define TBE 0x2000
 #define TSRE 0x1000
-static int serial_on;
+/* Many seconds even on a fast CPU, far longer than a character takes at 300 baud (33 ms). */
+#define SPIN_LIMIT 20000000UL
+static int serial_on, serial_failed;
 static int to_serial; /* outf goes to the serial port instead of `out` */
 
 static void serial_putc(unsigned char c)
@@ -54,8 +56,9 @@ static void serial_putc(unsigned char c)
     if (!serial_on)
         return;
     for (spin = 0; !(SERDATR & TBE); spin++)
-        if (spin > 2000000UL) { /* no Paula answering: give up rather than hang */
+        if (spin > SPIN_LIMIT) { /* no Paula answering: give up rather than hang */
             serial_on = 0;
+            serial_failed = 1;
             return;
         }
     SERDAT = 0x100 | c; /* bit 8 is the stop bit; 8 data bits, no parity */
@@ -65,7 +68,7 @@ static void serial_flush(void)
 {
     unsigned long spin;
 
-    for (spin = 0; serial_on && !(SERDATR & TSRE) && spin < 2000000UL; spin++)
+    for (spin = 0; serial_on && !(SERDATR & TSRE) && spin < SPIN_LIMIT; spin++)
         ;
 }
 
@@ -345,13 +348,17 @@ static void print_frame(const struct record *r, const struct test *t, unsigned u
 
 static void run_one(unsigned n)
 {
+    struct Task *me = FindTask(NULL);
+    APTR old_trap = me->tc_TrapCode;
     struct record *r = &records[n];
     unsigned i;
 
     memset(probe_scratch, 0, SCRATCH_SIZE);
     if (tests[n].init)
         memcpy(probe_scratch, tests[n].init, tests[n].init_len);
+    me->tc_TrapCode = (APTR)probe_trap;
     probe_run(tests[n].fn);
+    me->tc_TrapCode = old_trap;
     r->vector = probe_vector;
     r->bad_format = probe_bad_format;
     r->frame_size = probe_frame_size;
@@ -401,8 +408,6 @@ static void print_header(unsigned attn)
 
 int main(int argc, char **argv)
 {
-    struct Task *me = FindTask(NULL);
-    APTR old_trap = me->tc_TrapCode;
     unsigned i, attn = SysBase->AttnFlags;
     unsigned long baud = 0;
     int a;
@@ -410,11 +415,16 @@ int main(int argc, char **argv)
     out = stdout;
     for (a = 1; a < argc; a++) {
         if (argv[a][0] == '-' && argv[a][1] == 's') {
-            baud = argv[a][2] ? strtoul(argv[a] + 2, NULL, 10) : 9600;
-            if (baud < 300 || baud > 115200) {
+            char *end = argv[a] + 2;
+
+            baud = argv[a][2] ? strtoul(argv[a] + 2, &end, 10) : 9600;
+            if (*end || baud < 300 || baud > 115200) {
                 fprintf(stderr, "cpuprobe: bad baud rate in %s\n", argv[a]);
                 return 10;
             }
+        } else if (argv[a][0] == '-' || out != stdout) {
+            fprintf(stderr, "usage: cpuprobe [-s[BAUD]] [FILE]\n");
+            return 10;
         } else {
             out = fopen(argv[a], "w");
             if (!out) {
@@ -435,9 +445,8 @@ int main(int argc, char **argv)
         to_serial = 0;
     }
 
-    /* Run everything first and print afterwards, so no stdio and no other code runs while the
-     * trap code is ours. Serial output is the exception: it touches only Paula. */
-    me->tc_TrapCode = (APTR)probe_trap;
+    /* The trap code is ours only while a test runs (in run_one), so formatting and stdio never run
+     * under it. Without -s, printing waits until every test has run. */
     for (i = 0; i < COUNT; i++) {
         if (serial_on) {
             to_serial = 1;
@@ -448,7 +457,6 @@ int main(int argc, char **argv)
             print_one(i);
         to_serial = 0;
     }
-    me->tc_TrapCode = old_trap;
     for (i = 0; i < COUNT; i++)
         print_one(i);
     if (baud) {
@@ -456,6 +464,8 @@ int main(int argc, char **argv)
         outf("# done\n");
         serial_flush();
     }
+    if (serial_failed)
+        fprintf(stderr, "cpuprobe: the serial port did not accept data; serial output stopped\n");
     if (out != stdout)
         fclose(out);
     return 0;
