@@ -790,7 +790,7 @@ fn is_question_mark_line(buf: &[u8], pos: usize) -> bool {
     let rest = buf.get(pos..).unwrap_or(&[]);
     let line = rest.split(|&b| b == b'\n').next().unwrap_or(&[]);
     let mut items = line
-        .split(|b| matches!(b, b' ' | b'\t'))
+        .split(|b| matches!(b, b' ' | b'\t' | b'\r'))
         .filter(|item| !item.is_empty());
     items.next() == Some(b"?") && items.next().is_none()
 }
@@ -828,6 +828,9 @@ fn answer_question_marks<C: Cpu>(
         let (Ok(out), Ok(input)) = (out, input) else {
             return Ok(true); // no handles to prompt on: the line stays as it is
         };
+        if out == 0 || input == 0 {
+            return Ok(true);
+        }
         let mut prompt = template.to_vec();
         prompt.extend_from_slice(b": ");
         match crate::dosbuf::write_bytes(ctx, out, &prompt, "ReadArgs")? {
@@ -871,8 +874,9 @@ fn read_args_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     let template_bytes = read_c_string(ctx.mem, template_ptr);
 
     // A command line of a single `?` asks for the template (see
-    // `answer_question_marks`).
-    if !answer_question_marks(ctx, &template_bytes)? {
+    // `answer_question_marks`); only the command line has that, not an
+    // `RDArgs` of the caller's own.
+    if rdargs_ptr == 0 && !answer_question_marks(ctx, &template_bytes)? {
         return Ok(()); // the read blocked and the task was switched away
     }
 
@@ -988,6 +992,7 @@ mod tests {
         assert!(is_question_mark_line(b"?\n", 0));
         assert!(is_question_mark_line(b"  ?  \n", 0));
         assert!(is_question_mark_line(b"?", 0));
+        assert!(is_question_mark_line(b"?\r\n", 0), "a CRLF line");
         assert!(is_question_mark_line(b"x\n?\n", 2), "from the cursor");
         for not in [&b"??\n"[..], b"? x\n", b"x ?\n", b"\n", b"", b"\"?\"\n"] {
             assert!(!is_question_mark_line(not, 0), "{not:?}");
