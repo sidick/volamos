@@ -215,8 +215,12 @@ forever.
 volamos -V SRC:/home/me/project --cwd SRC:subdir fixtures/hello
 ```
 
-Default, if `--cwd` isn't given: the first `-V` volume's root if any
-`-V` was given, else the first `-a` assign's root, else `root:`
+Default, if `--cwd` isn't given: the host's current directory, so a relative
+name given to a program means what it does in a shell. It is reached through a
+volume that covers it (`WORK:src/foo`), or, if none does, through a volume
+`WORK:` made for it. If you have a `WORK:` of your own, or with
+`--no-defaults`, the old default applies instead: the first `-V` volume's root
+if any `-V` was given, else the first `-a` assign's root, else `root:`
 (relying on `--auto-assign` to resolve it).
 
 ## Catch-all fallback: `--auto-assign`
@@ -290,8 +294,9 @@ characters, and a name already taken by a volume or assign gets a `_2`,
 directories of the program and its project files without any `-V`.
 
 The new volume is added last, so it doesn't change which volume is the
-default current directory, and a directory already inside a `-V` volume
-is left as it is. Names that would clash with `PROGDIR`, a DOS device
+default current directory (unless that is the program's own directory, see
+[`--cwd`](#setting-the-initial-current-directory---cwd)), and a directory
+already inside a `-V` volume is left as it is. Names that would clash with `PROGDIR`, a DOS device
 (`NIL`, `CON`, `RAW`, `PIPE`, `PRT`), or a directory `--auto-assign`
 already provides are skipped with the same suffix. The one case where it
 *is* the starting directory: nothing else is configured (no `-V`, `-a`,
