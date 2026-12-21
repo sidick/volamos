@@ -70,9 +70,7 @@ fn a_program_can_walk_its_own_seglist() {
     assert_eq!(status, Some(7), "{stderr}");
 }
 
-/// A packer's stub frees its own last segment with the size it finds in front of it.
-#[test]
-fn a_program_can_free_a_segment_with_its_seg_length() {
+fn free_last_segment_program() -> Vec<u8> {
     let code = [
         0x2C78, 0x0004, // movea.l 4.w,a6
         0x41FA, 0xFFF6, // lea -10(pc),a0: the first next_seg
@@ -86,6 +84,34 @@ fn a_program_can_free_a_segment_with_its_seg_length() {
         0x4E75, // rts
         0x4E71, // nop (pad to a longword)
     ];
-    let (status, stderr) = run("free", &hunk_executable(&code, &[0xDEAD_BEEF, 0, 0]));
+    hunk_executable(&code, &[0xDEAD_BEEF, 0, 0])
+}
+
+/// A packer's stub frees its own last segment with the size it finds in front of it.
+#[test]
+fn a_program_can_free_a_segment_with_its_seg_length() {
+    let (status, stderr) = run("free", &free_last_segment_program());
     assert_eq!(status, Some(7), "{stderr}");
+}
+
+/// The same under `--sanitize`, where the segments are heap blocks with redzones and a freed one is
+/// quarantined: freeing its own running segment is not a violation of the program.
+#[test]
+fn a_program_can_free_a_segment_with_its_seg_length_under_sanitize() {
+    let dir = std::env::temp_dir().join(format!("volamos-seglist-e2e-{}-san", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("prog");
+    std::fs::write(&path, free_last_segment_program()).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
+        .arg("--sanitize")
+        .arg(&path)
+        .output()
+        .expect("failed to run volamos");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

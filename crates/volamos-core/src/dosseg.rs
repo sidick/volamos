@@ -174,13 +174,12 @@
 //! installs is free to build a brand-new `M68kCpu`/`FlatMemory`/`Runtime`
 //! internally (sharing whatever `Vfs` configuration the CLI was given)
 //! and actually run the nested program. `crates/volamos/src/main.rs`
-//! does exactly this: `run_nested_program` loads `req.
-//! resolved_program_host_path` through the ordinary
-//! [`crate::loader::load`] path (a full separate guest address space --
-//! *not* reusing this module's [`build_seglist`] seglist framing, since
-//! that's a different in-guest-memory representation meant for `LoadSeg`
-//! callers, not for actually executing a program), builds a fresh
-//! `Runtime`, and runs it to completion, writing to `std::io::stdout()`
+//! does exactly this: `run_nested_program` builds a fresh `Runtime` (a full
+//! separate guest address space), loads `req.resolved_program_host_path` into
+//! it as a seglist with [`crate::dispatch::Runtime::load_top_level_program`]
+//! -- this module's own [`build_seglist`] framing, as `LoadSeg` makes it and
+//! as the top-level program is loaded too (issue #680) -- and runs it to
+//! completion, writing to `std::io::stdout()`
 //! directly rather than threading the parent run's `out` sink through
 //! (see the next section for why).
 //!

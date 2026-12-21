@@ -4307,7 +4307,7 @@ fn build_nested_runtime(
     loader::parse(&bytes).ok()?;
     let ram_size = layout.contiguous_prefix().0 as u32;
     let mut mem = new_guest_memory(&layout, cpu_type);
-    // Right after construction, before `loader::load` populates it --
+    // Right after construction, before the program is loaded into it --
     // harmless either way (see `FlatMemory::enable_sanitizer`'s doc for
     // why the default `Valid` shadow state makes the ordering a
     // non-issue), this is just the more obvious place to put the call.
@@ -4597,9 +4597,8 @@ fn read_link_map(program: &Path) -> Option<(PathBuf, volamos_core::linkmap::Link
 }
 
 /// Builds a [`Runtime`] and installs its `Vfs`/`PROGDIR:` from `opts`
-/// (shared by both of [`run`]'s loading strategies, see that function's
-/// doc). `mem`/`config` are already fully built by the caller -- this
-/// only handles the `Vfs`/program-dir wiring common to both.
+/// (see [`run`]). `mem`/`config` are already fully built by the caller --
+/// this only handles the `Vfs`/program-dir wiring.
 fn build_runtime_with_vfs(
     opts: &Options,
     cpu: M68kCpu,
@@ -4652,12 +4651,13 @@ fn build_runtime_with_vfs(
         runtime.enable_audio(sink);
     }
     if opts.sanitize.enabled {
-        // Pairs with the `mem.enable_sanitizer()` both of `run`'s
-        // loading strategies already did: that installs the shadow map,
-        // this makes the heap reserve redzones and quarantine freed
-        // blocks so there is something for `crate::execmem`'s handlers
-        // to poison. Done after the program is loaded, so its own segments
-        // are plain blocks, as before.
+        // Pairs with the `mem.enable_sanitizer()` `run` already did: that
+        // installs the shadow map, this makes the heap reserve redzones and
+        // quarantine freed blocks so there is something for
+        // `crate::execmem`'s handlers to poison. The program's own
+        // segments are heap blocks too (issue #680), so under `--sanitize`
+        // they have redzones, and a segment the program frees is
+        // quarantined like any block.
         runtime.enable_heap_sanitizer();
     }
     if opts.sanitize.dirty_heap {
@@ -4827,7 +4827,17 @@ fn run(opts: &Options) -> Result<i32, String> {
         let mut runtime = build_runtime_with_vfs(opts, cpu, mem, config, vfs_config.clone())?;
         runtime
             .load_top_level_program(std::path::Path::new(&opts.program))
-            .map_err(|e| format!("couldn't LoadSeg '{}': IoErr {e}", opts.program))?;
+            .map_err(|e| {
+                // ERROR_NO_FREE_STORE: the heap, which also holds the stack,
+                // has no room for a hunk (this was once the flat load's
+                // `check_ram_fits` message).
+                let hint = if e == 103 {
+                    " (not enough memory: the program and --stack have to fit in --ram)"
+                } else {
+                    ""
+                };
+                format!("couldn't LoadSeg '{}': IoErr {e}{hint}", opts.program)
+            })?;
         runtime
     };
     // Where the hunks went, for the reports that name addresses (issue #74);
