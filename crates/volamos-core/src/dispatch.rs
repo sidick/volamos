@@ -4619,6 +4619,34 @@ impl<C: Cpu + 'static> Runtime<C> {
         Ok(())
     }
 
+    /// Where each hunk of the program [`Self::load_top_level_program`] (or
+    /// the device form) loaded went, as the flat loader reported it: the
+    /// first instruction to run, and the payload address of every hunk in
+    /// order, found by walking the seglist. Debug features that name
+    /// addresses (sanitizer reports, `--profile`, `--gdbserver`) use it with
+    /// the program's own [`crate::loader::HunkFile`]. `end` is one past the
+    /// last segment. `None` before a program is loaded.
+    pub fn top_level_load_result(&self) -> Option<crate::loader::LoadResult> {
+        if self.top_seglist == 0 {
+            return None;
+        }
+        let mut hunk_addrs = Vec::new();
+        let mut end = 0;
+        let mut bptr = self.top_seglist;
+        while bptr != 0 {
+            let link = crate::guestmem::addr_from_bptr(bptr);
+            let alloc = link.wrapping_sub(crate::dosseg::NEXT_SEG_OFFSET);
+            hunk_addrs.push(alloc.wrapping_add(crate::dosseg::SEG_HEADER_SIZE));
+            end = end.max(alloc.wrapping_add(self.mem.read_u32(alloc)));
+            bptr = self.mem.read_u32(link);
+        }
+        Some(crate::loader::LoadResult {
+            entry: *hunk_addrs.first()?,
+            hunk_addrs,
+            end,
+        })
+    }
+
     /// Makes the seglist `bptr` this runtime's program: execution starts at
     /// its first segment's code.
     fn start_at_seglist(&mut self, bptr: u32) {

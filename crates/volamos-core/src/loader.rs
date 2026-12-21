@@ -1620,6 +1620,10 @@ pub fn parse_overlay_node(bytes: &[u8], file_offset: usize) -> Result<OverlayNod
 
 /// Lays out `file`'s hunks contiguously in `mem` starting at `base`
 /// (hunks are placed back-to-back, each padded up to a 4-byte boundary),
+/// with none of the seglist framing `LoadSeg` gives them. The CLI no longer
+/// loads a program this way (issue #680: it loads a seglist, as `LoadSeg`
+/// does, which a program may rely on); this is for tests that need a program
+/// at a fixed address.
 /// writes their content (zero-filling BSS), applies all `RELOC32`
 /// fixups, and returns the resulting entry point and per-hunk addresses.
 ///
