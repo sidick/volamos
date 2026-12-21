@@ -3470,6 +3470,22 @@ impl PendingTimers {
         self.entries.len() != before
     }
 
+    /// Removes every pending request that lies in `[start, start + len)`
+    /// without completing it: memory freed with a request still counting down
+    /// in it, whether the block is the request or a larger structure holding
+    /// one. Returns whether any was.
+    pub(crate) fn remove_within(&mut self, start: u32, len: u32) -> bool {
+        let end = u64::from(start) + u64::from(len.max(1));
+        let before = self.entries.len();
+        self.entries.retain(|e| match e.completion {
+            TimerCompletion::Request(ioreq) => {
+                !(u64::from(ioreq) >= u64::from(start) && u64::from(ioreq) < end)
+            }
+            _ => true,
+        });
+        self.entries.len() != before
+    }
+
     /// Completes and removes `ioreq` right now, regardless of its
     /// deadline. [`timer_wait_io`] calls it once the request's own
     /// wait is over; a no-op if `ioreq` isn't (or is no longer) pending.
@@ -7985,6 +8001,22 @@ mod tests {
             dos.system_waits[&8].code, None,
             "another child's wait is left"
         );
+    }
+
+    /// Memory freed with a request in it, the request being a field of a larger
+    /// structure, drops the entry.
+    #[test]
+    fn pending_timers_remove_within_drops_a_request_inside_a_freed_block() {
+        let mut timers = PendingTimers::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        timers.push(0x1500, deadline, 0x1000);
+        timers.push(0x1540, deadline, 0x1000);
+        timers.push(0x1600, deadline, 0x1000);
+        assert!(timers.remove_within(0x1500, 0x80));
+        assert!(timers.request_deadline(0x1500).is_none(), "the first byte");
+        assert!(timers.request_deadline(0x1540).is_none(), "inside");
+        assert!(timers.request_deadline(0x1600).is_some(), "outside");
+        assert!(!timers.remove_within(0x1500, 0x80), "nothing left to drop");
     }
 
     #[test]

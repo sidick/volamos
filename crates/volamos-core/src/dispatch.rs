@@ -7047,20 +7047,6 @@ mod tests {
     /// E-clock field at the wrong offset; here they were never written,
     /// so every one read 0 -- a divide-by-zero for a program deriving a
     /// frame rate from `VBlankFrequency`).
-    /// Only a guest that never returns from what the runtime calls into it can
-    /// pile up trampolined calls; past a (generous) cap that is an error, not
-    /// host memory without end.
-    #[test]
-    fn a_continuation_stack_is_overfull_past_the_cap() {
-        let mut stack = ContinuationStack::<crate::backend::M68kCpu>::new();
-        for _ in 0..MAX_PENDING_CONTINUATIONS {
-            stack.pending.push((false, 0, Box::new(|_| Ok(()))));
-        }
-        assert!(!stack.is_overfull(), "at the cap is allowed");
-        stack.pending.push((false, 0, Box::new(|_| Ok(()))));
-        assert!(stack.is_overfull());
-    }
-
     #[test]
     fn execbase_frequency_fields_describe_a_pal_machine() {
         let mut mem = FlatMemory::new(0x2_0000);
@@ -7094,6 +7080,20 @@ mod tests {
     /// at `LibList + 14`, on top of ExecBase's PortList..SemaphoreList
     /// span, so `SemaphoreList`'s header overwrote the tail of
     /// "utility.library".
+    /// Only a guest that never returns from what the runtime calls into it can
+    /// pile up trampolined calls; past a (generous) cap that is an error, not
+    /// host memory without end.
+    #[test]
+    fn a_continuation_stack_is_overfull_past_the_cap() {
+        let mut stack = ContinuationStack::<crate::backend::M68kCpu>::new();
+        for _ in 0..MAX_PENDING_CONTINUATIONS {
+            stack.pending.push((false, 0, Box::new(|_| Ok(()))));
+        }
+        assert!(!stack.is_overfull(), "at the cap is allowed");
+        stack.pending.push((false, 0, Box::new(|_| Ok(()))));
+        assert!(stack.is_overfull());
+    }
+
     #[test]
     fn execbase_liblist_names_are_not_clobbered_by_other_execbase_fields() {
         let mut mem = FlatMemory::new(0x2_0000);
