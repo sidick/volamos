@@ -591,8 +591,14 @@ impl DosState {
     /// `dos.doc`; the V36 entry always answered 0). Dos asks the locks'
     /// handlers, which is the same question as "the same volume" here, so it
     /// is true exactly when [`Self::same_lock`] is not [`LOCK_DIFFERENT`]:
-    /// two locks on one object or on one volume. Two volumes on separate
-    /// handlers are false, which is a permitted "cannot tell".
+    /// two locks on one object (an identical address included, valid or not)
+    /// or on one volume as named by the leading part of their Amiga paths.
+    /// Two volumes on separate handlers are false, which is a permitted
+    /// "cannot tell", and so are two locks on one host directory reached under
+    /// different assign names (`C:x` against `SYS:y`). A `NULL` lock is not
+    /// resolved to the current directory's volume: it is `LOCK_DIFFERENT` from
+    /// any real lock, as for `SameLock`. Not measured on a real Kickstart: the
+    /// autodoc is the only source for the answers.
     pub fn same_device(&self, addr1: u32, addr2: u32) -> bool {
         self.same_lock(addr1, addr2) != LOCK_DIFFERENT
     }
@@ -1523,9 +1529,10 @@ fn same_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     Ok(())
 }
 
-/// `SameDevice` (`D1`/`D2` = `BPTR`s). `D0` = `DOSTRUE`/`DOSFALSE`. Found
-/// needed by the AROS nightly's `Copy ... ALL`, which asks it before copying a
-/// directory tree.
+/// `SameDevice` (`D1`/`D2` = `BPTR`s). `D0` = `DOSTRUE`/`DOSFALSE`; `IoErr` is
+/// untouched (the autodoc lists none). Semantics from NDK 3.2 `dos.doc`, see
+/// [`DosState::same_device`]. Found needed by the AROS nightly's `Copy ...
+/// ALL`, which asks it before copying a directory tree.
 fn same_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let bptr1 = ctx.cpu.data_register(DataRegister(1));
     let bptr2 = ctx.cpu.data_register(DataRegister(2));
@@ -2548,6 +2555,7 @@ mod tests {
         assert!(dos.same_device(a1, a2), "two objects on one volume");
         assert!(dos.same_device(a1, a1), "one lock");
         assert!(!dos.same_device(a1, 0x1111), "an address that is no lock");
+        assert!(!dos.same_device(0, a1), "NULL against a real lock");
     }
 
     #[test]
