@@ -711,8 +711,16 @@ impl OpenKind {
 /// as `test.library` and then as `LIBS:test.library`, or the other way round or
 /// by `SYS:Libs/test.library`, is one base with `lib_OpenCnt` 2 (measured in
 /// Copperline, issue #553).
+///
+/// Names are compared as given, with their case: real Kickstart 3.1 gives
+/// `NULL` for `libs:TEST.library` after `test.library`, and for `TEST.library`
+/// before it (measured, issue #553). A name that ends at a volume or a
+/// directory (`LIBS:`) has no leaf and stays as it is.
 pub(crate) fn leaf_name(name: &str) -> &str {
-    name.rsplit([':', '/']).next().unwrap_or(name)
+    match name.rsplit([':', '/']).next() {
+        Some(leaf) if !leaf.is_empty() => leaf,
+        _ => name,
+    }
 }
 
 /// The key a loaded device is kept under in the library registry.
@@ -1148,7 +1156,9 @@ fn finish_open<C: Cpu>(
 ) -> Result<(), DispatchError> {
     let result = ctx.cpu.data_register(DataRegister(0));
     ctx.cpu.set_address_register(AddressRegister(6), caller_a6);
-    ctx.registry.record_open(name, result);
+    // Under the key the library is registered by, which is not the spelling.
+    ctx.registry
+        .record_open(&OpenKind::Library.key(name), result);
     *ctx.call_detail = Some(if result != 0 {
         format!("library {name:?} -> base {result:#010x} (loaded from disk)")
     } else {
@@ -3135,6 +3145,15 @@ mod loaded_library_e2e {
         rt.run(&mut Vec::new(), None).expect("run should succeed")
     }
 
+    #[test]
+    fn a_name_that_ends_at_a_volume_or_directory_has_no_leaf() {
+        assert_eq!(super::leaf_name("LIBS:x.library"), "x.library");
+        assert_eq!(super::leaf_name("SYS:Libs/x.library"), "x.library");
+        assert_eq!(super::leaf_name("x.library"), "x.library");
+        assert_eq!(super::leaf_name("LIBS:"), "LIBS:");
+        assert_eq!(super::leaf_name("Libs/"), "Libs/");
+    }
+
     /// One loaded copy per library, whatever way it is spelled (issue #553).
     /// Measured on Kickstart 3.1 in Copperline: `test.library` then
     /// `LIBS:test.library`, `LIBS:test.library` then `test.library` and
@@ -3852,13 +3871,24 @@ mod loaded_library_e2e {
     fn run_against_peropen(
         tag: &str,
         library: &[u8],
-        mut words: Vec<u16>,
+        words: Vec<u16>,
         name_at: &[usize],
         sanitize: bool,
     ) -> (Result<i32, RuntimeError>, Runtime<M68kCpu>) {
+        run_against_peropen_as(tag, library, words, name_at, sanitize, b"peropen.library\0")
+    }
+
+    /// As [`run_against_peropen`], opening it as `name` (NUL-terminated).
+    fn run_against_peropen_as(
+        tag: &str,
+        library: &[u8],
+        mut words: Vec<u16>,
+        name_at: &[usize],
+        sanitize: bool,
+        name: &[u8],
+    ) -> (Result<i32, RuntimeError>, Runtime<M68kCpu>) {
         let entry = TRAP_TABLE_END;
         let load_end = entry + 0x400;
-        let name = b"peropen.library\0";
         let str_addr = entry + (words.len() as u32) * 2;
         assert!(str_addr + name.len() as u32 <= load_end);
         for &i in name_at {
@@ -3952,6 +3982,30 @@ mod loaded_library_e2e {
             let (words, name_at) = open_twice_and_close_both();
             let tag = format!("peropen-close-{kind}");
             let (result, rt) = run_against_peropen(&tag, library, words, &name_at, false);
+            assert_eq!(result.expect("run should succeed"), 0, "{kind}");
+            assert!(
+                !liblist_has(rt.memory(), b"peropen.library"),
+                "{kind}: the last close should have unloaded peropen.library"
+            );
+        }
+    }
+
+    /// The per-opener bases of a library opened by a path are tracked and closed
+    /// as when it is opened by its name: the registry keys them by the name the
+    /// library is registered under, not by how it was spelled (issue #553).
+    #[test]
+    fn per_opener_bases_of_a_library_opened_by_a_path_are_closed() {
+        for (kind, library) in PEROPEN_LIBRARIES {
+            let (words, name_at) = open_twice_and_close_both();
+            let tag = format!("peropen-path-{kind}");
+            let (result, rt) = run_against_peropen_as(
+                &tag,
+                library,
+                words,
+                &name_at,
+                false,
+                b"LIBS:peropen.library\0",
+            );
             assert_eq!(result.expect("run should succeed"), 0, "{kind}");
             assert!(
                 !liblist_has(rt.memory(), b"peropen.library"),

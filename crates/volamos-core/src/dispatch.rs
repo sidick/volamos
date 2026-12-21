@@ -2604,13 +2604,10 @@ fn open_library_common<C: Cpu>(
     // library list: loading it again would give it a second copy of its
     // code and data. Nothing below changes the registry before it returns,
     // so `known` stays valid for the `Real`/`Faked` check after the override.
-    let known = ctx.registry.lookup(name);
-    if let Some((base, LibraryKind::Loaded)) = known {
-        return crate::execlib::reopen(ctx, name, base, requested_version);
-    }
-    // ... by whatever spelling: `LIBS:foo.library` and `foo.library` are one
+    // By whatever spelling: `LIBS:foo.library` and `foo.library` are one
     // library, as on a real Kickstart (issue #553). A loaded library is
-    // registered under the part of the name after any volume or directory.
+    // registered under the part of its name after any volume or directory.
+    let known = ctx.registry.lookup(name);
     if let Some((base, LibraryKind::Loaded)) = ctx.registry.lookup(crate::execlib::leaf_name(name))
     {
         return crate::execlib::reopen(ctx, name, base, requested_version);

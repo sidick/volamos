@@ -419,7 +419,8 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   volume stays at the root.)
   A library that is loaded is one copy however it is spelled, as on a real
   Kickstart 3.1: `x.library` and `LIBS:x.library` (or `SYS:Libs/x.library`)
-  open the same base, with `lib_OpenCnt` 2.
+  open the same base, with `lib_OpenCnt` 2. Names are compared with their case,
+  as there: `TEST.library` is not `test.library` to the library list.
 - `TaggedOpenLibrary` (V39, a private convenience of the ROM's own
   modules; the Kickstart 3.1 Shell opens `dos.library` with it): opens a
   standard library by number, as `OpenLibrary(name, 0)` -- 1 graphics, 2
