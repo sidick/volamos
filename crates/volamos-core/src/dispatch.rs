@@ -2608,6 +2608,13 @@ fn open_library_common<C: Cpu>(
     if let Some((base, LibraryKind::Loaded)) = known {
         return crate::execlib::reopen(ctx, name, base, requested_version);
     }
+    // ... by whatever spelling: `LIBS:foo.library` and `foo.library` are one
+    // library, as on a real Kickstart (issue #553). A loaded library is
+    // registered under the part of the name after any volume or directory.
+    if let Some((base, LibraryKind::Loaded)) = ctx.registry.lookup(crate::execlib::leaf_name(name))
+    {
+        return crate::execlib::reopen(ctx, name, base, requested_version);
+    }
 
     // `--libs-dir` override (see [`Runtime::enable_libs_dir_override`]):
     // checked before everything else below, including a `Real`/`Faked`

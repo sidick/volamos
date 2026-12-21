@@ -698,16 +698,20 @@ impl OpenKind {
     /// `OpenLibrary` only searches `LibList`) and the two kinds never collide.
     fn key(self, name: &str) -> String {
         match self {
-            OpenKind::Library => name.to_string(),
-            OpenKind::Device { .. } => device_key(device_leaf(name)),
+            OpenKind::Library => leaf_name(name).to_string(),
+            OpenKind::Device { .. } => device_key(leaf_name(name)),
         }
     }
 }
 
-/// A device's name as `DeviceList` knows it: the part of what `OpenDevice`
-/// was given after any volume or directory (`DEVS:x.device` is `x.device`),
-/// so that opening by path and by bare name find the same loaded device.
-fn device_leaf(name: &str) -> &str {
+/// A library's or device's name as `LibList`/`DeviceList` know it: the part of
+/// what `OpenLibrary`/`OpenDevice` was given after any volume or directory
+/// (`LIBS:x.library` is `x.library`), so that opening by path and by bare
+/// name find the same loaded module. Real Kickstart 3.1 does: a library opened
+/// as `test.library` and then as `LIBS:test.library`, or the other way round or
+/// by `SYS:Libs/test.library`, is one base with `lib_OpenCnt` 2 (measured in
+/// Copperline, issue #553).
+pub(crate) fn leaf_name(name: &str) -> &str {
     name.rsplit([':', '/']).next().unwrap_or(name)
 }
 
@@ -1220,7 +1224,7 @@ pub fn open_device<C: Cpu>(
     ioreq: u32,
     flags: u32,
 ) -> Result<DeviceOpen, DispatchError> {
-    let key = device_key(device_leaf(name));
+    let key = device_key(leaf_name(name));
     if let Some((base, LibraryKind::Loaded)) = ctx.registry.lookup(&key) {
         let caller_a6 = ctx.cpu.address_register(AddressRegister(6));
         start_device_open(ctx, name, base, unit, ioreq, flags, caller_a6)?;
@@ -3083,6 +3087,74 @@ mod loaded_library_e2e {
             words,
         );
         assert_eq!(result.expect("run should succeed"), 1);
+    }
+
+    /// Opens `test.library` as `first`, then as `second`, and returns the
+    /// second base's `lib_OpenCnt`: 2 when the second open found the library
+    /// the first loaded, 1 when it loaded another copy.
+    fn open_cnt_after_opening_as(first: &str, second: &str) -> i32 {
+        let mut words = Vec::new();
+        movea_imm(&mut words, 1, 0); // A1 = first name, patched below
+        movea_imm(&mut words, 6, EXEC_LIBRARY_BASE);
+        words.push(moveq(0, 0));
+        jsr(&mut words, 6, -552);
+        let second_at = words.len();
+        movea_imm(&mut words, 1, 0); // A1 = second name, patched below
+        movea_imm(&mut words, 6, EXEC_LIBRARY_BASE);
+        words.push(moveq(0, 0));
+        jsr(&mut words, 6, -552);
+        words.push(movea_dn(2, 0)); // A2 = base
+        words.push(moveq(0, 0));
+        move_w_disp(&mut words, 2, 32, 0); // D0 = lib_OpenCnt
+        words.push(RTS);
+
+        let entry = TRAP_TABLE_END;
+        let first_addr = entry + (words.len() as u32) * 2;
+        let second_addr = first_addr + first.len() as u32 + 1;
+        words[1] = (first_addr >> 16) as u16;
+        words[2] = first_addr as u16;
+        words[second_at + 1] = (second_addr >> 16) as u16;
+        words[second_at + 2] = second_addr as u16;
+
+        let mut mem = FlatMemory::new(0x2_0000);
+        load_words(&mut mem, entry, &words);
+        crate::guestmem::write_c_string(&mut mem, first_addr, first.as_bytes());
+        crate::guestmem::write_c_string(&mut mem, second_addr, second.as_bytes());
+        let (_tmp, vfs) = vfs_with_libs_file("two-spellings", "test.library", TESTLIB);
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry,
+                load_end: second_addr + second.len() as u32 + 4,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        rt.set_vfs(vfs);
+        rt.run(&mut Vec::new(), None).expect("run should succeed")
+    }
+
+    /// One loaded copy per library, whatever way it is spelled (issue #553).
+    /// Measured on Kickstart 3.1 in Copperline: `test.library` then
+    /// `LIBS:test.library`, `LIBS:test.library` then `test.library` and
+    /// `SYS:Libs/test.library` then `test.library` each gave one base and a
+    /// `lib_OpenCnt` of 2.
+    #[test]
+    fn a_library_opened_by_a_path_and_by_its_name_is_one_copy() {
+        for (first, second) in [
+            ("test.library", "LIBS:test.library"),
+            ("LIBS:test.library", "test.library"),
+            ("SYS:libs/test.library", "test.library"),
+            ("test.library", "libs/test.library"),
+            ("LIBS:test.library", "SYS:libs/test.library"),
+        ] {
+            assert_eq!(
+                open_cnt_after_opening_as(first, second),
+                2,
+                "{first:?} then {second:?}"
+            );
+        }
     }
 
     /// Test 3 continued: `lib_OpenCnt` is 2 after opening twice -- the
