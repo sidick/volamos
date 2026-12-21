@@ -494,13 +494,18 @@ impl VfsConfig {
     /// volume and the name `WORK` is already one of the user's volumes or
     /// assigns (or a directory under `--auto-assign`'s root): their
     /// `WORK:` is theirs, and the old default current directory stays.
-    pub fn start_in_host_dir(&mut self, dir: &Path) -> bool {
+    ///
+    /// `internal` names volumes that are the runtime's own (`--libs-dir`,
+    /// `--cpu-library`): the guest is never started in one of them.
+    pub fn start_in_host_dir(&mut self, dir: &Path, internal: &[&str]) -> bool {
         let Some(canon) = std::fs::canonicalize(dir).ok().filter(|d| d.is_dir()) else {
             return false;
         };
         let mut best: Option<(&str, PathBuf, usize)> = None;
         for (name, root) in &self.volumes {
-            if name == crate::dispatch::LIBS_DIR_OVERRIDE_VOLUME {
+            if name == crate::dispatch::LIBS_DIR_OVERRIDE_VOLUME
+                || internal.iter().any(|i| i.eq_ignore_ascii_case(name))
+            {
                 continue;
             }
             let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
@@ -512,9 +517,12 @@ impl VfsConfig {
             }
         }
         if let Some((name, rel, _)) = best {
-            let rel = rel
-                .to_string_lossy()
-                .replace(std::path::MAIN_SEPARATOR, "/");
+            // A name an Amiga path cannot say (a `:` in a directory name, or
+            // bytes that are not text) leaves the old default.
+            let Some(rel) = rel.to_str().filter(|r| !r.contains(':')) else {
+                return false;
+            };
+            let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
             self.cwd = format!("{name}:{rel}");
             return true;
         }
@@ -2744,10 +2752,10 @@ mod tests {
         let src = project.join("src");
         std::fs::create_dir_all(src.join("foo")).unwrap();
         let mut config = config_with(&[("SYS", tmp.path()), ("WORK", &project)], &[]);
-        assert!(config.start_in_host_dir(&src.join("foo")));
+        assert!(config.start_in_host_dir(&src.join("foo"), &[]));
         assert_eq!(config.cwd, "WORK:src/foo", "the deeper of the two roots");
         assert_eq!(config.volumes.len(), 2, "no volume made");
-        assert!(config.start_in_host_dir(&project));
+        assert!(config.start_in_host_dir(&project, &[]));
         assert_eq!(config.cwd, "WORK:", "a volume's own root");
     }
 
@@ -2756,7 +2764,7 @@ mod tests {
         let tmp = TempDir::new("hostcwd-uncovered");
         let elsewhere = TempDir::new("hostcwd-uncovered-here");
         let mut config = config_with(&[("SYS", tmp.path())], &[]);
-        assert!(config.start_in_host_dir(elsewhere.path()));
+        assert!(config.start_in_host_dir(elsewhere.path(), &[]));
         assert_eq!(config.cwd, "WORK:");
         let work = config.volumes.last().unwrap();
         assert_eq!(work.0, HOST_CWD_VOLUME);
@@ -2774,14 +2782,33 @@ mod tests {
         ] {
             let mut config = config_with(&volumes, &assigns);
             let before = config.volumes.len();
-            assert!(!config.start_in_host_dir(elsewhere.path()));
+            assert!(!config.start_in_host_dir(elsewhere.path(), &[]));
             assert_eq!(config.cwd, "SYS:", "the old default stays");
             assert_eq!(config.volumes.len(), before);
         }
         // Not a directory.
         let mut config = config_with(&[("SYS", tmp.path())], &[]);
-        assert!(!config.start_in_host_dir(&tmp.path().join("nope")));
+        assert!(!config.start_in_host_dir(&tmp.path().join("nope"), &[]));
         assert_eq!(config.cwd, "SYS:");
+    }
+
+    #[test]
+    fn start_in_host_dir_never_starts_in_an_internal_volume() {
+        let tmp = TempDir::new("hostcwd-internal");
+        let lib = tmp.mkdir("cpulib");
+        let mut config = config_with(&[("SYS", tmp.path()), ("CPULIB", &lib)], &[]);
+        assert!(config.start_in_host_dir(&lib, &["CPULIB"]));
+        assert_eq!(config.cwd, "SYS:cpulib", "the user's volume, not CPULIB:");
+    }
+
+    #[test]
+    fn start_in_host_dir_leaves_a_directory_an_amiga_path_cannot_name() {
+        let tmp = TempDir::new("hostcwd-colon");
+        let odd = tmp.path().join("a:b");
+        std::fs::create_dir(&odd).unwrap();
+        let mut config = config_with(&[("SYS", tmp.path())], &[]);
+        assert!(!config.start_in_host_dir(&odd, &[]));
+        assert_eq!(config.cwd, "SYS:", "the old default stays");
     }
 
     // --- amiga_path_for_host_dir (issue #17, PROGDIR:) ---

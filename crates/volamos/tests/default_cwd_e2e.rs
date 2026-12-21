@@ -120,3 +120,32 @@ fn a_users_own_work_volume_keeps_the_old_default() {
     assert_eq!(code(&output), Some(0), "WORK: is the user's: {output:?}");
     let _ = std::fs::remove_dir_all(&d.base);
 }
+
+#[test]
+fn a_config_file_can_turn_it_off_and_a_subdirectory_of_a_volume_is_used_as_it_is() {
+    let d = dirs("config");
+    // DEFAULTS=false in the project's own .volamos: the old rule, so the first -V volume.
+    std::fs::write(d.project.join(".volamos"), "DEFAULTS=false\n").unwrap();
+    let other = format!("OTHER:{}", d.other.display());
+    let output = run(&d.project, &d.prog, &["-V", &other]);
+    assert_eq!(code(&output), Some(0), "{output:?}");
+    std::fs::remove_file(d.project.join(".volamos")).unwrap();
+
+    // The current directory is a subdirectory of a volume: the guest starts there, in that volume.
+    let sub = d.project.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("example.txt"), b"hi").unwrap();
+    let whole = format!("PROJ:{}", d.base.display());
+    let output = run(&sub, &d.prog, &["-V", &other, "-V", &whole]);
+    assert_eq!(code(&output), Some(7), "{output:?}");
+    let _ = std::fs::remove_dir_all(&d.base);
+}
+
+#[test]
+fn a_users_work_assign_keeps_the_old_default_too() {
+    let d = dirs("assign");
+    let other = format!("OTHER:{}", d.other.display());
+    let output = run(&d.project, &d.prog, &["-V", &other, "-a", "WORK:OTHER:"]);
+    assert_eq!(code(&output), Some(0), "{output:?}");
+    let _ = std::fs::remove_dir_all(&d.base);
+}

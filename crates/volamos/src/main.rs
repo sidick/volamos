@@ -3165,11 +3165,18 @@ fn vfs_config_from_opts(opts: &Options) -> Option<VfsConfig> {
     // relative name given to a program means what it does in a shell. The
     // directory is reached through a volume that already covers it, else one
     // of its own (`WORK:`), unless the user has that name.
+    let mut started_in_host_dir = false;
     if opts.cwd.is_none()
         && opts.host_cwd
         && let Ok(here) = std::env::current_dir()
     {
-        config.start_in_host_dir(&here);
+        started_in_host_dir = config.start_in_host_dir(
+            &here,
+            &[
+                volamos_core::dispatch::LIBS_DIR_OVERRIDE_VOLUME,
+                CPU_LIBRARY_VOLUME,
+            ],
+        );
     }
     // A directory no volume covers gets one of its own, so the program
     // has a `PROGDIR:` and home directory, and `--workbench` can lock
@@ -3187,6 +3194,7 @@ fn vfs_config_from_opts(opts: &Options) -> Option<VfsConfig> {
     // With nothing else configured the default cwd (`root:`) would not
     // resolve; start in the first volume made here instead.
     if let Some(name) = first_added
+        && !started_in_host_dir
         && opts.cwd.is_none()
         && opts.volumes.is_empty()
         && opts.assigns.is_empty()
