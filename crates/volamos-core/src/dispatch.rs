@@ -2007,9 +2007,29 @@ pub struct LibraryRegistry {
     /// if it fails to load, `OpenLibrary` returns `NULL` rather than a
     /// stand-in, so the run stops instead of going on without handlers.
     cpu_library: Option<String>,
+    /// The libraries being loaded from disk whose init routine has not
+    /// returned (issue #552), each with the task that is loading it: the
+    /// key is the one [`Self::lookup`] finds a loaded library under.
+    loading: HashMap<String, u32>,
 }
 
 impl LibraryRegistry {
+    /// Records that `task` has started loading the library `key`, whose init
+    /// routine is now running (and may block).
+    pub fn begin_loading(&mut self, key: &str, task: u32) {
+        self.loading.insert(key.to_string(), task);
+    }
+
+    /// Records that the load of `key` is over, loaded or not.
+    pub fn finish_loading(&mut self, key: &str) {
+        self.loading.remove(key);
+    }
+
+    /// Whether a task other than `task` is in the middle of loading `key`.
+    pub fn loading_by_other(&self, key: &str, task: u32) -> bool {
+        self.loading.get(key).is_some_and(|&owner| owner != task)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -2608,9 +2628,38 @@ fn open_library_common<C: Cpu>(
     // library, as on a real Kickstart (issue #553). A loaded library is
     // registered under the part of its name after any volume or directory.
     let known = ctx.registry.lookup(name);
-    if let Some((base, LibraryKind::Loaded)) = ctx.registry.lookup(crate::execlib::leaf_name(name))
-    {
-        return crate::execlib::reopen(ctx, name, base, requested_version);
+    // A library another task is in the middle of loading is that task's to
+    // finish, and this one waits for it (issue #552): real exec loads one
+    // library at a time, in ramlib, and the second opener gets the first's
+    // base. It re-enters this call from scratch once the load is over.
+    loop {
+        let leaf = crate::execlib::leaf_name(name);
+        if let Some((base, LibraryKind::Loaded)) = ctx.registry.lookup(leaf) {
+            return crate::execlib::reopen(ctx, name, base, requested_version);
+        }
+        if !ctx.registry.loading_by_other(leaf, ctx.current_task) {
+            break;
+        }
+        if ctx
+            .tasks
+            .block_current_on_load(ctx.cpu, ctx.mem, ctx.trap_pc)
+            .is_ok()
+        {
+            return Ok(());
+        }
+        // Nothing else is runnable: only a timer (a `Delay` in the init
+        // routine) can let the load go on.
+        if !ctx.timers.fire_earliest(ctx.mem, ctx.tasks) {
+            return Err(DispatchError::HandlerFailed {
+                library: "exec.library".to_string(),
+                lvo: -552,
+                handler_name: "OpenLibrary".to_string(),
+                message: format!(
+                    "OpenLibrary({name:?}) would deadlock: another task is loading it, but \
+                     no task is runnable and no pending timer could let that load finish"
+                ),
+            });
+        }
     }
 
     // `--libs-dir` override (see [`Runtime::enable_libs_dir_override`]):
