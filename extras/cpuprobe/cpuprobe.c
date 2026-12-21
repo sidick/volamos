@@ -290,7 +290,8 @@ static unsigned long frame_long(const struct record *r, unsigned word)
 
 /* What the CPU pushed. SR and PC are in every frame, but not where: a 68000 bus or address error
  * has a longer one with them at the end. Addresses are shown relative where the layout is known
- * (the 68000 access address, a 68010 format 8 fault address, a format 2 instruction address); any
+ * (the 68000 access address, a 68010 format 8 fault address, a format 2 instruction address, the
+ * 68060 format 4 addresses); any
  * other format is printed as raw words, whose addresses are absolute and so differ between
  * machines. */
 static void print_frame(const struct record *r, const struct test *t, unsigned undef_sr)
@@ -319,6 +320,15 @@ static void print_frame(const struct record *r, const struct test *t, unsigned u
          * error. */
         outf(" addr=");
         print_addr(frame_long(r, 4), t);
+        return;
+    }
+    if ((r->frame[3] >> 12) == 4 && words >= 8) {
+        /* 68060 FPU frame (unimplemented FPU instruction): the effective address at offset 8 and
+         * the address of the faulting instruction at $C. */
+        outf(" ea=");
+        print_addr(frame_long(r, 4), t);
+        outf(" fpc=");
+        print_addr(frame_long(r, 6), t);
         return;
     }
     if (((r->frame[3] >> 12) == 0xA || (r->frame[3] >> 12) == 0xB) && words >= 10) {
@@ -459,6 +469,7 @@ int main(int argc, char **argv)
     }
     for (i = 0; i < COUNT; i++)
         print_one(i);
+    outf("# done\n"); /* the emulator scripts wait for this, so a partly flushed file is not taken */
     if (baud) {
         to_serial = 1;
         outf("# done\n");
