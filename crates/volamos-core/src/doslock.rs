@@ -549,12 +549,18 @@ impl DosState {
         vfs.check_writable(&new_path)
             .map_err(|e| map_vfs_error(&e))?;
         std::fs::rename(&old_path, &new_path).map_err(|e| map_io_error(&e))?;
+        // The sidecar goes with the file where both places keep them. Moved
+        // to one that does not, it is removed (the metadata is dropped, as
+        // there is nowhere to keep it, and a later file of the old name must
+        // not inherit it); from one that does not, it is not this
+        // volume's to touch.
         let old_sidecar = dosmeta::sidecar_path(&old_path);
-        if vfs.sidecars_enabled(&old_path)
-            && vfs.sidecars_enabled(&new_path)
-            && old_sidecar.exists()
-        {
-            let _ = std::fs::rename(old_sidecar, dosmeta::sidecar_path(&new_path));
+        if vfs.sidecars_enabled(&old_path) && old_sidecar.exists() {
+            if vfs.sidecars_enabled(&new_path) {
+                let _ = std::fs::rename(old_sidecar, dosmeta::sidecar_path(&new_path));
+            } else {
+                let _ = std::fs::remove_file(old_sidecar);
+            }
         }
         Ok(())
     }
@@ -2443,6 +2449,39 @@ mod tests {
             dos.delete_file("SYS:g.txt").unwrap();
             assert!(sidecar.exists(), "{names:?}: delete leaves it too");
         }
+    }
+
+    /// A file renamed from a volume that keeps sidecars to one that does not
+    /// takes its sidecar off the old name; the other way round leaves none.
+    #[test]
+    fn rename_between_a_sidecar_volume_and_one_without_drops_the_old_sidecar() {
+        let on = TempDir::new("rename-on");
+        let off = TempDir::new("rename-off");
+        let path = on.path().join("f.txt");
+        fs::write(&path, b"hi").unwrap();
+        let meta = crate::dosmeta::Meta {
+            prot: 0x11,
+            date: (0, 0, 0),
+            comment: None,
+        };
+        crate::dosmeta::write_sidecar(&path, &meta).unwrap();
+        let vfs = Vfs::new(VfsConfig {
+            volumes: vec![
+                ("SYS".to_string(), on.path().to_path_buf()),
+                ("WORK".to_string(), off.path().to_path_buf()),
+            ],
+            cwd: "SYS:".to_string(),
+            no_sidecars: vec!["WORK".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        let mut dos = DosState::new(Some(vfs));
+        dos.rename("SYS:f.txt", "WORK:g.txt").unwrap();
+        assert!(
+            !crate::dosmeta::sidecar_path(&path).exists(),
+            "not left behind"
+        );
+        assert!(!crate::dosmeta::sidecar_path(&off.path().join("g.txt")).exists());
     }
 
     #[test]

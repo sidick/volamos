@@ -631,7 +631,7 @@ impl Vfs {
             .collect();
         let mut roots = Vec::new();
         for name in &vfs.config.no_sidecars {
-            if name == ALL_NAMES {
+            if name.trim_end_matches(':') == ALL_NAMES {
                 vfs.no_sidecars_everywhere = true;
             } else {
                 roots.extend(vfs.assign_targets(name.trim_end_matches(':'), 0)?);
@@ -690,15 +690,13 @@ impl Vfs {
         if self.no_sidecar_roots.is_empty() {
             return true;
         }
+        // Where the entry itself is, not what a link points at: the sidecar
+        // is a sibling of the entry.
         let entry = canonical_entry(host_path);
-        let target = Some(canonical_target(host_path));
-        !self.no_sidecar_roots.iter().any(|root| {
-            let root = self.canonical_root(root);
-            entry.starts_with(root.as_ref())
-                || target
-                    .as_ref()
-                    .is_some_and(|t| t.starts_with(root.as_ref()))
-        })
+        !self
+            .no_sidecar_roots
+            .iter()
+            .any(|root| entry.starts_with(self.canonical_root(root).as_ref()))
     }
 
     /// Whether `host_path` lies inside a read-only volume or assign.

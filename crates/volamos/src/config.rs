@@ -854,7 +854,7 @@ pub(crate) fn read_only_name(value: &str) -> Result<String, String> {
 /// A `NO_SIDECARS`/`--no-sidecars` value: a volume or assign name (as for
 /// `READ_ONLY`), or `*` for every one.
 pub(crate) fn no_sidecars_name(value: &str) -> Result<String, String> {
-    let name = value.trim();
+    let name = value.trim().trim_end_matches(':');
     if name == volamos_core::vfs::ALL_NAMES {
         return Ok(name.to_string());
     }
