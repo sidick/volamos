@@ -1323,10 +1323,13 @@ impl FlatMemory {
     #[inline(never)]
     fn peek_cold<const N: usize>(&self, addr: u32) -> u32 {
         // Byte by byte, each address wrapped as the bus wraps it (the top of a
-        // 24-bit bus is followed by address 0), and 0 where nothing is mapped.
-        (0..N as u32).fold(0, |v, i| {
-            (v << 8) | u32::from(self.byte_at_offset(addr, i).unwrap_or(0))
-        })
+        // 24-bit bus is followed by address 0); 0 unless every byte is mapped.
+        (0..N as u32)
+            .try_fold(0u32, |v, i| {
+                self.byte_at_offset(addr, i)
+                    .map(|b| (v << 8) | u32::from(b))
+            })
+            .unwrap_or(0)
     }
 
     /// Installs a [`StorePort`]; from now on guest CPU stores it claims

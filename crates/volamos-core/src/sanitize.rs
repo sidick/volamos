@@ -2003,7 +2003,8 @@ impl ShadowMap {
     /// pointer tracking" doc for why leaving stale poison behind is
     /// worse than having no claim on the region at all.
     ///
-    /// The region is `[base, top)`: `top` is `tc_SPUpper`, one past the last
+    /// The region is `[base, top)`: `top` is `tc_SPUpper` (and `StackSwap`'s
+    /// `stk_Upper`), one past the last
     /// stack byte, and the tracker never poisons that byte (the SP reaching
     /// it poisons up to but not including it), so it is not cleared: it
     /// belongs to whatever follows the stack, and clearing it would erase a
