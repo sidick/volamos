@@ -4000,20 +4000,6 @@ pub(crate) fn eclock_ticks_now<C: Cpu>(cpu: &C) -> u64 {
     }
 }
 
-/// Registers every implemented task/signal handler: `exec.library`'s
-/// `FindTask`/`SetSignal`/`SetExcept`/`Wait`/`Signal`/`AllocSignal`/
-/// `FreeSignal`/`StackSwap`/`Forbid`/`Permit`/`Disable`/`Enable`/
-/// `AddTask`/`RemTask`, plus `dos.library`'s `CheckSignal` and
-/// `CreateNewProc` (registered from here rather than `dosfile.rs`, so
-/// that file needs no edits at all -- see the module docs), plus
-/// `timer.device`: its library-style time functions
-/// (`AddTime`/`SubTime`/`CmpTime`/`ReadEClock`/`GetSysTime`, registered
-/// onto [`TIMER_DEVICE_BASE`] at their real device LVOs -- the six
-/// standard device vectors `-6`..`-36` come first, so the extended
-/// functions start at `-42`, order confirmed against AROS's own
-/// `rom/timer/timer.conf` functionlist), and the device itself, added to
-/// `devices` with those six vectors ([`crate::execio::register_device`]).
-/// Called unconditionally from [`crate::dispatch::Runtime::new`].
 /// `ColdReboot` (LVO -726, V36): resets the machine, and never returns. Here that
 /// is the end of the whole run, every task included, as an exit with status 0:
 /// the program did what it was written to do, and there is no boot to start
@@ -4033,6 +4019,20 @@ fn cold_reboot_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     Ok(())
 }
 
+/// Registers every implemented task/signal handler: `exec.library`'s
+/// `FindTask`/`SetSignal`/`SetExcept`/`Wait`/`Signal`/`AllocSignal`/
+/// `FreeSignal`/`StackSwap`/`Forbid`/`Permit`/`Disable`/`Enable`/
+/// `AddTask`/`RemTask`, plus `dos.library`'s `CheckSignal` and
+/// `CreateNewProc` (registered from here rather than `dosfile.rs`, so
+/// that file needs no edits at all -- see the module docs), plus
+/// `timer.device`: its library-style time functions
+/// (`AddTime`/`SubTime`/`CmpTime`/`ReadEClock`/`GetSysTime`, registered
+/// onto [`TIMER_DEVICE_BASE`] at their real device LVOs -- the six
+/// standard device vectors `-6`..`-36` come first, so the extended
+/// functions start at `-42`, order confirmed against AROS's own
+/// `rom/timer/timer.conf` functionlist), and the device itself, added to
+/// `devices` with those six vectors ([`crate::execio::register_device`]).
+/// Called unconditionally from [`crate::dispatch::Runtime::new`].
 pub fn register_exectask_handlers<C: Cpu + 'static>(
     table: &mut LibraryTable<C>,
     mem: &mut C::Memory,

@@ -85,3 +85,28 @@ fn the_report_says_the_run_ended_in_a_cold_reboot() {
     assert!(text.contains("\"exit_code\": 0"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// From a second task, while the main task waits for ever: the whole run ends.
+#[test]
+fn a_cold_reboot_from_another_task_ends_the_whole_run() {
+    for flags in [&[][..], &["--sanitize"][..], &["--jit"][..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
+            .args(flags)
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/coldreboot_task"
+            ))
+            .output()
+            .expect("failed to run volamos");
+        assert_eq!(output.status.code(), Some(0), "{flags:?}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "",
+            "{flags:?}: the main task never woke"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("ColdReboot called"),
+            "{flags:?}: {output:?}"
+        );
+    }
+}

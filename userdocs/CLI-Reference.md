@@ -2281,7 +2281,7 @@ something that was not asked for are `null`, never missing.
 | `reason` | Meaning | `exit_code` |
 | --- | --- | --- |
 | `normal` | The guest returned | its own |
-| `cold_reboot` | The guest called `ColdReboot`, which ended the run (see [Exit codes](#exit-codes)) | `0` |
+| `cold_reboot` | The guest called `ColdReboot`, which ended the run (see [Exit codes](#exit-codes)); with `--sanitize` violations it is `sanitizer`, as for any run | `0` |
 | `sanitizer` | [`--sanitize`](#-sanitize) reported violations | `99` |
 | `limit` | [`--timeout` or `--max-instructions`](#-timeout-seconds-max-instructions-n) stopped it | `97` |
 | `runtime_error` | volamos could not carry the run through | `98` |
