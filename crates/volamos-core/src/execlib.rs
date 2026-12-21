@@ -3294,7 +3294,11 @@ mod loaded_library_e2e {
             b"test.library\0",
             words,
         );
-        result.expect("run should succeed");
+        assert_ne!(
+            result.expect("run should succeed"),
+            0,
+            "a stand-in base, as for any library that will not load"
+        );
         assert!(
             !liblist_has(rt.memory(), b"test.library"),
             "the library is not on LibList"
