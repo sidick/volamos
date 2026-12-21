@@ -1012,13 +1012,22 @@ impl DosState {
         // the host path `make_link_soft` stored (which the guest could not
         // open, and which names the host's layout). A target outside every
         // volume, or one the host made with a relative text, stays as it is.
+        // The directory is mapped and the name put back on it, so a target that
+        // is itself a link, or does not exist (yet), is named as it is.
         if target.is_absolute()
-            && let Some(amiga) = self
+            && let (Some(parent), Some(leaf)) =
+                (target.parent(), target.file_name().and_then(|n| n.to_str()))
+            && let Some(dir) = self
                 .vfs
                 .as_ref()
-                .and_then(|vfs| vfs.amiga_path_for_host_dir(&target))
+                .and_then(|vfs| vfs.amiga_path_for_host_dir(parent))
         {
-            return Ok(amiga.into_bytes());
+            let sep = if dir.ends_with(':') || dir.ends_with('/') {
+                ""
+            } else {
+                "/"
+            };
+            return Ok(format!("{dir}{sep}{leaf}").into_bytes());
         }
         Ok(target.to_string_lossy().into_owned().into_bytes())
     }
@@ -3754,6 +3763,25 @@ mod tests {
             .read_link(dir_addr, "link.txt")
             .expect("read_link should succeed on a real symlink");
         assert_eq!(target, b"SYS:orig.txt", "the Amiga name, not the host path");
+
+        // A target that does not exist (yet) is named the same way, and so is
+        // one in a subdirectory, or one that is itself a link.
+        fs::create_dir(tmp.path().join("sub")).unwrap();
+        dos.make_link_soft("SYS:gone.lnk", "SYS:missing.txt")
+            .unwrap();
+        dos.make_link_soft("SYS:deep.lnk", "SYS:sub/x.txt").unwrap();
+        dos.make_link_soft("SYS:chain.lnk", "SYS:link.txt").unwrap();
+        for (link, want) in [
+            ("gone.lnk", "SYS:missing.txt"),
+            ("deep.lnk", "SYS:sub/x.txt"),
+            ("chain.lnk", "SYS:link.txt"),
+        ] {
+            assert_eq!(
+                dos.read_link(dir_addr, link).unwrap(),
+                want.as_bytes(),
+                "{link}"
+            );
+        }
 
         // A link made outside volamos, to somewhere in no volume: as stored.
         let outside = TempDir::new("readlink-outside");
