@@ -802,6 +802,9 @@ fn delete_io_request_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<
     if addr == 0 {
         return Ok(());
     }
+    // The request may be a timer one still counting down (`DeleteIORequest` is
+    // the usual way such a request goes): its entry must not outlive it.
+    ctx.timers.remove(addr);
     crate::execmem::poison_freed_block(ctx, addr);
     ctx.heap
         .free(addr)

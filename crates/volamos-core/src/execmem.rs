@@ -640,6 +640,10 @@ fn free_vec_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
         });
     }
 
+    // A request freed while its timer still counts down must not fire later
+    // against whatever is allocated there next (see `free_mem_handler`);
+    // the request is the user pointer.
+    ctx.timers.remove(user_ptr);
     poison_freed_block(ctx, block);
     ctx.heap
         .free(block)
@@ -1085,6 +1089,7 @@ fn free_pooled_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     let rounded = round_up_8(byte_size);
     match ctx.heap.size_of_live_alloc(addr) {
         Some(actual) if actual == rounded => {
+            ctx.timers.remove(addr); // see `free_mem_handler`
             poison_freed_block(ctx, addr);
             ctx.heap
                 .free(addr)
