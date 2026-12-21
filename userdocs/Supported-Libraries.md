@@ -154,8 +154,10 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   are not parsed.
 - Locks and directory traversal: `Lock`/`UnLock`/`DupLock`/
   `DupLockFromFH`/`OpenFromLock`/`Examine`/`ExamineFH`/`ExNext`/`ExAll`/
-  `ExAllEnd`/`CurrentDir`/`ParentDir`/`ParentOfFH`/`SameLock`/
+  `ExAllEnd`/`CurrentDir`/`ParentDir`/`ParentOfFH`/`SameLock`/`SameDevice`/
   `ChangeMode`/`NameFromLock`/`GetCurrentDirName`.
+  `SameDevice` is true for two locks on one volume and false otherwise, which
+  the autodoc allows ("as far as Dos can determine").
   On a host directory, `fib_DiskKey` is the host's inode number folded to
   32 bits, different for each file and directory as the header block is
   on FFS, so the `st_ino` a libc `stat()` returns tells files apart.
