@@ -7,8 +7,8 @@
 # TEMPLATE is A500, A1200 or A4000: the config template Amiberry's own MCP/GUI would create, used
 # here for the chipset, memory and everything else not set below. The templates set only the
 # CPU model, FPU, 24-bit addressing, cpu_compatible and cpu_speed, so Amiberry's defaults apply
-# to the MMU and the rest, and the JIT is switched off explicitly (cachesize=0) so it cannot change
-# what is measured. FPU is Amiberry's fpu_model (0 for none). ROM as for
+# to the MMU and the rest, and the JIT is switched off explicitly (cachesize=0, which disables it
+# whatever its other flags say) so it cannot change what is measured. FPU is Amiberry's fpu_model (0 for none). ROM as for
 # run_copperline.sh.
 set -e
 case "$1" in ""|*/*|*..*) echo "usage: $0 TAG ... (TAG a plain name)" >&2; exit 2;; esac
@@ -37,13 +37,13 @@ pid=$!
 i=0
 while [ $i -lt 60 ]; do
   sleep 2; i=$((i + 1))
-  if grep -q '^# done$' "$d/result.txt" 2>/dev/null; then break; fi
+  if grep -q '^# done$' "$d/result.txt" 2>/dev/null; then sleep 1; break; fi
 done
 kill $pid 2>/dev/null || true; sleep 2; kill -9 $pid 2>/dev/null || true; wait $pid 2>/dev/null || true
 rm -f "$confdir/$cfg"
 if grep -q '^# done$' "$d/result.txt" 2>/dev/null; then
   cp "$d/result.txt" "$here/results/amiberry-$tag.txt"; echo "amiberry-$tag: ok"
 else
-  echo "amiberry-$tag: no complete result (see $d/log.txt)"; exit 1
+  echo "amiberry-$tag: no complete result (see $d/log.txt; any partial output is $d/result.txt)"; exit 1
 fi
 rm -rf "$d"

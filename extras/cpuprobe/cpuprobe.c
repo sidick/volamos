@@ -323,12 +323,20 @@ static void print_frame(const struct record *r, const struct test *t, unsigned u
         return;
     }
     if ((r->frame[3] >> 12) == 4 && words >= 8) {
-        /* 68060 FPU frame (unimplemented FPU instruction): the effective address at offset 8 and
-         * the address of the faulting instruction at $C. */
-        outf(" ea=");
-        print_addr(frame_long(r, 4), t);
-        outf(" fpc=");
-        print_addr(frame_long(r, 6), t);
+        if (r->vector == 11) {
+            /* 68060 FPU frame (unimplemented FPU instruction): the effective address at offset
+             * 8 and the address of the faulting instruction at $C. */
+            outf(" ea=");
+            print_addr(frame_long(r, 4), t);
+            outf(" fpc=");
+            print_addr(frame_long(r, 6), t);
+        } else {
+            /* 68060 access error: the fault address at offset 8 and the fault status long word
+             * (FSLW) at $C, which is a bit field and not an address. */
+            outf(" fault=");
+            print_addr(frame_long(r, 4), t);
+            outf(" fslw=%08lx", frame_long(r, 6));
+        }
         return;
     }
     if (((r->frame[3] >> 12) == 0xA || (r->frame[3] >> 12) == 0xB) && words >= 10) {
