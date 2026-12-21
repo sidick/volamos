@@ -402,12 +402,26 @@ fn raw_do_fmt_handler<C: Cpu + 'static>(
     let (rendered, final_data_ptr) = render_format(ctx.mem, &fmt, data_ptr);
 
     if put_ch_proc == 0 {
+        if put_ch_data == 0 {
+            // A buffer at address 0 is a caller that never set PutChData:
+            // the bytes would land on the exception vectors.
+            return Err(DispatchError::HandlerFailed {
+                library: "exec.library".to_string(),
+                lvo: -522,
+                handler_name: "RawDoFmt".to_string(),
+                message: "PutChProc and PutChData are both NULL: nowhere to put the text"
+                    .to_string(),
+            });
+        }
         // "Starting with V45.1, this pointer may be NULL. In that case, the
         // default "stuffChar" procedure shown below is used": `move.b
         // d0,(a3)+; rts` (NDK 3.2 `exec.doc`), so the text, and the NUL the
         // procedure is always called with at the end, go to the buffer
         // `PutChData` points at -- `sprintf` without writing the procedure.
-        // `A3` comes back unchanged, as it does for a real procedure.
+        // `A3` comes back unchanged, as it does for a real procedure. (A
+        // Kickstart 3.1 `exec`, V40, has no such fallback and would call
+        // address 0; this runtime answers the V45.1 way whatever version it
+        // presents, for the programs written for 3.2 and AROS.)
         for (i, &byte) in rendered.iter().chain(std::iter::once(&0)).enumerate() {
             ctx.mem.write_u8(put_ch_data.wrapping_add(i as u32), byte);
         }
@@ -798,8 +812,14 @@ mod tests {
                 ..StartConfig::default()
             },
         );
-        rt.run(&mut Vec::new(), None).expect("run should succeed");
+        let d0 = rt.run(&mut Vec::new(), None).expect("run should succeed");
         assert_eq!(read_c_string(rt.memory(), out_addr), b"Fish have 2 eyes.");
+        assert_eq!(
+            rt.memory().read_u8(out_addr + 18),
+            0xEE,
+            "nothing past the NUL"
+        );
+        assert_eq!(d0 as u32, data_addr + 8, "D0: one past the data consumed");
         assert_eq!(rt.cpu().address_register(AddressRegister(3)), out_addr);
     }
 
