@@ -7,8 +7,10 @@
 ; out), then opens the library: it blocks in the init, the second task runs and
 ; opens the same library, then Signal()s the main task with the base it got.
 ; Exit 0 and "openrace ok" if both got the same base (one load, serialised as
-; ramlib does it), else exit 5 and "two copies". Exit 1..4 are set-up failures
-; (see the code), each with the "ERR" marker of the other fixtures.
+; ramlib does it), else exit 5 and "two copies". With openrace_failinit_lib,
+; whose init refuses, exit 6 and "both refused" (the second task waited, loaded
+; it itself, and was refused too). Exit 1..4 are set-up failures (see the
+; code), each with the "ERR" marker of the other fixtures.
 ;
 ;   vasmm68k_mot -Fhunkexe -nosym -o fixtures/openrace fixtures/openrace.s
 
@@ -45,9 +47,20 @@ start:
         moveq   #0,d0
         jsr     -552(a6)                ; OpenLibrary("openrace.library",0)
         move.l  d0,base1
-        beq     fail3
         move.l  sigmask,d0
         jsr     -318(a6)                ; Wait(sigmask): the second task's open
+        tst.l   base1
+        bne.s   loaded
+        ; The library's init refused (openrace_failinit_lib): the second task,
+        ; which waited, then loaded it itself and was refused too.
+        tst.l   base2
+        bne     fail4
+        move.l  a5,a6
+        move.l  #refusedmsg,d1
+        jsr     -948(a6)                ; PutStr("both refused\n")
+        moveq   #6,d0
+        rts
+loaded:
         tst.l   base2
         beq     fail4
         move.l  base1,d0
@@ -146,6 +159,9 @@ okmsg:
         even
 copiesmsg:
         dc.b    "two copies",10,0
+        even
+refusedmsg:
+        dc.b    "both refused",10,0
         even
 errmsg:
         dc.b    "ERR",10,0

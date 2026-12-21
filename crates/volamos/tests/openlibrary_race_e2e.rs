@@ -10,6 +10,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 fn run(extra: &[&str]) -> std::process::Output {
+    run_with("openrace_lib", extra)
+}
+
+fn run_with(library: &str, extra: &[&str]) -> std::process::Output {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
     // One directory per run: the tests run in parallel.
     static RUN: AtomicU32 = AtomicU32::new(0);
@@ -19,7 +23,7 @@ fn run(extra: &[&str]) -> std::process::Output {
         RUN.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&libs).unwrap();
-    std::fs::copy(fixtures.join("openrace_lib"), libs.join("openrace.library")).unwrap();
+    std::fs::copy(fixtures.join(library), libs.join("openrace.library")).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
         .args(extra)
         .arg("-V")
@@ -50,4 +54,18 @@ fn a_second_task_opening_a_library_mid_load_gets_the_same_base_552() {
 fn the_same_under_the_sanitizer_and_the_jit_552() {
     assert_one_copy(&run(&["--sanitize"]));
     assert_one_copy(&run(&["--jit"]));
+}
+
+/// An init that refuses the load: the task that waited for it is woken, loads the library itself
+/// and is refused too, where it would otherwise stay blocked and the main task's wait never end.
+#[test]
+fn a_waiting_task_is_woken_when_the_load_it_waited_for_is_refused_552() {
+    let output = run_with("openrace_failinit_lib", &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "both refused\n",
+        "stderr: {stderr}"
+    );
+    assert_eq!(output.status.code(), Some(6), "stderr: {stderr}");
 }

@@ -2025,9 +2025,9 @@ impl LibraryRegistry {
         self.loading.remove(key);
     }
 
-    /// Whether a task other than `task` is in the middle of loading `key`.
-    pub fn loading_by_other(&self, key: &str, task: u32) -> bool {
-        self.loading.get(key).is_some_and(|&owner| owner != task)
+    /// The task that is in the middle of loading `key`, if there is one.
+    pub fn loading_task(&self, key: &str) -> Option<u32> {
+        self.loading.get(key).copied()
     }
 
     pub fn new() -> Self {
@@ -2627,7 +2627,6 @@ fn open_library_common<C: Cpu>(
     // By whatever spelling: `LIBS:foo.library` and `foo.library` are one
     // library, as on a real Kickstart (issue #553). A loaded library is
     // registered under the part of its name after any volume or directory.
-    let known = ctx.registry.lookup(name);
     // A library another task is in the middle of loading is that task's to
     // finish, and this one waits for it (issue #552): real exec loads one
     // library at a time, in ramlib, and the second opener gets the first's
@@ -2637,7 +2636,16 @@ fn open_library_common<C: Cpu>(
         if let Some((base, LibraryKind::Loaded)) = ctx.registry.lookup(leaf) {
             return crate::execlib::reopen(ctx, name, base, requested_version);
         }
-        if !ctx.registry.loading_by_other(leaf, ctx.current_task) {
+        let Some(owner) = ctx.registry.loading_task(leaf) else {
+            break;
+        };
+        if owner == ctx.current_task {
+            break;
+        }
+        if !ctx.tasks.is_known(owner) {
+            // The task that was loading it is gone (removed in its init):
+            // the load will never finish, so it is not one.
+            ctx.registry.finish_loading(leaf);
             break;
         }
         if ctx
@@ -2661,6 +2669,7 @@ fn open_library_common<C: Cpu>(
             });
         }
     }
+    let known = ctx.registry.lookup(name);
 
     // `--libs-dir` override (see [`Runtime::enable_libs_dir_override`]):
     // checked before everything else below, including a `Real`/`Faked`

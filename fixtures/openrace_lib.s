@@ -5,6 +5,7 @@
 ; runs. `fixtures/openrace.s` is the program that opens it from two tasks.
 ;
 ; Regenerating: `vasmm68k_mot -Fhunkexe -nosym -o fixtures/openrace_lib fixtures/openrace_lib.s`
+; (openrace_failinit_lib.s is this with an init that refuses: see its header.)
 
 LIB_REVISION_OFFSET    equ     22
 LIB_OPENCNT_OFFSET     equ     32
