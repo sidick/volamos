@@ -641,6 +641,11 @@ fn alloc_remember_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
     let size = ctx.cpu.data_register(DataRegister(0));
     let requirements = ctx.cpu.data_register(DataRegister(1));
 
+    if key == 0 {
+        // No list to link into: nothing to allocate for.
+        ctx.cpu.set_data_register(DataRegister(0), 0);
+        return Ok(());
+    }
     let block = alloc_mem_block(ctx, size, requirements);
     if block == 0 {
         ctx.cpu.set_data_register(DataRegister(0), 0);
@@ -674,17 +679,26 @@ fn free_remember_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
     }
     let mut node = ctx.mem.read_u32(key);
     ctx.mem.write_u32(key, 0);
+    // A block or node that cannot be freed (the guest freed it itself, or
+    // changed RememberSize) is reported, but only after the rest of the list
+    // has been freed: the key is already cleared, so nothing else could.
+    let mut failure = None;
     while node != 0 {
         let next = ctx.mem.read_u32(node + REM_NEXT);
         let size = ctx.mem.read_u32(node + REM_SIZE);
         let block = ctx.mem.read_u32(node + REM_MEMORY);
-        if really_forget && block != 0 {
-            free_mem_block(ctx, block, size)?;
+        if really_forget
+            && block != 0
+            && let Err(e) = free_mem_block(ctx, block, size)
+        {
+            failure.get_or_insert(e);
         }
-        free_mem_block(ctx, node, REMEMBER_SIZE)?;
+        if let Err(e) = free_mem_block(ctx, node, REMEMBER_SIZE) {
+            failure.get_or_insert(e);
+        }
         node = next;
     }
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }
 
 /// Registers this module's `intuition.library` handlers, looked up by
@@ -790,6 +804,12 @@ mod tests {
     /// `AllocRemember(&KEY, size, flags)` for each size, then, if given,
     /// `FreeRemember(&KEY, really_forget)`.
     fn remember_program(sizes: &[u32], free: Option<bool>) -> Runtime<M68kCpu> {
+        remember_program_d0(sizes, free.map(u32::from), false)
+    }
+
+    /// As [`remember_program`], with the raw `D0` of `FreeRemember`, and the
+    /// call made twice if `twice`.
+    fn remember_program_d0(sizes: &[u32], free: Option<u32>, twice: bool) -> Runtime<M68kCpu> {
         let mut words = Vec::new();
         for &size in sizes {
             words.extend_from_slice(&[
@@ -805,16 +825,18 @@ mod tests {
             ]);
             words.extend_from_slice(&jsr_disp16_a6(-396));
         }
-        if let Some(really_forget) = free {
-            words.extend_from_slice(&[
-                move_imm_to_a(0),
-                (REMEMBER_KEY >> 16) as u16,
-                REMEMBER_KEY as u16,
-                move_imm_to_d(0),
-                0,
-                u16::from(really_forget),
-            ]);
-            words.extend_from_slice(&jsr_disp16_a6(-408));
+        if let Some(d0) = free {
+            for _ in 0..if twice { 2 } else { 1 } {
+                words.extend_from_slice(&[
+                    move_imm_to_a(0),
+                    (REMEMBER_KEY >> 16) as u16,
+                    REMEMBER_KEY as u16,
+                    move_imm_to_d(0),
+                    (d0 >> 16) as u16,
+                    d0 as u16,
+                ]);
+                words.extend_from_slice(&jsr_disp16_a6(-408));
+            }
         }
         words.push(RTS);
         intuition_program(&words)
@@ -893,6 +915,47 @@ mod tests {
                 "the caller keeps its memory"
             );
         }
+    }
+
+    #[test]
+    fn free_remember_only_the_low_word_of_d0_is_the_bool_and_a_second_call_frees_nothing() {
+        let mut rt = remember_program(&[100], None);
+        rt.run(&mut Vec::new(), None).expect("run should succeed");
+        let chain = remember_chain(&rt);
+
+        // D0 = $10000: the BOOL (low word) is FALSE, so the block stays.
+        let mut rt = remember_program_d0(&[100], Some(0x1_0000), true);
+        rt.run(&mut Vec::new(), None)
+            .expect("the second call must not walk the freed list");
+        assert_eq!(rt.memory().read_u32(REMEMBER_KEY), 0);
+        assert_eq!(
+            rt.heap_mut().size_of_live_alloc(chain[0].2),
+            Some(round8(100)),
+            "block kept"
+        );
+    }
+
+    #[test]
+    fn alloc_remember_with_a_null_key_returns_null_without_touching_low_memory() {
+        let words = [
+            move_imm_to_a(0),
+            0,
+            0, // A0 = NULL key
+            move_imm_to_d(0),
+            0,
+            16,
+            move_imm_to_d(1),
+            0,
+            0,
+        ];
+        let mut full = words.to_vec();
+        full.extend_from_slice(&jsr_disp16_a6(-396));
+        full.push(RTS);
+        let mut rt = intuition_program(&full);
+        let before = rt.memory().read_u32(0);
+        let code = rt.run(&mut Vec::new(), None).expect("run should succeed");
+        assert_eq!(code, 0, "NULL");
+        assert_eq!(rt.memory().read_u32(0), before, "address 0 untouched");
     }
 
     #[test]
