@@ -14,10 +14,10 @@
 //! device string a guest could pass here in the first place -- see
 //! [`crate::dosfile`]'s module docs). So the real question collapses to:
 //! does `name`'s device/volume prefix (or, if it has none, the current
-//! directory's) resolve through the `Vfs` at all? [`Vfs::resolve`] with
-//! [`ResolveMode::ParentMustExist`] answers that without requiring the
-//! exact object in `name` to exist -- `IsFileSystem`'s own contract
-//! ("does not need to identify a physically existing object").
+//! directory's) resolve through the `Vfs` at all? Only that prefix is
+//! looked at: `IsFileSystem`'s contract is a "name of device in question",
+//! and `List` passes a whole pattern, whose directory part need not name
+//! anything that exists (`DH0:#?/f#?` -- issue #76).
 //!
 //! The one documented special case kept explicitly: `"*"` (the calling
 //! process's own console) is never a file system, per the RKRM's own
@@ -44,10 +44,12 @@ fn is_file_system_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
         match &ctx.dos.vfs {
             Some(vfs) => {
                 let name = crate::guestmem::guest_name(&path);
+                // `:` is the volume of the current directory.
+                let device = name.find(':').map_or(":", |i| &name[..=i]);
                 // A volume mounted from a disk image is a file system too,
                 // though it has no host path for the Vfs to resolve.
                 ctx.dos.names_device_volume(&name)
-                    || vfs.resolve(&name, ResolveMode::ParentMustExist).is_ok()
+                    || vfs.resolve(device, ResolveMode::ParentMustExist).is_ok()
             }
             None => false,
         }
@@ -229,6 +231,22 @@ mod tests {
         let tmp = TempDir::new("known");
         let code = run_is_file_system(b"SYS:", Some(vfs_over(tmp.path())));
         assert_eq!(code, DOSTRUE as i32);
+    }
+
+    #[test]
+    fn only_the_device_part_of_the_name_matters_76() {
+        // Real `List DH0:#?/f#?` passes the pattern itself.
+        let tmp = TempDir::new("pattern");
+        for (path, expected) in [
+            (&b"SYS:#?/f#?"[..], DOSTRUE),
+            (b"SYS:nothere/x", DOSTRUE),
+            (b"#?/f#?", DOSTRUE),
+            (b"", DOSTRUE),
+            (b"NOPE:#?/f#?", DOSFALSE),
+        ] {
+            let code = run_is_file_system(path, Some(vfs_over(tmp.path())));
+            assert_eq!(code, expected as i32, "{}", String::from_utf8_lossy(path));
+        }
     }
 
     #[test]
