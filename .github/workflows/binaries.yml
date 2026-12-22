@@ -79,6 +79,9 @@ jobs:
           version=$(cargo read-manifest --manifest-path crates/volamos/Cargo.toml | jq -r .version)
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      # rustc warns here that `xcrun` cannot find MacOSX.sdk. That is expected:
+      # Zig brings the system libraries' symbols, and records an SDK version
+      # of its own.
       - name: Build Linux and macOS
         env:
           # Checked by tools/smoke_test.py; not left to Zig's own default.
@@ -199,7 +202,7 @@ jobs:
         env:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
-          unzip volamos-*.zip
+          python -m zipfile -e volamos-*.zip .
           python tools/smoke_test.py --volamos volamos-*/volamos.exe --version "$VERSION"
 
   # In a release, release-please.yml's `macos-test` job does this instead.
