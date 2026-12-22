@@ -30,9 +30,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARG
 # distroless static + nonroot: no libc at all (matching the fully static
 # musl binary above), no shell, runs as an unprivileged user by default --
 # see docs/plan.md's Phase 6 section for why this over plain `scratch`.
-FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS runtime
 
-COPY --from=builder /volamos /usr/local/bin/volamos
 # The project's own fixture corpus (small, hand-assembled AmigaOS test
 # programs) -- lets `docker run volamos /fixtures/echoargs ...` work out
 # of the box without a volume mount, and is what CI's behavioral
@@ -41,3 +40,14 @@ COPY --from=builder /volamos /usr/local/bin/volamos
 COPY fixtures/ /fixtures/
 
 ENTRYPOINT ["/usr/local/bin/volamos"]
+
+# The published image (`--target release`): the release's own tested
+# binaries, which .github/workflows/release-please.yml puts in
+# dist/<arch>/, instead of a second build of them.
+FROM runtime AS release
+ARG TARGETARCH
+COPY dist/${TARGETARCH}/volamos /usr/local/bin/volamos
+
+# The default, for a plain `docker build .`: built from this source tree.
+FROM runtime
+COPY --from=builder /volamos /usr/local/bin/volamos
