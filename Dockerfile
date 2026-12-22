@@ -1,5 +1,9 @@
 # syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 
+# Two ways to the same image: a plain `docker build .` compiles volamos in
+# the `builder` stage; the published image is `--target release`, at the end,
+# which copies in binaries built already and never runs `builder`.
+#
 # Multi-arch static build (issue #19). `rust:alpine`'s default target is
 # already `*-unknown-linux-musl` for whatever platform buildx selects (via
 # `--platform linux/amd64,linux/arm64`) -- musl targets link libc

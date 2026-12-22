@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Runs a built volamos binary on the machine it is for, and checks that it
-works: its version, the fixture corpus of `compare_vamos.py`, and a loop hot
-enough to be compiled, each with and without `--jit`.
+works: its version, the fixture corpus of `compare_vamos.py`, and a long loop,
+each with and without `--jit`. The loop is timed, because a JIT that cannot
+work on the host falls back to the interpreter and still gives the right
+answer. On macOS the code signature, the oldest macOS the file runs on and the
+libraries it links are checked too.
 
 The release builds every platform's binary on one Linux runner
 (`.github/workflows/binaries.yml`), so this is the first time each is run.
@@ -25,10 +28,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from compare_vamos import CORPUS, FIXTURES, normalize, run_one  # noqa: E402
+from compare_vamos import CORPUS, FIXTURES, normalize  # noqa: E402
 
 # fixture name -> (stdout, exit code). `compare_vamos.py` checks these
 # answers against another implementation; here they are only repeated.
@@ -41,10 +45,11 @@ EXPECTED = {
     "runcmdtest": ("run cmdafter runcommand\n", 43),
 }
 
-# Counts D0 up to 1,000,000 and returns its low 7 bits.
+# Counts D0 up to LOOPS and returns its low 7 bits.
+LOOPS = 20_000_042
 HOT_LOOP = [
     0x7000,  # MOVEQ #0,D0
-    0x223C, 0x000F, 0x4240,  # MOVE.L #1000000,D1
+    0x223C, LOOPS >> 16, LOOPS & 0xFFFF,  # MOVE.L #LOOPS,D1
     0x5280,  # ADDQ.L #1,D0
     0x5381,  # SUBQ.L #1,D1
     0x66FA,  # BNE.S *-4
@@ -52,7 +57,14 @@ HOT_LOOP = [
     0x4E75,  # RTS
     0x4E71,  # NOP, to a whole longword
 ]  # fmt: skip
-HOT_LOOP_RESULT = 1_000_000 & 0x7F
+HOT_LOOP_RESULT = LOOPS & 0x7F
+# How many times faster than the interpreter `--jit` must run it. Measured at
+# 28 on an M-series Mac; a JIT that is not compiling measures 1.
+JIT_SPEEDUP = 3
+
+# MACOSX_DEPLOYMENT_TARGET in binaries.yml: the oldest arm64 macOS, and what
+# rustc and Apple's linker record by default.
+MACOS_MINIMUM = "11.0"
 
 
 def write_hot_loop(path: Path) -> None:
@@ -61,6 +73,24 @@ def write_hot_loop(path: Path) -> None:
     header = struct.pack(">8L", 0x3F3, 0, 1, 0, 0, longs, 0x3E9, longs)
     code = struct.pack(f">{len(HOT_LOOP)}H", *HOT_LOOP)
     path.write_bytes(header + code + struct.pack(">L", 0x3F2))
+
+
+def run(command: list[str]) -> tuple[str, int]:
+    """Runs `command`; its stderr goes straight to this script's, since a
+    loader error or a panic message is what a failure here needs."""
+    result = subprocess.run(command, stdout=subprocess.PIPE, text=True, timeout=60)
+    return result.stdout, result.returncode
+
+
+def macos_file_facts(binary: str) -> tuple[bool, str | None, list[str]]:
+    """Whether the signature verifies, the minimum macOS version, and any
+    library linked from outside the system's own."""
+    signed = subprocess.run(["codesign", "--verify", binary], timeout=60).returncode == 0
+    build, _ = run(["vtool", "-show-build", binary])
+    minimum = next((line.split()[1] for line in build.splitlines() if "minos" in line), None)
+    libraries, _ = run(["otool", "-L", binary])
+    paths = [line.split()[0] for line in libraries.splitlines()[1:] if line.strip()]
+    return signed, minimum, [path for path in paths if not path.startswith("/usr/lib/")]
 
 
 def main() -> int:
@@ -72,12 +102,12 @@ def main() -> int:
     binary = str(Path(args.volamos).resolve())
     failures = 0
 
-    def check(name: str, run, expected) -> None:
+    def check(name: str, action, expected) -> None:
         nonlocal failures
         # A binary that cannot be started, or hangs, is one failure in the
         # list and not the end of it.
         try:
-            got = run()
+            got = action()
         except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as error:
             got = error
         if got == expected:
@@ -88,32 +118,36 @@ def main() -> int:
 
     if args.version:
         check(
-            "--version",
-            lambda: subprocess.run(
-                [binary, "--version"], capture_output=True, text=True, timeout=30
-            ).stdout.strip(),
-            f"volamos {args.version}",
+            "--version", lambda: run([binary, "--version"]), (f"volamos {args.version}\n", 0)
         )
+    if sys.platform == "darwin":
+        check("macOS file", lambda: macos_file_facts(binary), (True, MACOS_MINIMUM, []))
 
+    seconds = {}
     for mode in ("--no-jit", "--jit"):
         command = [binary, "--no-config", mode]
         for fixture, guest_args, setup in CORPUS:
             with tempfile.TemporaryDirectory(prefix=f"smoke-{fixture}-") as tmp:
-                test_dir = setup(Path(tmp)) if setup else None
+                volume = ["-V", f"TEST:{setup(Path(tmp))}"] if setup else []
 
-                def run():
-                    stdout, code = run_one(command, FIXTURES / fixture, guest_args, test_dir)
+                def run_fixture():
+                    stdout, code = run([*command, *volume, str(FIXTURES / fixture), *guest_args])
                     return normalize(fixture, stdout), code
 
-                check(f"{fixture} {mode}", run, EXPECTED[fixture])
+                check(f"{fixture} {mode}", run_fixture, EXPECTED[fixture])
         with tempfile.TemporaryDirectory(prefix="smoke-hotloop-") as tmp:
             program = Path(tmp) / "hotloop"
             write_hot_loop(program)
-            check(
-                f"hot loop {mode}",
-                lambda: run_one(command, program, [], None),
-                ("", HOT_LOOP_RESULT),
-            )
+            start = time.monotonic()
+            check(f"hot loop {mode}", lambda: run([*command, str(program)]), ("", HOT_LOOP_RESULT))
+            seconds[mode] = time.monotonic() - start
+
+    speedup = seconds["--no-jit"] / seconds["--jit"]
+    check(
+        f"--jit runs the hot loop at least {JIT_SPEEDUP} times faster (measured: {speedup:.1f})",
+        lambda: speedup >= JIT_SPEEDUP,
+        True,
+    )
 
     if failures:
         print(f"\n{failures} failure(s)", file=sys.stderr)

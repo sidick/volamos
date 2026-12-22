@@ -42,7 +42,7 @@
       "automerge": false
     },
     {
-      "description": "The Dockerfile's rust:alpine base image feeds every release binary -- pin its digest for supply-chain integrity, but keep bumps manually reviewed rather than auto-merged.",
+      "description": "The Dockerfile's base images: distroless is what the published image runs on, rust:alpine builds a plain `docker build` (release binaries come from binaries.yml) -- pin their digests for supply-chain integrity, but keep bumps manually reviewed rather than auto-merged.",
       "matchManagers": ["dockerfile"],
       "groupName": "Docker base image",
       "automerge": false

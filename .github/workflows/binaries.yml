@@ -30,6 +30,11 @@ on:
       - "Dockerfile"
       - ".dockerignore"
       - "rust-toolchain.toml"
+      # Dependencies decide what the binaries link, and so whether they
+      # can be cross-compiled at all.
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/*/Cargo.toml"
       - "tools/compare_docker.py"
       - "tools/compare_vamos.py"
       - "tools/cross-requirements.txt"
@@ -75,6 +80,9 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Build Linux and macOS
+        env:
+          # Checked by tools/smoke_test.py; not left to Zig's own default.
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: >
           cargo zigbuild --release --locked -p volamos
           --target x86_64-unknown-linux-musl
@@ -194,7 +202,7 @@ jobs:
           unzip volamos-*.zip
           python tools/smoke_test.py --volamos volamos-*/volamos.exe --version "$VERSION"
 
-  # In a release, release-please.yml's `macos` job does this instead.
+  # In a release, release-please.yml's `macos-test` job does this instead.
   macos:
     name: Test (aarch64-apple-darwin)
     needs: build
@@ -214,6 +222,4 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           tar xzf volamos-*.tar.gz --strip-components=1
-          codesign --verify --verbose volamos
-          otool -L volamos
           python3 tools/smoke_test.py --volamos ./volamos --version "$VERSION"
