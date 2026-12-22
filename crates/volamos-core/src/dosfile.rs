@@ -746,6 +746,35 @@ fn alloc_packet_port(heap: &mut GuestHeap, mem: &mut dyn AddressSpace) -> Result
     Ok(addr)
 }
 
+/// Allocates and initializes one guest `struct FileHandle`: zeroed,
+/// `fh_Arg1` = its own address (see [`FH_ARG1_OFFSET`]'s doc), and
+/// `fh_Type` = `port`.
+///
+/// The struct is in an `AllocVec`-style block, as real DOS's is: 52
+/// zeroed bytes, with `52 + 4` in the longword before them (see
+/// [`FILE_HANDLE_USER_SIZE`]). The address returned is the struct's,
+/// 4 bytes into the block ([`file_handle_block`] gives the block).
+fn alloc_handle_on_port(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    port: u32,
+) -> Result<u32, i32> {
+    let block = heap
+        .alloc(&mut *mem, FILE_HANDLE_BLOCK_SIZE)
+        .map_err(|_| ERROR_NO_FREE_STORE)?;
+    // A BPTR is the address >> 2: the struct, 4 bytes into the block,
+    // must be longword aligned.
+    debug_assert_eq!(block.wrapping_add(FILE_HANDLE_HEADER) % 4, 0);
+    mem.write_u32(block, FILE_HANDLE_USER_SIZE + FILE_HANDLE_HEADER);
+    let addr = block.wrapping_add(FILE_HANDLE_HEADER);
+    for i in 0..FILE_HANDLE_USER_SIZE {
+        mem.write_u8(addr.wrapping_add(i), 0);
+    }
+    mem.write_u32(addr.wrapping_add(FH_ARG1_OFFSET), addr);
+    mem.write_u32(addr.wrapping_add(FH_TYPE_OFFSET), port);
+    Ok(addr)
+}
+
 impl DosState {
     /// Creates a fresh dos.library state. `vfs` may be `None` (see the
     /// module docs' "No VFS configured" section).
@@ -876,23 +905,15 @@ impl DosState {
         mem: &mut dyn AddressSpace,
     ) -> Result<u32, i32> {
         let port = self.console_port_addr(heap, mem)?;
-        // As for `NIL:`, no filesystem port; the console's goes in instead.
-        let addr = self.alloc_file_handle(heap, mem, true)?;
-        mem.write_u32(addr.wrapping_add(FH_TYPE_OFFSET), port);
+        let addr = alloc_handle_on_port(heap, mem, port)?;
         mem.write_u32(addr.wrapping_add(FH_PORT_OFFSET), FH_PORT_INTERACTIVE);
         Ok(addr)
     }
 
-    /// Allocates and initializes one guest `struct FileHandle`:
-    /// zeroed, `fh_Arg1` = its own address (see [`FH_ARG1_OFFSET`]'s
-    /// doc), and -- unless `nil` -- `fh_Type` = the filesystem handler
-    /// port (see [`FH_TYPE_OFFSET`]'s doc; `NIL:` handles keep the real
-    /// AmigaOS `fh_Type = 0`, "no handler process").
-    ///
-    /// The struct is in an `AllocVec`-style block, as real DOS's is: 52
-    /// zeroed bytes, with `52 + 4` in the longword before them (see
-    /// [`FILE_HANDLE_USER_SIZE`]). The address returned is the struct's,
-    /// 4 bytes into the block ([`file_handle_block`] gives the block).
+    /// [`alloc_handle_on_port`] for a file's handle, whose `fh_Type` is
+    /// the filesystem handler port, or with `nil` for a `NIL:` one, which
+    /// keeps the real AmigaOS `fh_Type = 0`, "no handler process" (see
+    /// [`FH_TYPE_OFFSET`]'s doc).
     pub(crate) fn alloc_file_handle(
         &mut self,
         heap: &mut GuestHeap,
@@ -904,20 +925,7 @@ impl DosState {
         } else {
             self.fs_port_addr(heap, mem)?
         };
-        let block = heap
-            .alloc(&mut *mem, FILE_HANDLE_BLOCK_SIZE)
-            .map_err(|_| ERROR_NO_FREE_STORE)?;
-        // A BPTR is the address >> 2: the struct, 4 bytes into the block,
-        // must be longword aligned.
-        debug_assert_eq!(block.wrapping_add(FILE_HANDLE_HEADER) % 4, 0);
-        mem.write_u32(block, FILE_HANDLE_USER_SIZE + FILE_HANDLE_HEADER);
-        let addr = block.wrapping_add(FILE_HANDLE_HEADER);
-        for i in 0..FILE_HANDLE_USER_SIZE {
-            mem.write_u8(addr.wrapping_add(i), 0);
-        }
-        mem.write_u32(addr.wrapping_add(FH_ARG1_OFFSET), addr);
-        mem.write_u32(addr.wrapping_add(FH_TYPE_OFFSET), fh_type);
-        Ok(addr)
+        alloc_handle_on_port(heap, mem, fh_type)
     }
 
     /// Whether `addr` (a guest `FileHandle` struct address, *not* a
@@ -3458,6 +3466,20 @@ mod tests {
         );
         assert!(dos.is_host_handler_port(fs_port));
         assert!(!dos.is_host_handler_port(addr));
+    }
+
+    #[test]
+    fn default_handles_name_the_console_port_not_the_filesystems() {
+        let mut heap = GuestHeap::new(0x1000, 0x2000);
+        let mut mem = FlatMemory::new(0x2000);
+        let mut dos = DosState::new(None);
+        let input = dos.input_addr(&mut heap, &mut mem).unwrap();
+        let output = dos.output_addr(&mut heap, &mut mem).unwrap();
+        let port = mem.read_u32(input + FH_TYPE_OFFSET);
+        assert!(dos.is_console_port(port));
+        assert!(dos.is_host_handler_port(port));
+        assert_eq!(mem.read_u32(output + FH_TYPE_OFFSET), port);
+        assert_ne!(dos.fs_port_addr(&mut heap, &mut mem).unwrap(), port);
     }
 
     #[test]

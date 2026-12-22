@@ -349,15 +349,11 @@ fn fill_info_data(
 /// is the host's terminal, so both pointers are `NULL`, as RKRM
 /// `packet-documentation.md` gives for the window of a console on a
 /// serial line.
-fn fill_console_info(mem: &mut dyn AddressSpace, addr: u32) {
+fn fill_console_info(mem: &mut dyn AddressSpace, addr: u32, raw: bool) {
     for offset in (0..INFODATA_SIZE).step_by(4) {
         mem.write_u32(addr + offset, 0);
     }
-    let mode = if crate::hostterm::stdin_is_raw() {
-        ID_RAW_CONSOLE
-    } else {
-        ID_CON_CONSOLE
-    };
+    let mode = if raw { ID_RAW_CONSOLE } else { ID_CON_CONSOLE };
     mem.write_u32(addr + ID_DISKTYPE_OFFSET, mode);
 }
 
@@ -445,10 +441,10 @@ fn do_pkt_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
         //
         // Still gated on the port naming something that answers
         // packets here -- a volume's dol_Task, the filesystem handler
-        // port every lock's fl_Task and handle's fh_Type point at (what
-        // GetDeviceProc hands back in dvp_Port), or the console's. A port this
-        // runtime has never heard of gets ERROR_ACTION_NOT_KNOWN
-        // rather than silent service, so a guest that passes a bogus
+        // port every lock's fl_Task and open file's fh_Type point at
+        // (what GetDeviceProc hands back in dvp_Port), or the console's.
+        // A port this runtime has never heard of gets
+        // ERROR_ACTION_NOT_KNOWN rather than silent service, so a guest that passes a bogus
         // port still learns something is wrong, as it would on real
         // hardware (where PutMsg to a non-port misbehaves outright).
         _ if known_volume || ctx.dos.is_host_handler_port(port) => {
@@ -780,7 +776,8 @@ fn service_action<C: Cpu>(
         },
         // To the console handler, the same packet asks about the console.
         ACTION_DISK_INFO if ctx.dos.is_console_port(port) => {
-            fill_console_info(ctx.mem, addr_from_bptr(arg1));
+            let raw = crate::hostterm::stdin_is_raw();
+            fill_console_info(ctx.mem, addr_from_bptr(arg1), raw);
             (DOSTRUE, 0)
         }
         // ACTION_DISK_INFO (25): Arg1 = BPTR to an InfoData. Res1 =
@@ -1667,6 +1664,16 @@ mod tests {
         action: u32,
         args: Vec<PktArg>,
     ) -> (u32, u32, Runtime<M68kCpu>, Vec<u32>) {
+        run_packet_to(dir, false, action, args)
+    }
+
+    /// [`run_path_packet`], sent to `pr_ConsoleTask` if `console`.
+    fn run_packet_to(
+        dir: &TempDir,
+        console: bool,
+        action: u32,
+        args: Vec<PktArg>,
+    ) -> (u32, u32, Runtime<M68kCpu>, Vec<u32>) {
         let mut words = Vec::new();
         let name_idx = words.len();
         push_move_imm_to_d(&mut words, 1, 0); // D1 = &"SYS:" (patched)
@@ -1681,17 +1688,26 @@ mod tests {
                 words.push(0);
             }
         }
-        words.push(0xE580); // ASL.L #2,D0 (BPTR -> address)
+        words.push(0x2C7C); // MOVEA.L #EXEC_LIBRARY_BASE,A6
+        words.push((crate::dispatch::EXEC_LIBRARY_BASE >> 16) as u16);
+        words.push(crate::dispatch::EXEC_LIBRARY_BASE as u16);
+        if console {
+            words.push(0x93C9); // SUBA.L A1,A1
+            push_jsr(&mut words, 6, -294); // FindTask(a6)
+        } else {
+            words.push(0xE580); // ASL.L #2,D0 (BPTR -> address)
+        }
         words.push(0x2640); // MOVEA.L D0,A3
-        words.push(0x206B); // MOVEA.L (12,A3),A0 -- A0 = fl_Task
-        words.push(12);
+        words.push(0x206B); // MOVEA.L (port,A3),A0
+        words.push(if console {
+            crate::exectask::PR_CONSOLE_TASK_OFFSET as u16
+        } else {
+            12 // fl_Task
+        });
         let msg_idx = words.len();
         words.push(0x227C); // MOVEA.L #MSG,A1 (patched)
         words.push(0);
         words.push(0);
-        words.push(0x2C7C); // MOVEA.L #EXEC_LIBRARY_BASE,A6
-        words.push((crate::dispatch::EXEC_LIBRARY_BASE >> 16) as u16);
-        words.push(crate::dispatch::EXEC_LIBRARY_BASE as u16);
         push_jsr(&mut words, 6, -366); // PutMsg(a6)
         let rport_idx = words.len();
         words.push(0x207C); // MOVEA.L #RPORT,A0 (patched)
@@ -1939,6 +1955,40 @@ mod tests {
             BYTES_PER_BLOCK
         );
         assert_eq!(rt.memory().read_u32(info + ID_DISKTYPE_OFFSET), ID_DOS_DISK);
+    }
+
+    #[test]
+    fn action_disk_info_putmsg_to_the_console_describes_the_console() {
+        let dir = TempDir::new("pkt-coninfo");
+        let args = vec![PktArg::BytesBptr(vec![0xAA; INFODATA_SIZE as usize])];
+        let (res1, res2, rt, addrs) = run_packet_to(&dir, true, ACTION_DISK_INFO, args);
+        assert_eq!((res1, res2), (DOSTRUE, 0));
+        let mem = rt.memory();
+        assert_eq!(mem.read_u32(addrs[0] + ID_DISKTYPE_OFFSET), ID_CON_CONSOLE);
+        assert_eq!(mem.read_u32(addrs[0] + ID_VOLUMENODE_OFFSET), 0);
+    }
+
+    /// Real Kickstart 3.1's console knows neither.
+    #[test]
+    fn the_console_refuses_action_info_and_undisk_info() {
+        const ACTION_UNDISK_INFO: u32 = 513;
+        let dir = TempDir::new("pkt-conundisk");
+        for action in [ACTION_INFO, ACTION_UNDISK_INFO] {
+            let args = vec![PktArg::Raw(0), PktArg::Raw(0)];
+            let (res1, res2, _, _) = run_packet_to(&dir, true, action, args);
+            assert_eq!(
+                (res1, res2),
+                (DOSFALSE, ERROR_ACTION_NOT_KNOWN as u32),
+                "{action}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_raw_console_reports_raw() {
+        let mut mem = FlatMemory::new(0x100);
+        fill_console_info(&mut mem, 0x40, true);
+        assert_eq!(mem.read_u32(0x40 + ID_DISKTYPE_OFFSET), ID_RAW_CONSOLE);
     }
 
     /// LhA 2.15 takes `id_VolumeNode` for the console's `Window` and
