@@ -20,7 +20,7 @@ synchronous with the CPU, so its figures are in clocks and don't change with
 | `zorro3` | 2132 ns | 524 ns | 16-byte line | measured: Zorro III RAM, same machine |
 | `chip` | 3416 ns | 856 ns | 16-byte line | measured: chip RAM, same machine, **cacheable** |
 | `b1260` | 15.8 clocks | 12.75 clocks | 16-byte line | measured: CPU-card RAM, 50 MHz Blizzard 1260 (68060) in an A1200: 316 ns and 255 ns |
-| `bfg9060` | 13.1 clocks | 9.1 clocks | 16-byte line (read), one store (write) | measured: CPU-card RAM, 50 MHz BFG9060 (68060) in an A4000: 263 ns and 182 ns |
+| `bfg9060` | 13.15 clocks | 9.1 clocks | 16-byte line (read), one store (write) | measured: CPU-card RAM, 50 MHz BFG9060 (68060) in an A4000: 263 ns and 182 ns |
 | `a4000-030-chip` | 1134 ns | 568 ns | one access | measured: chip RAM, 25 MHz 68030 board in an A4000 |
 | `b1260-chip` | 855 ns | 680 ns | one access | measured: chip RAM, 50 MHz Blizzard 1260 in an A1200 |
 | `a3640-chip-est` | 1422 ns | 856 ns | one access | **estimate** (read), measured (write): chip RAM through a 68040/68060 card |
@@ -168,10 +168,11 @@ of the setup.
 ## Known gaps
 
 - The copyback write figure ([#584](https://github.com/sidick/volamos/issues/584)): `accelprobe` measured stores as write-through
-  (MMU off), so `a3640`'s 368 ns is the cost of one store. `--mem-wait`
-  charges that figure for a dirty line's write-back on a 68040 or 68060,
-  which is a burst of four longwords. `memprobe`'s `wb16` measures the
-  write-back under the real mapping and will settle it.
+  (MMU off), so `a3640`'s 368 ns and `bfg9060`'s 9.1 clocks are the cost of
+  one store. `--mem-wait` charges that figure for a dirty line's write-back
+  on a 68040 or 68060, which is a burst of four longwords, so writes come
+  out too cheap. `memprobe`'s `wb16` measures the write-back under the real
+  mapping: `b1260` uses it, and the A4000 cards still need a run.
 - No figures for a 68040 or 68060 in an A4000 reading chip RAM
   cache-inhibited, for slow (trapdoor) RAM on any CPU, or for the 68030 reading Zorro III or
   motherboard RAM a line at a time.

@@ -1357,7 +1357,8 @@ struct Cli {
                       Copperline's accelprobe -- a3640 (motherboard RAM: 1304 ns per read \
                       line fill, 368 ns per write), zorro3 (2132/524) or chip (3416/856) --, or the \
                       RAM on a real 68060 card -- b1260 (15.8 clocks per read line fill, 12.75 per \
-                      line write-back) or bfg9060 (13.1/9.1) --, or \
+                      line write-back) or bfg9060 (13.15/9.1, but its write is a single store, so \
+                      write-backs come out too cheap) --, or \
                       your own costs as READ or READ,WRITE (e.g. 32.6,9.2 clocks, or 1304ns,368ns \
                       in nanoseconds). A preset for memory on a bus is a time, so it is converted to \
                       clocks at --clock-mhz (at 25 MHz: 32.6 and 9.2 clocks for a3640), while a \
@@ -2281,9 +2282,10 @@ const MEM_WAIT_PRESETS: &[MemWaitPreset] = &[
     MemWaitPreset {
         name: "bfg9060",
         per: MemWaitPer::Line,
-        read: MemWaitAmount::Clocks(13.1),
+        read: MemWaitAmount::Clocks(13.15),
         write: MemWaitAmount::Clocks(9.1),
-        what: "RAM on a 50 MHz 68060 BFG9060 in an A4000",
+        what: "RAM on a 50 MHz 68060 BFG9060 in an A4000; its write is one store, not a line \
+               write-back",
     },
     // The per-access presets (issue #581). Chip RAM is cache-inhibited, so
     // what a program pays is one bus access, which is not the line fill
@@ -2315,9 +2317,10 @@ const MEM_WAIT_PRESETS: &[MemWaitPreset] = &[
     },
 ];
 
-/// One `--mem-wait` cost, in the unit it was given in: CPU clocks (what
-/// you type, used as given) or nanoseconds (a preset, or a number with an
-/// `ns` suffix), which become clocks once `--clock-mhz` is known.
+/// One `--mem-wait` cost, in the unit it was given in: CPU clocks (a bare
+/// number, or the preset for a CPU card's own RAM; used as given) or
+/// nanoseconds (a number with an `ns` suffix, or the preset for memory on a
+/// bus), which become clocks once `--clock-mhz` is known.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum MemWaitAmount {
     Clocks(f64),
@@ -2447,6 +2450,15 @@ fn parse_mem_wait(raw: &str) -> Result<MemWaitSpec, String> {
             .collect::<Vec<_>>()
             .join("; ")
     };
+    // The names of the presets of one kind, for the errors that point at them.
+    let names = |per: MemWaitPer| {
+        MEM_WAIT_PRESETS
+            .iter()
+            .filter(|p| p.per == per)
+            .map(|p| p.name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let amount = |text: &str, allow_ns: bool, what: &str| -> Result<MemWaitAmount, String> {
         let text = text.trim();
         let (number, nanos) = match text.strip_suffix("ns") {
@@ -2506,7 +2518,7 @@ fn parse_mem_wait(raw: &str) -> Result<MemWaitSpec, String> {
             Some((MemWaitPer::Access, _)) => {
                 return Err(format!(
                     "--mem-wait {one}: that preset is the cost of one chip or slow RAM access, \
-                     not of all memory -- give it to a class, e.g. a3640,chip={one}"
+                     not of all memory -- give it to a class, after the cost of the rest: COST,chip={one}"
                 ));
             }
             None => {
@@ -2565,16 +2577,17 @@ fn parse_mem_wait(raw: &str) -> Result<MemWaitSpec, String> {
                     return Err(format!(
                         "--mem-wait {class}={cost}: that preset is a cost per cache line fill, \
                          and {class} RAM is cache-inhibited, so what it costs is per access -- \
-                         use a per-access preset (a4000-030-chip, b1260-chip, a3640-chip-est) or \
-                         give the figure itself, e.g. {class}=1130ns or {class}=28/28"
+                         use a per-access preset ({}) or give the figure itself, e.g. \
+                         {class}=1130ns or {class}=28/28",
+                        names(MemWaitPer::Access)
                     ));
                 }
                 (true, MemWaitPer::Access) => {
                     return Err(format!(
                         "--mem-wait {class}={cost}: that preset is the cost of one chip or slow \
                          RAM access, and {class} RAM is cached, so its cost is per line fill -- \
-                         use a line-fill preset (a3640, zorro3, b1260, bfg9060) or give the figures \
-                         yourself"
+                         use a line-fill preset ({}) or give the figures yourself",
+                        names(MemWaitPer::Line)
                     ));
                 }
                 _ => preset,
@@ -6918,7 +6931,7 @@ mod tests {
     fn mem_wait_presets_for_a_cards_own_ram_are_clocks_at_any_speed_581() {
         // Synchronous with the CPU, unlike everything on a bus: a card
         // clocked differently pays the same clocks for a line.
-        for (name, costs) in [("b1260", (15.8, 12.75)), ("bfg9060", (13.1, 9.1))] {
+        for (name, costs) in [("b1260", (15.8, 12.75)), ("bfg9060", (13.15, 9.1))] {
             let spec = parse_mem_wait(name).expect(name);
             for mhz in [50.0, 66.0] {
                 assert_eq!(base_clocks(&spec, Some(mhz)), costs, "{name} at {mhz} MHz");

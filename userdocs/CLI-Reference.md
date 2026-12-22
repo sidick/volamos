@@ -1298,7 +1298,7 @@ rather than silently modeling nothing.
 | `zorro3` | 2132 ns | 524 ns | 53.3 / 13.1 | Zorro III RAM on the same machine |
 | `chip` | 3416 ns | 856 ns | 85.4 / 21.4 | Chip RAM through the same card |
 | `b1260` | 15.8 clocks | 12.75 clocks | same | RAM on a 50 MHz 68060 Blizzard 1260 in an A1200 |
-| `bfg9060` | 13.1 clocks | 9.1 clocks | same | RAM on a 50 MHz 68060 BFG9060 in an A4000 |
+| `bfg9060` | 13.15 clocks | 9.1 clocks | same | RAM on a 50 MHz 68060 BFG9060 in an A4000 |
 | `READ` | `READ` | `READ` | | Both costs the same, in clocks (or ns with a suffix) |
 | `READ,WRITE` | `READ` | `WRITE` | | e.g. `32.6,9.2` clocks, or `1304ns,368ns` |
 
@@ -1319,18 +1319,21 @@ clocks at [`--clock-mhz`](#-clock-mhz-n): motherboard, Zorro III and chip
 RAM are bus-bound, so a line costs the same time whatever the CPU's clock
 is, and the same preset is twice the clocks at 50 MHz as at 25 MHz. RAM on
 the CPU card itself runs in step with the CPU, so `b1260` and `bfg9060` are
-in clocks and cost the same number of them at any `--clock-mhz`. The numeric
-form is your own figure in clocks, and is used as given. Every preset
+in clocks and cost the same number of them at any `--clock-mhz`. Your own
+figures work the same way: a bare number is clocks, used as given, and one
+with an `ns` suffix is a time, converted at `--clock-mhz`. Every preset
 describes the real machine it was measured on, and the numeric form is there
 for any other.
 
 For a 68060, prefer `b1260`: its write figure is what writing a cached line
 back costs, which is what volamos charges for, where the `bfg9060` one is the
-cost of a single store.
+cost of a single store. Both describe the card's own RAM only, so give chip
+RAM its own cost beside them ([below](#costing-a-class-of-ram)), as the second
+example does.
 
 ```sh
 volamos --cpu 68040 --clock-mhz 25 --mem-wait a3640 ./bench
-volamos --cpu 68060 --clock-mhz 50 --mem-wait b1260 ./bench
+volamos --cpu 68060 --clock-mhz 50 --mem-wait b1260,chip=b1260-chip ./bench
 ```
 
 ### Costing a class of RAM
