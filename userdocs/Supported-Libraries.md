@@ -190,11 +190,14 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `MatchPattern`(`NoCase`). A scan follows Kickstart 3.1's rules, checked
   against it: wildcards may stand in any part of a path
   (`List DH0:#?/f#?`), a directory is reported again with `APF_DIDDIR`
-  after its contents, `APF_DODIR` on an entry that is being left does not
-  enter it a second time, and an `ap_Buf` too small for the path fails
+  after its contents (setting `APF_DODIR` again on that report enters it
+  again, so clear it), and an `ap_Buf` too small for the path fails
   with `ERROR_BUFFER_OVERFLOW`. `APF_DODIR` set before `MatchFirst` on a
   plain name scans the directory the name is *in*, as on the real system,
-  and `APF_DOWILD` has no effect. `IsFileSystem` looks only at the device part of the
+  and `APF_DOWILD` has no effect. A wildcard character in any name of the
+  path, a directory's too, has to be quoted with `'` (`Work:Foo '(old')/x`).
+  With an assign to several directories only the first is searched for a
+  name directly after the colon, though `Lock` searches them all. `IsFileSystem` looks only at the device part of the
   name. Matching is bounded (a work and nesting
   limit per match): a pathological pattern or a huge input with a
   nested repeat reports "no match" instead of hanging or crashing the

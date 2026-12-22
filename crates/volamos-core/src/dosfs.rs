@@ -17,7 +17,9 @@
 //! directory's) resolve through the `Vfs` at all? Only that prefix is
 //! looked at: `IsFileSystem`'s contract is a "name of device in question",
 //! and `List` passes a whole pattern, whose directory part need not name
-//! anything that exists (`DH0:#?/f#?` -- issue #76).
+//! anything that exists (`DH0:#?/f#?` -- issue #76). The device's own
+//! directory has to exist: with `--auto-assign` any name resolves to one,
+//! `CON:` included.
 //!
 //! The one documented special case kept explicitly: `"*"` (the calling
 //! process's own console) is never a file system, per the RKRM's own
@@ -49,7 +51,9 @@ fn is_file_system_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
                 // A volume mounted from a disk image is a file system too,
                 // though it has no host path for the Vfs to resolve.
                 ctx.dos.names_device_volume(&name)
-                    || vfs.resolve(device, ResolveMode::ParentMustExist).is_ok()
+                    || vfs
+                        .resolve(device, ResolveMode::MustExist)
+                        .is_ok_and(|p| p.exists())
             }
             None => false,
         }
@@ -245,6 +249,27 @@ mod tests {
             (b"NOPE:#?/f#?", DOSFALSE),
         ] {
             let code = run_is_file_system(path, Some(vfs_over(tmp.path())));
+            assert_eq!(code, expected as i32, "{}", String::from_utf8_lossy(path));
+        }
+    }
+
+    #[test]
+    fn a_console_is_not_a_file_system_with_auto_assign_76() {
+        let tmp = TempDir::new("auto-assign");
+        fs::create_dir(tmp.path().join("work")).unwrap();
+        for (path, expected) in [
+            (&b"CON:0/0/640/200/Title"[..], DOSFALSE),
+            (b"CON:", DOSFALSE),
+            (b"work:nothere/x", DOSTRUE),
+        ] {
+            let vfs = Vfs::new(VfsConfig {
+                volumes: vec![("SYS".to_string(), tmp.path().to_path_buf())],
+                auto_assign_root: Some(tmp.path().to_path_buf()),
+                cwd: "SYS:".to_string(),
+                ..Default::default()
+            })
+            .expect("build vfs");
+            let code = run_is_file_system(path, Some(vfs));
             assert_eq!(code, expected as i32, "{}", String::from_utf8_lossy(path));
         }
     }

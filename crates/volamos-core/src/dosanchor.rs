@@ -24,6 +24,16 @@
 //!   itself, reported with an empty name (`PROBE:`, `one//`). One trailing
 //!   `/` after a name is dropped: `tree/` is `tree`.
 //!
+//! Every component is parsed as a pattern, the directory part too: a name
+//! with a wildcard character in it needs `'` in front of that, which goes
+//! from the text that is locked and reported (`Foo '(old')/x` is `x` in
+//! `Foo (old)`, and `Foo (old)/x` a pattern that does not match it), and one
+//! that is not a pattern at all (`a)/x`) is `ERROR_BAD_TEMPLATE`.
+//!
+//! A name is looked for in the directory `an_Lock` is on and nowhere else, so
+//! `MV:lib` is not found when only the second directory of the assign `MV:`
+//! has it, though `Lock` finds it. `MV:sub/lib` is: there the prefix is locked.
+//!
 //! Setting `APF_DODIR` before `MatchNext` adds a node for the object just
 //! returned, which lists **everything** in it: the pattern is not applied
 //! again (`o#?` with `APF_DODIR` on `one` returns all of `one`). Setting it
@@ -90,12 +100,14 @@
 //! };                          (280+, caller-allocated tail)
 //! ```
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::cpu::{Cpu, DataRegister};
 use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
 use crate::dosfile::{DosState, ERROR_NO_FREE_STORE, ERROR_OBJECT_IN_USE, ERROR_OBJECT_NOT_FOUND};
-use crate::doslock::{ERROR_NO_MORE_ENTRIES, FIB_SIZE, SHARED_LOCK, fib_size, fill_fib};
+use crate::doslock::{
+    ERROR_NO_MORE_ENTRIES, FIB_FILENAME_MAX_CHARS, FIB_SIZE, SHARED_LOCK, fib_size, fill_fib,
+};
 use crate::dospattern::{self, Node};
 use crate::guestmem::{GuestHeap, addr_from_bptr, bptr_from_addr, read_c_string, write_c_string};
 use crate::lvos::dos::DOS_LVOS;
@@ -134,6 +146,7 @@ const APF_DIR_CHANGED: u8 = 64;
 
 /// One component of the pattern after the literal prefix.
 struct Component {
+    /// Without its `'` escapes, if it has no wildcard.
     text: String,
     /// The parsed pattern, for a component with a wildcard.
     pattern: Option<Node>,
@@ -174,8 +187,9 @@ struct ChainNode {
     /// own text (issue #46), empty for a pattern with no prefix.
     display_prefix: String,
     /// The names a wildcard (or [`NodeKind::All`]) has still to return,
-    /// the next one last.
-    names: Vec<String>,
+    /// the next one last, each with its host path (empty on a volume in a
+    /// disk image).
+    names: Vec<(String, PathBuf)>,
     /// Whether the single object of a prefix or literal node has been used.
     done: bool,
     /// Whether `MatchFirst` entered this node, so that a prefix's next object
@@ -213,6 +227,15 @@ fn with_trailing_sep(dir: &str) -> String {
     }
 }
 
+/// `text` in the encoding of the names of its volume.
+fn encode_name(text: &str, latin1: bool) -> Vec<u8> {
+    if latin1 {
+        crate::dosdev::latin1_bytes(text)
+    } else {
+        text.as_bytes().to_vec()
+    }
+}
+
 /// Splits a pattern into its literal prefix and its components (see the
 /// module docs). `latin1` is whether it names a volume with Latin-1 names.
 fn split_pattern(pattern: &str, latin1: bool) -> Result<(String, Vec<Component>), i32> {
@@ -222,27 +245,23 @@ fn split_pattern(pattern: &str, latin1: bool) -> Result<(String, Vec<Component>)
         _ => pattern,
     };
     let volume_len = pattern.rfind(':').map_or(0, |i| i + 1);
-    let mut prefix_len = volume_len;
+    let mut prefix = pattern[..volume_len].to_string();
     let mut components: Vec<Component> = Vec::new();
     let mut texts = pattern[volume_len..].split('/').peekable();
     while let Some(text) = texts.next() {
-        let bytes = if latin1 {
-            crate::dosdev::latin1_bytes(text)
-        } else {
-            text.as_bytes().to_vec()
-        };
-        let (node, wild) =
-            dospattern::parse(&bytes).map_err(|_| crate::dosargs::ERROR_BAD_TEMPLATE)?;
+        let (node, wild) = dospattern::parse(&encode_name(text, latin1))
+            .map_err(|_| crate::dosargs::ERROR_BAD_TEMPLATE)?;
         if !wild && components.is_empty() && texts.peek().is_some() {
-            prefix_len += text.len() + 1;
+            prefix.push_str(&dospattern::unescape(text));
+            prefix.push('/');
             continue;
         }
         components.push(Component {
-            text: text.to_string(),
+            text: dospattern::unescape(text),
             pattern: wild.then_some(node),
         });
     }
-    Ok((pattern[..prefix_len].to_string(), components))
+    Ok((prefix, components))
 }
 
 /// What a scan reports for `code`, the error of a failed `Lock`: that the
@@ -300,29 +319,29 @@ fn write_buf(
 }
 
 /// The names in the directory `lock_addr` is on that `pattern` matches (all
-/// of them for `None`), in reverse order.
+/// of them for `None`), in reverse order, each with its host path (empty on a
+/// volume in a disk image).
 fn list_names(
     dos: &DosState,
     lock_addr: u32,
     host_dir: &Path,
     pattern: Option<&Node>,
-) -> Result<Vec<String>, i32> {
+) -> Result<Vec<(String, PathBuf)>, i32> {
     let matches =
         |name: &[u8]| pattern.is_none_or(|pattern| dospattern::full_match(pattern, name, true));
-    let mut names: Vec<String> = match dos.dev_list_dir(lock_addr) {
+    let mut names: Vec<(String, PathBuf)> = match dos.dev_list_dir(lock_addr) {
         Some(listed) => listed?
             .into_iter()
-            .map(|e| e.name)
-            .filter(|name| matches(&crate::dosdev::latin1_bytes(name)))
+            .map(|e| (e.name, PathBuf::new()))
+            .filter(|(name, _)| matches(&crate::dosdev::latin1_bytes(name)))
             .collect(),
         // The host's entries, and the runtime's where the host has none.
         None => crate::doslock::merged_dir_entries(dos, lock_addr, host_dir)?
             .into_iter()
-            .map(|(name, _)| name)
-            .filter(|name| matches(name.as_bytes()))
+            .filter(|(name, _)| matches(name.as_bytes()))
             .collect(),
     };
-    names.sort_by(|a, b| b.cmp(a));
+    names.sort_by(|a, b| b.0.cmp(&a.0));
     Ok(names)
 }
 
@@ -452,31 +471,13 @@ impl Scan<'_> {
         };
         let node = state.nodes.last().expect("the node of the component");
         let display = format!("{}{name}", node.display_prefix);
-        // The caller's own text for the first component, not the path of the
-        // node's directory: an assign to several directories is searched for
-        // the whole of it.
-        let path = if index == 0 {
-            display.clone()
-        } else {
-            format!("{}{name}", node.dir_path)
-        };
+        let path = format!("{}{name}", node.dir_path);
         let node_lock = node.lock_addr;
         let object = self.lock(&path)?;
         let entry = self.dos.locks[&object].clone();
-        if index == 0
-            && !name.is_empty()
-            && !self.dos.is_device_lock(object)
-            && entry.host_path.parent() != Some(&self.dos.locks[&node_lock].host_path)
-            && self.is_dir(node_lock) == Ok(true)
-            && let Ok(parent) = self.dos.parent_dir(self.heap, self.mem, object)
-            && parent != 0
-        {
-            // Found in a later directory of the assign: that one contains it.
-            self.unlock(node_lock);
-            let node = state.nodes.last_mut().expect("as above");
-            node.lock_addr = addr_from_bptr(parent);
-            self.mem
-                .write_u32(node.achain_addr + AN_LOCK_OFFSET, parent);
+        if !matches!(name, "" | "/") && self.in_other_directory(node_lock, object) {
+            self.unlock(object);
+            return Err(ERROR_OBJECT_NOT_FOUND);
         }
         state.nodes.last_mut().expect("as above").current = Object {
             path: entry.amiga_path,
@@ -485,19 +486,46 @@ impl Scan<'_> {
         Ok(object)
     }
 
+    /// Whether `object_lock`, got by a path in the directory `dir_lock` is on,
+    /// was found in a later directory of an assign instead.
+    fn in_other_directory(&self, dir_lock: u32, object_lock: u32) -> bool {
+        let dir = &self.dos.locks[&dir_lock];
+        let object = &self.dos.locks[&object_lock];
+        let volume = dir.amiga_path.split(':').next().unwrap_or_default();
+        let targets = self
+            .dos
+            .vfs
+            .as_ref()
+            .and_then(|vfs| vfs.assign_target_count(volume));
+        if targets.is_none_or(|n| n < 2) {
+            return false;
+        }
+        let on_device = self.dos.is_device_lock(dir_lock);
+        if on_device || self.dos.is_device_lock(object_lock) {
+            return on_device != self.dos.is_device_lock(object_lock);
+        }
+        let Some(name) = object.host_path.file_name() else {
+            return false;
+        };
+        dir.host_path.join(name).symlink_metadata().is_err()
+            // One the runtime provides there.
+            && !crate::doslock::merged_dir_entries(self.dos, dir_lock, &dir.host_path)
+                .is_ok_and(|entries| entries.iter().any(|(_, path)| *path == object.host_path))
+    }
+
     /// Returns the last node's current object to the caller, as `name`:
     /// `an_Info`, `ap_Info` and `ap_Buf`. `lock_addr` is a lock on it, or with
-    /// `in_dir` on the directory that has it as `name`.
+    /// `listed`, its host path from a listing, on the directory that has it.
     fn report(
         &mut self,
         state: &AnchorMatchState,
         name: &str,
         lock_addr: u32,
-        in_dir: bool,
+        listed: Option<&Path>,
     ) -> Result<(), i32> {
         let node = state.nodes.last().expect("a chain in use is not empty");
         let fib_addr = node.achain_addr + AN_INFO_OFFSET;
-        let entry = in_dir.then_some(name);
+        let entry = listed.map(|_| name);
         // An entry of a volume held in a disk image (issue #461): the
         // filesystem fills the block, not a host file's metadata.
         match self
@@ -506,16 +534,15 @@ impl Scan<'_> {
         {
             Some(filled) => filled?,
             None => {
-                let mut host_path = self.dos.locks[&lock_addr].host_path.clone();
-                if in_dir {
-                    host_path = self.host_entry(lock_addr, &host_path, name);
-                }
                 // A link in a listing is an entry of its own; a name leads
                 // through it.
-                let meta = if in_dir {
-                    std::fs::symlink_metadata(&host_path)
-                } else {
-                    std::fs::metadata(&host_path)
+                let (host_path, meta) = match listed {
+                    Some(path) => (path.to_path_buf(), std::fs::symlink_metadata(path)),
+                    None => {
+                        let path = self.dos.locks[&lock_addr].host_path.clone();
+                        let meta = std::fs::metadata(&path);
+                        (path, meta)
+                    }
                 };
                 let is_dir = meta.is_ok_and(|m| m.is_dir());
                 let size = if is_dir {
@@ -530,19 +557,6 @@ impl Scan<'_> {
         self.show(state)
     }
 
-    /// The host path of `name` in the directory `lock_addr` is on.
-    fn host_entry(&self, lock_addr: u32, host_dir: &Path, name: &str) -> std::path::PathBuf {
-        let path = host_dir.join(name);
-        if path.symlink_metadata().is_ok() {
-            return path;
-        }
-        // One the runtime provides there.
-        crate::doslock::merged_dir_entries(self.dos, lock_addr, host_dir)
-            .ok()
-            .and_then(|entries| entries.into_iter().find(|(n, _)| n == name))
-            .map_or(path, |(_, path)| path)
-    }
-
     /// Copies the last node's `an_Info` to `ap_Info` and writes `ap_Buf`.
     fn show(&mut self, state: &AnchorMatchState) -> Result<(), i32> {
         let node = state.nodes.last().expect("a chain in use is not empty");
@@ -550,13 +564,7 @@ impl Scan<'_> {
             let b = self.mem.read_u8(node.achain_addr + AN_INFO_OFFSET + i);
             self.mem.write_u8(self.ap_addr + AP_INFO_OFFSET + i, b);
         }
-        let encode = |text: &str| {
-            if state.latin1 {
-                crate::dosdev::latin1_bytes(text)
-            } else {
-                text.as_bytes().to_vec()
-            }
-        };
+        let encode = |text: &str| encode_name(text, state.latin1);
         let text = encode(&node.current.display);
         let mut ends: Vec<usize> = state.nodes[1..]
             .iter()
@@ -588,17 +596,16 @@ impl Scan<'_> {
             // The first node is entered before it has been looked at.
             state.nodes[0].entered = true;
             if kind != NodeKind::Prefix && state.components[0].pattern.is_none() {
-                let object = self.lock_component(state, 0)?;
-                self.unlock(object);
-                let name = if state.latin1 {
-                    crate::dosdev::latin1_bytes(&state.components[0].text)
-                } else {
-                    state.components[0].text.as_bytes().to_vec()
-                };
+                let object = self
+                    .lock_component(state, 0)
+                    .inspect_err(|_| self.set_flag(APF_DODIR, false));
+                self.unlock(object?);
+                let mut name = state.components[0].text.clone();
+                name.truncate(name.floor_char_boundary(FIB_FILENAME_MAX_CHARS));
                 write_c_string(
                     self.mem,
                     state.nodes[0].achain_addr + AN_INFO_OFFSET + FIB_FILENAME_OFFSET,
-                    &name[..name.len().min(107)],
+                    &encode_name(&name, state.latin1),
                 );
             }
         }
@@ -624,7 +631,7 @@ impl Scan<'_> {
                     node.done = true;
                     if node.entered {
                         let lock_addr = node.lock_addr;
-                        return self.report(state, "", lock_addr, false);
+                        return self.report(state, "", lock_addr, None);
                     }
                     if self.is_dir(state.nodes[0].lock_addr)? {
                         (true, 0)
@@ -640,7 +647,7 @@ impl Scan<'_> {
                         match self.lock_component(state, i) {
                             Ok(object) if i + 1 == state.components.len() => {
                                 let name = state.components[i].text.clone();
-                                let reported = self.report(state, &name, object, false);
+                                let reported = self.report(state, &name, object, None);
                                 self.unlock(object);
                                 return reported;
                             }
@@ -659,7 +666,7 @@ impl Scan<'_> {
                 // is left of it afterwards.
                 NodeKind::Component(_) if node.entered => (false, 0),
                 NodeKind::Component(_) | NodeKind::All => {
-                    if let Some(name) = node.names.pop() {
+                    if let Some((name, host_path)) = node.names.pop() {
                         node.current = Object {
                             path: format!("{}{name}", node.dir_path),
                             display: format!("{}{name}", node.display_prefix),
@@ -669,7 +676,7 @@ impl Scan<'_> {
                             NodeKind::Component(i) if i + 1 < state.components.len() => {
                                 (true, i + 1)
                             }
-                            _ => return self.report(state, &name, lock_addr, true),
+                            _ => return self.report(state, &name, lock_addr, Some(&host_path)),
                         }
                     } else {
                         (false, 0)
@@ -1238,9 +1245,9 @@ mod tests {
         match_first(&mut heap, &mut mem, &mut dos, b"SYS:hello.txt", ap).expect("match");
         let path = read_c_string(&mem, ap + AP_BUF_OFFSET);
         // The caller's own literal pattern text, verbatim -- confirmed
-        // against real Kickstart 3.1 hardware (issue #46; see
-        // `write_match_result`'s own doc for the full story, including
-        // why this reverses issue #14's original conclusion).
+        // against real Kickstart 3.1 hardware (issue #46, which
+        // reverses issue #14's conclusion that it is volume-relative: that
+        // came from a host directory mount, and FFS does this).
         assert_eq!(path, b"SYS:hello.txt");
     }
 
@@ -1284,15 +1291,14 @@ mod tests {
         // have a blank fib_FileName -- unlike a plain Lock("SYS:")/
         // Examine(), which (confirmed on the same real hardware)
         // reports "SYS" for the very same volume root. AnchorPath's own
-        // reporting convention differs from Examine()'s -- see
-        // anchor_display_name's own doc.
+        // reporting convention differs from Examine()'s.
         let tmp = TempDir::new("root-fib-filename");
         fs::create_dir(tmp.path().join("sub")).unwrap();
         let (mut heap, mut mem, mut dos) = setup(tmp.path());
         let ap = alloc_ap(&mut heap, &mut mem, 64);
 
-        // "SYS:" alone has no wildcard, so this takes the non-wildcard
-        // (Lock-the-object-directly) branch -- the volume root itself.
+        // "SYS:" is a prefix with an empty last component: the volume root
+        // itself.
         match_first(&mut heap, &mut mem, &mut dos, b"SYS:", ap).expect("match");
         assert_eq!(fib_name(&mem, ap), b"");
     }
@@ -1687,6 +1693,106 @@ mod tests {
         match_end(&mut heap, &mut mem, &mut dos, ap);
     }
 
+    #[test]
+    fn an_entered_name_is_found_again_after_the_caller_changes_directory_76() {
+        let (_tmp, mut heap, mut mem, mut dos) = setup_tree("currentdir-entered");
+        let lock = dos
+            .lock(&mut heap, &mut mem, "SYS:tree", SHARED_LOCK)
+            .unwrap();
+        dos.current_dir(addr_from_bptr(lock)).unwrap();
+        let ap = alloc_ap(&mut heap, &mut mem, 64);
+        mem.write_u8(ap + AP_FLAGS_OFFSET, APF_DODIR);
+        let mut rows = Vec::new();
+        let mut result = match_first(&mut heap, &mut mem, &mut dos, b"one", ap);
+        while result.is_ok() {
+            rows.push((flags(&mem, ap), read_c_string(&mem, ap + AP_BUF_OFFSET)));
+            let inside = dos
+                .lock(&mut heap, &mut mem, "SYS:tree/one", SHARED_LOCK)
+                .unwrap();
+            dos.current_dir(addr_from_bptr(inside)).unwrap();
+            result = match_next(&mut heap, &mut mem, &mut dos, ap);
+        }
+        assert_eq!(result, Err(ERROR_NO_MORE_ENTRIES));
+        let expected: [(u8, &[u8]); 4] = [
+            (64, b"one/deep"),
+            (0, b"one/file1"),
+            (72, b"one"),
+            (8, b"one"),
+        ];
+        assert_eq!(rows, expected.map(|(f, b)| (f, b.to_vec())));
+    }
+
+    #[test]
+    fn a_missing_name_clears_dodir_set_before_match_first_76() {
+        let (_tmp, mut heap, mut mem, mut dos) = setup_tree("dodir-missing");
+        let ap = alloc_ap(&mut heap, &mut mem, 64);
+        mem.write_u8(ap + AP_FLAGS_OFFSET, APF_DODIR);
+        assert_eq!(
+            match_first(&mut heap, &mut mem, &mut dos, b"nothere", ap),
+            Err(ERROR_OBJECT_NOT_FOUND)
+        );
+        assert_eq!(flags(&mem, ap), APF_DIR_CHANGED);
+    }
+
+    #[test]
+    fn a_quote_is_removed_from_a_name_with_no_wildcard_76() {
+        let tmp = TempDir::new("quoted");
+        fs::create_dir(tmp.path().join("Foo (old)")).unwrap();
+        fs::write(tmp.path().join("Foo (old)/x"), b"x").unwrap();
+        fs::write(tmp.path().join("f'2"), b"2").unwrap();
+        fs::create_dir(tmp.path().join("a)")).unwrap();
+        fs::write(tmp.path().join("a)/x"), b"x").unwrap();
+        let (mut heap, mut mem, mut dos) = setup(tmp.path());
+        for (pattern, expected) in [
+            ("SYS:Foo '(old')/x", Ok("SYS:Foo (old)/x")),
+            ("SYS:Foo '(old')/#?", Ok("SYS:Foo (old)/x")),
+            ("SYS:Foo '(old')", Ok("SYS:Foo (old)")),
+            ("SYS:Foo (old)/x", Err(ERROR_NO_MORE_ENTRIES)),
+            ("SYS:Foo (old)", Err(ERROR_NO_MORE_ENTRIES)),
+            // Only a quote before a wildcard character is one.
+            ("SYS:f'2", Ok("SYS:f'2")),
+            ("SYS:f''2", Ok("SYS:f'2")),
+            ("SYS:a')/x", Ok("SYS:a)/x")),
+            ("SYS:a)/x", Err(crate::dosargs::ERROR_BAD_TEMPLATE)),
+        ] {
+            let ap = alloc_ap(&mut heap, &mut mem, 64);
+            let found = match_first(&mut heap, &mut mem, &mut dos, pattern.as_bytes(), ap)
+                .map(|()| String::from_utf8(read_c_string(&mem, ap + AP_BUF_OFFSET)).unwrap());
+            assert_eq!(found, expected.map(str::to_string), "{pattern}");
+            match_end(&mut heap, &mut mem, &mut dos, ap);
+        }
+    }
+
+    #[test]
+    fn a_name_is_looked_for_in_the_first_directory_of_an_assign_76() {
+        let tmp = TempDir::new("multi-assign");
+        fs::create_dir(tmp.path().join("A")).unwrap();
+        fs::create_dir_all(tmp.path().join("B/libd")).unwrap();
+        fs::write(tmp.path().join("A/z"), b"z").unwrap();
+        fs::write(tmp.path().join("B/lib"), b"b").unwrap();
+        fs::write(tmp.path().join("B/libd/q"), b"q").unwrap();
+        let (mut heap, mut mem, mut dos) = setup(tmp.path());
+        dos.vfs
+            .as_mut()
+            .unwrap()
+            .set_assign("MV", vec!["SYS:A".to_string(), "SYS:B".to_string()]);
+        for (pattern, expected) in [
+            ("MV:z", Ok("MV:z")),
+            ("MV:Z", Ok("MV:Z")),
+            ("MV:lib", Err(ERROR_OBJECT_NOT_FOUND)),
+            ("MV:l#?", Err(ERROR_NO_MORE_ENTRIES)),
+            ("MV:libd/q", Ok("MV:libd/q")),
+            ("MV:#?", Ok("MV:z")),
+        ] {
+            let ap = alloc_ap(&mut heap, &mut mem, 64);
+            let found = match_first(&mut heap, &mut mem, &mut dos, pattern.as_bytes(), ap)
+                .map(|()| String::from_utf8(read_c_string(&mem, ap + AP_BUF_OFFSET)).unwrap());
+            assert_eq!(found, expected.map(str::to_string), "{pattern}");
+            match_end(&mut heap, &mut mem, &mut dos, ap);
+        }
+        assert!(dos.locks.is_empty());
+    }
+
     // --- End-to-end: real A-line trap dispatch ---
 
     use crate::backend::{M68kCpu, TRAP_TABLE_END};
@@ -1778,8 +1884,7 @@ mod tests {
         // IoErr() != ERROR_NO_MORE_ENTRIES after a failing MatchNext
         // rather than comparing D0 directly, a real, common AmigaDOS
         // idiom. MatchFirst(non-wildcard file) then MatchNext (which
-        // exhausts immediately -- see match_first's non-wildcard
-        // branch) then IoErr(a6) should report ERROR_NO_MORE_ENTRIES.
+        // exhausts immediately) then IoErr(a6) should report ERROR_NO_MORE_ENTRIES.
         let tmp = TempDir::new("e2e-ioerr");
         fs::write(tmp.path().join("hello.txt"), b"hi").unwrap();
 
