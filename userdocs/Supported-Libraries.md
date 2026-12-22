@@ -267,7 +267,13 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `ACTION_SET_PROTECT`/`ACTION_SET_DATE`/`ACTION_SET_OWNER`/
   `ACTION_SET_FILE_SIZE`, `ACTION_WAIT_CHAR`, and
   `ACTION_DISK_INFO`/`ACTION_INFO`/`ACTION_IS_FILESYSTEM` sent to a
-  volume's own task. Every lock's `fl_Task` and `GetDeviceProc`'s
+  volume's own task. The console handler (`pr_ConsoleTask`, and the
+  `fh_Type` of the default `Input()`/`Output()` handles) has a port of
+  its own, where `ACTION_DISK_INFO` describes the console as on real
+  Kickstart 3.1: `id_DiskType` is `CON\0`, or `RAW\0` in raw mode, and
+  every other field is 0, including the `Window` pointer in
+  `id_VolumeNode`, since the console is the host's terminal. LhA 2.15
+  asks for that window. Every lock's `fl_Task` and `GetDeviceProc`'s
   `dvp_Port` point at this same synthetic handler port, so a caller
   that resolves it itself (as `ixemul.library`'s `__plock()` does)
   reaches it too. `GetDeviceProc`'s `dvp_Lock` is what the name is

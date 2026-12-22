@@ -206,8 +206,9 @@ const FH_ARG1_OFFSET: u32 = 36;
 /// source-file handle, `PutMsg`s `ACTION_READ`/`ACTION_WRITE` packets to
 /// it, and `WaitPort`/`GetMsg`s the reply (issue #24 -- with this left
 /// `0`, the packet went to a NULL port and the reply-wait deadlocked).
-/// Every handle except `NIL:`'s points at [`DosState::fs_port_addr`]'s
-/// host-serviced port; `NIL:` keeps `fh_Type = 0`, matching real
+/// Every handle points at [`DosState::fs_port_addr`]'s host-serviced
+/// port, except the default `Input()`/`Output()` handles, which point at
+/// [`DosState::console_port_addr`]'s, and `NIL:`'s; `NIL:` keeps `fh_Type = 0`, matching real
 /// AmigaOS, where the NIL: pseudo-handler has no process (RKRM
 /// `handlers-filesystems.md`: "If the path is relative to `NIL:`, no
 /// handler exists and `NULL` is returned").
@@ -511,6 +512,10 @@ pub struct DosState {
     /// [`FH_TYPE_OFFSET`]'s doc and [`Self::fs_port_addr`]. `None` until
     /// the first handle is allocated.
     fs_port: Option<u32>,
+    /// Guest address of the console handler's `MsgPort`, which the
+    /// default `Input()`/`Output()` handles and `pr_ConsoleTask` name --
+    /// see [`Self::console_port_addr`].
+    console_port: Option<u32>,
 
     // --- T11: locks / Examine-ExNext state. Methods and handlers for
     // these fields live in `crate::doslock`, not here (see that module's
@@ -728,6 +733,19 @@ pub struct DosState {
     pub(crate) stdio_progress: HashMap<(u32, u32), Vec<u8>>,
 }
 
+/// A zeroed `MsgPort` with an empty message list, for a handler this
+/// runtime services host-side.
+fn alloc_packet_port(heap: &mut GuestHeap, mem: &mut dyn AddressSpace) -> Result<u32, i32> {
+    let addr = heap
+        .alloc(&mut *mem, crate::execlist::MSGPORT_SIZE)
+        .map_err(|_| ERROR_NO_FREE_STORE)?;
+    for i in 0..crate::execlist::MSGPORT_SIZE {
+        mem.write_u8(addr.wrapping_add(i), 0);
+    }
+    crate::execlist::init_list_header(mem, addr + crate::execlist::MP_MSGLIST);
+    Ok(addr)
+}
+
 impl DosState {
     /// Creates a fresh dos.library state. `vfs` may be `None` (see the
     /// module docs' "No VFS configured" section).
@@ -744,6 +762,7 @@ impl DosState {
             current_output: None,
             current_file_sys_task: DEFAULT_FILE_SYS_TASK,
             fs_port: None,
+            console_port: None,
             locks: HashMap::new(),
             exnext: HashMap::new(),
             dev: Default::default(),
@@ -811,22 +830,57 @@ impl DosState {
         if let Some(addr) = self.fs_port {
             return Ok(addr);
         }
-        let addr = heap
-            .alloc(&mut *mem, crate::execlist::MSGPORT_SIZE)
-            .map_err(|_| ERROR_NO_FREE_STORE)?;
-        for i in 0..crate::execlist::MSGPORT_SIZE {
-            mem.write_u8(addr.wrapping_add(i), 0);
-        }
-        crate::execlist::init_list_header(mem, addr + crate::execlist::MP_MSGLIST);
+        let addr = alloc_packet_port(heap, mem)?;
         self.fs_port = Some(addr);
         Ok(addr)
     }
 
-    /// Whether `port` is the filesystem handler port -- the `PutMsg`
-    /// handler's test for routing a guest-sent `DosPacket` to
+    /// The console handler's `MsgPort`, made on first use like
+    /// [`Self::fs_port_addr`]'s and serviced the same way. It is a port of
+    /// its own because the two handlers answer `ACTION_DISK_INFO`
+    /// differently: a console puts its `Window` where a filesystem puts
+    /// its volume node. LhA 2.15 asks `pr_ConsoleTask` for the window to
+    /// size its output, and took a volume node for one while the ports
+    /// were shared. Real Kickstart 3.1 has two ports too.
+    pub(crate) fn console_port_addr(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+    ) -> Result<u32, i32> {
+        if let Some(addr) = self.console_port {
+            return Ok(addr);
+        }
+        let addr = alloc_packet_port(heap, mem)?;
+        self.console_port = Some(addr);
+        Ok(addr)
+    }
+
+    /// Whether `port` is one of the two host-serviced handler ports, the
+    /// filesystem's or the console's -- the `PutMsg` handler's test for
+    /// routing a guest-sent `DosPacket` to
     /// [`crate::dospkt::handle_fs_packet`] instead of queueing it.
-    pub fn is_fs_handler_port(&self, port: u32) -> bool {
-        self.fs_port == Some(port)
+    pub fn is_host_handler_port(&self, port: u32) -> bool {
+        self.fs_port == Some(port) || self.is_console_port(port)
+    }
+
+    /// Whether `port` is the console handler's.
+    pub(crate) fn is_console_port(&self, port: u32) -> bool {
+        self.console_port == Some(port)
+    }
+
+    /// [`Self::alloc_file_handle`] for a default `Input()`/`Output()`
+    /// handle: interactive, and the console handler's.
+    fn alloc_console_handle(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+    ) -> Result<u32, i32> {
+        let port = self.console_port_addr(heap, mem)?;
+        // As for `NIL:`, no filesystem port; the console's goes in instead.
+        let addr = self.alloc_file_handle(heap, mem, true)?;
+        mem.write_u32(addr.wrapping_add(FH_TYPE_OFFSET), port);
+        mem.write_u32(addr.wrapping_add(FH_PORT_OFFSET), FH_PORT_INTERACTIVE);
+        Ok(addr)
     }
 
     /// Allocates and initializes one guest `struct FileHandle`:
@@ -1631,8 +1685,7 @@ impl DosState {
         let addr = match self.input_handle {
             Some(addr) => addr,
             None => {
-                let addr = self.alloc_file_handle(heap, mem, false)?;
-                mem.write_u32(addr.wrapping_add(FH_PORT_OFFSET), FH_PORT_INTERACTIVE);
+                let addr = self.alloc_console_handle(heap, mem)?;
                 self.handles.insert(addr, HostHandle::Stdin);
                 self.input_handle = Some(addr);
                 addr
@@ -1675,8 +1728,7 @@ impl DosState {
         let addr = match self.output_handle {
             Some(addr) => addr,
             None => {
-                let addr = self.alloc_file_handle(heap, mem, false)?;
-                mem.write_u32(addr.wrapping_add(FH_PORT_OFFSET), FH_PORT_INTERACTIVE);
+                let addr = self.alloc_console_handle(heap, mem)?;
                 self.handles.insert(addr, HostHandle::Stdout);
                 self.output_handle = Some(addr);
                 addr
@@ -3404,8 +3456,8 @@ mod tests {
             addr,
             "fh_Arg1 must round-trip as the packet dispatch lookup key"
         );
-        assert!(dos.is_fs_handler_port(fs_port));
-        assert!(!dos.is_fs_handler_port(addr));
+        assert!(dos.is_host_handler_port(fs_port));
+        assert!(!dos.is_host_handler_port(addr));
     }
 
     #[test]

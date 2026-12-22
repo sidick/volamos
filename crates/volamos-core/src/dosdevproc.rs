@@ -270,7 +270,7 @@ mod tests {
         assert_ne!(addr, 0);
         let port = mem.read_u32(addr + DVP_PORT_OFFSET);
         assert!(
-            dos.is_fs_handler_port(port),
+            dos.is_host_handler_port(port),
             "dvp_Port should be the filesystem packet port"
         );
         let lock_addr = addr_from_bptr(mem.read_u32(addr + DVP_LOCK_OFFSET));
