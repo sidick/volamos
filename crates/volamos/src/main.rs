@@ -1069,7 +1069,9 @@ struct Cli {
         long_help = "Load a real 68k library file from HOSTDIR instead of volamos's native \
                      implementation, for any library whose filename matches an Amiga library \
                      name exactly (e.g. HOSTDIR/utility.library). A library not found there \
-                     falls back to this runtime's normal resolution, unchanged. A library \
+                     falls back to this runtime's normal resolution, unchanged. dos.library \
+                     and exec.library are always volamos's own, with a warning if HOSTDIR has \
+                     one. A library \
                      found there but structurally invalid (no Resident/romtag, not \
                      RTF_AUTOINIT, ...) is a hard error, not a silent fallback -- useful for \
                      testing a program against a real library implementation, or validating a \
@@ -3167,18 +3169,16 @@ fn default_cwd(opts: &Options) -> String {
 }
 
 /// The files in a `--libs-dir` directory that stay unused, being libraries
-/// volamos never replaces ([`volamos_core::dispatch::LIBS_DIR_BUILT_IN`]).
+/// that only volamos itself provides
+/// ([`volamos_core::dispatch::is_built_in_only_library`]).
 fn libs_dir_ignored(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
+        .filter(|entry| entry.path().is_file())
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| {
-            volamos_core::dispatch::LIBS_DIR_BUILT_IN
-                .iter()
-                .any(|library| name.eq_ignore_ascii_case(library))
-        })
+        .filter(|name| volamos_core::dispatch::is_built_in_only_library(name))
         .collect();
     names.sort();
     names

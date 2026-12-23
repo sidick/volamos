@@ -220,12 +220,22 @@ const STANDARD_WORKBENCH_LIBRARIES: &[&str] = &[
 /// to be distinct from anything a real `-V`/`-a` could plausibly name.
 pub const LIBS_DIR_OVERRIDE_VOLUME: &str = "VOLAMOSLIBSOVERRIDE";
 
-/// Libraries a `--libs-dir` directory never replaces: the two this runtime
-/// is itself built around. The `Libs:` of an AmigaOS 3.2 installation can
-/// hold both, as Kickstart modules for `LoadModule` to put in place of older
-/// ROM ones, and a real `dos.library` run here ends in `Alert(0x87000000)`,
-/// having no booted Kickstart around it (issue #707).
-pub const LIBS_DIR_BUILT_IN: [&str; 2] = ["dos.library", "exec.library"];
+/// The libraries no file replaces, from `--libs-dir` or from `LIBS:`: the two
+/// this runtime is itself built around. The `Libs:` of an AmigaOS 3.2
+/// installation can hold both, as Kickstart modules for `LoadModule` to put
+/// in place of older ROM ones, and a real `dos.library` run here ends in
+/// `Alert(0x87000000)`, having no booted Kickstart around it (issue #707).
+const BUILT_IN_ONLY_LIBRARIES: [&str; 2] = ["dos.library", "exec.library"];
+
+/// Whether the file `name`, a path or not, would be one of the libraries that
+/// only volamos itself provides (`dos.library`, `exec.library`). In any case,
+/// as AmigaDOS finds files by name in any case.
+pub fn is_built_in_only_library(name: &str) -> bool {
+    let leaf = crate::execlib::leaf_name(name);
+    BUILT_IN_ONLY_LIBRARIES
+        .iter()
+        .any(|library| leaf.eq_ignore_ascii_case(library))
+}
 
 /// Guest address of the exit sentinel: the last word inside the reserved
 /// jump-table region, deliberately kept clear of any library base's
@@ -2600,8 +2610,8 @@ fn tagged_open_library_handler<C: Cpu>(
 /// 2. With [`Runtime::enable_libs_dir_override`], `name` in the
 ///    [`LIBS_DIR_OVERRIDE_VOLUME`] volume: a real load via
 ///    [`crate::execlib::begin_open`], ahead of a `Real`/`Faked` hit; a
-///    structural load failure is a hard error. Not for the libraries in
-///    [`LIBS_DIR_BUILT_IN`].
+///    structural load failure is a hard error. Neither this tier nor tier 4
+///    applies to the libraries of [`is_built_in_only_library`].
 /// 3. Registry hit on a `Real`/`Faked` library: the cached base, unchanged.
 /// 4. No hit: resolve `name` on the `Vfs` (full path as-is if it contains
 ///    `:`, else `LIBS:name`, else `name` relative to the current directory,
@@ -2642,6 +2652,16 @@ fn open_library_common<C: Cpu>(
     {
         Some(canonical) => canonical,
         None => name,
+    };
+    // Never a file, however it is spelled. A real Kickstart finds a library in
+    // its list by the part of the name after any path, and case matters there
+    // (issue #553): `LIBS:dos.library` is the built-in one, and `DOS.library`
+    // is none.
+    let built_in_only = is_built_in_only_library(name);
+    let name = if built_in_only {
+        crate::execlib::leaf_name(name)
+    } else {
+        name
     };
     // A library already loaded from disk, from `LIBS:` or from the
     // `--libs-dir` override below, is opened again, as exec finds it in its
@@ -2707,10 +2727,7 @@ fn open_library_common<C: Cpu>(
     // pointed at by the user, so a structural failure here is much
     // more likely a real mistake worth surfacing loudly than a
     // not-yet-real-loadable corpus binary to keep working around.
-    let built_in = LIBS_DIR_BUILT_IN
-        .iter()
-        .any(|library| crate::execlib::leaf_name(name).eq_ignore_ascii_case(library));
-    if ctx.dos.libs_dir_override && !built_in {
+    if ctx.dos.libs_dir_override && !built_in_only {
         let override_path = format!("{LIBS_DIR_OVERRIDE_VOLUME}:{name}");
         let present = ctx
             .dos
@@ -2772,6 +2789,12 @@ fn open_library_common<C: Cpu>(
         }
         *ctx.call_detail = Some(format!("library {name:?} -> base {base:#010x} (real)"));
         ctx.cpu.set_data_register(DataRegister(0), base);
+        return Ok(());
+    }
+
+    if built_in_only {
+        *ctx.call_detail = Some(format!("library {name:?} -> NULL (case of the name)"));
+        ctx.cpu.set_data_register(DataRegister(0), 0);
         return Ok(());
     }
 
@@ -4414,8 +4437,9 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// [`LIBS_DIR_OVERRIDE_VOLUME`] volume before this runtime's own
     /// native/fake library resolution, for every subsequent `OpenLibrary`
     /// call, but after the libraries already loaded from disk, which it
-    /// opens again -- see [`open_library_common`]'s doc for the full tier
-    /// ordering. Must be called *after* [`Self::set_vfs`]
+    /// opens again, and never for the libraries of
+    /// [`is_built_in_only_library`] -- see [`open_library_common`]'s doc for
+    /// the full tier ordering. Must be called *after* [`Self::set_vfs`]
     /// with a [`Vfs`] that already has [`LIBS_DIR_OVERRIDE_VOLUME`]
     /// mounted onto the override's host directory (a CLI's own job --
     /// `crates/volamos/src/main.rs`'s `vfs_config_from_opts` adds it

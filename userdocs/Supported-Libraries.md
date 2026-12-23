@@ -18,7 +18,8 @@ implementation, or testing a replacement library (e.g. a custom
 Changelog.
 
 `dos.library` and `exec.library` are the exceptions: volamos always uses its
-own, and prints a warning if `HOSTDIR` has either. The `Libs:` of an AmigaOS
+own, whether the file is in `HOSTDIR` or in `LIBS:`, and prints a warning if
+`HOSTDIR` has either. The `Libs:` of an AmigaOS
 3.2 installation can contain a `dos.library`, a Kickstart module that
 `LoadModule` puts in place of an older ROM's, and it cannot run without a
 booted Kickstart around it.
