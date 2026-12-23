@@ -3166,6 +3166,24 @@ fn default_cwd(opts: &Options) -> String {
     "root:".to_string()
 }
 
+/// The files in a `--libs-dir` directory that stay unused, being libraries
+/// volamos never replaces ([`volamos_core::dispatch::LIBS_DIR_BUILT_IN`]).
+fn libs_dir_ignored(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| {
+            volamos_core::dispatch::LIBS_DIR_BUILT_IN
+                .iter()
+                .any(|library| name.eq_ignore_ascii_case(library))
+        })
+        .collect();
+    names.sort();
+    names
+}
+
 /// Builds the [`VfsConfig`] `opts` describes, or `None` if no VFS-related
 /// flag was given at all (see [`Options::wants_vfs`]). `run` builds a
 /// [`Vfs`] from this once for the top-level [`Runtime`], and clones it
@@ -4744,7 +4762,14 @@ fn build_runtime_with_vfs(
             eprintln!("volamos: warning: {warning}");
         }
     }
-    if opts.libs_dir.is_some() {
+    if let Some(dir) = &opts.libs_dir {
+        for name in libs_dir_ignored(dir) {
+            eprintln!(
+                "volamos: warning: --libs-dir: not using {}, volamos always uses its own {}",
+                dir.join(&name).display(),
+                name.to_ascii_lowercase()
+            );
+        }
         runtime.enable_libs_dir_override();
     }
     runtime.set_program_dir(&dir_of(Path::new(&opts.program)));

@@ -220,6 +220,13 @@ const STANDARD_WORKBENCH_LIBRARIES: &[&str] = &[
 /// to be distinct from anything a real `-V`/`-a` could plausibly name.
 pub const LIBS_DIR_OVERRIDE_VOLUME: &str = "VOLAMOSLIBSOVERRIDE";
 
+/// Libraries a `--libs-dir` directory never replaces: the two this runtime
+/// is itself built around. The `Libs:` of an AmigaOS 3.2 installation can
+/// hold both, as Kickstart modules for `LoadModule` to put in place of older
+/// ROM ones, and a real `dos.library` run here ends in `Alert(0x87000000)`,
+/// having no booted Kickstart around it (issue #707).
+pub const LIBS_DIR_BUILT_IN: [&str; 2] = ["dos.library", "exec.library"];
+
 /// Guest address of the exit sentinel: the last word inside the reserved
 /// jump-table region, deliberately kept clear of any library base's
 /// negative-offset range (all real library bases used here sit at or
@@ -2593,7 +2600,8 @@ fn tagged_open_library_handler<C: Cpu>(
 /// 2. With [`Runtime::enable_libs_dir_override`], `name` in the
 ///    [`LIBS_DIR_OVERRIDE_VOLUME`] volume: a real load via
 ///    [`crate::execlib::begin_open`], ahead of a `Real`/`Faked` hit; a
-///    structural load failure is a hard error.
+///    structural load failure is a hard error. Not for the libraries in
+///    [`LIBS_DIR_BUILT_IN`].
 /// 3. Registry hit on a `Real`/`Faked` library: the cached base, unchanged.
 /// 4. No hit: resolve `name` on the `Vfs` (full path as-is if it contains
 ///    `:`, else `LIBS:name`, else `name` relative to the current directory,
@@ -2699,7 +2707,10 @@ fn open_library_common<C: Cpu>(
     // pointed at by the user, so a structural failure here is much
     // more likely a real mistake worth surfacing loudly than a
     // not-yet-real-loadable corpus binary to keep working around.
-    if ctx.dos.libs_dir_override {
+    let built_in = LIBS_DIR_BUILT_IN
+        .iter()
+        .any(|library| crate::execlib::leaf_name(name).eq_ignore_ascii_case(library));
+    if ctx.dos.libs_dir_override && !built_in {
         let override_path = format!("{LIBS_DIR_OVERRIDE_VOLUME}:{name}");
         let present = ctx
             .dos
@@ -5048,7 +5059,8 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// there. It has a jump table all the same, because MMULib's libraries
     /// `SetFunction` its `BeginIO`: without one the `JMP` landed in whatever
     /// was below the node, the end of the program's BSS (issue #705). The
-    /// vectors return 0, as nothing can have an I/O request to pass them.
+    /// vectors return 0, as nothing can have an I/O request to pass them, and
+    /// for `PeekQualifier` that says no qualifier key is held.
     pub fn prepare_cpu_library(&mut self, open_name: &str) -> Result<(), String> {
         const NT_DEVICE: u8 = 3;
         if self.cpu_library_cell != 0 {
@@ -5056,8 +5068,9 @@ impl<C: Cpu + 'static> Runtime<C> {
         }
         let heap_full = || "the guest heap is full".to_string();
 
-        // The DeviceList node: a base with a device's six vectors, which all
-        // go to one routine, kept with the name in a block of its own.
+        // The DeviceList node: a base with a device's six vectors and
+        // `PeekQualifier` (-42, NDK `input_lib.i`), which all go to one
+        // routine, kept with the name in a block of its own.
         const ROUTINE: u32 = 0x7000_4E75; // moveq #0,d0; rts
         let device_name = b"input.device\0";
         let routine = self
@@ -5073,7 +5086,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             &mut self.heap,
             LIB_STRUCT_SIZE,
             0,
-            &[routine; 6],
+            &[routine; 7],
             None,
         )
         .map_err(|_| heap_full())?
@@ -10811,9 +10824,10 @@ mod tests {
         rt.prepare_cpu_library("CPULIB:68040.library").unwrap();
         let device_list = EXEC_LIBRARY_BASE + EXEC_BASE_DEVICELIST_OFFSET;
         let node = crate::execlist::find_name_impl(&rt.mem, device_list, b"input.device");
-        assert_eq!(rt.mem.read_u16(node + LIB_NEGSIZE_OFFSET), 36);
+        // Seven vectors, rounded up to a longword as `MakeLibrary` does.
+        assert_eq!(rt.mem.read_u16(node + LIB_NEGSIZE_OFFSET), 44);
         assert!(
-            rt.heap.size_of_live_alloc(node - 36).is_some(),
+            rt.heap.size_of_live_alloc(node - 44).is_some(),
             "the vectors are part of the node's own block"
         );
         let routine = rt.mem.read_u32(node - 30 + 2);
@@ -10844,7 +10858,7 @@ mod tests {
             ],
         );
         let snapshot = |rt: &Runtime<M68kCpu>| -> Vec<u8> {
-            (node - 100..node - 36).map(|a| rt.mem.read_u8(a)).collect()
+            (node - 108..node - 44).map(|a| rt.mem.read_u8(a)).collect()
         };
         let below = snapshot(&rt);
         rt.cpu.set_pc(entry);
@@ -10853,7 +10867,7 @@ mod tests {
         assert_eq!(rt.mem.read_u32(load_end - 4), routine, "the old function");
         assert_eq!(rt.mem.read_u16(node - 30), 0x4EF9);
         assert_eq!(rt.mem.read_u32(node - 30 + 2), new_begin_io);
-        for lvo in [6, 12, 18, 24, 36] {
+        for lvo in [6, 12, 18, 24, 36, 42] {
             assert_eq!(rt.mem.read_u32(node - lvo + 2), routine, "-{lvo}");
         }
         assert!(snapshot(&rt) == below, "nothing below the table changed");
