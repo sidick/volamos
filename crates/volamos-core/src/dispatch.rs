@@ -5045,7 +5045,10 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// no device behind. It is only a list node: `OpenDevice` never
     /// consults that list, so a guest opening `input.device` still fails as
     /// before. Added only here so nothing else sees a device that is not
-    /// there.
+    /// there. It has a jump table all the same, because MMULib's libraries
+    /// `SetFunction` its `BeginIO`: without one the `JMP` landed in whatever
+    /// was below the node, the end of the program's BSS (issue #705). The
+    /// vectors return 0, as nothing can have an I/O request to pass them.
     pub fn prepare_cpu_library(&mut self, open_name: &str) -> Result<(), String> {
         const NT_DEVICE: u8 = 3;
         if self.cpu_library_cell != 0 {
@@ -5053,15 +5056,27 @@ impl<C: Cpu + 'static> Runtime<C> {
         }
         let heap_full = || "the guest heap is full".to_string();
 
-        // The DeviceList node: a bare `struct Library` header and its name.
+        // The DeviceList node, one block: the shared vector routine, a device's
+        // six vectors, the `struct Library` header and the name.
+        const ROUTINE: [u16; 2] = [0x7000, 0x4E75]; // moveq #0,d0; rts
+        const NEG_SIZE: u32 = 6 * crate::execlib::LIB_VECTSIZE;
+        const NODE_OFFSET: u32 = 4 + NEG_SIZE; // the routine, then the vectors
         let device_name = b"input.device\0";
-        let node = self
+        let size = NODE_OFFSET + LIB_STRUCT_SIZE + device_name.len() as u32;
+        let routine = self
             .heap
-            .alloc(&mut self.mem, LIB_STRUCT_SIZE + device_name.len() as u32)
+            .alloc(&mut self.mem, size)
             .map_err(|_| heap_full())?;
-        for i in 0..LIB_STRUCT_SIZE + device_name.len() as u32 {
-            self.mem.write_u8(node + i, 0);
+        for i in 0..size {
+            self.mem.write_u8(routine + i, 0);
         }
+        for (i, &word) in ROUTINE.iter().enumerate() {
+            self.mem.write_u16(routine + 2 * i as u32, word);
+        }
+        let node = routine + NODE_OFFSET;
+        crate::execlib::write_jump_table(&mut self.mem, node, &[routine; 6]);
+        self.mem
+            .write_u16(node + LIB_NEGSIZE_OFFSET, NEG_SIZE as u16);
         self.mem
             .write_u8(node + crate::execlist::LN_TYPE, NT_DEVICE);
         for (i, &b) in device_name.iter().enumerate() {
@@ -10698,6 +10713,18 @@ mod tests {
             crate::execlist::find_name_impl(&rt.mem, device_list, b"input.device"),
             0
         );
+        // It has a device's six vectors, all inside its own block, so the
+        // libraries' `SetFunction` of `BeginIO` (-30) patches those and not
+        // the memory below, which is the program's (issue #705).
+        let node = crate::execlist::find_name_impl(&rt.mem, device_list, b"input.device");
+        assert_eq!(rt.mem.read_u16(node + LIB_NEGSIZE_OFFSET), 36);
+        let block = node - 40;
+        assert!(rt.heap.size_of_live_alloc(block).is_some(), "one block");
+        for vector in 1..=6 {
+            assert_eq!(rt.mem.read_u16(node - 6 * vector), 0x4EF9);
+            assert_eq!(rt.mem.read_u32(node - 6 * vector + 2), block);
+        }
+        assert_eq!(rt.mem.read_u32(block), 0x7000_4E75, "moveq #0,d0; rts");
         // The ROM modules `mmu.library` looks for: expansion.library found,
         // with the next module 64 bytes on (a 32-byte "ROM" window).
         let array = rt

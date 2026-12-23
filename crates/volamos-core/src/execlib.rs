@@ -101,7 +101,7 @@ pub(crate) const RESIDENT_SIZE: u32 = 26;
 
 /// `LIB_VECTSIZE` (`exec/libraries.i`): every jump-table entry
 /// `MakeLibrary` builds is a 6-byte `JMP abs.l` instruction.
-const LIB_VECTSIZE: u32 = 6;
+pub(crate) const LIB_VECTSIZE: u32 = 6;
 
 /// The vectors every library has that the runtime calls itself: Open
 /// (`base - 6`), Close (`- 12`) and Expunge (`- 18`).
@@ -546,7 +546,7 @@ fn build_library(
 /// Writes one `JMP abs.l` per entry of `vectors`, walking downward from
 /// `base` (`vectors[0]` lands at `base - 6`). Shared by `MakeLibrary` and
 /// `MakeFunctions`.
-fn write_jump_table(mem: &mut dyn AddressSpace, base: u32, vectors: &[u32]) {
+pub(crate) fn write_jump_table(mem: &mut dyn AddressSpace, base: u32, vectors: &[u32]) {
     let mut vector_addr = base;
     for &target in vectors {
         vector_addr = vector_addr.wrapping_sub(LIB_VECTSIZE);
