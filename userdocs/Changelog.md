@@ -3,6 +3,26 @@
 This page tracks major milestones during development, following the
 version scheme in `Cargo.toml`.
 
+## [0.29.0](https://github.com/sidick/volamos/compare/v0.28.0...v0.29.0) (2026-12-26)
+
+
+### Features
+
+* **cli:** --mem-wait presets for RAM on a 68060 card ([#702](https://github.com/sidick/volamos/issues/702)) ([457d71f](https://github.com/sidick/volamos/commit/457d71f9c94fa0a3d7c888655da68edaf0fd6477))
+* **dos:** implement SetOwner ([#717](https://github.com/sidick/volamos/issues/717)) ([04b7e58](https://github.com/sidick/volamos/commit/04b7e584e0e28c460a56271ea29c7855f3a2cdda))
+* **utility:** implement CallHookPkt ([#719](https://github.com/sidick/volamos/issues/719)) ([a5511a2](https://github.com/sidick/volamos/commit/a5511a2dbbc970c1fdf5684fc85e05ae11a4c6b6))
+
+
+### Bug Fixes
+
+* **deps:** update rust crate m68k to v0.20.0 ([#716](https://github.com/sidick/volamos/issues/716)) ([14edfac](https://github.com/sidick/volamos/commit/14edfacfbd245f86b8a0d4f002049a88b0a99a17))
+* **exec:** call library vectors with task switching forbidden ([#712](https://github.com/sidick/volamos/issues/712)) ([f78be20](https://github.com/sidick/volamos/commit/f78be2056502186d904d054fc933e6068a66e067))
+* **exec:** don't call tc_TrapCode for exceptions in supervisor mode ([#710](https://github.com/sidick/volamos/issues/710)) ([70aa9ba](https://github.com/sidick/volamos/commit/70aa9ba07cab922db7513c66ee53236e6c44ad66))
+* **exec:** don't point the supervisor-mode FPU hint at a trap handler ([#713](https://github.com/sidick/volamos/issues/713)) ([0476fe1](https://github.com/sidick/volamos/commit/0476fe144e6b1f108eaff8e54778b7067b08d446))
+* **exec:** give --cpu-library's input.device a jump table ([#706](https://github.com/sidick/volamos/issues/706)) ([72b34d4](https://github.com/sidick/volamos/commit/72b34d4da5caefe1b0c80291b1ba38202c61c80a))
+* **exec:** never load dos.library or exec.library from disk ([#708](https://github.com/sidick/volamos/issues/708)) ([6d12eaa](https://github.com/sidick/volamos/commit/6d12eaaa7553d038c34134031c312cf75e0c7cf8))
+* **exec:** RawPutChar skips NUL, as the ROM does ([#714](https://github.com/sidick/volamos/issues/714)) ([84fd9ac](https://github.com/sidick/volamos/commit/84fd9ac5966a20e8ef874f9b4e08e402c363b341))
+
 ## [0.28.0](https://github.com/sidick/volamos/compare/v0.27.0...v0.28.0) (2026-12-22)
 
 
