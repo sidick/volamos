@@ -292,23 +292,26 @@ fn allocate_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
 }
 
 /// `Deallocate` (LVO -192): `A0` = `struct MemHeader*`, `A1` =
-/// `memoryBlock`, `D0` = byte size (must match the size originally
-/// requested from [`allocate_handler`], real `Deallocate`'s own
-/// documented contract -- trusted here exactly like `crate::execmem`'s
-/// `FreeMem` trusts its own `byteSize` argument). No return value. A
-/// `NULL` `memoryBlock` or zero `byteSize` is treated as a no-op,
+/// `memoryBlock`, `D0` = byte size: a whole block from
+/// [`allocate_handler`], or a part of one. As the autodoc says, a
+/// `memoryBlock` between two chunk boundaries is rounded down, and the
+/// end of the block is rounded up. The arguments are trusted like
+/// `crate::execmem`'s `FreeMem` trusts its own `byteSize`. No return
+/// value. A `NULL` `memoryBlock` or zero `byteSize` is treated as a no-op,
 /// matching this runtime's established convention for the free half of
 /// every other alloc/free pair (`FreeMem`/`FreeVec`, see
 /// `crate::execmem`'s module docs).
 fn deallocate_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let free_list = ctx.cpu.address_register(AddressRegister(0));
-    let block = ctx.cpu.address_register(AddressRegister(1));
+    let address = ctx.cpu.address_register(AddressRegister(1));
     let requested = ctx.cpu.data_register(DataRegister(0));
 
-    if block == 0 || requested == 0 {
+    if address == 0 || requested == 0 {
         return Ok(());
     }
-    let size = round_up_to_memchunk(requested);
+    let offset = address % MEMCHUNK_SIZE;
+    let block = address - offset;
+    let size = round_up_to_memchunk(requested.saturating_add(offset));
 
     // Walk to the address-ordered insertion point.
     let mut prev: u32 = 0;
@@ -638,6 +641,34 @@ mod tests {
         assert_eq!(mem.read_u32(POOL_ADDR + MC_BYTES), POOL_SIZE);
         assert_eq!(mem.read_u32(POOL_ADDR + MC_NEXT), 0);
         assert_eq!(mem.read_u32(MH_ADDR + MH_FREE), POOL_SIZE);
+    }
+
+    #[test]
+    fn deallocate_rounds_an_unaligned_block_to_whole_chunks() {
+        // Allocate the first 64 bytes, then free 20 bytes from offset 36:
+        // the chunks at 32..56.
+        let mut words = allocate_64_words();
+        words.push(move_imm_to_a(0));
+        words.push((MH_ADDR >> 16) as u16);
+        words.push(MH_ADDR as u16);
+        words.push(move_imm_to_a(1));
+        words.push(((POOL_ADDR + 36) >> 16) as u16);
+        words.push((POOL_ADDR + 36) as u16);
+        words.push(move_imm_to_d(0));
+        words.push(0);
+        words.push(20);
+        words.extend_from_slice(&jsr_disp16_a6(-192)); // Deallocate
+        words.push(RTS);
+
+        let mut rt = runtime_with_program_and_pool(&words, init_pool);
+        let mut out = Vec::new();
+        rt.run(&mut out, None).expect("run should succeed");
+
+        let mem = rt.memory();
+        assert_eq!(mem.read_u32(MH_ADDR + MH_FIRST), POOL_ADDR + 32);
+        assert_eq!(mem.read_u32(POOL_ADDR + 32 + MC_BYTES), 24);
+        assert_eq!(mem.read_u32(POOL_ADDR + 32 + MC_NEXT), POOL_ADDR + 64);
+        assert_eq!(mem.read_u32(MH_ADDR + MH_FREE), POOL_SIZE - 64 + 24);
     }
 
     #[test]
