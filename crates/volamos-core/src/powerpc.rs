@@ -36,6 +36,7 @@ use crate::execmem::{alloc_aligned_block, free_aligned_block, set_cache_control}
 use crate::guestmem::read_c_string;
 use crate::lvos::powerpc::POWERPC_LVOS;
 use crate::memory::AddressSpace;
+use crate::ppcrun::functions::messages;
 
 /// The library's name, for `OpenLibrary` and diagnostics.
 pub const POWERPC_LIBRARY: &str = "powerpc.library";
@@ -274,6 +275,9 @@ pub(crate) fn register_powerpc_handlers<C: Cpu + 'static>(
     reg!("AllocVec32", alloc_vec32_handler::<C>);
     reg!("FreeVec32", free_vec32_handler::<C>);
     reg!("SPrintF68K", sprintf_68k_handler::<C>);
+    reg!("AllocXMsg", messages::alloc_xmsg_68k::<C>);
+    reg!("FreeXMsg", messages::free_xmsg_68k::<C>);
+    reg!("PutXMsg", messages::put_xmsg_68k::<C>);
     reg!("GetPPCState", get_ppc_state_handler::<C>);
     reg!("SetCache68K", set_cache_68k_handler::<C>);
 }

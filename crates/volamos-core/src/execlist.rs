@@ -376,7 +376,7 @@ pub(crate) fn take_msg_impl<M: AddressSpace>(mem: &mut M, port: u32, msg: u32) -
 
 /// `RemHead` (LVO -258): unlinks and returns the first node of `list`, or
 /// `0` if the list is empty.
-fn rem_head_impl<M: AddressSpace>(mem: &mut M, list: u32) -> u32 {
+pub(crate) fn rem_head_impl<M: AddressSpace>(mem: &mut M, list: u32) -> u32 {
     let node = mem.read_u32(list + LH_HEAD);
     if mem.read_u32(node + LN_SUCC) == 0 {
         return 0;
@@ -555,12 +555,40 @@ pub(crate) fn put_msg_impl<M: AddressSpace + ?Sized>(
 fn put_msg_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let port = ctx.cpu.address_register(AddressRegister(0));
     let message = ctx.cpu.address_register(AddressRegister(1));
+    send_message(ctx, port, message, NT_MESSAGE)
+}
+
+/// What `PutMsg` does, for a message whose type is then `ln_type`. The port may
+/// be a PowerPC one ([`crate::ppcrun`]), whose `mp_SigTask` is a `struct
+/// TaskPPC`.
+pub(crate) fn send_message<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    port: u32,
+    message: u32,
+    ln_type: u8,
+) -> Result<(), DispatchError> {
     if ctx.dos.is_host_handler_port(port) {
         return crate::dospkt::handle_fs_packet(ctx, port, message);
     }
-    put_msg_impl(ctx.mem, port, message, NT_MESSAGE);
-    signal_port_task(ctx.mem, ctx.tasks, port);
+    put_msg_impl(ctx.mem, port, message, ln_type);
+    signal_port(ctx, port);
     Ok(())
+}
+
+/// [`signal_port_task`], for a PowerPC port too.
+fn signal_port<C: Cpu>(ctx: &mut HandlerContext<'_, C>, port: u32) {
+    if let Some((task, bit)) = port_signal_target(ctx.mem, port)
+        && ctx.ppc.signal(ctx.mem, ctx.tasks, task, 1 << bit)
+    {
+        return;
+    }
+    signal_port_task(ctx.mem, ctx.tasks, port);
+}
+
+/// The first node of `list`, if it has one.
+pub(crate) fn first_node<M: AddressSpace + ?Sized>(mem: &M, list: u32) -> Option<u32> {
+    let node = mem.read_u32(list + LH_HEAD);
+    (mem.read_u32(node.wrapping_add(LN_SUCC)) != 0).then_some(node)
 }
 
 fn get_msg_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
@@ -664,7 +692,7 @@ fn reply_msg_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     let reply_port = ctx.mem.read_u32(message + MN_REPLYPORT);
     if reply_port != 0 {
         put_msg_impl(ctx.mem, reply_port, message, NT_REPLYMSG);
-        signal_port_task(ctx.mem, ctx.tasks, reply_port);
+        signal_port(ctx, reply_port);
     } else {
         // No reply port: real ReplyMsg still marks the message as
         // replied but has nowhere to deliver it -- see the module docs.
@@ -852,7 +880,7 @@ pub(crate) fn add_port_impl<M: AddressSpace>(mem: &mut M, list: u32, port: u32) 
 }
 
 /// Whether `node` is on `list`.
-fn is_on_list<M: AddressSpace>(mem: &M, list: u32, node: u32) -> bool {
+pub(crate) fn is_on_list<M: AddressSpace>(mem: &M, list: u32, node: u32) -> bool {
     let mut at = mem.read_u32(list + LH_HEAD);
     for _ in 0..crate::guestmem::MAX_GUEST_LIST_WALK {
         let succ = mem.read_u32(at.wrapping_add(LN_SUCC));
