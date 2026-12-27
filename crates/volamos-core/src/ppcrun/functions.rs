@@ -1959,6 +1959,47 @@ pub(super) mod tests {
         }
     }
 
+    /// Issue #739: `--verbose` shows a call's arguments and result, but not
+    /// `--snoop`, whose lines are the `detail`s.
+    #[test]
+    fn the_trace_has_the_arguments_and_the_result() {
+        let list: &[Call<'_>] = &[
+            ("AllocVecPPC", &[Is(100), Is(0), Is(32)]),
+            ("NewListPPC", &[Is(SCRATCH)]),
+            ("IsExceptionMode", &[]),
+            // Its procedure is yet to run.
+            (
+                "RawDoFmtPPC",
+                &[Is(SCRATCH + 32), Is(0), Is(SECOND_PPC), Is(7)],
+            ),
+        ];
+        let mut rt = program(&calls(list), |mem| {
+            mem.write_u8(SCRATCH + 32, 0);
+            longs(mem, SECOND_PPC, &[BLR]);
+        });
+        let mut events = Vec::new();
+        let mut trace = |event: &crate::dispatch::TraceEvent| events.push(event.clone());
+        rt.run(&mut Vec::new(), Some(&mut trace)).unwrap();
+        events.retain(|event| event.ppc.is_some());
+        assert!(events.iter().all(|event| event.detail.is_none()));
+        let [block, ..]: [u32; 4] = results(&rt);
+        let lines: Vec<String> = events.iter().map(ToString::to_string).collect();
+        let expected = [
+            format!("(-324) -> AllocVecPPC(0x64, 0x0, 0x20) = {block:#x}, from 0x"),
+            format!("(-774) -> NewListPPC({SCRATCH:#x}), from 0x"),
+            "(-864) -> IsExceptionMode() = 0x0, from 0x".to_string(),
+            format!(
+                "(-840) -> RawDoFmtPPC({:#x}, 0x0, {SECOND_PPC:#x}, 0x7), from 0x",
+                SCRATCH + 32
+            ),
+        ];
+        assert_eq!(lines.len(), expected.len(), "{lines:?}");
+        for (line, expected) in lines.iter().zip(expected) {
+            let expected = format!("powerpc.library(ppc){expected}");
+            assert!(line.starts_with(&expected), "{line}: {expected}");
+        }
+    }
+
     #[test]
     fn wait_time_ends_with_the_time_or_a_signal() {
         let started = std::time::Instant::now();

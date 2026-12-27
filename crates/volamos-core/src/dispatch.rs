@@ -1444,6 +1444,37 @@ pub struct CallInfo {
     /// recurring need during the empirical-corpus work (see
     /// `docs/plan.md`'s Phase 3 notes).
     pub detail: Option<String>,
+    /// For a call from PowerPC code. Not in `detail`, which is `--snoop`'s
+    /// too.
+    pub ppc: Option<PpcCallInfo>,
+}
+
+/// What [`CallInfo`] has more of a call from PowerPC code (issue #739).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PpcCallInfo {
+    /// `r4` and up, of which the first `count` are the arguments.
+    pub registers: [u32; 4],
+    pub count: usize,
+    /// `None` too if the call hasn't come back yet: it waits, and is made
+    /// again when it can go on, or it runs other code first.
+    pub result: Option<u32>,
+    /// Where the call comes back to.
+    pub caller: u32,
+}
+
+impl fmt::Display for PpcCallInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("(")?;
+        for (n, value) in self.registers[..self.count].iter().enumerate() {
+            let comma = if n == 0 { "" } else { ", " };
+            write!(f, "{comma}{value:#x}")?;
+        }
+        f.write_str(")")?;
+        if let Some(result) = self.result {
+            write!(f, " = {result:#x}")?;
+        }
+        write!(f, ", from {:#010x}", self.caller)
+    }
 }
 
 impl fmt::Display for CallInfo {
@@ -1453,6 +1484,9 @@ impl fmt::Display for CallInfo {
             "{}({:+}) -> {}",
             self.library, self.lvo, self.handler_name
         )?;
+        if let Some(ppc) = &self.ppc {
+            write!(f, "{ppc}")?;
+        }
         if let Some(detail) = &self.detail {
             write!(f, " [{detail}]")?;
         }
@@ -1941,6 +1975,7 @@ impl<C: Cpu> LibraryTable<C> {
             lvo: entry.lvo,
             handler_name: entry.handler_name.clone(),
             detail: None,
+            ppc: None,
         };
 
         // Dispatch accounting for `--clock-mhz`'s exit report (issue
@@ -7040,15 +7075,31 @@ impl<C: Cpu + 'static> Runtime<C> {
         let (stub, _) = self.ppc.location(self.task);
         self.ppc.return_to_caller(self.task);
         self.continuations.set_owner(self.task);
+        let (caller, _) = self.ppc.location(self.task);
+        let signature = crate::lvos::powerpc::ppc_signature(call.name);
+        let mut ppc = signature.map(|(count, _)| PpcCallInfo {
+            registers: self.ppc.arguments(self.task),
+            count,
+            result: None,
+            caller,
+        });
         let mut call_detail = None;
         let mut ctx = handler_context!(self, out, stub, call_detail);
         call.call(&mut ctx)?;
+        if let (Some(info), Some((_, true))) = (&mut ppc, signature)
+            && !self.tasks.has_pending_switch()
+            && self.in_powerpc_code()
+            && self.ppc.location(self.task).0 == caller
+        {
+            info.result = Some(self.ppc.result(self.task));
+        }
         if let Some(trace) = trace {
             trace(&CallInfo {
                 library: format!("{}(ppc)", crate::powerpc::POWERPC_LIBRARY),
                 lvo: call.lvo,
                 handler_name: call.name.to_string(),
                 detail: call_detail,
+                ppc,
             });
         }
         if self.tasks.is_exiting() {

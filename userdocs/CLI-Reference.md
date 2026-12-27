@@ -105,6 +105,17 @@ name, LVO (library vector offset), and which handler serviced it:
 volamos: dos.library(-948) -> PutStr
 ```
 
+A call from PowerPC code (with [`--ppc`](#-ppcemu68warposoff)) also shows its
+arguments, its result if it has one, and the address it returns to:
+
+```
+volamos: powerpc.library(ppc)(-828) -> AllocPooledPPC(0x81f0560, 0x440) = 0x81f05a0, from 0x0801e1d8
+```
+
+One that lets another task run while it waits is there twice: without a result
+when it begins to wait, and with it when it is done. `Run68K` never shows its
+result, as the 68k code has yet to run.
+
 The most detailed of the two logging flags; useful for understanding
 exactly what a guest program is doing, or diagnosing an unimplemented-
 call failure by seeing the last few calls that succeeded first.

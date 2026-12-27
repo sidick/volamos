@@ -656,6 +656,17 @@ impl PpcRuntime {
     pub(crate) fn call_again(&mut self, task: u32, stub: u32) {
         self.state(task).pc = stub;
     }
+
+    /// `r4` to `r7` of `task`: no function has more arguments.
+    pub(crate) fn arguments(&mut self, task: u32) -> [u32; 4] {
+        let gpr = &self.state(task).gpr;
+        std::array::from_fn(|n| gpr[4 + n])
+    }
+
+    /// `r3` of `task`: a function's result, once it is done.
+    pub(crate) fn result(&mut self, task: u32) -> u32 {
+        self.state(task).gpr[3]
+    }
 }
 
 /// The functions called from PowerPC code, in the order of their addresses.
