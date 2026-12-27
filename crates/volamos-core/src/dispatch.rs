@@ -3657,8 +3657,12 @@ fn commit_task_switch<C: Cpu + 'static>(
     let incoming_flags = mem.read_u8(next + exectask::TC_FLAGS);
     // Not for a task in PowerPC code, whose 68k side isn't dispatched: a hook
     // that sends it to a signal handler (`ixemul`'s) would have that wait for
-    // the PowerPC. It is called when it next can be, after `RunPPC`.
-    if incoming_flags & exectask::TF_LAUNCH != 0 && !ppc.runs(next) {
+    // the PowerPC. It is called when it next can be, after `RunPPC`. Nor for
+    // one that PowerPC code only had a turn beside, inside `Forbid()`.
+    if incoming_flags & exectask::TF_LAUNCH != 0
+        && !ppc.runs(next)
+        && !tasks.incoming_was_only_paused()
+    {
         let tc_launch = mem.read_u32(next + exectask::TC_LAUNCH_OFFSET);
         if tc_launch != 0 {
             // Called the way exec's dispatcher calls it, not as a
@@ -6270,7 +6274,11 @@ impl<C: Cpu + 'static> Runtime<C> {
         // Nor for a task in PowerPC code: its 68k side waits in `RunPPC`, so
         // on a real machine exec switched it out long ago, and it isn't
         // dispatched again before that returns (`commit_task_switch`).
-        let outgoing_flags = if self.tasks.is_exiting() || self.in_powerpc_code() {
+        // Nor for one that only makes room for PowerPC code to have its turn.
+        let outgoing_flags = if self.tasks.is_exiting()
+            || self.in_powerpc_code()
+            || self.tasks.only_pauses_current()
+        {
             0
         } else {
             self.mem.read_u8(outgoing + exectask::TC_FLAGS)
@@ -6893,7 +6901,19 @@ impl<C: Cpu + 'static> Runtime<C> {
         );
         let index = match end {
             SliceEnd::Call(index) => index,
-            SliceEnd::Preempted if debug.is_some() => return Ok(false),
+            SliceEnd::Preempted if debug.is_some() => {
+                // But the 68k gets its turn beside asynchronous code, which
+                // may be waiting for it.
+                self.timers.fire_due(&mut self.mem, &mut self.tasks);
+                if self.tasks.is_powerpc_only(self.task)
+                    && self
+                        .tasks
+                        .preempt_if_ready_outranks_or_ties(&self.cpu, &self.mem, true)
+                {
+                    self.apply_pending_task_switch()?;
+                }
+                return Ok(false);
+            }
             SliceEnd::Preempted => {
                 self.preempted()?;
                 return Ok(true);

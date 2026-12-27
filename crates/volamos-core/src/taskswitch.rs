@@ -271,16 +271,18 @@ struct TaskRecord {
     /// Whether it goes on in PowerPC code: see "Two processors" in the module
     /// doc.
     powerpc: bool,
+    /// Whether it was stopped, rather than waiting for something, or not yet
+    /// run.
+    stopped: bool,
 }
 
 impl TaskRecord {
     /// Whether it is 68k code stopped inside `Forbid()` or `Disable()`, which
-    /// other 68k code then waits for. One that waits itself is not: "Wait"
-    /// breaks both.
+    /// other 68k code then waits for. That is only for PowerPC code to have a
+    /// turn. One that waits itself is not, nor once it is woken: `Wait` breaks
+    /// both until the task runs again.
     fn holds_others_off(&self) -> bool {
-        self.state == TaskState::Ready
-            && !self.powerpc
-            && (self.forbid_nest > 0 || self.disable_nest > 0)
+        self.stopped && !self.powerpc && (self.forbid_nest > 0 || self.disable_nest > 0)
     }
 }
 
@@ -479,6 +481,8 @@ pub struct TaskScheduler {
     in_powerpc: bool,
     /// The same for the incoming task, as [`Self::incoming_forbid_nest`].
     incoming_powerpc: bool,
+    /// Whether the incoming task is one that [`TaskRecord::holds_others_off`].
+    incoming_held: bool,
     /// The tasks that are only PowerPC code, with the 68k stack that software
     /// interrupts run on meanwhile: see [`Self::spawn_powerpc`].
     powerpc_only: BTreeMap<u32, (u32, u32)>,
@@ -546,6 +550,7 @@ impl TaskScheduler {
             preempt_deferred: None,
             in_powerpc: false,
             incoming_powerpc: false,
+            incoming_held: false,
             powerpc_only: BTreeMap::new(),
             runs_as: BTreeMap::new(),
         }
@@ -594,6 +599,30 @@ impl TaskScheduler {
         self.others.values().any(TaskRecord::holds_others_off)
     }
 
+    /// Whether the switch staged takes the CPU from the running task only for
+    /// PowerPC code to have a turn, inside `Forbid()` or `Disable()`. On a real
+    /// machine it keeps its processor, so its `tc_Switch` isn't called.
+    pub(crate) fn only_pauses_current(&self) -> bool {
+        let record = self.others.get(&self.current);
+        record.is_some_and(TaskRecord::holds_others_off)
+    }
+
+    /// Whether the incoming task was only paused like that: nor is its
+    /// `tc_Launch`.
+    pub(crate) fn incoming_was_only_paused(&self) -> bool {
+        self.incoming_held
+    }
+
+    /// Whether a task waits for one of these signals.
+    pub(crate) fn any_waits_for(&self, signals: u32) -> bool {
+        self.others.values().any(|record| match record.state {
+            TaskState::BlockedOnSignal { wait_mask } | TaskState::BlockedOnSelect { wait_mask } => {
+                wait_mask & signals != 0
+            }
+            _ => false,
+        })
+    }
+
     /// The `Ready` tasks that may run: with 68k code stopped inside `Forbid()`
     /// or `Disable()`, no other 68k code.
     fn ready_records(&self) -> impl Iterator<Item = (u32, &TaskRecord)> {
@@ -612,7 +641,7 @@ impl TaskScheduler {
     /// neither is in effect any more: `Some(allow_tie)` to pass back to
     /// that method.
     pub fn take_deferred_preempt(&mut self) -> Option<bool> {
-        if !self.in_powerpc && !self.holds_others_off() {
+        if !self.in_powerpc && !self.holds_others_off() && !self.another_holds_the_68k() {
             return self.preempt_deferred.take();
         }
         None
@@ -737,7 +766,7 @@ impl TaskScheduler {
     /// handler is where [`Self::leave_forbid`] drops the count to
     /// zero), so what it compares against is whoever is `Ready` *then*.
     pub fn take_reschedule_request(&mut self) -> Option<i8> {
-        if self.forbid_nest > 0 || self.in_powerpc {
+        if self.forbid_nest > 0 || self.in_powerpc || self.another_holds_the_68k() {
             return None;
         }
         self.reschedule_requested.take()
@@ -968,6 +997,7 @@ impl TaskScheduler {
                 forbid_nest: 0,
                 disable_nest: 0,
                 powerpc: false,
+                stopped: false,
             },
         );
     }
@@ -1250,6 +1280,7 @@ impl TaskScheduler {
                 forbid_nest: self.forbid_nest,
                 disable_nest: self.softints.disabled,
                 powerpc: retry == Retry::InPowerPc,
+                stopped: false,
             },
         );
         let next_record = self
@@ -1286,6 +1317,7 @@ impl TaskScheduler {
             self.incoming_forbid_nest = r.forbid_nest;
             self.incoming_disable_nest = r.disable_nest;
             self.incoming_powerpc = r.powerpc;
+            self.incoming_held = r.holds_others_off();
             (next, r.snapshot, r.sp_lower, r.sp_upper)
         })
     }
@@ -1628,6 +1660,7 @@ impl TaskScheduler {
                 forbid_nest: self.forbid_nest,
                 disable_nest: self.softints.disabled,
                 powerpc: self.in_powerpc,
+                stopped: true,
             },
         );
         let next_record = self
@@ -1757,6 +1790,63 @@ mod tests {
         // Outranked by `other`, `main` waits; the PowerPC code doesn't.
         assert_eq!(next(&mut tasks, true), Some(powerpc));
         assert_eq!(next(&mut tasks, true), Some(other));
+    }
+
+    /// `Wait` breaks a `Forbid()` until the task runs again, not only until
+    /// it is woken: other tasks still take turns meanwhile.
+    #[test]
+    fn a_task_woken_from_a_wait_inside_forbid_holds_nobody_off() {
+        let (main, waiter, third) = (0x1000, 0x2000, 0x3000);
+        let mut mem = FlatMemory::new(0x8000);
+        mem.write_u8(waiter + crate::execlist::LN_PRI, -1i8 as u8);
+        let cpu = M68kCpu::new();
+        let mut tasks = TaskScheduler::new(waiter);
+        tasks.spawn_ready(main, zero_snapshot(), 0, 0x1000);
+        tasks.enter_forbid();
+        tasks
+            .block_current_on_signal(&cpu, &mem, Retry::At(0), 1)
+            .unwrap();
+        let next = tasks.take_pending_restore().unwrap().0;
+        tasks.commit(next);
+        tasks.spawn_ready(third, zero_snapshot(), 0, 0x1000);
+        tasks.wake_if_signal_matches(waiter, 1);
+
+        assert!(!tasks.another_holds_the_68k());
+        assert!(tasks.has_ready_rival(&mem));
+        tasks.request_yield();
+        assert!(tasks.take_yield_request());
+        assert!(tasks.yield_to_ready(&cpu, &mem));
+        assert_eq!(tasks.take_pending_restore().unwrap().0, third);
+    }
+
+    /// What a task has put off until its `Permit()` is not for the 68k code of
+    /// another, which only gets back from PowerPC code meanwhile.
+    #[test]
+    fn a_reschedule_put_off_by_forbid_is_not_answered_by_another_task_709() {
+        let (main, powerpc) = (0x1000, 0x3000);
+        let mem = FlatMemory::new(0x8000);
+        let cpu = M68kCpu::new();
+        let mut tasks = TaskScheduler::new(main);
+        tasks.spawn_powerpc(powerpc, 0x4000..0x5000);
+        tasks.spawn_ready(0x2000, zero_snapshot(), 0, 0x1000);
+        tasks.enter_forbid();
+        tasks.request_reschedule_if_outranked(-5);
+        let switch = |tasks: &mut TaskScheduler| {
+            assert!(tasks.preempt_if_ready_outranks_or_ties(&cpu, &mem, true));
+            let next = tasks.take_pending_restore().unwrap().0;
+            tasks.commit(next);
+            next
+        };
+        assert_eq!(switch(&mut tasks), powerpc);
+        tasks.set_in_powerpc(false); // as after its `Run68K`
+        assert_eq!(tasks.take_reschedule_request(), None);
+        assert_eq!(tasks.take_deferred_preempt(), None);
+        tasks.set_in_powerpc(true);
+        assert_eq!(switch(&mut tasks), main);
+        assert!(tasks.incoming_was_only_paused(), "no tc_Launch");
+        tasks.leave_forbid();
+        assert_eq!(tasks.take_reschedule_request(), Some(-5));
+        assert_eq!(tasks.take_deferred_preempt(), Some(true));
     }
 
     /// It is not on exec's lists, which are for the 68k's tasks.

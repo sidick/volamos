@@ -2901,7 +2901,8 @@ The other options and PowerPC code:
   `--stack-report` see only the 68k code.
 - Under `--gdbserver` it runs as part of the 68k's call of `RunPPC`: there are
   no breakpoints in it, and the registers shown are the 68k's. Code started
-  with `PPF_ASYNC` runs only while the 68k waits, for it or for something else.
+  with `PPF_ASYNC` runs only while the 68k waits, for it or for something else:
+  stopped then, the debugger shows no useful registers.
 
 Needs [`--cpu`](#-cpu-model) 68020 or later. The value goes after `=`: in `--ppc warpos`, `warpos` is the program.
 

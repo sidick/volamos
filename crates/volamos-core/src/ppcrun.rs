@@ -91,6 +91,7 @@ use crate::execsem::{
 use crate::exectask::{
     CLI_COMMAND_NAME_OFFSET, NT_PROCESS, PR_CLI_OFFSET, PendingTimers, TC_SIGALLOC, TC_SIGRECVD,
     TC_SPLOWER, TC_SPUPPER, TC_STATE, TS_RUN, fold_pending_host_break, leave_for_good,
+    wait_for_an_event,
 };
 use crate::guestmem::{addr_from_bptr, read_bstr, read_c_string, write_c_string};
 use crate::lvos::powerpc::{FIRST_PPC_LVO, POWERPC_LVOS};
@@ -981,6 +982,10 @@ pub(crate) fn end_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32) {
     }
     let pair = ctx.ppc.tasks.remove(&side).expect("just found");
     let task_ppc = pair.task_ppc;
+    // One handed to it that it hasn't woken to take: to the next.
+    for sem in ctx.tasks.take_semaphore_grants_of(task_ppc) {
+        let _ = release_and_hand_over(ctx.mem, ctx.heap, ctx.tasks, sem, task_ppc);
+    }
     ctx.tasks.forget_powerpc(task_ppc);
     functions::free_all(ctx, task_ppc);
     for stack in pair.stacks.into_iter().chain(pair.unused) {
@@ -1071,7 +1076,7 @@ fn wait_for_the_other_side<C: Cpu + 'static>(
         {
             return Ok(());
         }
-        if !ctx.timers.fire_earliest(ctx.mem, ctx.tasks) {
+        if !wait_for_an_event(ctx) {
             let message = "the other side of the process never waits for this asynchronous call: \
                            no task can run, and no timer is pending";
             return Err(failed(name, lvo, message.to_string()));

@@ -632,3 +632,137 @@ fn a_software_interrupt_runs_while_only_the_powerpc_side_does() {
         assert_eq!(long(&rt, FLAG_68K), 1);
     }
 }
+
+/// A semaphore its PowerPC side has been handed, but hasn't woken to take, is
+/// free again after the process: [`end_task`].
+#[test]
+fn a_semaphore_handed_to_a_powerpc_side_that_ends_is_released() {
+    use super::functions::tests::beside_with;
+    const SEM: u32 = DATA + 0x300;
+    const MARK: u32 = DATA + 0x320;
+    /// `ReleaseSemaphorePPC`, with the end of the one that gets it before that
+    /// has run again.
+    fn release_and_end_the_next(
+        ctx: &mut HandlerContext<'_, M68kCpu>,
+    ) -> Result<(), DispatchError> {
+        let task_ppc = ctx.ppc.caller(ctx.current_task);
+        release_and_hand_over(ctx.mem, ctx.heap, ctx.tasks, SEM, task_ppc).unwrap();
+        let next = ctx.mem.read_u32(SEM + 40); // ss_Owner
+        let side = ctx.ppc.tasks.get(&next).expect("a side on its own");
+        let process = side.task_68k;
+        end_task(ctx, process);
+        Ok(())
+    }
+    let first = [
+        call_with(-354, SEM, STATUS), // InitSemaphorePPC
+        call_with(-378, SEM, STATUS), // ObtainSemaphorePPC
+        put_ppc(FLAG_PPC, 1),
+        until_ppc(FLAG_68K),
+        wait_time(200_000, STATUS),   // the other blocks on the semaphore
+        call_with(-390, SEM, STATUS), // ReleaseSemaphorePPC
+        put_ppc(MARK, 1),
+    ];
+    let second = [
+        library(),
+        until(FLAG_PPC),
+        run_ppc(SECOND_ARGS),
+        until(MARK),
+        vec![RTS],
+    ];
+    let second_ppc = [put_ppc(FLAG_68K, 1), call_with(-378, SEM, STATUS + 8)];
+    let mut rt = beside_with(
+        &function(&first),
+        &second.concat(),
+        &function(&second_ppc),
+        |mem| mem.write_u32(SECOND_ARGS + pp::FLAGS, pp::ASYNC),
+    );
+    let calls = rt.ppc_calls_mut();
+    let call = calls
+        .iter_mut()
+        .find(|call| call.name == "ReleaseSemaphorePPC")
+        .unwrap();
+    call.handler = Some(super::functions::Function::Own(release_and_end_the_next));
+    run(&mut rt);
+    assert!(is_free(rt.memory(), SEM));
+}
+
+/// A debugger doesn't have tasks preempted, but the 68k still gets its turn
+/// beside PowerPC code that waits for it in a loop.
+#[test]
+fn under_a_debugger_powerpc_code_that_spins_lets_the_68k_go_on() {
+    use crate::dispatch::{DebugLimits, DebugStop};
+    let words = [
+        run_ppc(ARGS),
+        delay(1),
+        put(FLAG_68K, 1),
+        wait_for_ppc(RESULT),
+    ];
+    let code = [until_ppc(FLAG_68K), vec![addi(3, 0, 4)]];
+    let mut rt = program(&words, &code, |_| {});
+    let started = Instant::now();
+    loop {
+        assert!(started.elapsed().as_secs() < 60, "the 68k never ran again");
+        let mut limits = DebugLimits {
+            breakpoints: &[],
+            budget: u64::MAX,
+            deadline: Some(Instant::now() + std::time::Duration::from_millis(5)),
+        };
+        match rt.run_debug(&mut Vec::new(), None, &mut limits).unwrap() {
+            DebugStop::BudgetExhausted => {}
+            stop => {
+                assert!(matches!(stop, DebugStop::Exited(_)), "{stop:?}");
+                break;
+            }
+        }
+    }
+    assert_eq!(reg(&rt, RESULT, 0), 4);
+}
+
+/// Inside `Forbid()` the 68k keeps its processor on a real machine, so its
+/// `tc_Switch` and `tc_Launch` are not called for the PowerPC code's turns.
+#[test]
+fn the_switch_hooks_are_not_called_for_a_turn_inside_forbid() {
+    use crate::exectask::{TC_FLAGS, TC_LAUNCH_OFFSET, TC_SWITCH_OFFSET, TF_LAUNCH, TF_SWITCH};
+    let mut task = 0;
+    // The words depend on where the task is, which is the same in every run.
+    for _ in 0..2 {
+        // move.b #flags,tc_Flags
+        let flags = |value: u8| {
+            let at = high(task + TC_FLAGS);
+            vec![0x13FC, value.into(), at[0], at[1]]
+        };
+        let words = [
+            exec(FORBID),
+            flags(TF_SWITCH | TF_LAUNCH),
+            run_ppc(ARGS),
+            until(FLAG_PPC),
+            put(FLAG_68K, 1),
+            until(FLAG_PPC + 8),
+            flags(0),
+            exec(-138), // Permit
+            wait_for_ppc(RESULT),
+            status(0),
+        ];
+        let code = [
+            put_ppc(FLAG_PPC, 1),
+            until_ppc(FLAG_68K),
+            put_ppc(FLAG_PPC + 8, 1),
+        ];
+        let mut rt = program(&words, &code, |mem| {
+            mem.write_u32(STATUS, 99);
+            mem.write_u16(DATA + 0x300, 0x4AFC); // ILLEGAL, if one is called
+        });
+        if task == 0 {
+            task = rt.current_task();
+            continue;
+        }
+        assert_eq!(rt.current_task(), task);
+        let mem = rt.memory_mut();
+        mem.write_u32(task + TC_SWITCH_OFFSET, DATA + 0x300);
+        mem.write_u32(task + TC_LAUNCH_OFFSET, DATA + 0x300);
+        // Not the launch that comes with time alone.
+        rt.set_launch_tick(std::time::Duration::from_secs(1000));
+        run(&mut rt);
+        assert_eq!(statuses(&rt), [PPERR_SUCCESS]);
+    }
+}

@@ -1895,7 +1895,7 @@ pub(crate) fn leave_for_good<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<
         if ctx.tasks.terminate_current(ctx.mem).is_ok() {
             return Ok(());
         }
-        if !ctx.timers.fire_earliest(ctx.mem, ctx.tasks) {
+        if !wait_for_an_event(ctx) {
             return Err(DispatchError::TaskDeadlock);
         }
     }
@@ -2342,6 +2342,45 @@ pub(crate) fn wait_a_slice<C: Cpu>(ctx: &mut HandlerContext<'_, C>, deadline: st
     }
 }
 
+/// The signals of the console's break keys.
+const CONSOLE_BREAKS: u32 =
+    SIGBREAKF_CTRL_C | SIGBREAKF_CTRL_D | SIGBREAKF_CTRL_E | SIGBREAKF_CTRL_F;
+
+/// While no task can run and one waits for a console break key (issue #315) on
+/// a raw console, which the user is to press: waits for the terminal, up to the
+/// earliest pending timer if there is one, and delivers whatever it raised, for
+/// the caller to look again. `false` with no raw console, or once that timer is
+/// due (or the terminal has hung up): the caller fires it.
+fn wait_for_break_key<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> bool {
+    if !crate::hostterm::stdin_is_raw() {
+        return false;
+    }
+    let deadline = ctx.timers.earliest_deadline();
+    // Under `--clock-mhz` the deadline is in emulated time, which the
+    // terminal wait (a host-time poll) cannot be given, and which does
+    // not pass while the guest waits: skip it and let the timer fire,
+    // the clock jumping to it. With no timer pending there is
+    // nothing to fire and the console is the only thing that can wake
+    // the task, on the host's time.
+    let wait_on_console = match deadline {
+        None => true,
+        Some(d) => !ctx.timers.is_emulated() && ctx.timers.now() < d,
+    };
+    if wait_on_console && crate::hostterm::wait_for_console_input_until(deadline) {
+        crate::hostterm::pump_console_breaks_now();
+        fold_pending_host_break(ctx.mem, ctx.tasks);
+        return true;
+    }
+    false
+}
+
+/// For a task that can't go on while no other can either: until the user or a
+/// timer may have woken one. `false` if nothing ever will.
+pub(crate) fn wait_for_an_event<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> bool {
+    (ctx.tasks.any_waits_for(CONSOLE_BREAKS) && wait_for_break_key(ctx))
+        || ctx.timers.fire_earliest(ctx.mem, ctx.tasks)
+}
+
 /// The wait of `Wait`, and of `WaitPPC` and `WaitTime`: for signals in `mask`,
 /// at most for `timeout`. `Some` has those that came, which are cleared, or 0
 /// when the time is up. On `None` the task is blocked, or software interrupts
@@ -2420,29 +2459,9 @@ pub(crate) fn wait_for_signals<C: Cpu + 'static>(
         // deadlock. Fire the earliest one and retry; this loop ends
         // either once something's satisfied or once there are no more
         // pending timers to fall back on.
-        // A guest waiting for a console break key (issue #315) on a raw
-        // console is also woken by the user: wait for the terminal, up to
-        // the earliest pending timer if there is one, deliver whatever it
-        // raised and look again. Once that timer is due (or the terminal
-        // has hung up) fall through to firing it.
-        if mask & (SIGBREAKF_CTRL_C | SIGBREAKF_CTRL_D | SIGBREAKF_CTRL_E | SIGBREAKF_CTRL_F) != 0
-            && crate::hostterm::stdin_is_raw()
-        {
-            let deadline = ctx.timers.earliest_deadline();
-            // Under `--clock-mhz` the deadline is in emulated time, which the
-            // terminal wait (a host-time poll) cannot be given, and which does
-            // not pass while the guest waits: skip it and let the timer fire,
-            // the clock jumping to it. With no timer pending there is
-            // nothing to fire and the console is the only thing that can wake
-            // the task, on the host's time.
-            let wait_on_console = match deadline {
-                None => true,
-                Some(d) => !ctx.timers.is_emulated() && ctx.timers.now() < d,
-            };
-            if wait_on_console && crate::hostterm::wait_for_console_input_until(deadline) {
-                crate::hostterm::pump_console_breaks_now();
-                continue;
-            }
+        // A guest waiting for a console break key is also woken by the user.
+        if mask & CONSOLE_BREAKS != 0 && wait_for_break_key(ctx) {
+            continue;
         }
         if let Some(deadline) = deadline {
             wait_a_slice(ctx, deadline);
