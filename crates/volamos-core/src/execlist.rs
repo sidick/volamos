@@ -396,12 +396,20 @@ fn rem_tail_impl<M: AddressSpace>(mem: &mut M, list: u32) -> u32 {
 
 /// `Insert` (LVO -234): links `node` into `list` immediately after
 /// `pred`, or -- per the Autodoc -- as the new head if `pred` is `NULL`.
+///
+/// A `pred` with no successor is the list's tail marker (`&lh_Tail`), which
+/// has nothing after it: the node goes before it, as the last one. The
+/// Autodoc doesn't mention this, but Kickstart 3.1's `Insert` (40.68,
+/// disassembled) tests for it.
 fn insert_impl<M: AddressSpace>(mem: &mut M, list: u32, node: u32, pred: u32) {
     if pred == 0 {
         add_head_impl(mem, list, node);
         return;
     }
-    let succ = mem.read_u32(pred + LN_SUCC);
+    let (pred, succ) = match mem.read_u32(pred + LN_SUCC) {
+        0 => (mem.read_u32(pred + LN_PRED), pred),
+        succ => (pred, succ),
+    };
     mem.write_u32(node + LN_SUCC, succ);
     mem.write_u32(node + LN_PRED, pred);
     mem.write_u32(pred + LN_SUCC, node);
@@ -1217,6 +1225,26 @@ mod tests {
         assert_eq!(mem.read_u32(b + LN_PRED), a);
         assert_eq!(mem.read_u32(b + LN_SUCC), c);
         assert_eq!(mem.read_u32(c + LN_PRED), b);
+    }
+
+    /// The successor it lacks would be address 0, and that one's `ln_Pred`
+    /// the pointer to `ExecBase`.
+    #[test]
+    fn insert_after_the_tail_marker_makes_the_last_node() {
+        let mut mem = FlatMemory::new(0x1000);
+        let list = 0x100u32;
+        let (a, b) = (0x200u32, 0x220u32);
+        mem.write_u32(4, 0x1234_5678);
+        init_list_header(&mut mem, list);
+        for (node, before) in [(a, list), (b, a)] {
+            insert_impl(&mut mem, list, node, list + LH_TAIL); // [a], [a, b]
+            assert_eq!(mem.read_u32(before + LN_SUCC), node);
+            assert_eq!(mem.read_u32(node + LN_PRED), before);
+            assert_eq!(mem.read_u32(node + LN_SUCC), list + LH_TAIL);
+            assert_eq!(mem.read_u32(list + LH_TAIL), 0);
+            assert_eq!(mem.read_u32(list + LH_TAILPRED), node);
+        }
+        assert_eq!(mem.read_u32(4), 0x1234_5678);
     }
 
     #[test]

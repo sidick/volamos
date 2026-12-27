@@ -1302,6 +1302,27 @@ pub(super) mod tests {
         assert_eq!(saved(&rt, SCRATCH + 0x200), SAVED);
     }
 
+    /// PiStorm's library had this wrong at first too.
+    #[test]
+    fn insert_ppc_after_the_tail_marker_makes_the_last_node() {
+        const LIST: u32 = SCRATCH;
+        const NODES: [u32; 2] = [SCRATCH + 32, SCRATCH + 64];
+        let [a, b] = NODES;
+        let body = calls(&[
+            ("NewListPPC", &[Is(LIST)]),
+            ("AddHeadPPC", &[Is(LIST), Is(a)]),
+            ("InsertPPC", &[Is(LIST), Is(b), Is(LIST + 4)]),
+        ]);
+        let mut rt = program(&body, |_| {});
+        let exec_base = rt.memory().read_u32(4);
+        run(&mut rt);
+        let long = |at| rt.memory().read_u32(at);
+        assert_eq!([long(LIST), long(LIST + 4), long(LIST + 8)], [a, 0, b]);
+        assert_eq!([long(a), long(a + 4)], [b, LIST]);
+        assert_eq!([long(b), long(b + 4)], [LIST + 4, a]);
+        assert_eq!(long(4), exec_base);
+    }
+
     #[test]
     fn times_are_added_subtracted_and_compared() {
         const A: u32 = SCRATCH;
