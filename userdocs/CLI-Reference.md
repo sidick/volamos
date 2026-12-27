@@ -2898,6 +2898,9 @@ $ volamos --ppc --cpu 68040 prog
 volamos: prog: powerpc.library(-780) [SetExceptPPC] failed: called from PowerPC code at 0x08002ba4: volamos doesn't have this function yet
 ```
 
+A call that volamos can't do, such as an `AllocPooledPPC` from what is no pool,
+stops it in the same way, with the address of the code that made it.
+
 PowerPC code that crashes stops the program too, with its registers:
 
 ```

@@ -708,19 +708,30 @@ impl<C: Cpu> Copy for PpcCall<C> {}
 
 impl<C: Cpu> PpcCall<C> {
     pub(crate) fn call(&self, ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-        match self.handler {
+        // Asked for first: the handler may end the task.
+        let (caller, _) = ctx.ppc.location(ctx.current_task);
+        let done = match self.handler {
             Some(function) => function.call(ctx, self.name, self.lvo),
-            None => {
-                let (caller, _) = ctx.ppc.location(ctx.current_task);
-                Err(failed(
-                    self.name,
-                    self.lvo,
-                    format!(
-                        "called from PowerPC code at {caller:#010x}: volamos doesn't have this \
-                         function yet"
-                    ),
-                ))
-            }
+            None => Err(failed(
+                self.name,
+                self.lvo,
+                "volamos doesn't have this function yet".to_string(),
+            )),
+        };
+        match done {
+            // The addresses that aren't functions have no caller.
+            Err(DispatchError::HandlerFailed {
+                library,
+                lvo,
+                handler_name,
+                message,
+            }) if self.lvo != 0 => Err(DispatchError::HandlerFailed {
+                library,
+                lvo,
+                handler_name,
+                message: format!("called from PowerPC code at {caller:#010x}: {message}"),
+            }),
+            done => done,
         }
     }
 }
