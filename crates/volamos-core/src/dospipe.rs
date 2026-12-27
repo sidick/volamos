@@ -330,7 +330,7 @@ pub(crate) fn park_on<C: Cpu>(
 ) -> Result<Parked, DispatchError> {
     if ctx
         .tasks
-        .block_current_on_pipe(ctx.cpu, ctx.mem, ctx.trap_pc, pipe)
+        .block_current_on_pipe(ctx.cpu, ctx.mem, ctx.retry(), pipe)
         .is_ok()
     {
         return Ok(Parked::Switched);

@@ -306,10 +306,10 @@ fn alloc_port_signal<M: AddressSpace + ?Sized>(mem: &mut M, task: u32) -> Option
 
 /// Initializes a `struct List`/`struct MinList` header at `list` as an
 /// empty list, exactly matching the real `NewList()` macro's sentinel
-/// trick (see the module docs). `lh_Type`/`lh_pad` are zeroed; callers
-/// that care about a specific `lh_Type` (real `CreateMsgPort` sets its
-/// `mp_MsgList.lh_Type`, for instance) write it themselves afterward --
-/// `NewList()` itself doesn't touch `lh_Type` either.
+/// trick (see the module docs): the three pointers and nothing else (NDK
+/// `exec/lists.i`, `NEWLIST`). The next two bytes, `lh_Type` and `lh_pad`,
+/// are not part of a `struct MinList`: writing them there changes whatever
+/// the program keeps after it (issue #739, through `NewListPPC`).
 ///
 /// Exposed as `pub` (per this module's design) so any future module
 /// needing a fresh guest list header doesn't have to duplicate the
@@ -320,8 +320,6 @@ pub fn init_list_header<M: AddressSpace + ?Sized>(mem: &mut M, list: u32) {
     mem.write_u32(list + LH_HEAD, list + LH_TAIL);
     mem.write_u32(list + LH_TAIL, 0);
     mem.write_u32(list + LH_TAILPRED, list + LH_HEAD);
-    mem.write_u8(list + LH_TYPE, 0);
-    mem.write_u8(list + LH_PAD, 0);
 }
 
 /// `AddHead` (LVO -240): links `node` in as the new first node of `list`.
@@ -376,7 +374,7 @@ pub(crate) fn take_msg_impl<M: AddressSpace>(mem: &mut M, port: u32, msg: u32) -
 
 /// `RemHead` (LVO -258): unlinks and returns the first node of `list`, or
 /// `0` if the list is empty.
-fn rem_head_impl<M: AddressSpace>(mem: &mut M, list: u32) -> u32 {
+pub(crate) fn rem_head_impl<M: AddressSpace>(mem: &mut M, list: u32) -> u32 {
     let node = mem.read_u32(list + LH_HEAD);
     if mem.read_u32(node + LN_SUCC) == 0 {
         return 0;
@@ -398,12 +396,20 @@ fn rem_tail_impl<M: AddressSpace>(mem: &mut M, list: u32) -> u32 {
 
 /// `Insert` (LVO -234): links `node` into `list` immediately after
 /// `pred`, or -- per the Autodoc -- as the new head if `pred` is `NULL`.
+///
+/// A `pred` with no successor is the list's tail marker (`&lh_Tail`), which
+/// has nothing after it: the node goes before it, as the last one. The
+/// Autodoc doesn't mention this, but Kickstart 3.1's `Insert` (40.68,
+/// disassembled) tests for it.
 fn insert_impl<M: AddressSpace>(mem: &mut M, list: u32, node: u32, pred: u32) {
     if pred == 0 {
         add_head_impl(mem, list, node);
         return;
     }
-    let succ = mem.read_u32(pred + LN_SUCC);
+    let (pred, succ) = match mem.read_u32(pred + LN_SUCC) {
+        0 => (mem.read_u32(pred + LN_PRED), pred),
+        succ => (pred, succ),
+    };
     mem.write_u32(node + LN_SUCC, succ);
     mem.write_u32(node + LN_PRED, pred);
     mem.write_u32(pred + LN_SUCC, node);
@@ -457,41 +463,49 @@ pub(crate) fn find_name_impl<M: AddressSpace>(mem: &M, list: u32, name: &[u8]) -
     0
 }
 
-fn add_head_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn add_head_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let list = ctx.cpu.address_register(AddressRegister(0));
     let node = ctx.cpu.address_register(AddressRegister(1));
     add_head_impl(ctx.mem, list, node);
     Ok(())
 }
 
-fn add_tail_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn add_tail_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let list = ctx.cpu.address_register(AddressRegister(0));
     let node = ctx.cpu.address_register(AddressRegister(1));
     add_tail_impl(ctx.mem, list, node);
     Ok(())
 }
 
-fn remove_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn remove_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let node = ctx.cpu.address_register(AddressRegister(1));
     remove_impl(ctx.mem, node);
     Ok(())
 }
 
-fn rem_head_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn rem_head_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let list = ctx.cpu.address_register(AddressRegister(0));
     let node = rem_head_impl(ctx.mem, list);
     ctx.cpu.set_data_register(DataRegister(0), node);
     Ok(())
 }
 
-fn rem_tail_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn rem_tail_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let list = ctx.cpu.address_register(AddressRegister(0));
     let node = rem_tail_impl(ctx.mem, list);
     ctx.cpu.set_data_register(DataRegister(0), node);
     Ok(())
 }
 
-fn insert_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn insert_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let list = ctx.cpu.address_register(AddressRegister(0));
     let node = ctx.cpu.address_register(AddressRegister(1));
     let pred = ctx.cpu.address_register(AddressRegister(2));
@@ -499,14 +513,18 @@ fn insert_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
     Ok(())
 }
 
-fn enqueue_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn enqueue_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let list = ctx.cpu.address_register(AddressRegister(0));
     let node = ctx.cpu.address_register(AddressRegister(1));
     enqueue_impl(ctx.mem, list, node);
     Ok(())
 }
 
-fn find_name_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn find_name_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let list = ctx.cpu.address_register(AddressRegister(0));
     let name_ptr = ctx.cpu.address_register(AddressRegister(1));
     let name = read_c_string(ctx.mem, name_ptr);
@@ -543,12 +561,40 @@ pub(crate) fn put_msg_impl<M: AddressSpace + ?Sized>(
 fn put_msg_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let port = ctx.cpu.address_register(AddressRegister(0));
     let message = ctx.cpu.address_register(AddressRegister(1));
+    send_message(ctx, port, message, NT_MESSAGE)
+}
+
+/// What `PutMsg` does, for a message whose type is then `ln_type`. The port may
+/// be a PowerPC one ([`crate::ppcrun`]), whose `mp_SigTask` is a `struct
+/// TaskPPC`.
+pub(crate) fn send_message<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    port: u32,
+    message: u32,
+    ln_type: u8,
+) -> Result<(), DispatchError> {
     if ctx.dos.is_host_handler_port(port) {
         return crate::dospkt::handle_fs_packet(ctx, port, message);
     }
-    put_msg_impl(ctx.mem, port, message, NT_MESSAGE);
-    signal_port_task(ctx.mem, ctx.tasks, port);
+    put_msg_impl(ctx.mem, port, message, ln_type);
+    signal_port(ctx, port);
     Ok(())
+}
+
+/// [`signal_port_task`], for a PowerPC port too.
+fn signal_port<C: Cpu>(ctx: &mut HandlerContext<'_, C>, port: u32) {
+    if let Some((task, bit)) = port_signal_target(ctx.mem, port)
+        && ctx.ppc.signal(ctx.mem, ctx.tasks, task, 1 << bit)
+    {
+        return;
+    }
+    signal_port_task(ctx.mem, ctx.tasks, port);
+}
+
+/// The first node of `list`, if it has one.
+pub(crate) fn first_node<M: AddressSpace + ?Sized>(mem: &M, list: u32) -> Option<u32> {
+    let node = mem.read_u32(list + LH_HEAD);
+    (mem.read_u32(node.wrapping_add(LN_SUCC)) != 0).then_some(node)
 }
 
 fn get_msg_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
@@ -629,7 +675,7 @@ fn wait_port_handler<C: Cpu + 'static>(
         }
         if ctx
             .tasks
-            .block_current_on_signal(ctx.cpu, ctx.mem, ctx.trap_pc, mask)
+            .block_current_on_signal(ctx.cpu, ctx.mem, ctx.retry(), mask)
             .is_ok()
         {
             return Ok(());
@@ -652,7 +698,7 @@ fn reply_msg_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     let reply_port = ctx.mem.read_u32(message + MN_REPLYPORT);
     if reply_port != 0 {
         put_msg_impl(ctx.mem, reply_port, message, NT_REPLYMSG);
-        signal_port_task(ctx.mem, ctx.tasks, reply_port);
+        signal_port(ctx, reply_port);
     } else {
         // No reply port: real ReplyMsg still marks the message as
         // replied but has nowhere to deliver it -- see the module docs.
@@ -714,6 +760,10 @@ pub(crate) fn init_msg_port_fields<M: AddressSpace + ?Sized>(mem: &mut M, port: 
     mem.write_u32(port + MP_SIGTASK, owner);
 
     init_list_header(mem, port + MP_MSGLIST);
+    // The port's memory may have been in use before; CreateMsgPort's is
+    // clear.
+    mem.write_u8(port + MP_MSGLIST + LH_TYPE, 0);
+    mem.write_u8(port + MP_MSGLIST + LH_PAD, 0);
 }
 
 /// `DeleteMsgPort` (LVO -672): frees a port allocated by
@@ -840,7 +890,7 @@ pub(crate) fn add_port_impl<M: AddressSpace>(mem: &mut M, list: u32, port: u32) 
 }
 
 /// Whether `node` is on `list`.
-fn is_on_list<M: AddressSpace>(mem: &M, list: u32, node: u32) -> bool {
+pub(crate) fn is_on_list<M: AddressSpace>(mem: &M, list: u32, node: u32) -> bool {
     let mut at = mem.read_u32(list + LH_HEAD);
     for _ in 0..crate::guestmem::MAX_GUEST_LIST_WALK {
         let succ = mem.read_u32(at.wrapping_add(LN_SUCC));
@@ -1061,6 +1111,19 @@ mod tests {
     // --- host-side list-op tests (direct memory manipulation, no CPU
     // program needed -- mirrors utility.rs's tag-list traversal tests) ---
 
+    /// Issue #739: a program had a pointer right after a `struct MinList`.
+    #[test]
+    fn a_new_list_is_three_pointers_and_no_more() {
+        let mut mem = FlatMemory::new(0x1000);
+        let list = 0x100u32;
+        for offset in (0..20).step_by(4) {
+            mem.write_u32(list - 4 + offset, 0x1234_5678);
+        }
+        init_list_header(&mut mem, list);
+        let words: Vec<u32> = (0..5).map(|n| mem.read_u32(list - 4 + 4 * n)).collect();
+        assert_eq!(words, [0x1234_5678, list + 4, 0, list, 0x1234_5678]);
+    }
+
     #[test]
     fn add_head_and_add_tail_build_expected_order() {
         let mut mem = FlatMemory::new(0x1000);
@@ -1162,6 +1225,26 @@ mod tests {
         assert_eq!(mem.read_u32(b + LN_PRED), a);
         assert_eq!(mem.read_u32(b + LN_SUCC), c);
         assert_eq!(mem.read_u32(c + LN_PRED), b);
+    }
+
+    /// The successor it lacks would be address 0, and that one's `ln_Pred`
+    /// the pointer to `ExecBase`.
+    #[test]
+    fn insert_after_the_tail_marker_makes_the_last_node() {
+        let mut mem = FlatMemory::new(0x1000);
+        let list = 0x100u32;
+        let (a, b) = (0x200u32, 0x220u32);
+        mem.write_u32(4, 0x1234_5678);
+        init_list_header(&mut mem, list);
+        for (node, before) in [(a, list), (b, a)] {
+            insert_impl(&mut mem, list, node, list + LH_TAIL); // [a], [a, b]
+            assert_eq!(mem.read_u32(before + LN_SUCC), node);
+            assert_eq!(mem.read_u32(node + LN_PRED), before);
+            assert_eq!(mem.read_u32(node + LN_SUCC), list + LH_TAIL);
+            assert_eq!(mem.read_u32(list + LH_TAIL), 0);
+            assert_eq!(mem.read_u32(list + LH_TAILPRED), node);
+        }
+        assert_eq!(mem.read_u32(4), 0x1234_5678);
     }
 
     #[test]

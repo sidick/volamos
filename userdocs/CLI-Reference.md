@@ -11,9 +11,10 @@ volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target
         [--max-instructions N] [--date WHEN [--date-advance]] [--jit|--no-jit] [--clock-mhz N] [--sanitize]
         [--sanitize-uninit] [--sanitize-lowmem] [--sanitize-wild]
         [--sanitize-ignore-pc ADDR] [--dirty-heap] [--uae-debug]
-        [--emu68-debug] [--stack-report] [--report-json FILE]
+        [--emu68-debug] [--stack-report] [--ppc-report] [--report-json FILE]
         [--profile FILE] [--coverage FILE] [--geiger-profile FILE [--geiger-rate HZ]]
         [--gdbserver [ADDR:]PORT [--gdbserver-nowait]] [--net[=host|loopback]]
+        [--ppc[=emu68|warpos|off]]
         [--workbench] [--shell] [--config FILE|--no-config]
         <program> [args...]
 volamos --completions bash|elvish|fish|powershell|zsh
@@ -103,6 +104,17 @@ name, LVO (library vector offset), and which handler serviced it:
 ```
 volamos: dos.library(-948) -> PutStr
 ```
+
+A call from PowerPC code (with [`--ppc`](#-ppcemu68warposoff)) also shows its
+arguments, its result if it has one, and the address it returns to:
+
+```
+volamos: powerpc.library(ppc)(-828) -> AllocPooledPPC(0x81f0560, 0x440) = 0x81f05a0, from 0x0801e1d8
+```
+
+One that lets another task run while it waits is there twice: without a result
+when it begins to wait, and with it when it is done. `Run68K` never shows its
+result, as the 68k code has yet to run.
 
 The most detailed of the two logging flags; useful for understanding
 exactly what a guest program is doing, or diagnosing an unimplemented-
@@ -1555,6 +1567,15 @@ It also catches two classes of stack bug:
   through a slot a later call reused, and it survives `StackSwap` (a
   program moving to an entirely different stack).
 
+[PowerPC code](#-ppcemu68warposoff) has the same checks, by what its compilers
+do:
+
+- The 256 bytes below `r1` may be used: a function can save registers there
+  before it makes its frame, or load them after it has left that.
+- A return address is reported if the place a function has saved `lr` to was
+  overwritten and the function then returns to what is there now.
+- On a stack that PowerPC code has made for itself, only heap bugs are found.
+
 Violations are reported to stderr after the run, deduplicated by
 (PC, address, kind) with a hit count, and the guest is left to continue
 — this is a detector, not an enforcer, so one run surfaces every bug
@@ -2267,9 +2288,49 @@ over-report it.
 A `CreateNewProc`'d task gets its own line, and a task that `StackSwap`s
 onto a second stack gets a separate line for that stack too — usage on
 one stack says nothing about usage on another, so they're never summed
-together. Printed to stderr, like every other instrumentation flag's
+together. PowerPC stacks (see [`--ppc`](#-ppcemu68warposoff)) have lines of
+their own, `PowerPC stack at`, with the address of the `struct TaskPPC` as the
+task; the lowest `r1` is seen at calls of `powerpc.library`, and a stack that
+PowerPC code has made for itself is left out. More than 100% is an overflow:
+it doesn't stop the program, as it does for a 68k stack. Printed to stderr, like every other instrumentation flag's
 exit report, so it never mixes into the guest program's own stdout
 output.
+
+## `--ppc-report`
+
+At exit, prints how many calls the program made from one processor to the
+other, `RunPPC` from 68k code and `Run68K` from PowerPC code, and which places
+made the most. Needs [`--ppc`](#-ppcemu68warposoff). Default: off.
+
+```sh
+volamos --cpu 68040 --ppc --ppc-report hello
+```
+```
+Hello
+volamos: calls between the processors: RunPPC x1, Run68K x19
+volamos:   Run68K x3 at 0x08006b08 (exit+0x134): dos.library/IsInteractive
+volamos:   RunPPC x1 at 0x08002c1a (hello hunk 0+0xea): 0x08002cd8 (__stext)
+volamos:   Run68K x1 at 0x08003474 (__initcommandline+0xa0): exec.library/FindTask
+...
+volamos:   and x8 at 8 more places
+```
+
+Each of these calls is a switch to the other processor and back. In volamos
+that costs nothing, but on a PowerPC card each one is slow: the other processor
+has to be signalled, and caches flushed. A program that calls `Run68K` for every
+byte it reads runs well here and crawls there.
+
+A line is one place in the code, with what it called: a library's function, or
+the address of other code. Addresses are named from the program's line
+information or symbols, or else by hunk and offset. The ten places with the most
+calls are shown; [`--report-json`](#-report-json-file) has all of them. Calls
+that return an error without running anything aren't counted. Nor are functions
+other than these two that involve the other processor, such as `Signal68K` and
+`PutXMsg`.
+
+Printed to stderr, also when the program ends in an error. Only the top-level
+program is reported, not those it starts with `System()` or `Execute()`.
+CLI-only.
 
 ## `--report-json FILE`
 
@@ -2301,8 +2362,9 @@ something that was not asked for are `null`, never missing.
 | `outcome.detail` | Where and why a run stopped, else `null`; see below |
 | `config` | The effective configuration, after the command line, config files and defaults are merged: `program`, `cpu`, `fpu`, `jit`, `ram_size`, `stack_size`, `memory_map` (each region's `kind`, `base` and `size`), `clock_mhz`, `cache`, `mem_wait` (the cost of all memory in clocks, and `regions`: for each class given its own cost, `read_clocks`, `write_clocks` and `cached`, which says whether they are per line or, when false, per access), `sanitize` (`enabled`, `uninit`, `low_memory`, `wild`), `stack_report`, `timeout_seconds`, `max_instructions`, `date`, `workbench`, `shell`, `gdbserver`. `null` for a run refused before it had one |
 | `sanitizer` | `null` without [`--sanitize`](#-sanitize); see below |
-| `stack` | `null` without `--stack-report`, else a list of the regions: `lower`, `task`, `bytes_used`, `bytes_total` (an empty list when no library call was ever dispatched) |
+| `stack` | `null` without `--stack-report`, else a list of the regions: `lower`, `task`, `bytes_used`, `bytes_total`, `powerpc` (whether it is a PowerPC stack) (an empty list when no library call was ever dispatched) |
 | `clock` | `null` without [`--clock-mhz`](#-clock-mhz-n), else `cycles`, `clock_hz`, `emulated_seconds`, `instructions`, `bus_reads`, `bus_writes`, `mem_timing` (the [`--mem-wait`](#-mem-wait-spec) cache figures: `data_reads`, `line_fills`, `line_hits`, `writes`, `dirty_line_writebacks`; `null` when there was nothing to report) and `native_calls` (`total`, `copy_mem_bytes`, and `by_function`: each `function` with its `calls`) |
+| `powerpc` | `null` without [`--ppc-report`](#-ppc-report), else `run_ppc` and `run_68k` (the number of calls) and `by_place`, the most frequent first: each with `function` (`RunPPC` or `Run68K`), `calls`, `pc` and `location` (where the call is), `target` and `target_location` (what it runs; a location is `null` if it has no name) |
 | `audio` | `null` without [`--audio`](#-audio), [`--audio-wav`](#-audio-wav-file) or [`--audio-stems`](#-audio-stems-dir), else `sink` (`wav`, `host` or `wav+host`), `file` (`null` without `--audio-wav`), `stems_dir` (`null` without `--audio-stems`), `rate`, `passes`, `frames`, `skipped_passes`, `late_passes`, `format_errors`, `underruns`, `underrun_frames`, `overruns`, `overrun_frames` (all 0 for a file) and `error` (the sink's failure, else `null`) |
 
 `outcome.reason` is one of:
@@ -2869,6 +2931,62 @@ TCP/IP stack running.
 
 The value goes after `=`: in `--net loopback`, `loopback` is the program.
 Off by default, and CLI-only: a config file can't turn it on.
+
+## `--ppc[=emu68|warpos|off]`
+
+Gives the guest `powerpc.library`, the WarpOS API for programs with PowerPC
+code, and runs that code. **Unfinished:** many command-line programs run, such
+as vbcc's compiler, assembler and linker for WarpOS, and so do programs that
+create PowerPC tasks; those that handle PowerPC exceptions do not yet (see
+[Supported Libraries](Supported-Libraries.md#powerpclibrary)). Whatever is
+missing stops the program with an error that names it:
+
+```
+$ volamos --ppc --cpu 68040 prog
+volamos: prog: powerpc.library(-780) [SetExceptPPC] failed: called from PowerPC code at 0x08002ba4: volamos doesn't have this function yet
+```
+
+A call that volamos can't do, such as an `AllocPooledPPC` from what is no pool,
+stops it in the same way, with the address of the code that made it.
+
+PowerPC code that crashes stops the program too, with its registers:
+
+```
+$ volamos --ppc --cpu 68040 dsi
+volamos: PowerPC registers:
+  pc    08002bc4 (dsi hunk 1+0x1c)
+  lr    08002734
+  ctr   00000000  cr 00000000  xer 00000000  fpscr 00000000
+  r0    08002734 080930a4 00000000 d0000000 00000000 00000000 00000000 00000000
+  r8    00000000 00000000 00000000 00000000 00000000 080934bc 00000000 00000000
+  r16   00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+  r24   00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+volamos: dsi: unexpected CPU stop at 0x08002bc4: in PowerPC code: it reads from 0xd0000000, where there is no memory
+```
+
+- `--ppc`, `--ppc=emu68`: looks like PiStorm's library (Emu68): version
+  17.15, a G3.
+- `--ppc=warpos`: looks like WarpOS on a PowerPC card: version 16.1, a 604e.
+- `--ppc=off`: the default. Opening the library fails, as on an Amiga with no
+  PowerPC, so a program that also has 68k code uses that. On the command line
+  it overrides `PPC` in a config file.
+
+The other options and PowerPC code:
+
+- [`--clock-mhz`](#-clock-mhz-n) can't time it: a program that starts some is
+  stopped.
+- [`--sanitize`](#-sanitize) and [`--stack-report`](#-stack-report) cover it
+  and its stacks.
+- [`--ppc-report`](#-ppc-report) counts the calls between the two processors.
+- `--timeout` and `--max-instructions` cover it too. `--profile` and
+  `--coverage` see only the 68k code.
+- Under `--gdbserver` it runs as part of the 68k's call of `RunPPC`: there are
+  no breakpoints in it, and the registers shown are the 68k's. Code started
+  with `PPF_ASYNC` runs only while the 68k waits, for it or for something else:
+  stopped then, the debugger shows no useful registers. Nor does it in a task of
+  `CreateTaskPPC`'s.
+
+Needs [`--cpu`](#-cpu-model) 68020 or later. The value goes after `=`: in `--ppc warpos`, `warpos` is the program.
 
 ## `--workbench`
 

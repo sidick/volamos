@@ -1241,15 +1241,18 @@ impl M68kCpu {
         };
         let new_pc = self.core.pc;
         let sp = self.core.a(7);
-        let native = (TRAP_TABLE_BASE..TRAP_TABLE_END).contains(&new_pc);
+        let call = matches!(op, ControlFlowOp::Jsr | ControlFlowOp::Bsr);
+        // A call into a library volamos provides: into the reserved region,
+        // or to a trap word elsewhere, as powerpc.library's vectors are in the
+        // guest heap. The host does the return, so it is not a guest call.
+        let native = (TRAP_TABLE_BASE..TRAP_TABLE_END).contains(&new_pc)
+            || call && mem.is_some_and(|mem| mem.peek_u16(new_pc) & 0xF000 == 0xA000);
         let cost = crate::profile::Cost {
             instructions: 1,
             cycles: self.cycles.saturating_sub(cycles_before),
         };
         let ret = match mem {
-            Some(mem) if !native && matches!(op, ControlFlowOp::Jsr | ControlFlowOp::Bsr) => {
-                mem.peek_u32(sp)
-            }
+            Some(mem) if call && !native => mem.peek_u32(sp),
             _ => 0,
         };
         if let Some(profiler) = self.profiler.as_deref_mut() {

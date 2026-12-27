@@ -132,6 +132,9 @@ pub(crate) struct Overrides {
     /// explicitly on the command line every time, not silently inherited
     /// from a config file the invoker may not even remember exists.
     pub(crate) net: Option<crate::Net>,
+    /// `--ppc[=WHOSE]`/`PPC`: enables `powerpc.library` -- see
+    /// `volamos_core::powerpc`.
+    pub(crate) ppc: Option<crate::Ppc>,
     /// `DEFAULTS`/`--defaults`/`--no-defaults`: whether the built-in
     /// standard-volume defaults layer (issue #43 -- `SYS:`/`RAM:` and
     /// the standard assigns onto them, see [`built_in_defaults`])
@@ -195,6 +198,19 @@ fn parse_bool(key: &str, s: &str) -> Result<bool, String> {
         "true" => Ok(true),
         "false" => Ok(false),
         _ => Err(format!("{key} expects true or false, got {s:?}")),
+    }
+}
+
+/// Parses the `PPC` key: `--ppc`'s values, and `true`/`false` for `--ppc`
+/// alone and `off`.
+fn parse_ppc(s: &str) -> Result<crate::Ppc, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "true" | "emu68" => Ok(crate::Ppc::Emu68),
+        "warpos" => Ok(crate::Ppc::Warpos),
+        "false" | "off" => Ok(crate::Ppc::Off),
+        _ => Err(format!(
+            "PPC expects true, false, emu68, warpos or off, got {s:?}"
+        )),
     }
 }
 
@@ -294,6 +310,7 @@ pub(crate) fn parse(source: &str) -> Result<Overrides, String> {
             "CPU" => overrides.cpu_type = Some(parse_cpu_type(value).map_err(with_line)?),
             "FPU" => overrides.fpu = Some(parse_bool("FPU", value).map_err(with_line)?),
             "JIT" => overrides.jit = Some(parse_bool("JIT", value).map_err(with_line)?),
+            "PPC" => overrides.ppc = Some(parse_ppc(value).map_err(with_line)?),
             "VERBOSE" => overrides.verbose = Some(parse_bool("VERBOSE", value).map_err(with_line)?),
             "SNOOP" => overrides.snoop = Some(parse_bool("SNOOP", value).map_err(with_line)?),
             "TERM_ESCAPES" => {
@@ -422,6 +439,7 @@ pub(crate) fn merge(higher: Overrides, lower: Overrides) -> Overrides {
         // just "the CLI's own value passes through unchanged", not a
         // real merge.
         net: higher.net.or(lower.net),
+        ppc: higher.ppc.or(lower.ppc),
         standard_volumes: higher.standard_volumes.or(lower.standard_volumes),
         volumes_dir: higher.volumes_dir.or(lower.volumes_dir),
         // Only built_in_defaults() ever populates these (see their own
@@ -1158,6 +1176,30 @@ mod tests {
     fn missing_equals_is_an_error() {
         let err = parse("STACK 1K\n").unwrap_err();
         assert!(err.contains("line 1"), "unexpected message: {err}");
+    }
+
+    #[test]
+    fn ppc_key_takes_a_bool_or_a_name_and_the_higher_source_wins() {
+        use crate::Ppc;
+        for (value, ppc) in [
+            ("true", Ppc::Emu68),
+            ("Emu68", Ppc::Emu68),
+            ("warpos", Ppc::Warpos),
+            ("false", Ppc::Off),
+            ("off", Ppc::Off),
+        ] {
+            let overrides = parse(&format!("PPC={value}\n")).unwrap();
+            assert_eq!(overrides.ppc, Some(ppc), "{value}");
+        }
+        let err = parse("PPC=603\n").unwrap_err();
+        assert!(err.contains("line 1") && err.contains("PPC"), "{err}");
+
+        // --ppc=off on the command line over PPC=true in a file.
+        let off = Overrides {
+            ppc: Some(Ppc::Off),
+            ..Overrides::default()
+        };
+        assert_eq!(merge(off, parse("PPC=true\n").unwrap()).ppc, Some(Ppc::Off));
     }
 
     #[test]

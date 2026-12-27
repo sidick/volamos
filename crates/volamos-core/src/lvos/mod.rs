@@ -32,6 +32,7 @@ pub mod mathieeedoubtrans;
 pub mod mathieeesingbas;
 pub mod mathieeesingtrans;
 pub mod mathtrans;
+pub mod powerpc;
 pub mod utility;
 
 /// One argument register in a library call's calling convention: either a

@@ -501,3 +501,33 @@ fn a_run_ended_by_sigterm_still_writes_its_outcome_and_configuration() {
     assert!(report.contains("\"sanitizer\": null"), "{report}");
     assert!(report.contains("\"clock\": null"), "{report}");
 }
+
+#[test]
+fn ppc_report_adds_the_calls_between_the_processors() {
+    let ppc = ["--cpu", "68040", "--ppc"];
+    let probe = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../extras/switchprobe/switchprobe"
+    );
+    let probed = run_program(
+        &[&ppc[..], &["--ppc-report", "--timeout", "1"]].concat(),
+        probe,
+    );
+    let calls = section(probed.report(), "powerpc");
+    for field in [
+        "\"run_ppc\": ",
+        "\"function\": \"RunPPC\"",
+        "\"location\": \"",
+        "\"target_location\": \"",
+    ] {
+        assert!(calls.contains(field), "{field}: {calls}");
+    }
+    assert!(!calls.contains("\"run_ppc\": 0"), "{calls}");
+
+    let without = run(&ppc, "hello");
+    assert!(
+        without.report().contains("\"powerpc\": null"),
+        "{}",
+        without.report()
+    );
+}

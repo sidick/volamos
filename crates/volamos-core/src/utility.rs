@@ -172,7 +172,7 @@ pub(crate) fn amiga_toupper(c: u8) -> u8 {
 /// an explicit `TAG_DONE`) is treated the same as hitting `TAG_DONE`
 /// immediately -- this is what makes a `NULL` tag-list pointer a legal
 /// empty list (see the module docs).
-fn next_tag_item_impl<M: AddressSpace>(mem: &M, mut cur: u32) -> (u32, u32) {
+pub(crate) fn next_tag_item_impl<M: AddressSpace>(mem: &M, mut cur: u32) -> (u32, u32) {
     // Bounded: a `TAG_MORE` that points back at itself never ends.
     for _ in 0..crate::guestmem::MAX_GUEST_LIST_WALK {
         if cur == 0 {
@@ -215,7 +215,9 @@ pub(crate) fn find_tag_item_impl<M: AddressSpace>(mem: &M, tag_val: u32, list: u
 
 /// `FindTagItem` (LVO -30): `D0` = tag value, `A0` = tag list. `D0` =
 /// pointer to the matching `TagItem`, or `0` if not found.
-fn find_tag_item_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn find_tag_item_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let tag_val = ctx.cpu.data_register(DataRegister(0));
     let list = ctx.cpu.address_register(AddressRegister(0));
     let found = find_tag_item_impl(ctx.mem, tag_val, list);
@@ -226,7 +228,9 @@ fn find_tag_item_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
 /// `GetTagData` (LVO -36): `D0` = tag value, `D1` = default, `A0` = tag
 /// list. `D0` = the found item's `ti_Data`, or `D1` (the default) if not
 /// found.
-fn get_tag_data_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn get_tag_data_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let tag_val = ctx.cpu.data_register(DataRegister(0));
     let default = ctx.cpu.data_register(DataRegister(1));
     let list = ctx.cpu.address_register(AddressRegister(0));
@@ -279,7 +283,9 @@ fn pack_bool_tags_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
 /// current iteration position (updated in place). `D0` = the next real
 /// `TagItem`'s address, or `0` at the end of the list. See the module
 /// docs' "`NextTagItem`'s iteration contract" section.
-fn next_tag_item_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn next_tag_item_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let state_ptr = ctx.cpu.address_register(AddressRegister(0));
     let cur = ctx.mem.read_u32(state_ptr);
     let (found, resume) = next_tag_item_impl(ctx.mem, cur);

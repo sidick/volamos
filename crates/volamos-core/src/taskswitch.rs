@@ -90,6 +90,11 @@
 //!   method, which captures the now-correct post-epilogue registers and
 //!   switches if anyone else is `Ready`.
 //!
+//! A task that blocks in PowerPC code (issue #709) is the first case with
+//! one difference: the call to make again is the PowerPC's, whose registers
+//! are not here but in [`crate::ppcrun`]. So nothing of the 68k's is forced:
+//! see [`Retry`].
+//!
 //! Either way, a task switch also has to retarget the sanitizer's
 //! tracked stack region ([`crate::sanitize::ShadowMap::
 //! reset_stack_tracking`]) -- the same mechanism `crate::exectask`'s
@@ -127,10 +132,35 @@
 //! at it, and `tc_Launch` returns to the stubs that restore the task from
 //! that frame (or leaves through `ex_LaunchPoint` with another).
 
+//!
+//! # Two processors
+//!
+//! A task may be in PowerPC code ([`crate::ppcrun`], issue #709), and a
+//! process may run some beside its 68k code, as a task of its own
+//! ([`TaskScheduler::spawn_powerpc`]). On a real machine both processors run
+//! at once. So a task on the one neither outranks one on the other nor is held
+//! off by its `Forbid()` or `Disable()`: they take turns, a short time each
+//! ([`crate::dispatch::OTHER_PROCESSOR_QUANTUM`]). 68k code that waits in a
+//! loop for PowerPC code to set something, even inside `Forbid()`, gets there.
+//! While it is stopped inside one, no other 68k code runs.
+
 use crate::cpu::{Cpu, FpuState, RegisterSnapshot};
 use crate::exectask::{TS_READY, TS_RUN, TS_WAIT};
 use crate::memory::AddressSpace;
 use std::collections::BTreeMap;
+
+/// How a task that blocks in a library call gets back to that call, to make
+/// it again once it is woken: see "The switch mechanism" in the module doc.
+/// [`crate::dispatch::HandlerContext::retry`] has the right one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retry {
+    /// The 68k made the call: it goes on at this address, the call's trap.
+    At(u32),
+    /// PowerPC code made it (issue #709), and the run loop has that make it
+    /// again ([`crate::ppcrun`]). The 68k side waits in a `RunPPC`: its
+    /// registers, with the `pc` it goes on at after that, stay as they are.
+    InPowerPc,
+}
 
 /// Why a known, non-running task isn't running right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +188,9 @@ pub enum TaskState {
     BlockedOnSemaphore {
         /// The semaphore's guest address.
         sem: u32,
+        /// It has a time limit, a timer entry like a `Delay`'s, whose end
+        /// makes it [`TaskState::Ready`] too ([`TaskScheduler::wake_task`]).
+        timed: bool,
     },
     /// Blocked in `Read`/`Write` on a `PIPE:` channel (issue #264) that
     /// has nothing to read or no room to write. Becomes
@@ -197,6 +230,10 @@ pub enum TaskState {
         /// The signal set that ends the wait early.
         wait_mask: u32,
     },
+    /// One side of a process that also runs PowerPC code by itself, waiting
+    /// for the other to wait for it (`PPF_ASYNC`, [`crate::ppcrun`]). Becomes
+    /// [`TaskState::Ready`] with [`TaskScheduler::wake_mirror`].
+    BlockedOnMirror,
 }
 
 /// A task as [`TaskScheduler::sync_exec_lists`] last wrote it: its address,
@@ -231,6 +268,28 @@ struct TaskRecord {
     /// Its `Disable()` nest count, saved and restored the same way --
     /// see [`crate::execint::SoftInts::disabled`].
     disable_nest: u32,
+    /// Whether it goes on in PowerPC code: see "Two processors" in the module
+    /// doc.
+    powerpc: bool,
+    /// Whether it was stopped, rather than waiting for something, or not yet
+    /// run.
+    stopped: bool,
+    /// Whether it doesn't run for now, `Ready` or not: see
+    /// [`TaskScheduler::set_held`].
+    held: bool,
+}
+
+impl TaskRecord {
+    /// Whether it is 68k code stopped inside `Forbid()` or `Disable()`, which
+    /// other 68k code then waits for. That is only for PowerPC code to have a
+    /// turn. One that waits itself is not, nor once it is woken: `Wait` breaks
+    /// both until the task runs again.
+    fn holds_others_off(&self) -> bool {
+        self.stopped
+            && !self.held
+            && !self.powerpc
+            && (self.forbid_nest > 0 || self.disable_nest > 0)
+    }
 }
 
 /// A task is blocked and no other task can be woken to replace it --
@@ -386,6 +445,10 @@ pub struct TaskScheduler {
     /// [`TaskState::BlockedOnSemaphore`]) and must be able to tell
     /// "I was handed it" from "this is a fresh, contended obtain".
     semaphore_grants: std::collections::BTreeSet<(u32, u32)>,
+    /// The semaphore each task waits for with a time limit
+    /// ([`TaskState::BlockedOnSemaphore`]), from when it blocks until it runs
+    /// again: once its time is up it is ready, but still on the queue.
+    timed_semaphore_waits: BTreeMap<u32, u32>,
     /// Software interrupts queued by `Cause` or a `PA_SOFTINT` port and
     /// not yet run (issue #463): see [`crate::execint::SoftInts`].
     pub(crate) softints: crate::execint::SoftInts,
@@ -419,6 +482,19 @@ pub struct TaskScheduler {
     /// epilogue once both counts are back to zero -- the outermost
     /// `Permit()`/`Enable()`, in practice.
     preempt_deferred: Option<bool>,
+    /// Whether the running task is in PowerPC code
+    /// ([`Self::set_in_powerpc`]).
+    in_powerpc: bool,
+    /// The same for the incoming task, as [`Self::incoming_forbid_nest`].
+    incoming_powerpc: bool,
+    /// Whether the incoming task is one that [`TaskRecord::holds_others_off`].
+    incoming_held: bool,
+    /// The tasks that are only PowerPC code, with the 68k stack that software
+    /// interrupts run on meanwhile: see [`Self::spawn_powerpc`].
+    powerpc_only: BTreeMap<u32, (u32, u32)>,
+    /// The `struct TaskPPC` of each process's PowerPC side, and the process:
+    /// see [`Self::set_runs_as`].
+    runs_as: BTreeMap<u32, u32>,
 }
 
 impl TaskScheduler {
@@ -472,11 +548,17 @@ impl TaskScheduler {
             incoming_forbid_nest: 0,
             incoming_disable_nest: 0,
             semaphore_grants: std::collections::BTreeSet::new(),
+            timed_semaphore_waits: BTreeMap::new(),
             softints: crate::execint::SoftInts::default(),
             retries: Vec::new(),
             debugged: false,
             added_tasks: std::collections::BTreeSet::new(),
             preempt_deferred: None,
+            in_powerpc: false,
+            incoming_powerpc: false,
+            incoming_held: false,
+            powerpc_only: BTreeMap::new(),
+            runs_as: BTreeMap::new(),
         }
     }
 
@@ -487,16 +569,78 @@ impl TaskScheduler {
         !self.others.is_empty()
     }
 
-    /// Whether some non-running task is `Ready` at a priority at least
-    /// the running task's -- real exec would be time-slicing the two,
-    /// so the run loop arms a quantum ([`crate::dispatch::QUANTUM`]) and
-    /// preempts when it ends. Cheap: the handful of known tasks.
+    /// Whether some non-running task is `Ready` that real exec, or the
+    /// PowerPC's scheduler, would be time-slicing with the running one, so the
+    /// run loop arms a quantum ([`crate::dispatch::QUANTUM`]) and preempts when
+    /// it ends: a 68k task at a priority at least the running one's, or one for
+    /// PowerPC code. Cheap: the handful of known tasks.
     pub fn has_ready_rival<M: AddressSpace>(&self, mem: &M) -> bool {
         let own_pri = mem.read_u8(self.current + crate::execlist::LN_PRI) as i8;
-        self.others.iter().any(|(&addr, record)| {
-            record.state == TaskState::Ready
-                && mem.read_u8(addr + crate::execlist::LN_PRI) as i8 >= own_pri
+        self.ready_records().any(|(addr, record)| {
+            self.in_powerpc
+                || record.powerpc
+                || mem.read_u8(addr + crate::execlist::LN_PRI) as i8 >= own_pri
         })
+    }
+
+    /// Whether some `Ready` task would be running now on the other processor.
+    pub(crate) fn has_ready_task_on_the_other_processor(&self) -> bool {
+        self.ready_records()
+            .any(|(_, record)| record.powerpc != self.in_powerpc)
+    }
+
+    /// Says whether the running task is in PowerPC code: before anything here
+    /// that chooses who runs next.
+    pub(crate) fn set_in_powerpc(&mut self, in_powerpc: bool) {
+        self.in_powerpc = in_powerpc;
+    }
+
+    /// Whether the running task is 68k code inside `Forbid()` or `Disable()`.
+    fn holds_others_off(&self) -> bool {
+        !self.in_powerpc && (self.forbid_nest > 0 || self.softints.disabled > 0)
+    }
+
+    /// Whether a task that isn't running is, which leaves the 68k to it.
+    pub(crate) fn another_holds_the_68k(&self) -> bool {
+        self.others.values().any(TaskRecord::holds_others_off)
+    }
+
+    /// Whether the switch staged takes the CPU from the running task only for
+    /// PowerPC code to have a turn, inside `Forbid()` or `Disable()`. On a real
+    /// machine it keeps its processor, so its `tc_Switch` isn't called.
+    pub(crate) fn only_pauses_current(&self) -> bool {
+        let record = self.others.get(&self.current);
+        record.is_some_and(TaskRecord::holds_others_off)
+    }
+
+    /// Whether the incoming task was only paused like that: nor is its
+    /// `tc_Launch`.
+    pub(crate) fn incoming_was_only_paused(&self) -> bool {
+        self.incoming_held
+    }
+
+    /// Whether a task waits for one of these signals.
+    pub(crate) fn any_waits_for(&self, signals: u32) -> bool {
+        self.others.values().any(|record| match record.state {
+            TaskState::BlockedOnSignal { wait_mask } | TaskState::BlockedOnSelect { wait_mask } => {
+                wait_mask & signals != 0
+            }
+            _ => false,
+        })
+    }
+
+    /// The `Ready` tasks that may run: with 68k code stopped inside `Forbid()`
+    /// or `Disable()`, no other 68k code.
+    fn ready_records(&self) -> impl Iterator<Item = (u32, &TaskRecord)> {
+        let held = self.another_holds_the_68k();
+        self.others
+            .iter()
+            .map(|(&addr, record)| (addr, record))
+            .filter(move |(_, record)| {
+                record.state == TaskState::Ready
+                    && !record.held
+                    && (record.powerpc || !held || record.holds_others_off())
+            })
     }
 
     /// Takes (and clears) a preemption [`Self::preempt_if_ready_
@@ -504,7 +648,7 @@ impl TaskScheduler {
     /// neither is in effect any more: `Some(allow_tie)` to pass back to
     /// that method.
     pub fn take_deferred_preempt(&mut self) -> Option<bool> {
-        if self.forbid_nest == 0 && self.softints.disabled == 0 {
+        if !self.in_powerpc && !self.holds_others_off() && !self.another_holds_the_68k() {
             return self.preempt_deferred.take();
         }
         None
@@ -596,7 +740,7 @@ impl TaskScheduler {
     /// `SFB_SAR` request is unaffected: it is made as the count reaches
     /// zero.
     pub fn take_yield_request(&mut self) -> bool {
-        if self.forbid_nest > 0 || self.softints.disabled > 0 {
+        if self.holds_others_off() || self.another_holds_the_68k() {
             return false;
         }
         std::mem::take(&mut self.yield_requested)
@@ -629,7 +773,7 @@ impl TaskScheduler {
     /// handler is where [`Self::leave_forbid`] drops the count to
     /// zero), so what it compares against is whoever is `Ready` *then*.
     pub fn take_reschedule_request(&mut self) -> Option<i8> {
-        if self.forbid_nest > 0 {
+        if self.forbid_nest > 0 || self.in_powerpc || self.another_holds_the_68k() {
             return None;
         }
         self.reschedule_requested.take()
@@ -679,6 +823,15 @@ impl TaskScheduler {
         task == self.main
     }
 
+    /// Whether the running task keeps the CPU for now: a hook of a switch
+    /// ([`Self::switch_hook_active`]'s doc) is running, or a software
+    /// interrupt on the stack of a task that is only PowerPC code, which has
+    /// no 68k side to be switched out with it. No task runs before an
+    /// interrupt has returned on a real machine either.
+    fn cannot_switch(&self) -> bool {
+        self.switch_hook_active || (self.is_powerpc_only(self.current) && !self.in_powerpc)
+    }
+
     /// Whether a switch has been decided ([`Self::
     /// block_current_on_signal`]/[`Self::yield_to_ready`]/[`Self::
     /// terminate_current`] succeeded) but not yet [`Self::commit`]ted.
@@ -701,13 +854,18 @@ impl TaskScheduler {
     pub fn commit(&mut self, next: u32) {
         self.current = next;
         self.forbid_nest = self.incoming_forbid_nest;
+        self.in_powerpc = self.incoming_powerpc;
         self.softints.disabled = self.incoming_disable_nest;
         // Whatever reschedule the outgoing task had pending was just
         // answered by this very switch. Left set, it would carry that
         // task's `SetTaskPri` value over to whoever runs next and be
-        // judged against *their* priority.
-        self.reschedule_requested = None;
-        self.preempt_deferred = None;
+        // judged against *their* priority. Not if PowerPC code only has its
+        // turn while 68k code is inside `Forbid()`, or that turn is over: it
+        // is still to be answered at the outermost `Permit()`.
+        if !self.holds_others_off() && !self.another_holds_the_68k() {
+            self.reschedule_requested = None;
+            self.preempt_deferred = None;
+        }
         self.exiting = false;
     }
 
@@ -845,8 +1003,109 @@ impl TaskScheduler {
                 ready_since,
                 forbid_nest: 0,
                 disable_nest: 0,
+                powerpc: false,
+                stopped: false,
+                held: false,
             },
         );
+    }
+
+    /// As [`Self::spawn_ready`], for the PowerPC side of a process, which runs
+    /// beside it from now on: `task` is its `struct TaskPPC`. It is no task of
+    /// exec's, so it is on none of its lists. `stack` is a 68k stack, for
+    /// software interrupts while it has the CPU.
+    pub(crate) fn spawn_powerpc(&mut self, task: u32, stack: std::ops::Range<u32>) {
+        let mut a = [0; 8];
+        a[7] = stack.end;
+        let snapshot = RegisterSnapshot {
+            d: [0; 8],
+            a,
+            pc: 0,
+            sr: crate::exectask::USER_SR,
+            fpu: Some(FpuState::default()),
+        };
+        self.spawn_ready(task, snapshot, stack.start, stack.end);
+        let record = self.others.get_mut(&task).expect("just inserted");
+        record.powerpc = true;
+        self.powerpc_only.insert(task, (stack.start, stack.end));
+        self.runs_as.remove(&task);
+    }
+
+    /// The process `task`, which [`Self::spawn_ready`] has just started, is in
+    /// PowerPC code from the first.
+    pub(crate) fn start_in_powerpc(&mut self, task: u32) {
+        let record = self.others.get_mut(&task).expect("just started");
+        record.powerpc = true;
+    }
+
+    /// Keeps a task other than the running one from running, or no longer. It
+    /// can still be woken meanwhile. No-op for one there is not.
+    pub(crate) fn set_held(&mut self, task: u32, held: bool) {
+        if let Some(record) = self.others.get_mut(&task) {
+            record.held = held;
+        }
+    }
+
+    /// Whether `task` is running, or waits only for its turn.
+    pub(crate) fn can_run(&self, task: u32) -> bool {
+        let record = self.others.get(&task);
+        task == self.current || record.is_some_and(|r| r.state == TaskState::Ready && !r.held)
+    }
+
+    /// Has another task than the running one, whatever it is doing or waiting
+    /// for, go on in 68k code at `pc`. As with [`Self::remove`], what it was in
+    /// a queue for is the caller's to see to.
+    pub(crate) fn redirect(&mut self, task: u32, pc: u32) {
+        let Some(mut record) = self.others.get(&task).cloned() else {
+            return;
+        };
+        self.remove(task);
+        record.snapshot.pc = pc;
+        record.snapshot.sr = crate::exectask::USER_SR;
+        let (sp_lower, sp_upper) = (record.sp_lower, record.sp_upper);
+        self.spawn_ready(task, record.snapshot, sp_lower, sp_upper);
+    }
+
+    /// The PowerPC side `task_ppc` is part of `task` (again): a semaphore
+    /// handed to it wakes that.
+    pub(crate) fn set_runs_as(&mut self, task_ppc: u32, task: u32) {
+        self.powerpc_only.remove(&task_ppc);
+        self.runs_as.insert(task_ppc, task);
+    }
+
+    /// The PowerPC side `task_ppc`, which isn't running, is no task of its own
+    /// any more. A semaphore handed to it stays recorded.
+    pub(crate) fn stop_powerpc(&mut self, task_ppc: u32) {
+        self.others.remove(&task_ppc);
+        self.powerpc_only.remove(&task_ppc);
+        self.timed_semaphore_waits.remove(&task_ppc);
+    }
+
+    /// Forgets the PowerPC side `task_ppc`, which has ended.
+    pub(crate) fn forget_powerpc(&mut self, task_ppc: u32) {
+        self.remove(task_ppc);
+        self.runs_as.remove(&task_ppc);
+    }
+
+    /// Whether `task` is only PowerPC code: see [`Self::spawn_powerpc`].
+    pub(crate) fn is_powerpc_only(&self, task: u32) -> bool {
+        self.powerpc_only.contains_key(&task)
+    }
+
+    /// Blocks the running task until [`Self::wake_mirror`]. As
+    /// [`Self::block_current_on_signal`] otherwise.
+    pub(crate) fn block_current_on_mirror<C: Cpu, M: AddressSpace>(
+        &mut self,
+        cpu: &C,
+        mem: &M,
+        retry: Retry,
+    ) -> Result<(), Deadlock> {
+        self.block_current(cpu, mem, retry, TaskState::BlockedOnMirror)
+    }
+
+    /// Wakes `task`, if it is blocked in [`Self::block_current_on_mirror`].
+    pub(crate) fn wake_mirror(&mut self, task: u32) {
+        self.mark_ready_if(task, TaskState::BlockedOnMirror);
     }
 
     /// Removes a known *non-running* task from tracking entirely,
@@ -857,9 +1116,17 @@ impl TaskScheduler {
     /// about it. A no-op for an unknown task.
     pub fn remove(&mut self, task: u32) {
         self.others.remove(&task);
+        self.powerpc_only.remove(&task);
+        self.timed_semaphore_waits.remove(&task);
         self.added_tasks.remove(&task);
         self.retries.retain(|&(owner, _)| owner != task);
         self.semaphore_grants.retain(|&(owner, _)| owner != task);
+    }
+
+    /// Whether `task`, which runs again, was waiting for `sem` with a time
+    /// limit. It no longer is.
+    pub(crate) fn end_timed_semaphore_wait(&mut self, task: u32, sem: u32) -> bool {
+        self.timed_semaphore_waits.remove(&task) == Some(sem)
     }
 
     /// The stack bounds [`Self::spawn_ready`] recorded for `task`, if
@@ -876,12 +1143,33 @@ impl TaskScheduler {
     /// nothing here caches it). See [`Self`]'s own doc for why the tie
     /// break has to be queue order rather than anything derived from
     /// the candidate set itself.
+    ///
+    /// Of a 68k task and one for PowerPC code, which would both be running on
+    /// a real machine, the one that has waited longer.
     fn pick_ready<M: AddressSpace>(&self, mem: &M) -> Option<u32> {
-        self.others
-            .iter()
-            .filter(|(_, record)| record.state == TaskState::Ready)
-            .map(|(&addr, record)| {
-                let pri = mem.read_u8(addr + crate::execlist::LN_PRI) as i8;
+        self.longest_waiting(
+            self.pick_ready_on(mem, false),
+            self.pick_ready_on(mem, true),
+        )
+    }
+
+    fn longest_waiting(&self, a: Option<u32>, b: Option<u32>) -> Option<u32> {
+        a.into_iter()
+            .chain(b)
+            .min_by_key(|task| self.others[task].ready_since)
+    }
+
+    /// [`Self::pick_ready`] for one of the processors. Among those for the
+    /// PowerPC priorities don't count: they are "completely useless from V14
+    /// on" (`SetTaskPriPPC` in `powerpc.doc`).
+    fn pick_ready_on<M: AddressSpace>(&self, mem: &M, powerpc: bool) -> Option<u32> {
+        self.ready_records()
+            .filter(|(_, record)| record.powerpc == powerpc)
+            .map(|(addr, record)| {
+                let pri = match powerpc {
+                    true => 0,
+                    false => mem.read_u8(addr + crate::execlist::LN_PRI) as i8,
+                };
                 (pri, record.ready_since, addr)
             })
             .max_by_key(|&(pri, ready_since, _)| (pri, std::cmp::Reverse(ready_since)))
@@ -895,9 +1183,9 @@ impl TaskScheduler {
     /// that tried to block) is left exactly as it was, free to retry or
     /// report the failure.
     ///
-    /// `pc` must be the trap address itself (`crate::dispatch::
-    /// HandlerContext::trap_pc`), not `cpu.pc()` -- see this module's
-    /// doc for why. On success, the caller must skip its own generic
+    /// `retry` must be `crate::dispatch::HandlerContext::retry`'s: the
+    /// trap address itself, not `cpu.pc()` -- see this module's
+    /// doc for why -- unless PowerPC code made the call. On success, the caller must skip its own generic
     /// post-dispatch epilogue entirely for this trap: this method's
     /// snapshot of the blocking task already *is* its correct resume
     /// state.
@@ -905,10 +1193,10 @@ impl TaskScheduler {
         &mut self,
         cpu: &C,
         mem: &M,
-        pc: u32,
+        retry: Retry,
         wait_mask: u32,
     ) -> Result<(), Deadlock> {
-        self.block_current(cpu, mem, pc, TaskState::BlockedOnSignal { wait_mask })
+        self.block_current(cpu, mem, retry, TaskState::BlockedOnSignal { wait_mask })
     }
 
     /// As [`Self::block_current_on_signal`], but for `ObtainSemaphore`/
@@ -916,7 +1204,7 @@ impl TaskScheduler {
     /// semaphore-contention follow-up): blocks the currently-running
     /// task on `sem` and switches to the next `Ready` task, or fails
     /// with [`Deadlock`] if there isn't one. Same resume contract as
-    /// `block_current_on_signal` -- `pc` must be `ctx.trap_pc`, and the
+    /// `block_current_on_signal` -- `retry` must be `ctx.retry()`, and the
     /// caller skips its own generic post-dispatch epilogue on success,
     /// since resuming re-enters the original `Obtain*` call from
     /// scratch rather than returning a remembered result.
@@ -924,17 +1212,23 @@ impl TaskScheduler {
         &mut self,
         cpu: &C,
         mem: &M,
-        pc: u32,
+        retry: Retry,
         sem: u32,
+        timed: bool,
     ) -> Result<(), Deadlock> {
-        self.block_current(cpu, mem, pc, TaskState::BlockedOnSemaphore { sem })
+        let state = TaskState::BlockedOnSemaphore { sem, timed };
+        self.block_current(cpu, mem, retry, state)?;
+        if timed {
+            self.timed_semaphore_waits.insert(self.current, sem);
+        }
+        Ok(())
     }
 
     /// As [`Self::block_current_on_signal`], but for `Delay` finding
     /// its own deadline not yet reached (issue #254): blocks the
     /// currently-running task and switches to the next `Ready` task,
     /// or fails with [`Deadlock`] if there isn't one. Same resume
-    /// contract -- `pc` must be `ctx.trap_pc`, and the caller skips
+    /// contract -- `retry` must be `ctx.retry()`, and the caller skips
     /// its own generic post-dispatch epilogue on success, since
     /// resuming re-enters `delay_handler` from scratch rather than
     /// returning a remembered result.
@@ -942,9 +1236,9 @@ impl TaskScheduler {
         &mut self,
         cpu: &C,
         mem: &M,
-        pc: u32,
+        retry: Retry,
     ) -> Result<(), Deadlock> {
-        self.block_current(cpu, mem, pc, TaskState::BlockedOnDelay)
+        self.block_current(cpu, mem, retry, TaskState::BlockedOnDelay)
     }
 
     /// Marks `target` [`TaskState::Ready`] if it's currently blocked on
@@ -956,29 +1250,31 @@ impl TaskScheduler {
     /// already be `Ready`, or blocked on something else entirely, or
     /// not a known task at all) -- callers don't need to check first.
     pub fn wake_task(&mut self, target: u32) {
-        if let Some(TaskState::BlockedOnSelect { wait_mask }) =
-            self.others.get(&target).map(|record| record.state)
+        let state = self.others.get(&target).map(|record| record.state);
+        if let Some(
+            state @ (TaskState::BlockedOnDelay
+            | TaskState::BlockedOnSelect { .. }
+            | TaskState::BlockedOnSemaphore { timed: true, .. }),
+        ) = state
         {
-            self.mark_ready_if(target, TaskState::BlockedOnSelect { wait_mask });
-            return;
+            self.mark_ready_if(target, state);
         }
-        self.mark_ready_if(target, TaskState::BlockedOnDelay);
     }
 
     /// As [`Self::block_current_on_signal`], for a `WaitSelect` with
     /// nothing ready (issue #651): the task also has a timer entry (its
     /// slice, [`crate::exectask::PendingTimers::delay_deadline`]), and is
     /// woken by that or by a signal in `wait_mask`, whichever is first.
-    /// Same resume contract: `pc` must be `ctx.trap_pc`, and the caller
+    /// Same resume contract: `retry` must be `ctx.retry()`, and the caller
     /// returns at once on success.
     pub fn block_current_on_select<C: Cpu, M: AddressSpace>(
         &mut self,
         cpu: &C,
         mem: &M,
-        pc: u32,
+        retry: Retry,
         wait_mask: u32,
     ) -> Result<(), Deadlock> {
-        self.block_current(cpu, mem, pc, TaskState::BlockedOnSelect { wait_mask })
+        self.block_current(cpu, mem, retry, TaskState::BlockedOnSelect { wait_mask })
     }
 
     /// Shared implementation behind [`Self::block_current_on_signal`]/
@@ -989,7 +1285,7 @@ impl TaskScheduler {
         &mut self,
         cpu: &C,
         mem: &M,
-        pc: u32,
+        retry: Retry,
         state: TaskState,
     ) -> Result<(), Deadlock> {
         // See `switch_hook_active`'s doc: a `tc_Switch`/`tc_Launch`
@@ -997,17 +1293,19 @@ impl TaskScheduler {
         // re-enter the trampoline mid-flight for the same outgoing
         // task. Refuse exactly like "nothing else is ready" rather
         // than risk that.
-        if self.switch_hook_active {
+        if self.cannot_switch() {
             return Err(Deadlock);
         }
         let Some(next) = self.pick_ready(mem) else {
             return Err(Deadlock);
         };
         let mut snapshot = crate::cpu::capture(cpu);
-        snapshot.pc = pc;
-        self.note_retry(pc);
+        if let Retry::At(pc) = retry {
+            snapshot.pc = pc;
+            self.note_retry(pc);
+        }
         let blocking = self.current;
-        let (blocking_sp_lower, blocking_sp_upper) = Self::read_stack_bounds(mem, blocking);
+        let (blocking_sp_lower, blocking_sp_upper) = self.read_stack_bounds(mem, blocking);
         self.others.insert(
             blocking,
             TaskRecord {
@@ -1024,6 +1322,9 @@ impl TaskScheduler {
                 // back when this task does, via `commit`.
                 forbid_nest: self.forbid_nest,
                 disable_nest: self.softints.disabled,
+                powerpc: retry == Retry::InPowerPc,
+                stopped: false,
+                held: false,
             },
         );
         let next_record = self
@@ -1039,6 +1340,14 @@ impl TaskScheduler {
         Ok(())
     }
 
+    /// The saved registers of the running task, once it has blocked: for a
+    /// caller that had changed some for the call only.
+    pub(crate) fn blocked_registers(&mut self) -> Option<&mut RegisterSnapshot> {
+        self.others
+            .get_mut(&self.current)
+            .map(|record| &mut record.snapshot)
+    }
+
     /// Takes the next task's address, register snapshot, and stack
     /// bounds a successful [`Self::block_current_on_signal`]/[`Self::
     /// yield_to_ready`]/[`Self::terminate_current`] call left for the
@@ -1051,11 +1360,18 @@ impl TaskScheduler {
         self.pending_restore.take().map(|(next, r)| {
             self.incoming_forbid_nest = r.forbid_nest;
             self.incoming_disable_nest = r.disable_nest;
+            self.incoming_powerpc = r.powerpc;
+            self.incoming_held = r.holds_others_off();
             (next, r.snapshot, r.sp_lower, r.sp_upper)
         })
     }
 
-    fn read_stack_bounds<M: AddressSpace>(mem: &M, task: u32) -> (u32, u32) {
+    /// The bounds of the 68k stack that `task` is on: its `tc_SPLower` and
+    /// `tc_SPUpper`, but those of a `struct TaskPPC` are of its PowerPC stack.
+    pub(crate) fn read_stack_bounds<M: AddressSpace>(&self, mem: &M, task: u32) -> (u32, u32) {
+        if let Some(&bounds) = self.powerpc_only.get(&task) {
+            return bounds;
+        }
         (
             mem.read_u32(task + crate::exectask::TC_SPLOWER),
             mem.read_u32(task + crate::exectask::TC_SPUPPER),
@@ -1088,16 +1404,16 @@ impl TaskScheduler {
 
     /// As [`Self::block_current_on_signal`], but for a `PIPE:`
     /// `Read`/`Write` that can't proceed yet (issue #264). Same resume
-    /// contract: `pc` must be `ctx.trap_pc`, and the caller skips its own
+    /// contract: `retry` must be `ctx.retry()`, and the caller skips its own
     /// post-dispatch epilogue on success.
     pub fn block_current_on_pipe<C: Cpu, M: AddressSpace>(
         &mut self,
         cpu: &C,
         mem: &M,
-        pc: u32,
+        retry: Retry,
         pipe: u32,
     ) -> Result<(), Deadlock> {
-        self.block_current(cpu, mem, pc, TaskState::BlockedOnPipe { pipe })
+        self.block_current(cpu, mem, retry, TaskState::BlockedOnPipe { pipe })
     }
 
     /// Makes `ExecBase.TaskReady` and `TaskWait` say what the scheduler
@@ -1144,7 +1460,10 @@ impl TaskScheduler {
         // The running task, whatever its list history, is on neither.
         mem.write_u8(self.current + crate::exectask::TC_STATE, TS_RUN);
         for &(task, ready, _) in &now {
-            if ready {
+            if self.is_powerpc_only(task) {
+                let state = if ready { TS_READY } else { TS_WAIT };
+                mem.write_u8(task + crate::exectask::TC_STATE, state);
+            } else if ready {
                 mem.write_u8(task + crate::exectask::TC_STATE, TS_READY);
                 crate::execlist::enqueue_impl(mem, ready_list, task);
             } else {
@@ -1179,9 +1498,9 @@ impl TaskScheduler {
         &mut self,
         cpu: &C,
         mem: &M,
-        pc: u32,
+        retry: Retry,
     ) -> Result<(), Deadlock> {
-        self.block_current(cpu, mem, pc, TaskState::BlockedOnLoad)
+        self.block_current(cpu, mem, retry, TaskState::BlockedOnLoad)
     }
 
     /// Makes every task blocked on a library load [`TaskState::Ready`]: a
@@ -1223,7 +1542,10 @@ impl TaskScheduler {
     /// task's resume, for [`Self::take_semaphore_grant`].
     pub fn grant_semaphore(&mut self, task: u32, sem: u32) {
         self.semaphore_grants.insert((task, sem));
-        self.mark_ready_if(task, TaskState::BlockedOnSemaphore { sem });
+        let task = self.runs_as.get(&task).copied().unwrap_or(task);
+        for timed in [false, true] {
+            self.mark_ready_if(task, TaskState::BlockedOnSemaphore { sem, timed });
+        }
     }
 
     /// Whether `task` was handed `sem` while it slept in `Obtain*`
@@ -1249,7 +1571,7 @@ impl TaskScheduler {
     pub fn yield_to_ready<C: Cpu, M: AddressSpace>(&mut self, cpu: &C, mem: &M) -> bool {
         // See `switch_hook_active`'s doc -- same reasoning as
         // `block_current_on_signal`'s matching check.
-        if self.switch_hook_active {
+        if self.cannot_switch() {
             return false;
         }
         let Some(next) = self.pick_ready(mem) else {
@@ -1269,7 +1591,8 @@ impl TaskScheduler {
     /// ([`Self::pick_ready`]'s tie break, with the preempted task
     /// re-ticketed to the back by [`Self::switch_to_ready`]). Inside
     /// `Forbid()`/`Disable()` nothing switches, as on real exec; the
-    /// preemption is deferred instead ([`Self::take_deferred_preempt`]).
+    /// preemption is deferred instead ([`Self::take_deferred_preempt`]), but
+    /// for a task on the other processor.
     /// Same calling convention as [`Self::yield_to_ready`]: `cpu` holds
     /// the running task's live registers at an instruction boundary, its
     /// correct resume state. Returns whether a switch was staged.
@@ -1279,31 +1602,40 @@ impl TaskScheduler {
         mem: &M,
         allow_tie: bool,
     ) -> bool {
-        if self.switch_hook_active {
+        if self.cannot_switch() {
             return false;
         }
-        let Some(next) = self.pick_ready(mem) else {
+        let mut same = self.pick_ready_on(mem, self.in_powerpc);
+        if self.in_powerpc {
+            same = same.filter(|_| allow_tie);
+        } else if let Some(next) = same {
+            let next_pri = mem.read_u8(next + crate::execlist::LN_PRI) as i8;
+            let own_pri = mem.read_u8(self.current + crate::execlist::LN_PRI) as i8;
+            if next_pri < own_pri || (next_pri == own_pri && !allow_tie) {
+                same = None;
+            } else if self.holds_others_off() {
+                self.preempt_deferred = Some(allow_tie || self.preempt_deferred == Some(true));
+                same = None;
+            }
+        }
+        // It runs anyway on a real machine, so neither outranks the other.
+        let other = self
+            .pick_ready_on(mem, !self.in_powerpc)
+            .filter(|_| allow_tie);
+        let Some(next) = self.longest_waiting(same, other) else {
             return false;
         };
-        let next_pri = mem.read_u8(next + crate::execlist::LN_PRI) as i8;
-        let own_pri = mem.read_u8(self.current + crate::execlist::LN_PRI) as i8;
-        if next_pri < own_pri || (next_pri == own_pri && !allow_tie) {
-            return false;
-        }
-        if self.forbid_nest > 0 || self.softints.disabled > 0 {
-            self.preempt_deferred = Some(allow_tie || self.preempt_deferred == Some(true));
-            return false;
-        }
         self.switch_to_ready(cpu, mem, next);
         true
     }
 
     /// The semaphore `task` is blocked in `ObtainSemaphore*` on, if that
-    /// is its state -- for `RemTask(other)` to unlink its request.
+    /// is its state, or was until its time ran out -- for `RemTask(other)` to
+    /// unlink its request.
     pub fn blocked_on_semaphore(&self, task: u32) -> Option<u32> {
         match self.others.get(&task)?.state {
-            TaskState::BlockedOnSemaphore { sem } => Some(sem),
-            _ => None,
+            TaskState::BlockedOnSemaphore { sem, .. } => Some(sem),
+            _ => self.timed_semaphore_waits.get(&task).copied(),
         }
     }
 
@@ -1329,10 +1661,13 @@ impl TaskScheduler {
         mem: &M,
         new_pri: i8,
     ) -> bool {
-        if self.switch_hook_active {
+        if self.cannot_switch() {
             return false;
         }
-        let Some(next) = self.pick_ready(mem) else {
+        if self.in_powerpc {
+            return false;
+        }
+        let Some(next) = self.pick_ready_on(mem, false) else {
             return false;
         };
         let next_pri = mem.read_u8(next + crate::execlist::LN_PRI) as i8;
@@ -1352,7 +1687,7 @@ impl TaskScheduler {
     /// should run instead of [`Self::current`].
     fn switch_to_ready<C: Cpu, M: AddressSpace>(&mut self, cpu: &C, mem: &M, next: u32) {
         let yielding = self.current;
-        let (sp_lower, sp_upper) = Self::read_stack_bounds(mem, yielding);
+        let (sp_lower, sp_upper) = self.read_stack_bounds(mem, yielding);
         // A fresh ticket: the yielding task rejoins its priority's
         // ready queue at the *back*, which is what makes repeated
         // yields rotate through every equal-priority task instead of
@@ -1368,6 +1703,9 @@ impl TaskScheduler {
                 ready_since,
                 forbid_nest: self.forbid_nest,
                 disable_nest: self.softints.disabled,
+                powerpc: self.in_powerpc,
+                stopped: true,
+                held: false,
             },
         );
         let next_record = self
@@ -1461,6 +1799,115 @@ mod tests {
         assert_eq!(tasks.take_pending_restore().map(|p| p.0), Some(other));
     }
 
+    /// "Two processors" in the module doc: 68k code inside `Forbid()` keeps
+    /// other 68k code off, whatever its priority, but not PowerPC code, and it
+    /// still does while that has the CPU.
+    #[test]
+    fn forbid_holds_off_68k_code_but_not_powerpc_code_709() {
+        let (main, other, powerpc) = (0x1000, 0x2000, 0x3000);
+        let mut mem = FlatMemory::new(0x8000);
+        mem.write_u8(main + crate::execlist::LN_PRI, 3);
+        mem.write_u8(other + crate::execlist::LN_PRI, 5);
+        let cpu = M68kCpu::new();
+        let mut tasks = TaskScheduler::new(main);
+        tasks.spawn_ready(other, zero_snapshot(), 0, 0x1000);
+        tasks.spawn_powerpc(powerpc, 0x4000..0x5000);
+        let next = |tasks: &mut TaskScheduler, quantum_over| {
+            tasks.preempt_if_ready_outranks_or_ties(&cpu, &mem, quantum_over);
+            let next = tasks.take_pending_restore()?.0;
+            tasks.commit(next);
+            Some(next)
+        };
+
+        tasks.enter_forbid();
+        assert_eq!(next(&mut tasks, false), None, "its time isn't up");
+        for _ in 0..3 {
+            assert!(tasks.has_ready_task_on_the_other_processor());
+            assert_eq!(next(&mut tasks, true), Some(powerpc));
+            assert_eq!(tasks.forbid_nest, 0);
+            assert!(tasks.another_holds_the_68k());
+            assert_eq!(next(&mut tasks, true), Some(main));
+            assert_eq!(tasks.forbid_nest, 1);
+        }
+        tasks.leave_forbid();
+        assert_eq!(tasks.take_deferred_preempt(), Some(true));
+        assert_eq!(next(&mut tasks, true), Some(other));
+        // Outranked by `other`, `main` waits; the PowerPC code doesn't.
+        assert_eq!(next(&mut tasks, true), Some(powerpc));
+        assert_eq!(next(&mut tasks, true), Some(other));
+    }
+
+    /// `Wait` breaks a `Forbid()` until the task runs again, not only until
+    /// it is woken: other tasks still take turns meanwhile.
+    #[test]
+    fn a_task_woken_from_a_wait_inside_forbid_holds_nobody_off() {
+        let (main, waiter, third) = (0x1000, 0x2000, 0x3000);
+        let mut mem = FlatMemory::new(0x8000);
+        mem.write_u8(waiter + crate::execlist::LN_PRI, -1i8 as u8);
+        let cpu = M68kCpu::new();
+        let mut tasks = TaskScheduler::new(waiter);
+        tasks.spawn_ready(main, zero_snapshot(), 0, 0x1000);
+        tasks.enter_forbid();
+        tasks
+            .block_current_on_signal(&cpu, &mem, Retry::At(0), 1)
+            .unwrap();
+        let next = tasks.take_pending_restore().unwrap().0;
+        tasks.commit(next);
+        tasks.spawn_ready(third, zero_snapshot(), 0, 0x1000);
+        tasks.wake_if_signal_matches(waiter, 1);
+
+        assert!(!tasks.another_holds_the_68k());
+        assert!(tasks.has_ready_rival(&mem));
+        tasks.request_yield();
+        assert!(tasks.take_yield_request());
+        assert!(tasks.yield_to_ready(&cpu, &mem));
+        assert_eq!(tasks.take_pending_restore().unwrap().0, third);
+    }
+
+    /// What a task has put off until its `Permit()` is not for the 68k code of
+    /// another, which only gets back from PowerPC code meanwhile.
+    #[test]
+    fn a_reschedule_put_off_by_forbid_is_not_answered_by_another_task_709() {
+        let (main, powerpc) = (0x1000, 0x3000);
+        let mem = FlatMemory::new(0x8000);
+        let cpu = M68kCpu::new();
+        let mut tasks = TaskScheduler::new(main);
+        tasks.spawn_powerpc(powerpc, 0x4000..0x5000);
+        tasks.spawn_ready(0x2000, zero_snapshot(), 0, 0x1000);
+        tasks.enter_forbid();
+        tasks.request_reschedule_if_outranked(-5);
+        let switch = |tasks: &mut TaskScheduler| {
+            assert!(tasks.preempt_if_ready_outranks_or_ties(&cpu, &mem, true));
+            let next = tasks.take_pending_restore().unwrap().0;
+            tasks.commit(next);
+            next
+        };
+        assert_eq!(switch(&mut tasks), powerpc);
+        tasks.set_in_powerpc(false); // as after its `Run68K`
+        assert_eq!(tasks.take_reschedule_request(), None);
+        assert_eq!(tasks.take_deferred_preempt(), None);
+        tasks.set_in_powerpc(true);
+        assert_eq!(switch(&mut tasks), main);
+        assert!(tasks.incoming_was_only_paused(), "no tc_Launch");
+        tasks.leave_forbid();
+        assert_eq!(tasks.take_reschedule_request(), Some(-5));
+        assert_eq!(tasks.take_deferred_preempt(), Some(true));
+    }
+
+    /// It is not on exec's lists, which are for the 68k's tasks.
+    #[test]
+    fn a_task_that_is_only_powerpc_code_is_not_on_execs_lists_709() {
+        let (main, powerpc, ready, wait) = (0x1000, 0x3000, 0x5000, 0x5100);
+        let mut mem = FlatMemory::new(0x8000);
+        let mut tasks = TaskScheduler::new(main);
+        tasks.spawn_powerpc(powerpc, 0x4000..0x5000);
+        tasks.sync_exec_lists(&mut mem, ready, wait);
+        for list in [ready, wait] {
+            assert!(!crate::execlist::is_on_list(&mem, list, powerpc));
+        }
+        assert_eq!(mem.read_u8(powerpc + crate::exectask::TC_STATE), TS_READY);
+    }
+
     #[test]
     fn a_yield_requested_inside_forbid_waits_for_the_outermost_permit_711() {
         let mut tasks = TaskScheduler::new(0x1000);
@@ -1527,7 +1974,7 @@ mod tests {
 
         tasks.begin_switch_hook();
         assert_eq!(
-            tasks.block_current_on_signal(&cpu, &mem, 0, 1),
+            tasks.block_current_on_signal(&cpu, &mem, Retry::At(0), 1),
             Err(Deadlock),
             "must refuse while a switch hook is in flight, even though `other` is Ready"
         );
@@ -1542,9 +1989,31 @@ mod tests {
 
         tasks.end_switch_hook();
         assert!(
-            tasks.block_current_on_signal(&cpu, &mem, 0, 1).is_ok(),
+            tasks
+                .block_current_on_signal(&cpu, &mem, Retry::At(0), 1)
+                .is_ok(),
             "must work normally again once the hook finishes"
         );
+    }
+
+    /// The 68k side of a task that blocks in PowerPC code waits in `RunPPC`
+    /// and goes on after it, wherever the call that blocks was made.
+    #[test]
+    fn blocking_in_powerpc_code_leaves_the_68k_program_counter_alone_709() {
+        for (retry, resumed_at) in [(Retry::At(0x500), 0x500), (Retry::InPowerPc, 0x700)] {
+            let mut tasks = TaskScheduler::new(0x1000);
+            let mem = FlatMemory::new(0x4000);
+            let mut cpu = M68kCpu::new();
+            cpu.set_pc(0x700);
+            tasks.spawn_ready(0x2000, zero_snapshot(), 0, 0x1000);
+            tasks.set_debugged(true);
+            tasks
+                .block_current_on_signal(&cpu, &mem, retry, 1)
+                .expect("the other task is ready");
+            assert_eq!(tasks.blocked_registers().unwrap().pc, resumed_at);
+            let noted = tasks.take_retry(0x1000, resumed_at);
+            assert_eq!(noted, retry != Retry::InPowerPc, "for the debugger");
+        }
     }
 
     #[test]
@@ -1732,7 +2201,7 @@ mod tests {
         tasks.enter_forbid();
         tasks.enter_forbid();
         tasks
-            .block_current_on_signal(&cpu, &mem, 0, 1)
+            .block_current_on_signal(&cpu, &mem, Retry::At(0), 1)
             .expect("`other` is ready");
         switch_now(&mut tasks);
         assert_eq!(tasks.current(), other);
@@ -1772,7 +2241,7 @@ mod tests {
 
         tasks.softints.disable();
         tasks
-            .block_current_on_signal(&cpu, &mem, 0, 1)
+            .block_current_on_signal(&cpu, &mem, Retry::At(0), 1)
             .expect("`other` is ready");
         switch_now(&mut tasks);
         assert_eq!(tasks.softints.disabled, 0, "`other` is not disabled");
@@ -1784,7 +2253,7 @@ mod tests {
         switch_now(&mut tasks);
         assert_eq!(tasks.softints.disabled, 1, "`main`'s own count is back");
         tasks
-            .block_current_on_signal(&cpu, &mem, 0, 1)
+            .block_current_on_signal(&cpu, &mem, Retry::At(0), 1)
             .expect("`other` is ready");
         switch_now(&mut tasks);
         assert_eq!(tasks.softints.disabled, 2, "and `other`'s");
@@ -1829,7 +2298,7 @@ mod tests {
         tasks.enter_forbid();
         tasks.request_reschedule_if_outranked(-1);
         tasks
-            .block_current_on_signal(&cpu, &mem, 0, 1)
+            .block_current_on_signal(&cpu, &mem, Retry::At(0), 1)
             .expect("`other` is ready");
         switch_now(&mut tasks);
 
@@ -1859,6 +2328,26 @@ mod tests {
 
     /// A task parked in `WaitSelect` (issue #651) wakes for a signal in its mask or
     /// for its slice's timer, and for nothing else.
+    /// Until it runs, its request is on the semaphore's queue, where `RemTask`
+    /// must find it.
+    #[test]
+    fn a_task_whose_time_for_a_semaphore_is_up_still_waits_for_it_709() {
+        let (waiter, other, sem) = (0x1000, 0x2000, 0x3000);
+        let mut tasks = TaskScheduler::new(waiter);
+        let mem = FlatMemory::new(0x4000);
+        let cpu = M68kCpu::new();
+        tasks.spawn_ready(other, zero_snapshot(), 0, 0x1000);
+        tasks
+            .block_current_on_semaphore(&cpu, &mem, Retry::At(0), sem, true)
+            .expect("the other task is ready");
+        switch_now(&mut tasks);
+        tasks.wake_task(waiter);
+        assert!(tasks.has_ready_rival(&mem));
+        assert_eq!(tasks.blocked_on_semaphore(waiter), Some(sem));
+        assert!(tasks.end_timed_semaphore_wait(waiter, sem));
+        assert_eq!(tasks.blocked_on_semaphore(waiter), None);
+    }
+
     #[test]
     fn a_task_blocked_on_select_wakes_for_a_signal_or_the_timer() {
         let (main, waiter) = (0x1000, 0x2000);

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/volamos-core", "crates/volamos"]
+members = ["crates/volamos-core", "crates/volamos", "crates/volamos-ppc"]
 
 [workspace.package]
 edition = "2024"
@@ -10,6 +10,7 @@ authors = ["Simon Dick"]
 
 [workspace.dependencies]
 volamos-core = { path = "crates/volamos-core" }
+volamos-ppc = { path = "crates/volamos-ppc" }
 
 [profile.release]
 lto = true

@@ -1380,6 +1380,12 @@ impl ShadowMap {
         });
     }
 
+    /// [`Self::promote_unaddressable_to_uninit`] for a PowerPC stack that has
+    /// grown over this range: see `crate::ppcrun`'s `checks`.
+    pub(crate) fn revive_stack(&mut self, addr: u32, len: u32) {
+        self.promote_unaddressable_to_uninit(addr, len);
+    }
+
     /// The current [`ShadowState`] of `addr`, or [`ShadowState::Valid`]
     /// if `addr` is out of range -- out-of-range guest addresses are
     /// already handled (as reading `0`/dropping the write) by
@@ -1554,6 +1560,12 @@ impl ShadowMap {
         // `push_violation`'s `bool` is for the per-byte access loops in
         // `check_read`/`check_write`; a return-address check is one whole
         // access already, so there is nothing here to short-circuit.
+    }
+
+    /// [`Self::check_return`]'s report, for PowerPC code: `slot` had the
+    /// return address `expected`, and has `actual`.
+    pub(crate) fn return_address_overwritten(&self, slot: u32, expected: u32, actual: u32) {
+        self.record_return_corruption(slot, expected, actual);
     }
 
     /// Shared dedup/cap logic for [`Self::record`]/[`Self::

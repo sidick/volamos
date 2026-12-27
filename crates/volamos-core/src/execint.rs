@@ -119,6 +119,7 @@ use crate::cpu::{AddressRegister, Cpu, DataRegister};
 use crate::dispatch::{DispatchError, EXEC_LIBRARY_BASE, HandlerContext, LibraryTable};
 use crate::lvos::exec::EXEC_LVOS;
 use crate::memory::AddressSpace;
+use crate::taskswitch::Retry;
 
 /// `ln_Type` offset within `struct Node`.
 const LN_TYPE: u32 = 8;
@@ -211,7 +212,9 @@ pub(crate) struct SoftInts {
     /// saved while a drain is in progress and put back after it, so an
     /// interrupt run on the way out of a library call can't disturb its
     /// result. `Some` is also the "a drain is already running" flag.
-    saved: Option<[u32; 6]>,
+    ///
+    /// With the task whose stack the handlers run on.
+    saved: Option<(u32, [u32; 6])>,
     /// Why a node queued from a message port couldn't be (a `NULL`
     /// `is_Code`, an out-of-range `ln_Pri`): delivering a message has no
     /// way to fail, so it is reported by the next [`run_pending_softints`].
@@ -351,13 +354,14 @@ pub(crate) fn run_pending_softints<C: Cpu + 'static>(
     {
         return Ok(());
     }
-    softints.saved = Some(SAVED_REGS.map(|(address, n)| {
+    let saved = SAVED_REGS.map(|(address, n)| {
         if address {
             ctx.cpu.address_register(AddressRegister(n))
         } else {
             ctx.cpu.data_register(DataRegister(n))
         }
-    }));
+    });
+    softints.saved = Some((ctx.current_task, saved));
     drain_step(ctx)
 }
 
@@ -370,11 +374,18 @@ pub(crate) fn run_pending_softints<C: Cpu + 'static>(
 /// drain returns to. `Ok(false)` when nothing is waiting, and the call
 /// goes on to block; on `Ok(true)` it must return at once, without
 /// touching any register.
+///
+/// For a call from PowerPC code the run loop does it, before that code goes on
+/// with the call again ([`crate::ppcrun::run_softints`]).
 pub(crate) fn retry_after_softints<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<bool, DispatchError> {
     if !softints_pending(&ctx.tasks.softints) {
         return Ok(false);
+    }
+    if ctx.retry() == Retry::InPowerPc {
+        ctx.ppc.call_again(ctx.current_task, ctx.trap_pc);
+        return Ok(true);
     }
     let sp = ctx.cpu.address_register(AddressRegister(7)).wrapping_sub(4);
     ctx.mem.write_u32(sp, ctx.trap_pc);
@@ -382,6 +393,16 @@ pub(crate) fn retry_after_softints<C: Cpu + 'static>(
     ctx.tasks.note_retry(ctx.trap_pc);
     run_pending_softints(ctx)?;
     Ok(true)
+}
+
+impl SoftInts {
+    /// `task` is removed. If the handlers run on its stack, the one that does
+    /// is over with it, and the others are left for the next task.
+    pub(crate) fn forget_task(&mut self, task: u32) {
+        if self.saved.is_some_and(|(drains, _)| drains == task) {
+            self.saved = None;
+        }
+    }
 }
 
 /// Whether a software interrupt is waiting for [`run_pending_softints`].
@@ -404,7 +425,7 @@ fn drain_step<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
         .rev()
         .find_map(VecDeque::pop_front);
     let Some(node) = next else {
-        if let Some(saved) = ctx.tasks.softints.saved.take() {
+        if let Some((_, saved)) = ctx.tasks.softints.saved.take() {
             for ((address, n), value) in SAVED_REGS.into_iter().zip(saved) {
                 if address {
                     ctx.cpu.set_address_register(AddressRegister(n), value);
@@ -413,6 +434,7 @@ fn drain_step<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
                 }
             }
         }
+        ctx.ppc.softints_done(ctx.current_task);
         return Ok(());
     };
 

@@ -55,6 +55,13 @@
 //! collection of object modules for a linker to pull from, not something
 //! `LoadSeg` ever sees).
 //!
+//! A `HUNK_END` before a hunk's body, alone or after such blocks, is ignored:
+//! gcc's linker for WarpOS gives the compilers' ident strings a `HUNK_DEBUG`
+//! and a `HUNK_END` of their own, between two hunks (issue #709). `LoadSeg` of
+//! Kickstart 2.05, 3.0, 3.1 and 3.2 loads these files, tested with the block
+//! before the first hunk, between two and after the last. What it doesn't take
+//! is a relocation block after the `HUNK_END`, which fails here too.
+//!
 //! Only `HUNK_NAME` is discarded outright (see [`skip_metadata_block`]).
 //! `HUNK_DEBUG` and `HUNK_SYMBOL` are *captured*, not discarded -- their
 //! raw bytes go into [`Hunk::debug_blocks`]/[`Hunk::symbol_blocks`]
@@ -1332,6 +1339,12 @@ fn parse_node(r: &mut Reader<'_>) -> Result<(HeaderInfo, Vec<Hunk>), LoadError> 
                 skip_metadata_block(r, candidate)?;
                 continue;
             }
+            if candidate == HUNK_END {
+                // The blocks before it are no hunk's: see the module docs.
+                debug_blocks.clear();
+                symbol_blocks.clear();
+                continue;
+            }
             break candidate;
         };
         // Memory-flag bits (see HUNK_SIZE_FLAGS_MASK's doc) apply to
@@ -2411,7 +2424,82 @@ mod tests {
         assert_eq!(file.hunks[0].data, 0x4E71_4E71u32.to_be_bytes());
     }
 
-    /// Same as above but with a leading `HUNK_SYMBOL` block containing
+    /// A `HUNK_END` that ends no hunk, alone or after blocks of its own, is
+    /// ignored wherever it is, as by `LoadSeg`. Those blocks are no hunk's.
+    #[test]
+    fn a_hunk_end_before_a_hunk_body_is_ignored() {
+        let nothing = |_: &mut Vec<u8>| {};
+        let debug = |buf: &mut Vec<u8>| push_debug_block(buf, 3);
+        let symbols = |buf: &mut Vec<u8>| push_symbol_block(buf, &["gcc"]);
+        let blocks: [fn(&mut Vec<u8>); 3] = [nothing, debug, symbols];
+        for (n, block) in blocks.iter().enumerate() {
+            for place in 0..=3 {
+                let mut buf = Vec::new();
+                for word in [HUNK_HEADER, 0, 3, 0, 2, 1, 2, 1] {
+                    push_u32(&mut buf, word);
+                }
+                let bodies: [&[u32]; 3] = [
+                    &[HUNK_CODE, 1, 0x4E71_4E71],
+                    &[HUNK_BSS, 2],
+                    &[HUNK_DATA, 1, 0x1234_5678],
+                ];
+                for (hunk, body) in bodies.into_iter().enumerate() {
+                    if hunk == place {
+                        block(&mut buf);
+                        push_u32(&mut buf, HUNK_END);
+                    }
+                    for &word in body {
+                        push_u32(&mut buf, word);
+                    }
+                    push_u32(&mut buf, HUNK_END);
+                }
+                if place == 3 {
+                    block(&mut buf);
+                    push_u32(&mut buf, HUNK_END);
+                }
+                let file = parse(&buf).unwrap_or_else(|e| panic!("block {n} at {place}: {e}"));
+                let kinds: Vec<_> = file.hunks.iter().map(|hunk| hunk.kind).collect();
+                assert_eq!(kinds, [HunkKind::Code, HunkKind::Bss, HunkKind::Data]);
+                assert_eq!(file.hunks[2].data, 0x1234_5678u32.to_be_bytes());
+                for hunk in &file.hunks {
+                    assert!(hunk.debug_blocks.is_empty() && hunk.symbol_blocks.is_empty());
+                }
+            }
+        }
+    }
+
+    /// `LoadSeg` fails with `ERROR_FILE_NOT_OBJECT` then.
+    #[test]
+    fn a_relocation_block_after_the_hunk_end_is_rejected() {
+        let mut buf = Vec::new();
+        for word in [HUNK_HEADER, 0, 2, 0, 1, 1, 1, HUNK_CODE, 1, 0, HUNK_END] {
+            push_u32(&mut buf, word);
+        }
+        push_debug_block(&mut buf, 3);
+        for word in [
+            HUNK_RELOC32,
+            1,
+            1,
+            0,
+            0,
+            HUNK_END,
+            HUNK_DATA,
+            1,
+            0,
+            HUNK_END,
+        ] {
+            push_u32(&mut buf, word);
+        }
+        assert!(matches!(
+            parse(&buf),
+            Err(LoadError::ExpectedHunkBody {
+                hunk_index: 1,
+                found: HUNK_RELOC32
+            })
+        ));
+    }
+
+    /// As [`skips_leading_debug_block_before_hunk_body`], with a `HUNK_SYMBOL` block containing
     /// real named entries (not just the empty/terminator-only case),
     /// exercising the NUL-terminated-list parsing rather than a single
     /// count-prefixed block.

@@ -987,6 +987,122 @@ the interface-changing, route and Roadshow data calls, and the packet-level
 `bpf_*` and `mbuf_*` ones; [#604](https://github.com/sidick/volamos/issues/604)
 lists what is missing.
 
+## powerpc.library
+
+Off unless asked for: [`--ppc`](CLI-Reference.md#-ppcemu68warposoff) gives the
+guest `powerpc.library`, the WarpOS API, and without it `OpenLibrary` fails, as
+on an Amiga with no PowerPC. It is unfinished
+([#709](https://github.com/sidick/volamos/issues/709)). PowerPC code runs, with
+floating point, and is preempted like any other task. A call that is missing
+stops the program with an error that names it.
+
+Floating point gives a real PowerPC's results to the last bit, in all four
+rounding modes and with the exception flags in FPSCR. An enabled exception does
+not interrupt the program. `fsqrt` works, as in Emu68, though a G3 or 604e has
+none, and the estimates (`fres`, `frsqrte`) are more exact than a real
+processor's.
+
+`--ppc` also gives the guest a `warp.library`, version 5.1, as PiStorm's library
+does: some programs, such as the WarpDT datatypes, open it to see that WarpOS is
+there. That is all it is for: a call to one of its functions stops the program
+with an error.
+
+Both libraries are used even if `LIBS:` has files of those names, which would
+look for a PowerPC card. Only `--libs-dir`
+puts a file in their place.
+
+From 68k code:
+
+- `RunPPC`: with registers and stack arguments, `PPF_LINEAR`, and a library
+  function in `PP_OFFSET`. Not `PPF_THROW`. The PowerPC stack is as large as the
+  68k's, and at least 512 KiB, as with PiStorm's library.
+- `RunPPC` with `PPF_ASYNC`, and `WaitForPPC`: the PowerPC code runs beside the
+  68k's, in turns of a millisecond, whatever the priorities. `Forbid()` and
+  `Disable()` don't hold it off, so a loop inside one that waits for it ends.
+  If it calls `Run68K`, that is done during `WaitForPPC`, as WarpOS documents.
+  Another `RunPPC` before that gives `PPERR_ASYNCERR`, and a `WaitForPPC` with
+  nothing to wait for `PPERR_WAITERR`.
+- `GetCPU`: the PowerPC it looks like, a G3 with Emu68's own bit, or with
+  `--ppc=warpos` a 604e.
+- `AllocVec32`/`FreeVec32`: memory on a 32-byte boundary.
+- `CreatePPCTask`: as `CreateTaskPPC` below.
+- `GetPPCState`: whether there are PowerPC tasks (a process keeps its own after
+  its first `RunPPC`), and whether one is running or ready to.
+- `SetCache68K`: the 68k's cache state, as exec's `CacheControl` and
+  `CacheClearE` keep it. The address range is ignored.
+- `SPrintF68K`: to stderr, like exec's `RawPutChar`.
+- `PowerDebugMode`: accepted, and changes nothing.
+
+From PowerPC code:
+
+- `Run68K`: a 68k function or an Amiga library's, which may use `RunPPC`
+  itself. `PP_FREGS` go to and from the FPU if there is one
+  ([`--fpu`](CLI-Reference.md#-fpu-no-fpu)). With `PPF_ASYNC`, and `WaitFor68K`,
+  the 68k function runs beside the PowerPC code, by the same rules as `RunPPC`.
+- `FindTaskPPC`, `FindTaskByID`: the caller's own task or one by name, or by
+  number. `tp_Msgport` and the times in the structure are 0.
+- `CreateTaskPPC`: a task of its own, with a stack of at least 64 KiB. All
+  PowerPC tasks take turns: priorities, NICE values and `TASKATTR_ATOMIC` are
+  only noted (`SetTaskPriPPC`, `SetNiceValue`), and `SetScheduling` changes
+  nothing. Its 68k calls are made by a process, `NAME_68K`, which is there from
+  the start, with the creator's directories and with `NIL:` as its input and
+  output: pass file handles on to it. The end of the program ends its tasks.
+- `DeleteTaskPPC`: for the caller itself or another, if `CreateTaskPPC` made it.
+  `TASKATTR_NOTIFYMSG`'s message is replied to when a task is gone.
+- `SnoopTask`, `EndSnoopTask`: callbacks for tasks that start and end. None for
+  the end of a process that has used `RunPPC`.
+- `AllocSignalPPC`, `FreeSignalPPC`, `SetSignalPPC`, `SignalPPC`, `Signal68K`,
+  `WaitPPC`, `WaitTime`: a process and its PowerPC task share their signals,
+  Ctrl-C too, but for the first twelve. A signal can go to either of the two
+  structures, also with exec's `Signal`. A wait that nothing can end stops the
+  program.
+- Semaphores (`InitSemaphorePPC`, `FreeSemaphorePPC`, `AddSemaphorePPC`,
+  `AddUniqueSemaphorePPC`, `RemSemaphorePPC`, `FindSemaphorePPC`,
+  `ObtainSemaphorePPC`, `ObtainSemaphoreSharedPPC`, `AttemptSemaphorePPC`,
+  `AttemptSemaphoreSharedPPC`, `TrySemaphorePPC`, `ReleaseSemaphorePPC`):
+  releasing one the caller doesn't have stops the program.
+- `ChangeStack`: moves the frames in use to a larger stack. The old one stays
+  until the task ends.
+- Message ports (`CreateMsgPortPPC`, `DeleteMsgPortPPC`, `AddPortPPC`,
+  `AddUniquePortPPC`, `RemPortPPC`, `FindPortPPC`, `WaitPortPPC`) and messages
+  (`PutMsgPPC`, `PutPublicMsgPPC`, `GetMsgPPC`, `ReplyMsgPPC`,
+  `SetReplyPortPPC`).
+- Messages between the processors (`AllocXMsgPPC`, `FreeXMsgPPC`, `PutXMsgPPC`,
+  and `AllocXMsg`, `FreeXMsg`, `PutXMsg` for the 68k): either side can free
+  them, and one under way stays when its sender ends.
+- `LockTaskList`/`UnLockTaskList`: a list of the PowerPC tasks. While it is
+  locked, a process that needs a new one waits, and one that ends stays on it.
+- `AllocVecPPC`, `FreeVecPPC`, `FreeAllMem`, `CreatePoolPPC`, `DeletePoolPPC`,
+  `AllocPooledPPC`, `FreePooledPPC`: what a task leaves is freed when it ends.
+  The cache, protection and `MEMF_BAT` flags change nothing. Freeing what isn't
+  a block of that kind stops the program, and so does a wrong size for
+  `FreePooledPPC`, though 0 stands for the right one.
+- Lists (`InsertPPC`, `AddHeadPPC`, `AddTailPPC`, `RemovePPC`, `RemHeadPPC`,
+  `RemTailPPC`, `EnqueuePPC`, `FindNamePPC`, `NewListPPC`), tags
+  (`FindTagItemPPC`, `GetTagDataPPC`, `NextTagItemPPC`), time (`GetSysTimePPC`,
+  `AddTimePPC`, `SubTimePPC`, `CmpTimePPC`) and `CopyMemPPC`: as the 68k
+  functions they mirror.
+- `GetInfo`: the CPU of `GetCPU`, a bus of 100 MHz, 0 for the CPU's clock, both
+  caches on, no page table. `GetHALInfo`: no alignment exceptions.
+- `RawDoFmtPPC`, with a PowerPC procedure, a buffer or neither, and `SPrintF`,
+  to stderr.
+- `SetCache`, `ChangeMMU`, `SetExcMMU`, `ClearExcMMU`: accepted, and change
+  nothing.
+
+- `Super`, `User`: in supervisor mode, `mfmsr` works, and `mfspr` of HID0 and
+  HID1 gives 0. Any other instruction only a supervisor has stops the program.
+- `IsExceptionMode`: never.
+
+Exceptions (`SetExcHandler`, `SetExceptPPC`, `SetHardware`,
+`CausePPCInterrupt` and others) are still missing. PowerPC code that crashes
+stops the program, with its registers.
+
+### PowerUP programs
+
+Programs for phase5's `ppc.library` are ELF files, which volamos doesn't load
+itself. But Frank Wille's emulation of that library under WarpOS runs, and
+starts them: see [Examples](Examples.md#powerup-programs).
+
 ## timer.device
 
 Real time-arithmetic (`AddTime`/`SubTime`/`CmpTime`/`ReadEClock`/

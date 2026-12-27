@@ -665,12 +665,16 @@ pub(crate) const LIB_NODE_TYPE_OFFSET: u32 = 8;
 /// `lib_NegSize`'s byte offset within `struct Library`: `struct Node`
 /// (14 bytes) + `lib_Flags`/`lib_pad` (1 each) = 16.
 const LIB_NEGSIZE_OFFSET: u32 = 16;
+/// Byte offset of `struct Library.lib_PosSize`.
+const LIB_POSSIZE_OFFSET: u32 = 18;
 /// `lib_Version`'s byte offset within `struct Library`: `struct Node`
 /// (14 bytes) + `lib_Flags`/`lib_pad` (1 each) + `lib_NegSize`/
 /// `lib_PosSize` (2 each) = 20.
 const LIB_VERSION_OFFSET: u32 = 20;
 /// `lib_Revision` immediately follows `lib_Version`.
 const LIB_REVISION_OFFSET: u32 = 22;
+/// Byte offset of `struct Library.lib_IdString`.
+const LIB_IDSTRING_OFFSET: u32 = 24;
 /// `sizeof(struct Library)` (NDK `exec/libraries.h`): 14 (`Node`) + 2
 /// (`lib_Flags`/`lib_pad`) + 2 + 2 (`lib_NegSize`/`lib_PosSize`) + 2 + 2
 /// (`lib_Version`/`lib_Revision`) + 4 (`lib_IdString`) + 4 (`lib_Sum`) +
@@ -815,6 +819,8 @@ pub(crate) const CHIP_MEMHEADER_ADDR: u32 = EXEC_LIBRARY_BASE + 0x2C0;
 /// real, walkable public semaphore list here, same reasoning as
 /// `LibList` above.
 pub(crate) const EXEC_BASE_SEMAPHORELIST_OFFSET: u32 = 532;
+/// The size of a `struct List`, the type and pad bytes included.
+const EXEC_LIST_SIZE: u32 = 14;
 
 /// Byte offset of `ExecBase.VBlankFrequency` (`UBYTE`) from
 /// [`EXEC_LIBRARY_BASE`]; `PowerSupplyFrequency` follows at +1. See
@@ -976,6 +982,11 @@ pub const CONTINUATION_STUB_ADDR: u32 = 0x0504;
 /// same 4). Checked once per [`crate::backend`] check batch, so the
 /// slice can run a little long, never short.
 pub(crate) const QUANTUM: std::time::Duration = std::time::Duration::from_millis(80);
+
+/// The same while a task on the other processor waits, the 68k or the PowerPC
+/// ([`crate::taskswitch`]'s "Two processors"): on a real machine it wouldn't
+/// wait at all, and each may be spinning until the other has done something.
+pub(crate) const OTHER_PROCESSOR_QUANTUM: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// How often a run with more than one task looks at the host break flag
 /// while the guest runs without trapping (see [`Runtime::quantum_end`]'s
@@ -1322,6 +1333,49 @@ pub struct HandlerContext<'a, C: Cpu> {
     /// Set by `ColdReboot` ([`crate::exectask`]): the run ends as a reset
     /// would end it. See [`Runtime::cold_rebooted`].
     pub cold_reboot: &'a mut bool,
+    /// The PowerPC side of each process that has one, and its registers
+    /// ([`crate::ppcrun`]). Always here, and empty without `--ppc`.
+    pub ppc: &'a mut crate::ppcrun::PpcRuntime,
+}
+
+/// The [`HandlerContext`] of a call at `$pc` for the running task, made of
+/// [`Runtime`]'s fields. A macro, as a method would borrow all of `$runtime`.
+macro_rules! handler_context {
+    ($runtime:ident, $out:expr, $pc:expr, $call_detail:ident) => {
+        HandlerContext {
+            cpu: &mut $runtime.cpu,
+            mem: &mut $runtime.mem,
+            out: $out,
+            heap: &mut $runtime.heap,
+            registry: &mut $runtime.registry,
+            pc: $pc,
+            trap_pc: $pc,
+            tasks: &mut $runtime.tasks,
+            dos: &mut $runtime.dos,
+            current_task: $runtime.task,
+            call_detail: &mut $call_detail,
+            continuations: &mut $runtime.continuations,
+            bsdsocket: &mut $runtime.bsdsocket,
+            intuition: &mut $runtime.intuition,
+            timers: &mut $runtime.timers,
+            devices: &$runtime.devices,
+            disks: &mut $runtime.disks,
+            cold_reboot: &mut $runtime.cold_reboot,
+            ppc: &mut $runtime.ppc,
+        }
+    };
+}
+
+impl<C: Cpu> HandlerContext<'_, C> {
+    /// How the running task, if it blocks in this call, gets back to it: for
+    /// the scheduler's `block_current_on_*`.
+    pub(crate) fn retry(&self) -> crate::taskswitch::Retry {
+        if self.ppc.runs(self.current_task) {
+            crate::taskswitch::Retry::InPowerPc
+        } else {
+            crate::taskswitch::Retry::At(self.trap_pc)
+        }
+    }
 }
 
 /// A host-side implementation of one AmigaOS library call.
@@ -1390,6 +1444,37 @@ pub struct CallInfo {
     /// recurring need during the empirical-corpus work (see
     /// `docs/plan.md`'s Phase 3 notes).
     pub detail: Option<String>,
+    /// For a call from PowerPC code. Not in `detail`, which is `--snoop`'s
+    /// too.
+    pub ppc: Option<PpcCallInfo>,
+}
+
+/// What [`CallInfo`] has more of a call from PowerPC code (issue #739).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PpcCallInfo {
+    /// `r4` and up, of which the first `count` are the arguments.
+    pub registers: [u32; 4],
+    pub count: usize,
+    /// `None` too if the call hasn't come back yet: it waits, and is made
+    /// again when it can go on, or it runs other code first.
+    pub result: Option<u32>,
+    /// Where the call comes back to.
+    pub caller: u32,
+}
+
+impl fmt::Display for PpcCallInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("(")?;
+        for (n, value) in self.registers[..self.count].iter().enumerate() {
+            let comma = if n == 0 { "" } else { ", " };
+            write!(f, "{comma}{value:#x}")?;
+        }
+        f.write_str(")")?;
+        if let Some(result) = self.result {
+            write!(f, " = {result:#x}")?;
+        }
+        write!(f, ", from {:#010x}", self.caller)
+    }
 }
 
 impl fmt::Display for CallInfo {
@@ -1399,6 +1484,9 @@ impl fmt::Display for CallInfo {
             "{}({:+}) -> {}",
             self.library, self.lvo, self.handler_name
         )?;
+        if let Some(ppc) = &self.ppc {
+            write!(f, "{ppc}")?;
+        }
         if let Some(detail) = &self.detail {
             write!(f, " [{detail}]")?;
         }
@@ -1715,6 +1803,18 @@ impl<C: Cpu> LibraryTable<C> {
         slot
     }
 
+    /// `library/Function` for the function at `lvo` of the library at `base`,
+    /// or `library(lvo)` when its name isn't known. `None` for a base that
+    /// isn't one of this table's libraries.
+    fn describe_function(&self, base: u32, lvo: i32) -> Option<String> {
+        let (library, _) = self.bases.iter().find(|&(_, &b)| b == base)?;
+        let table = self.tables.get(&base);
+        Some(match table.and_then(|table| find_by_lvo(table, lvo)) {
+            Some(function) => format!("{library}/{}", function.name),
+            None => format!("{library}({lvo})"),
+        })
+    }
+
     /// Convenience wrapper around [`LibraryTable::register`] that looks up
     /// `name`'s LVO in `table` (an [`LvoEntry`] table, e.g.
     /// [`crate::lvos::dos::DOS_LVOS`]) instead of requiring the caller to
@@ -1887,6 +1987,7 @@ impl<C: Cpu> LibraryTable<C> {
             lvo: entry.lvo,
             handler_name: entry.handler_name.clone(),
             detail: None,
+            ppc: None,
         };
 
         // Dispatch accounting for `--clock-mhz`'s exit report (issue
@@ -2085,6 +2186,13 @@ impl LibraryRegistry {
         });
     }
 
+    /// Registers a library that has a version, as a real one, and vectors that
+    /// are all [`FAKE_LIB_SLOT`].
+    fn register_stand_in(&mut self, name: &str, base: u32, size: u32) {
+        self.register_fake(name, base, size);
+        self.register_real(name, base);
+    }
+
     /// Records a newly `LoadSeg`ed-and-`InitResident`ed library base
     /// ([`crate::execlib`]'s L3 open state machine, on a successful
     /// `initFunc`) -- both in `known` (so [`Self::lookup`] returns
@@ -2160,6 +2268,13 @@ impl LibraryRegistry {
         }
     }
 
+    /// The name of the loaded library whose own base `base` is, or one its
+    /// Open returned.
+    pub(crate) fn loaded_library_of(&self, base: u32) -> Option<&str> {
+        self.loaded_library_by_base(base)
+            .or_else(|| self.opener_bases.get(&base).map(String::as_str))
+    }
+
     /// The name of the loaded library that a `CloseLibrary` of `base`
     /// closes: the library's own base, or a per-opener base its Open
     /// returned. A per-opener base is forgotten, since it is being closed.
@@ -2191,16 +2306,22 @@ impl LibraryRegistry {
 /// consumes it; there's no scenario where it needs to run again.
 type Continuation<C> = Box<dyn FnOnce(&mut HandlerContext<'_, C>) -> Result<(), DispatchError>>;
 
-/// One pending entry: the continuation itself, plus whether
-/// [`Runtime::run`]'s generic post-dispatch epilogue must be skipped once
-/// it finishes. `true` for anything pushed via [`ContinuationStack::
-/// trampoline_now`] (the caller already set `pc`/`sp` to the exact
-/// correct resume state itself, with nothing meaningful left on the
-/// guest stack for a "pop into `pc`" to find); `false` for
-/// [`ContinuationStack::trampoline`] (the whole point there *is* the
-/// generic epilogue's pop, to unwind back to whatever pushed
-/// `subroutine_entry`, or to a further chained trampoline).
-type PendingEntry<C> = (bool, u32, Continuation<C>);
+/// One trampolined call waiting to return, in [`ContinuationStack`].
+struct PendingEntry<C: Cpu> {
+    /// Whether [`Runtime::run`]'s post-dispatch epilogue is skipped after the
+    /// continuation: `true` for [`ContinuationStack::trampoline_now`], whose
+    /// caller has set `pc` and `sp` itself, with nothing on the guest stack to
+    /// return to. [`ContinuationStack::trampoline`] is there for that return.
+    skip_epilogue: bool,
+    /// See [`ContinuationStack::owner`].
+    owner: u32,
+    /// [`ContinuationStack::pushes`] after this one: later calls have a
+    /// higher number.
+    number: u64,
+    /// `A7` before the call, and so again when it returns.
+    sp: u32,
+    continuation: Continuation<C>,
+}
 
 /// The trampoline primitive (library/device-loading plan §2.1, phase
 /// "L2"): lets a [`LibraryHandler`] run an arbitrary guest subroutine --
@@ -2370,15 +2491,31 @@ impl<C: Cpu> ContinuationStack<C> {
         }
     }
 
-    /// Removes and returns the newest pending continuation `task` pushed
-    /// (and its epilogue-skip flag), leaving other tasks' entries alone.
-    fn pop_for(&mut self, task: u32) -> Option<(bool, Continuation<C>)> {
+    /// Removes and returns the pending continuation of `task` for the call
+    /// that returns with its stack pointer at `sp`, leaving other tasks'
+    /// entries alone.
+    ///
+    /// That is the newest, unless the code in the newer ones was left without
+    /// returning: a command that `RunCommand` started exits from inside a
+    /// hook by going back to `pr_ReturnAddr`, or a `longjmp` does the like.
+    /// Those are over then, and are dropped. If none was made at `sp`, it is
+    /// the newest: some code returns with its stack pointer elsewhere.
+    fn pop_for(&mut self, task: u32, sp: u32) -> Option<PendingEntry<C>> {
+        let of_task = |entry: &PendingEntry<C>| entry.owner == task;
         let index = self
             .pending
             .iter()
-            .rposition(|(_, owner, _)| *owner == task)?;
-        let (skip_epilogue, _, continuation) = self.pending.remove(index);
-        Some((skip_epilogue, continuation))
+            .rposition(|entry| of_task(entry) && entry.sp == sp)
+            .or_else(|| self.pending.iter().rposition(of_task))?;
+        let entry = self.pending.remove(index);
+        self.pending
+            .retain(|other| other.owner != task || other.number < entry.number);
+        Some(entry)
+    }
+
+    /// The number of the last trampoline pushed: see [`PendingEntry::number`].
+    pub(crate) fn last_number(&self) -> u64 {
+        self.pushes
     }
 
     /// Drops every pending continuation `task` pushed: the task has ended
@@ -2388,7 +2525,7 @@ impl<C: Cpu> ContinuationStack<C> {
     /// `CreateTask` very likely reuses the freed TCB -- and its closure
     /// would run against that task (issue #461).
     pub(crate) fn drop_owned_by(&mut self, task: u32) {
-        self.pending.retain(|(_, owner, _)| *owner != task);
+        self.pending.retain(|entry| entry.owner != task);
     }
 
     /// Sets the task that continuations pushed from now on belong to --
@@ -2406,7 +2543,7 @@ impl<C: Cpu> ContinuationStack<C> {
     /// Whether `task` has a trampolined call in progress: a `tc_Switch`
     /// hook, a software interrupt, a callback into guest code.
     pub(crate) fn has_pending_for(&self, task: u32) -> bool {
-        self.pending.iter().any(|entry| entry.1 == task)
+        self.pending.iter().any(|entry| entry.owner == task)
     }
 
     /// Asks the post-dispatch epilogue to leave `pc` and `sp` alone this
@@ -2435,7 +2572,8 @@ impl<C: Cpu> ContinuationStack<C> {
         F: FnOnce(&mut HandlerContext<'_, C>) -> Result<(), DispatchError> + 'static,
     {
         self.pushes += 1;
-        let sp = cpu.address_register(AddressRegister(7));
+        let entry_sp = cpu.address_register(AddressRegister(7));
+        let sp = entry_sp;
         // Push CONTINUATION_STUB_ADDR first (deeper on the stack) so it's
         // what the subroutine's own `rts` pops once it has consumed its
         // own local pushes -- see this type's "Mechanism" doc.
@@ -2447,8 +2585,13 @@ impl<C: Cpu> ContinuationStack<C> {
         mem.write_u32(sp, subroutine_entry);
         cpu.set_address_register(AddressRegister(7), sp);
 
-        self.pending
-            .push((false, self.owner, Box::new(continuation)));
+        self.pending.push(PendingEntry {
+            skip_epilogue: false,
+            owner: self.owner,
+            number: self.pushes,
+            sp: entry_sp,
+            continuation: Box::new(continuation),
+        });
     }
 
     /// Like [`Self::trampoline`], but for a caller that is *not* a
@@ -2472,14 +2615,20 @@ impl<C: Cpu> ContinuationStack<C> {
         F: FnOnce(&mut HandlerContext<'_, C>) -> Result<(), DispatchError> + 'static,
     {
         self.pushes += 1;
-        let sp = cpu.address_register(AddressRegister(7));
+        let entry_sp = cpu.address_register(AddressRegister(7));
+        let sp = entry_sp;
         let sp = sp.wrapping_sub(4);
         mem.write_u32(sp, CONTINUATION_STUB_ADDR);
         cpu.set_address_register(AddressRegister(7), sp);
         cpu.set_pc(subroutine_entry);
 
-        self.pending
-            .push((true, self.owner, Box::new(continuation)));
+        self.pending.push(PendingEntry {
+            skip_epilogue: true,
+            owner: self.owner,
+            number: self.pushes,
+            sp: entry_sp,
+            continuation: Box::new(continuation),
+        });
     }
 }
 
@@ -2494,11 +2643,14 @@ fn continuation_stub_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<
     // The newest entry the *task that hit the stub* pushed -- not simply
     // the newest, which may belong to a task that switched away
     // mid-trampoline (see `ContinuationStack::owner`).
-    let Some((skip_epilogue, continuation)) = ctx.continuations.pop_for(ctx.current_task) else {
+    let sp = ctx.cpu.address_register(AddressRegister(7));
+    let Some(entry) = ctx.continuations.pop_for(ctx.current_task, sp) else {
         return Err(DispatchError::EmptyContinuationStack { pc: ctx.pc });
     };
-    let result = continuation(ctx);
-    ctx.continuations.skip_epilogue = skip_epilogue;
+    ctx.ppc
+        .drop_calls_after(ctx.tasks, ctx.current_task, entry.number);
+    let result = (entry.continuation)(ctx);
+    ctx.continuations.skip_epilogue = entry.skip_epilogue;
     result
 }
 
@@ -2658,8 +2810,17 @@ fn open_library_common<C: Cpu>(
     // (issue #553): `LIBS:dos.library` is the built-in one, and `DOS.library`
     // is none.
     let built_in_only = is_built_in_only_library(name);
-    let name = if built_in_only {
-        crate::execlib::leaf_name(name)
+    // So are `--ppc`'s two, but for `--libs-dir`: a file of theirs is for a
+    // PowerPC card.
+    let leaf = crate::execlib::leaf_name(name);
+    let for_powerpc = [
+        crate::powerpc::POWERPC_LIBRARY,
+        crate::powerpc::WARP_LIBRARY,
+    ]
+    .contains(&leaf)
+        && ctx.registry.lookup(leaf).is_some();
+    let name = if built_in_only || for_powerpc {
+        leaf
     } else {
         name
     };
@@ -2694,7 +2855,7 @@ fn open_library_common<C: Cpu>(
         }
         if ctx
             .tasks
-            .block_current_on_load(ctx.cpu, ctx.mem, ctx.trap_pc)
+            .block_current_on_load(ctx.cpu, ctx.mem, ctx.retry())
             .is_ok()
         {
             return Ok(());
@@ -2957,13 +3118,19 @@ fn fake_lib_vector_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
         Some((name, lvo)) => (name.to_string(), lvo),
         None => ("<unresolved fake library>".to_string(), 0),
     };
+    let message = if library == crate::powerpc::WARP_LIBRARY {
+        "this library is only here to be opened, as a sign of WarpOS; none of its functions is \
+         emulated"
+    } else {
+        "call into an auto-created fake library (OpenLibrary of a library name this \
+         runtime doesn't implement); this vector isn't emulated"
+    };
+    let message = message.to_string();
     Err(DispatchError::HandlerFailed {
         library,
         lvo,
         handler_name: "<unimplemented>".to_string(),
-        message: "call into an auto-created fake library (OpenLibrary of a library name this \
-                  runtime doesn't implement); this vector isn't emulated"
-            .to_string(),
+        message,
     })
 }
 
@@ -3285,6 +3452,12 @@ pub struct Runtime<C: Cpu> {
     /// exists regardless of whether [`Self::enable_bsdsocket`] was ever
     /// called.
     bsdsocket: BsdSocketState,
+    /// The PowerPC beside `cpu` (`--ppc`, [`crate::ppcrun`]).
+    ppc: crate::ppcrun::PpcRuntime,
+    /// What the functions PowerPC code can call do. Empty without `--ppc`.
+    ppc_calls: Vec<crate::ppcrun::PpcCall<C>>,
+    /// See [`Self::failed_powerpc_registers`].
+    powerpc_failed: bool,
     /// Host-side `intuition.library` state -- see
     /// [`HandlerContext::intuition`]'s doc.
     intuition: crate::intuition::IntuitionState,
@@ -3371,7 +3544,10 @@ pub struct Runtime<C: Cpu> {
     /// so this sees the same real-time picture that check does (including
     /// after a `StackSwap`). Empty unless [`Self::enable_stack_report`]
     /// was called. See [`Self::stack_usage_report`].
-    stack_usage: BTreeMap<u32, StackUsageEntry>,
+    ///
+    /// The other half of the key, the upper bound and whether it is a PowerPC
+    /// stack, is for a block that is freed and then used for another stack.
+    stack_usage: BTreeMap<(u32, u32, bool), StackUsageEntry>,
     /// The `BPTR` seglist [`Self::load_top_level_program`] loaded, `0`
     /// before it ran: [`Self::start_as_workbench`] hands it to the
     /// program as `sm_Segment`.
@@ -3391,6 +3567,20 @@ pub struct Runtime<C: Cpu> {
     /// which is how its segments are found again
     /// ([`Runtime::exempt_cpu_library_from_sanitizer`]).
     cpu_library_name: Option<String>,
+}
+
+/// How often one place in the program has called the other processor, as
+/// reported by [`Runtime::powerpc_switches`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerPcSwitch {
+    pub call: crate::ppcrun::SwitchCall,
+    /// The address of the instruction that makes the call.
+    pub caller: u32,
+    /// What it runs there: the address of the code, or of a library's vector.
+    pub target: u32,
+    /// The function's name, if that is a library's.
+    pub function: Option<String>,
+    pub count: u64,
 }
 
 /// One distinct stack region's high-water mark, as reported by
@@ -3420,8 +3610,11 @@ pub struct StackUsageEntry {
     /// The most recent task address observed running on this stack
     /// region -- display-only (e.g. to tell a `CreateNewProc` child's
     /// stack apart from the main task's in a multi-task report), not
-    /// part of this entry's identity.
+    /// part of this entry's identity. For a PowerPC stack, the
+    /// `struct TaskPPC`.
     pub task: u32,
+    /// Whether it is a PowerPC stack, for which `A7` above is `r1`.
+    pub powerpc: bool,
 }
 
 impl StackUsageEntry {
@@ -3540,6 +3733,7 @@ fn commit_task_switch<C: Cpu + 'static>(
     tasks: &mut TaskScheduler,
     continuations: &mut ContinuationStack<C>,
     dos: &mut DosState,
+    ppc: &crate::ppcrun::PpcRuntime,
     // `(next task, its snapshot, its stack bounds)` -- exactly what
     // `TaskScheduler::take_pending_restore` returns, bundled into one
     // parameter (rather than four) so callers pass it straight through.
@@ -3562,7 +3756,14 @@ fn commit_task_switch<C: Cpu + 'static>(
     }
 
     let incoming_flags = mem.read_u8(next + exectask::TC_FLAGS);
-    if incoming_flags & exectask::TF_LAUNCH != 0 {
+    // Not for a task in PowerPC code, whose 68k side isn't dispatched: a hook
+    // that sends it to a signal handler (`ixemul`'s) would have that wait for
+    // the PowerPC. It is called when it next can be, after `RunPPC`. Nor for
+    // one that PowerPC code only had a turn beside, inside `Forbid()`.
+    if incoming_flags & exectask::TF_LAUNCH != 0
+        && !ppc.runs(next)
+        && !tasks.incoming_was_only_paused()
+    {
         let tc_launch = mem.read_u32(next + exectask::TC_LAUNCH_OFFSET);
         if tc_launch != 0 {
             // Called the way exec's dispatcher calls it, not as a
@@ -4002,9 +4203,10 @@ impl<C: Cpu + 'static> Runtime<C> {
         // trap opcode pattern -- EXEC_BASE_SOFTVER_OFFSET below,
         // write_library_list_nodes' LibList, and SemaphoreList's own
         // init_list_header call all then overwrite their own portion
-        // of this same span with real data.
+        // of this same span with real data. SemaphoreList is in it for its
+        // lh_Type and lh_pad, which init_list_header leaves alone.
         for addr in (EXEC_LIBRARY_BASE + LIB_STRUCT_SIZE)
-            ..(EXEC_LIBRARY_BASE + EXEC_BASE_SEMAPHORELIST_OFFSET)
+            ..(EXEC_LIBRARY_BASE + EXEC_BASE_SEMAPHORELIST_OFFSET + EXEC_LIST_SIZE)
         {
             mem.write_u8(addr, 0);
         }
@@ -4344,6 +4546,9 @@ impl<C: Cpu + 'static> Runtime<C> {
             },
             continuations: ContinuationStack::new(),
             bsdsocket: BsdSocketState::new(),
+            ppc: crate::ppcrun::PpcRuntime::default(),
+            ppc_calls: Vec::new(),
+            powerpc_failed: false,
             intuition: crate::intuition::IntuitionState::new(),
             timers: {
                 let mut timers = exectask::PendingTimers::new();
@@ -4505,6 +4710,92 @@ impl<C: Cpu + 'static> Runtime<C> {
             .register_real("bsdsocket.library", BSDSOCKET_LIBRARY_BASE);
     }
 
+    /// Makes `powerpc.library` openable, as `personality` presents it
+    /// (`--ppc`, issue #709): see [`crate::powerpc`] for why it is opt-in and
+    /// what it can do. Fails when the guest heap has no room for it.
+    pub fn enable_powerpc(
+        &mut self,
+        personality: crate::powerpc::Personality,
+    ) -> Result<(), String> {
+        use crate::powerpc::{
+            BASE_ALIGN, JUMP_TABLE_SIZE, NEGATIVE_SIZE, POWERPC_LIBRARY, PPCBASE_SIZE,
+        };
+        let id = format!(
+            "{POWERPC_LIBRARY} {}.{} (volamos)\r\n",
+            personality.version, personality.revision
+        );
+        // `PpcRuntime`'s own memory, then the id string.
+        let stubs = PPCBASE_SIZE;
+        let id_string = stubs + crate::ppcrun::guest_bytes();
+        let size = NEGATIVE_SIZE + id_string + id.len() as u32 + 1;
+        let block = self
+            .heap
+            .alloc_aligned_for(&mut self.mem, size, size, 0, BASE_ALIGN)
+            .map_err(|e| format!("no room for {POWERPC_LIBRARY}: {e}"))?;
+        let base = block + NEGATIVE_SIZE;
+        for addr in (block..base).step_by(2) {
+            self.mem.write_u16(addr, 0xA000 | UNKNOWN_SLOT);
+        }
+        crate::powerpc::register_powerpc_handlers(
+            &mut self.table,
+            &mut self.mem,
+            base,
+            personality,
+        );
+        write_library_node(&mut self.mem, base);
+        self.mem
+            .write_u16(base + LIB_NEGSIZE_OFFSET, JUMP_TABLE_SIZE);
+        self.mem
+            .write_u16(base + LIB_POSSIZE_OFFSET, PPCBASE_SIZE as u16);
+        self.mem
+            .write_u16(base + LIB_VERSION_OFFSET, personality.version);
+        self.mem
+            .write_u16(base + LIB_REVISION_OFFSET, personality.revision);
+        crate::powerpc::write_ppcbase_fields(&mut self.mem, base);
+        self.ppc
+            .enable(&mut self.mem, base, base + stubs, personality);
+        self.ppc_calls = crate::ppcrun::ppc_calls();
+        let id_string = base + id_string;
+        crate::guestmem::write_c_string(&mut self.mem, id_string, id.as_bytes());
+        self.mem.write_u32(base + LIB_IDSTRING_OFFSET, id_string);
+        crate::execlib::init_lib_sum(&mut self.mem, base);
+        self.registry.register_real(POWERPC_LIBRARY, base);
+        self.add_warp_library()
+    }
+
+    /// The `warp.library` that can only be opened: see [`crate::powerpc`].
+    fn add_warp_library(&mut self) -> Result<(), String> {
+        use crate::powerpc::{WARP_JUMP_TABLE_SIZE, WARP_LIBRARY, WARP_VERSION};
+        let (version, revision) = WARP_VERSION;
+        let id = format!("{WARP_LIBRARY} {version}.{revision} (volamos)\r\n");
+        let negative = u32::from(WARP_JUMP_TABLE_SIZE).next_multiple_of(4);
+        let size = negative + LIB_STRUCT_SIZE + id.len() as u32 + 1;
+        let block = self
+            .heap
+            .alloc(&mut self.mem, size)
+            .map_err(|e| format!("no room for {WARP_LIBRARY}: {e}"))?;
+        let base = block + negative;
+        for addr in (block..base).step_by(2) {
+            self.mem.write_u16(addr, 0xA000 | FAKE_LIB_SLOT);
+        }
+        write_library_node(&mut self.mem, base);
+        for (offset, value) in [
+            (LIB_NEGSIZE_OFFSET, WARP_JUMP_TABLE_SIZE),
+            (LIB_POSSIZE_OFFSET, LIB_STRUCT_SIZE as u16),
+            (LIB_VERSION_OFFSET, version),
+            (LIB_REVISION_OFFSET, revision),
+        ] {
+            self.mem.write_u16(base + offset, value);
+        }
+        let id_string = base + LIB_STRUCT_SIZE;
+        crate::guestmem::write_c_string(&mut self.mem, id_string, id.as_bytes());
+        self.mem.write_u32(base + LIB_IDSTRING_OFFSET, id_string);
+        crate::execlib::init_lib_sum(&mut self.mem, base);
+        self.registry
+            .register_stand_in(WARP_LIBRARY, base, negative);
+        Ok(())
+    }
+
     /// Opts this runtime into folding a pending host `SIGINT`/`SIGTERM`
     /// (see [`exectask::fold_pending_host_break`]) into the guest's
     /// `SIGBREAKF_CTRL_C` on every trap dispatched by [`Self::run`].
@@ -4570,8 +4861,7 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// taken, and `--sanitize` still watches stack accesses.
     fn check_stack(&mut self, a7: u32) -> Result<(), DispatchError> {
         let task = self.task;
-        let lower = self.mem.read_u32(task + exectask::TC_SPLOWER);
-        let upper = self.mem.read_u32(task + exectask::TC_SPUPPER);
+        let (lower, upper) = self.tasks.read_stack_bounds(&self.mem, task);
         if a7 >= lower && a7 <= upper {
             if !self.private_stacks.is_empty() {
                 self.private_stacks.remove(&task);
@@ -4618,14 +4908,24 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// `sp_upper` (the caller already read these for
     /// `Runtime::check_stack`, so this takes them rather than
     /// re-reading guest memory itself).
-    fn record_stack_usage(&mut self, task: u32, a7: u32, sp_lower: u32, sp_upper: u32) {
-        let entry = self.stack_usage.entry(sp_lower).or_insert(StackUsageEntry {
-            sp_lower,
-            sp_upper,
-            min_a7_seen: a7,
-            task,
-        });
-        entry.sp_upper = sp_upper;
+    fn record_stack_usage(
+        &mut self,
+        task: u32,
+        a7: u32,
+        sp_lower: u32,
+        sp_upper: u32,
+        powerpc: bool,
+    ) {
+        let entry = self
+            .stack_usage
+            .entry((sp_lower, sp_upper, powerpc))
+            .or_insert(StackUsageEntry {
+                sp_lower,
+                sp_upper,
+                min_a7_seen: a7,
+                task,
+                powerpc,
+            });
         entry.task = task;
         entry.min_a7_seen = entry.min_a7_seen.min(a7);
     }
@@ -4642,6 +4942,39 @@ impl<C: Cpu + 'static> Runtime<C> {
             return None;
         }
         Some(self.stack_usage.values().copied().collect())
+    }
+
+    /// Opts into `--ppc-report`'s counts: see [`Self::powerpc_switches`].
+    pub fn count_powerpc_switches(&mut self) {
+        self.ppc.count_switches();
+    }
+
+    /// The `RunPPC` and `Run68K` calls made, by the place that made them and
+    /// what they ran, the most frequent first (issue #742). Calls that failed
+    /// aren't there. `None` unless [`Self::count_powerpc_switches`] was called.
+    ///
+    /// Each is two switches between the processors, there and back, which
+    /// cost nothing here but a lot on a PowerPC card.
+    pub fn powerpc_switches(&self) -> Option<Vec<PowerPcSwitch>> {
+        let mut switches: Vec<_> = self
+            .ppc
+            .switches()?
+            .iter()
+            .map(|(switch, &count)| PowerPcSwitch {
+                call: switch.call,
+                caller: switch.caller,
+                target: switch.code.wrapping_add(switch.offset),
+                function: match (&switch.library, switch.offset as i32) {
+                    (_, 0) => None,
+                    (Some(library), lvo) => Some(format!("{library}({lvo})")),
+                    (None, lvo) => self.table.describe_function(switch.code, lvo),
+                },
+                count,
+            })
+            .collect();
+        // Stable: those with the same count stay in the order of the map.
+        switches.sort_by_key(|switch| std::cmp::Reverse(switch.count));
+        Some(switches)
     }
 
     /// Populates `PROGDIR:` (issue #17): if `host_dir` (the launched
@@ -5821,6 +6154,11 @@ impl<C: Cpu + 'static> Runtime<C> {
         crate::execio::register_device(&mut self.table, &mut self.mem, &mut self.devices, driver);
     }
 
+    #[cfg(test)]
+    pub(crate) fn registry_for_test(&mut self) -> &mut LibraryRegistry {
+        &mut self.registry
+    }
+
     pub fn memory(&self) -> &C::Memory {
         &self.mem
     }
@@ -5830,6 +6168,17 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// see [`crate::dosseg::ImageLocation`].
     pub fn locate_image_pc(&self, pc: u32) -> Option<crate::dosseg::ImageLocation> {
         self.dos.locate_image_pc(pc)
+    }
+
+    /// After a run that ended in an error in PowerPC code: its registers, in
+    /// lines, with `locate`'s names for the addresses of code.
+    pub fn failed_powerpc_registers(
+        &self,
+        locate: impl Fn(u32) -> Option<String>,
+    ) -> Option<String> {
+        self.powerpc_failed
+            .then(|| self.ppc.describe_registers(self.task, locate))
+            .flatten()
     }
 
     /// The CPU, for a debugger to read the registers of a stopped guest.
@@ -6117,7 +6466,14 @@ impl<C: Cpu + 'static> Runtime<C> {
         let outgoing = self.task;
         // An exited task's struct is already freed and its `tc_Switch`
         // already ran (exectask's exit path): nothing to read or call.
-        let outgoing_flags = if self.tasks.is_exiting() {
+        // Nor for a task in PowerPC code: its 68k side waits in `RunPPC`, so
+        // on a real machine exec switched it out long ago, and it isn't
+        // dispatched again before that returns (`commit_task_switch`).
+        // Nor for one that only makes room for PowerPC code to have its turn.
+        let outgoing_flags = if self.tasks.is_exiting()
+            || self.in_powerpc_code()
+            || self.tasks.only_pauses_current()
+        {
             0
         } else {
             self.mem.read_u8(outgoing + exectask::TC_FLAGS)
@@ -6145,6 +6501,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                             ctx.tasks,
                             ctx.continuations,
                             ctx.dos,
+                            ctx.ppc,
                             pending,
                         );
                         Ok(())
@@ -6159,6 +6516,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             &mut self.tasks,
             &mut self.continuations,
             &mut self.dos,
+            &self.ppc,
             pending,
         );
         Ok(())
@@ -6497,6 +6855,346 @@ impl<C: Cpu + 'static> Runtime<C> {
         self.run_until_stop(out, trace, Some(limits))
     }
 
+    /// When the running task has to be stopped, if at all, to see whether
+    /// another gets the CPU.
+    fn next_deadline(&mut self) -> Option<Instant> {
+        // Issue #461: the earliest pending timer request or
+        // `Delay` deadline is the one event that can make a
+        // task ready while another spins without calling
+        // the system, and a ready task of equal or higher
+        // priority gets the CPU when the running task's
+        // quantum ends; stop at whichever comes first and
+        // look (see `Self::preempted`).
+        // Not under the debugger, whose single steps are
+        // its own.
+        let mut deadline = self.timers.earliest_deadline();
+        if self.tasks.has_ready_rival(&self.mem) {
+            let other_processor = self.tasks.has_ready_task_on_the_other_processor();
+            let quantum = if other_processor {
+                OTHER_PROCESSOR_QUANTUM
+            } else {
+                QUANTUM
+            };
+            let mut end = *self
+                .quantum_end
+                .get_or_insert_with(|| self.timers.now() + quantum);
+            if other_processor {
+                end = end.min(self.timers.now() + quantum);
+                self.quantum_end = Some(end);
+            }
+            deadline = Some(deadline.map_or(end, |d| d.min(end)));
+        } else {
+            self.quantum_end = None;
+        }
+        // A host break (SIGINT) is folded at traps; a task
+        // that spins while the main task waits for it never
+        // traps, so poll the flag too while there is more
+        // than one task.
+        if self.host_break_folding && self.tasks.has_others() {
+            let now = self.timers.now();
+            let poll = *self
+                .host_break_poll
+                .get_or_insert_with(|| now + HOST_BREAK_POLL);
+            let poll = if poll <= now {
+                let next = now + HOST_BREAK_POLL;
+                self.host_break_poll = Some(next);
+                next
+            } else {
+                poll
+            };
+            deadline = Some(deadline.map_or(poll, |d| d.min(poll)));
+        } else {
+            self.host_break_poll = None;
+        }
+        // A task with a `tc_Launch` (`ixemul`'s signal
+        // delivery) is called on resuming after every
+        // interruption on a real machine, and a running one is
+        // interrupted about ten times a second even with
+        // nothing else of its own running (measured on
+        // Kickstart 3.1): `LAUNCH_TICK`.
+        //
+        // Armed only while a launch could be made (user mode, no
+        // trampolined call of guest code in progress): a
+        // deadline left in the past would stop the CPU at every
+        // batch for as long as a `Supervisor()` routine ran.
+        if self.running_task_wants_launch()
+            && !self.in_supervisor_mode()
+            && !self.in_powerpc_code()
+            && !self.continuations.has_pending_for(self.task)
+        {
+            let due = *self
+                .launch_poll
+                .get_or_insert_with(|| self.timers.now() + self.launch_tick);
+            deadline = Some(deadline.map_or(due, |d| d.min(due)));
+        } else {
+            self.launch_poll = None;
+        }
+        deadline
+    }
+
+    /// The running task was stopped at [`Self::next_deadline`].
+    fn preempted(&mut self) -> Result<(), RuntimeError> {
+        // A timer came due or the quantum ended while the
+        // guest ran: complete what is due, and if a ready
+        // task outranks or ties the running one, it takes
+        // the CPU here -- real exec would have switched
+        // from the timer interrupt (a higher priority) or
+        // at the end of the quantum (an equal one). Real
+        // exec's interrupt scheduler only switches out of
+        // user mode, and so does this: a task runs in user
+        // mode (issue #422), so the S bit does say, and a
+        // `Supervisor()` routine or guest exception handler
+        // that spins past a deadline holds the CPU until it
+        // leaves supervisor mode (see
+        // `Runtime::in_supervisor_mode`). A software interrupt the completion queued (a
+        // `PA_SOFTINT` reply port) runs at the next library
+        // call, as one queued by any other host-side
+        // completion does.
+        self.settle_launch();
+        self.timers.fire_due(&mut self.mem, &mut self.tasks);
+        if self.host_break_folding {
+            exectask::fold_pending_host_break(&mut self.mem, &mut self.tasks);
+        }
+        let quantum_over = self.quantum_end.is_some_and(|end| self.timers.now() >= end);
+        // Not out of supervisor mode, as real exec does not
+        // dispatch from there (a `Supervisor()` routine, an
+        // exception handler): the stop is just one more soon.
+        let supervisor = self.in_supervisor_mode();
+        if quantum_over {
+            self.quantum_end = None;
+        }
+        self.tasks.set_in_powerpc(self.in_powerpc_code());
+        if !supervisor
+            && self
+                .tasks
+                .preempt_if_ready_outranks_or_ties(&self.cpu, &self.mem, quantum_over)
+        {
+            self.apply_pending_task_switch()?;
+        } else if !supervisor && self.launch_is_due() {
+            self.launch_poll = None;
+            self.relaunch_running_task();
+        }
+        Ok(())
+    }
+
+    /// Test hook: the timers.
+    #[cfg(test)]
+    pub(crate) fn timers(&self) -> &crate::exectask::PendingTimers {
+        &self.timers
+    }
+
+    /// Test hook: the PowerPC side of each process.
+    #[cfg(test)]
+    pub(crate) fn powerpc(&self) -> &crate::ppcrun::PpcRuntime {
+        &self.ppc
+    }
+
+    /// Test hook: what is behind the functions PowerPC code calls.
+    #[cfg(test)]
+    pub(crate) fn ppc_calls_mut(&mut self) -> &mut [crate::ppcrun::PpcCall<C>] {
+        &mut self.ppc_calls
+    }
+
+    fn limit_reached(&self, kind: crate::cpu::LimitKind, pc: u32) -> RuntimeError {
+        RuntimeError::LimitReached {
+            kind,
+            pc,
+            instructions: self
+                .run_limits
+                .used
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// Makes the switches a library call asked for once it has returned to its
+    /// caller, 68k or PowerPC code.
+    fn switch_if_requested(&mut self) -> Result<(), RuntimeError> {
+        self.tasks.set_in_powerpc(self.in_powerpc_code());
+        // Issue #121: a voluntary yield (`Permit` after
+        // `Forbid`+`SysFlags|=SFB_SAR`, or `SetTaskPri` to
+        // the task's own current priority) requested during
+        // dispatch, now that the library call it came from
+        // has genuinely completed (its epilogue has run,
+        // which is this task's real resume state, unlike
+        // when it blocks). See `TaskScheduler::
+        // yield_requested`'s doc for why this has to happen
+        // here rather than inside the handler itself.
+        if self.tasks.take_yield_request() {
+            self.tasks.yield_to_ready(&self.cpu, &self.mem);
+            if self.tasks.has_pending_switch() {
+                self.apply_pending_task_switch()?;
+            }
+        }
+
+        // Issue #254: `SetTaskPri` requested a reschedule
+        // check (now that its own call has genuinely
+        // completed, for the same reason the yield check
+        // just above has to happen here) -- switch away
+        // only if the task's new priority no longer
+        // dominates the best ready task's. See
+        // `TaskScheduler::reschedule_if_outranked`'s doc.
+        if let Some(new_pri) = self.tasks.take_reschedule_request() {
+            self.tasks
+                .reschedule_if_outranked(&self.cpu, &self.mem, new_pri);
+            if self.tasks.has_pending_switch() {
+                self.apply_pending_task_switch()?;
+            }
+        }
+
+        // Issue #461: a timer-deadline preemption that found
+        // the task inside `Forbid()`/`Disable()` happens at
+        // the outermost `Permit()`/`Enable()` instead, as
+        // real exec's deferred `Schedule()` does.
+        if let Some(allow_tie) = self.tasks.take_deferred_preempt() {
+            self.tasks
+                .preempt_if_ready_outranks_or_ties(&self.cpu, &self.mem, allow_tie);
+            if self.tasks.has_pending_switch() {
+                self.apply_pending_task_switch()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the running task is in PowerPC code ([`crate::ppcrun`]).
+    fn in_powerpc_code(&self) -> bool {
+        self.ppc.runs(self.task)
+    }
+
+    /// One turn of the run loop for PowerPC code: runs it until it calls a
+    /// function, which is then done, or the task is stopped. `false`: it was
+    /// still running at the debugger's [`DebugLimits::deadline`].
+    fn run_powerpc(
+        &mut self,
+        out: &mut dyn Write,
+        trace: Option<&mut (dyn FnMut(&TraceEvent) + '_)>,
+        debug: Option<&DebugLimits<'_>>,
+    ) -> Result<bool, RuntimeError> {
+        use crate::ppcrun::{SliceEnd, run_slice};
+        // On the 68k, which another task may have for itself.
+        if crate::execint::softints_pending(&self.tasks.softints)
+            && !self.tasks.another_holds_the_68k()
+        {
+            self.continuations.set_owner(self.task);
+            let mut call_detail = None;
+            let pc = self.ppc.location(self.task).0;
+            let mut ctx = handler_context!(self, out, pc, call_detail);
+            crate::ppcrun::run_softints(&mut ctx)?;
+            return Ok(true);
+        }
+        // As for the 68k, no preemption under the debugger.
+        let deadline = match debug {
+            Some(limits) => limits.deadline,
+            None => self.next_deadline(),
+        };
+        let end = run_slice(
+            &mut self.ppc,
+            &mut self.mem,
+            self.task,
+            &self.timers,
+            deadline,
+            &self.run_limits,
+        );
+        let index = match end {
+            SliceEnd::Call(index) => index,
+            SliceEnd::Preempted if debug.is_some() => {
+                // But the 68k gets its turn beside asynchronous code, which
+                // may be waiting for it, and so do tasks of `CreateTaskPPC`'s.
+                self.timers.fire_due(&mut self.mem, &mut self.tasks);
+                if (self.tasks.is_powerpc_only(self.task) || self.ppc.any_created())
+                    && self
+                        .tasks
+                        .preempt_if_ready_outranks_or_ties(&self.cpu, &self.mem, true)
+                {
+                    self.apply_pending_task_switch()?;
+                }
+                return Ok(false);
+            }
+            SliceEnd::Preempted => {
+                self.preempted()?;
+                return Ok(true);
+            }
+            SliceEnd::Limit(kind) => {
+                return Err(self.limit_reached(kind, self.ppc.location(self.task).0));
+            }
+            SliceEnd::Failed { reason, pc } => {
+                self.powerpc_failed = true;
+                return Err(RuntimeError::UnexpectedStop { reason, pc });
+            }
+        };
+        if self.host_break_folding {
+            exectask::fold_pending_host_break(&mut self.mem, &mut self.tasks);
+        }
+        if self.stack_report_enabled
+            && let Some((task_ppc, sp, block)) = self.ppc.stack_in_use(self.task)
+        {
+            // What may be between two stacks: a `struct TaskPPC`, redzones.
+            const NEIGHBOUR: u32 = 1024;
+            // As in `check_stack`: below it, but in a block of the program's
+            // that isn't its neighbour, it is on a stack of its own.
+            let private = sp < block.start
+                && self
+                    .heap
+                    .live_alloc_containing(sp)
+                    .is_some_and(|(start, size)| {
+                        size >= PRIVATE_STACK_MIN && start + size + NEIGHBOUR < block.start
+                    });
+            if !private {
+                self.record_stack_usage(task_ppc, sp, block.start, block.end, true);
+            }
+        }
+        let call = self.ppc_calls[index];
+        let (stub, _) = self.ppc.location(self.task);
+        self.ppc.return_to_caller(self.task);
+        self.continuations.set_owner(self.task);
+        let (caller, _) = self.ppc.location(self.task);
+        let signature = crate::lvos::powerpc::ppc_signature(call.name);
+        let mut ppc = signature.map(|(count, _)| PpcCallInfo {
+            registers: self.ppc.arguments(self.task),
+            count,
+            result: None,
+            caller,
+        });
+        let mut call_detail = None;
+        let mut ctx = handler_context!(self, out, stub, call_detail);
+        call.call(&mut ctx)?;
+        if let (Some(info), Some((_, true))) = (&mut ppc, signature)
+            && !self.tasks.has_pending_switch()
+            && self.in_powerpc_code()
+            && self.ppc.location(self.task).0 == caller
+        {
+            info.result = Some(self.ppc.result(self.task));
+        }
+        if let Some(trace) = trace {
+            trace(&CallInfo {
+                library: format!("{}(ppc)", crate::powerpc::POWERPC_LIBRARY),
+                lvo: call.lvo,
+                handler_name: call.name.to_string(),
+                detail: call_detail,
+                ppc,
+            });
+        }
+        if self.tasks.is_exiting() {
+            // It has become part of its process again.
+            self.apply_pending_task_switch()?;
+        } else if self.tasks.has_pending_switch() {
+            // It blocked: the task makes the same call again when it next
+            // runs, as in 68k code (see `crate::taskswitch::Retry`).
+            self.ppc.call_again(self.task, stub);
+            self.apply_pending_task_switch()?;
+        } else {
+            self.switch_if_requested()?;
+            // Back in 68k code, which another task may have for itself.
+            if self.tasks.current() == self.task
+                && !self.in_powerpc_code()
+                && self.tasks.another_holds_the_68k()
+                && self.tasks.yield_to_ready(&self.cpu, &self.mem)
+            {
+                self.apply_pending_task_switch()?;
+            }
+        }
+        Ok(true)
+    }
+
     fn run_until_stop(
         &mut self,
         out: &mut dyn Write,
@@ -6573,68 +7271,19 @@ impl<C: Cpu + 'static> Runtime<C> {
                 EXEC_LIBRARY_BASE + EXEC_BASE_TASKREADY_OFFSET,
                 EXEC_LIBRARY_BASE + EXEC_BASE_TASKWAIT_OFFSET,
             );
+            // `handled_trap` and the rest wait: to a debugger, all the PowerPC
+            // code runs within the 68k's call of `RunPPC`.
+            let in_powerpc = self.in_powerpc_code();
+            self.tasks.set_in_powerpc(in_powerpc);
+            if in_powerpc {
+                if !self.run_powerpc(out, trace.as_deref_mut(), debug.as_deref())? {
+                    return Ok(DebugStop::BudgetExhausted);
+                }
+                continue;
+            }
             let stop = match &mut debug {
                 None => {
-                    // Issue #461: the earliest pending timer request or
-                    // `Delay` deadline is the one event that can make a
-                    // task ready while another spins without calling
-                    // the system, and a ready task of equal or higher
-                    // priority gets the CPU when the running task's
-                    // quantum ends; stop at whichever comes first and
-                    // look (see `StopReason::Preempted`'s arm below).
-                    // Not under the debugger, whose single steps are
-                    // its own.
-                    let mut deadline = self.timers.earliest_deadline();
-                    if self.tasks.has_ready_rival(&self.mem) {
-                        let end = *self
-                            .quantum_end
-                            .get_or_insert_with(|| self.timers.now() + QUANTUM);
-                        deadline = Some(deadline.map_or(end, |d| d.min(end)));
-                    } else {
-                        self.quantum_end = None;
-                    }
-                    // A host break (SIGINT) is folded at traps; a task
-                    // that spins while the main task waits for it never
-                    // traps, so poll the flag too while there is more
-                    // than one task.
-                    if self.host_break_folding && self.tasks.has_others() {
-                        let now = self.timers.now();
-                        let poll = *self
-                            .host_break_poll
-                            .get_or_insert_with(|| now + HOST_BREAK_POLL);
-                        let poll = if poll <= now {
-                            let next = now + HOST_BREAK_POLL;
-                            self.host_break_poll = Some(next);
-                            next
-                        } else {
-                            poll
-                        };
-                        deadline = Some(deadline.map_or(poll, |d| d.min(poll)));
-                    } else {
-                        self.host_break_poll = None;
-                    }
-                    // A task with a `tc_Launch` (`ixemul`'s signal
-                    // delivery) is called on resuming after every
-                    // interruption on a real machine, and a running one is
-                    // interrupted about ten times a second even with
-                    // nothing else of its own running (measured on
-                    // Kickstart 3.1): `LAUNCH_TICK`.
-                    //
-                    // Armed only while a launch could be made (user mode, no
-                    // trampolined call of guest code in progress): a
-                    // deadline left in the past would stop the CPU at every
-                    // batch for as long as a `Supervisor()` routine ran.
-                    if self.running_task_wants_launch()
-                        && !self.in_supervisor_mode()
-                        && !self.continuations.has_pending_for(self.task)
-                    {
-                        let due = *self
-                            .launch_poll
-                            .get_or_insert_with(|| self.timers.now() + self.launch_tick);
-                        deadline = Some(deadline.map_or(due, |d| d.min(due)));
-                    } else {
-                        self.launch_poll = None;
-                    }
+                    let deadline = self.next_deadline();
                     self.cpu.set_preempt_deadline(deadline);
                     self.cpu.run(&mut self.mem)
                 }
@@ -6779,59 +7428,12 @@ impl<C: Cpu + 'static> Runtime<C> {
                     });
                 }
                 StopReason::Preempted => {
-                    // A timer came due or the quantum ended while the
-                    // guest ran: complete what is due, and if a ready
-                    // task outranks or ties the running one, it takes
-                    // the CPU here -- real exec would have switched
-                    // from the timer interrupt (a higher priority) or
-                    // at the end of the quantum (an equal one). Real
-                    // exec's interrupt scheduler only switches out of
-                    // user mode, and so does this: a task runs in user
-                    // mode (issue #422), so the S bit does say, and a
-                    // `Supervisor()` routine or guest exception handler
-                    // that spins past a deadline holds the CPU until it
-                    // leaves supervisor mode (see
-                    // `Runtime::in_supervisor_mode`). A software interrupt the completion queued (a
-                    // `PA_SOFTINT` reply port) runs at the next library
-                    // call, as one queued by any other host-side
-                    // completion does.
-                    self.settle_launch();
-                    self.timers.fire_due(&mut self.mem, &mut self.tasks);
-                    if self.host_break_folding {
-                        exectask::fold_pending_host_break(&mut self.mem, &mut self.tasks);
-                    }
-                    let quantum_over = self.quantum_end.is_some_and(|end| self.timers.now() >= end);
-                    // Not out of supervisor mode, as real exec does not
-                    // dispatch from there (a `Supervisor()` routine, an
-                    // exception handler): the stop is just one more soon.
-                    let supervisor = self.in_supervisor_mode();
-                    if quantum_over {
-                        self.quantum_end = None;
-                    }
-                    if !supervisor
-                        && self.tasks.preempt_if_ready_outranks_or_ties(
-                            &self.cpu,
-                            &self.mem,
-                            quantum_over,
-                        )
-                    {
-                        self.apply_pending_task_switch()?;
-                    } else if !supervisor && self.launch_is_due() {
-                        self.launch_poll = None;
-                        self.relaunch_running_task();
-                    }
+                    self.preempted()?;
                     handled_trap = false;
                     continue;
                 }
                 StopReason::LimitReached(kind) => {
-                    return Err(RuntimeError::LimitReached {
-                        kind,
-                        pc: self.cpu.pc(),
-                        instructions: self
-                            .run_limits
-                            .used
-                            .load(std::sync::atomic::Ordering::Relaxed),
-                    });
+                    return Err(self.limit_reached(kind, self.cpu.pc()));
                 }
                 StopReason::Trap(info) => {
                     self.settle_launch();
@@ -6945,36 +7547,14 @@ impl<C: Cpu + 'static> Runtime<C> {
                         // On a stack of the program's own, that stack's block.
                         let (sp_lower, sp_upper) = match self.private_stacks.get(&self.task) {
                             Some(&block) => block,
-                            None => (
-                                self.mem.read_u32(self.task + exectask::TC_SPLOWER),
-                                self.mem.read_u32(self.task + exectask::TC_SPUPPER),
-                            ),
+                            None => self.tasks.read_stack_bounds(&self.mem, self.task),
                         };
-                        self.record_stack_usage(self.task, a7, sp_lower, sp_upper);
+                        self.record_stack_usage(self.task, a7, sp_lower, sp_upper, false);
                     }
 
                     let mut call_detail = None;
                     self.continuations.set_owner(self.task);
-                    let mut ctx = HandlerContext {
-                        cpu: &mut self.cpu,
-                        mem: &mut self.mem,
-                        out,
-                        heap: &mut self.heap,
-                        registry: &mut self.registry,
-                        pc: info.pc,
-                        trap_pc: info.pc,
-                        tasks: &mut self.tasks,
-                        dos: &mut self.dos,
-                        current_task: self.task,
-                        call_detail: &mut call_detail,
-                        continuations: &mut self.continuations,
-                        bsdsocket: &mut self.bsdsocket,
-                        intuition: &mut self.intuition,
-                        timers: &mut self.timers,
-                        devices: &self.devices,
-                        disks: &mut self.disks,
-                        cold_reboot: &mut self.cold_reboot,
-                    };
+                    let mut ctx = handler_context!(self, out, info.pc, call_detail);
                     let pushes_before = ctx.continuations.pushes;
                     let call_info = self.table.dispatch(opcode, &mut ctx)?;
                     // `Forbid`/`Permit`/`Disable`/`Enable` and the like
@@ -7082,48 +7662,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                         .set_address_register(AddressRegister(7), sp.wrapping_add(4));
                     self.cpu.set_pc(return_addr);
 
-                    // Issue #121: a voluntary yield (`Permit` after
-                    // `Forbid`+`SysFlags|=SFB_SAR`, or `SetTaskPri` to
-                    // the task's own current priority) requested during
-                    // dispatch, now that the library call it came from
-                    // has genuinely completed (the epilogue just above
-                    // is this task's real resume state, unlike the
-                    // blocking case above). See `TaskScheduler::
-                    // yield_requested`'s doc for why this has to happen
-                    // here rather than inside the handler itself.
-                    if self.tasks.take_yield_request() {
-                        self.tasks.yield_to_ready(&self.cpu, &self.mem);
-                        if self.tasks.has_pending_switch() {
-                            self.apply_pending_task_switch()?;
-                        }
-                    }
-
-                    // Issue #254: `SetTaskPri` requested a reschedule
-                    // check (now that its own call has genuinely
-                    // completed, for the same reason the yield check
-                    // just above has to happen here) -- switch away
-                    // only if the task's new priority no longer
-                    // dominates the best ready task's. See
-                    // `TaskScheduler::reschedule_if_outranked`'s doc.
-                    if let Some(new_pri) = self.tasks.take_reschedule_request() {
-                        self.tasks
-                            .reschedule_if_outranked(&self.cpu, &self.mem, new_pri);
-                        if self.tasks.has_pending_switch() {
-                            self.apply_pending_task_switch()?;
-                        }
-                    }
-
-                    // Issue #461: a timer-deadline preemption that found
-                    // the task inside `Forbid()`/`Disable()` happens at
-                    // the outermost `Permit()`/`Enable()` instead, as
-                    // real exec's deferred `Schedule()` does.
-                    if let Some(allow_tie) = self.tasks.take_deferred_preempt() {
-                        self.tasks
-                            .preempt_if_ready_outranks_or_ties(&self.cpu, &self.mem, allow_tie);
-                        if self.tasks.has_pending_switch() {
-                            self.apply_pending_task_switch()?;
-                        }
-                    }
+                    self.switch_if_requested()?;
                 }
             }
         }
@@ -7185,11 +7724,18 @@ mod tests {
     #[test]
     fn a_continuation_stack_is_overfull_past_the_cap() {
         let mut stack = ContinuationStack::<crate::backend::M68kCpu>::new();
+        let entry = || PendingEntry {
+            skip_epilogue: false,
+            owner: 0,
+            number: 0,
+            sp: 0,
+            continuation: Box::new(|_| Ok(())),
+        };
         for _ in 0..MAX_PENDING_CONTINUATIONS {
-            stack.pending.push((false, 0, Box::new(|_| Ok(()))));
+            stack.pending.push(entry());
         }
         assert!(!stack.is_overfull(), "at the cap is allowed");
-        stack.pending.push((false, 0, Box::new(|_| Ok(()))));
+        stack.pending.push(entry());
         assert!(stack.is_overfull());
     }
 
@@ -7809,6 +8355,29 @@ mod tests {
     /// this helper loads (see `guestmem::STACK_SIZE`).
     fn runtime_with_program(words: &[u16]) -> Runtime<M68kCpu> {
         runtime_with_program_and_args(words, Vec::new())
+    }
+
+    /// `init_list_header` doesn't write these two bytes (issue #739).
+    #[test]
+    fn the_lists_of_execbase_have_no_garbage_in_their_type_bytes() {
+        let rt = runtime_with_program(&[0x4E75]);
+        for offset in [
+            EXEC_BASE_MEMLIST_OFFSET,
+            EXEC_BASE_RESOURCELIST_OFFSET,
+            EXEC_BASE_DEVICELIST_OFFSET,
+            EXEC_BASE_LIBLIST_OFFSET,
+            EXEC_BASE_PORTLIST_OFFSET,
+            EXEC_BASE_TASKREADY_OFFSET,
+            EXEC_BASE_TASKWAIT_OFFSET,
+            EXEC_BASE_SEMAPHORELIST_OFFSET,
+        ] {
+            let list = EXEC_LIBRARY_BASE + offset;
+            assert_eq!(
+                rt.mem.read_u16(list + crate::execlist::LH_TYPE),
+                0,
+                "{offset}"
+            );
+        }
     }
 
     /// As [`runtime_with_program`], but with explicit guest command-line
@@ -9634,6 +10203,18 @@ mod tests {
             private.min_a7_seen
         );
         assert!(report.len() >= 2, "and the task's own stack's");
+    }
+
+    #[test]
+    fn stacks_that_have_the_same_block_in_turn_are_reported_apart() {
+        let mut rt = runtime_that_moves_a7_through(&[]);
+        rt.enable_stack_report();
+        rt.record_stack_usage(1, 0x1_F000, 0x1_0000, 0x2_0000, true);
+        rt.record_stack_usage(2, 0x7_F000, 0x1_0000, 0x8_0000, true);
+        rt.record_stack_usage(3, 0x1_E000, 0x1_0000, 0x2_0000, false);
+        let report = rt.stack_usage_report().unwrap();
+        let used: Vec<_> = report.iter().map(|e| (e.task, e.bytes_used())).collect();
+        assert_eq!(used, [(3, 0x2000), (1, 0x1000), (2, 0x1000)]);
     }
 
     #[test]
@@ -11655,15 +12236,15 @@ mod tests {
         stack.set_owner(b);
         stack.trampoline_now(&mut cpu, &mut mem, 0x200, |_| Ok(()));
 
-        let (skip, _) = stack.pop_for(a).expect("A's entry");
+        let skip = stack.pop_for(a, 0x8000).expect("A's entry").skip_epilogue;
         assert!(
             !skip,
             "A's was pushed by trampoline(), not trampoline_now()"
         );
-        let (skip, _) = stack.pop_for(b).expect("B's entry");
+        let skip = stack.pop_for(b, 0x7FF8).expect("B's entry").skip_epilogue;
         assert!(skip, "B's was pushed by trampoline_now()");
-        assert!(stack.pop_for(a).is_none());
-        assert!(stack.pop_for(b).is_none());
+        assert!(stack.pop_for(a, 0x8000).is_none());
+        assert!(stack.pop_for(b, 0x8000).is_none());
     }
 
     /// Test: dropping a removed task's continuations leaves nothing for a
@@ -11686,8 +12267,8 @@ mod tests {
 
         stack.drop_owned_by(removed);
 
-        assert!(stack.pop_for(removed).is_none());
-        assert!(stack.pop_for(other).is_some());
+        assert!(stack.pop_for(removed, 0x8000).is_none());
+        assert!(stack.pop_for(other, 0x7FF8).is_some());
     }
 
     // --- Disk images and their partition tables (issue #461) ---
