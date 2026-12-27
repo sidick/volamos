@@ -11,7 +11,7 @@
 //!
 //! The PowerPC functions take their arguments in `r4` and up, with the
 //! library base in `r3`, which [`ArgReg`] can't express: their `args` are
-//! empty. They are listed so that a call to one can be named.
+//! empty, and [`ppc_signature`] says how many each has.
 
 use crate::cpu::{AddressRegister, DataRegister};
 use crate::lvos::{ArgReg, LvoEntry};
@@ -682,6 +682,82 @@ pub static POWERPC_LVOS: &[LvoEntry] = &[
     },
 ];
 
+/// How many arguments a function called from PowerPC code takes, in `r4` and
+/// up, and whether it has a result in `r3`. `None` for a name that isn't one.
+///
+/// The numbers are those of `powerpc_lib.fd`, but for `CreateMsgPortPPC` and
+/// `LockTaskList`, which have none in the autodoc; the results are those of
+/// `clib/powerpc_protos.h` and, for what isn't in there, of the autodoc.
+pub fn ppc_signature(name: &str) -> Option<(usize, bool)> {
+    Some(match name {
+        "UnLockTaskList" | "SetExcMMU" | "ClearExcMMU" | "FreeAllMem" | "CauseInterrupt"
+        | "ResetPPC" => (0, false),
+        "Super" | "CreateMsgPortPPC" | "LockTaskList" | "IsExceptionMode" => (0, true),
+        "DeleteTaskPPC"
+        | "FreeSemaphorePPC"
+        | "AddSemaphorePPC"
+        | "RemSemaphorePPC"
+        | "ObtainSemaphorePPC"
+        | "ReleaseSemaphorePPC"
+        | "RemovePPC"
+        | "FreeSignalPPC"
+        | "RemExcHandler"
+        | "User"
+        | "ModifyFPExc"
+        | "ChangeMMU"
+        | "GetInfo"
+        | "DeleteMsgPortPPC"
+        | "AddPortPPC"
+        | "RemPortPPC"
+        | "ReplyMsgPPC"
+        | "FreeXMsgPPC"
+        | "GetSysTimePPC"
+        | "EndSnoopTask"
+        | "GetHALInfo"
+        | "SetScheduling"
+        | "FreePrivateMem"
+        | "NewListPPC"
+        | "ObtainSemaphoreSharedPPC"
+        | "DeletePoolPPC" => (1, false),
+        "ChangeStack"
+        | "Run68K"
+        | "WaitFor68K"
+        | "Run68KLowLevel"
+        | "FreeVecPPC"
+        | "CreateTaskPPC"
+        | "FindTaskPPC"
+        | "InitSemaphorePPC"
+        | "AttemptSemaphorePPC"
+        | "FindSemaphorePPC"
+        | "RemHeadPPC"
+        | "RemTailPPC"
+        | "NextTagItemPPC"
+        | "AllocSignalPPC"
+        | "WaitPPC"
+        | "SetExcHandler"
+        | "FindPortPPC"
+        | "WaitPortPPC"
+        | "GetMsgPPC"
+        | "SnoopTask"
+        | "FindTaskByID"
+        | "AllocPrivateMem"
+        | "AttemptSemaphoreSharedPPC"
+        | "AddUniquePortPPC"
+        | "AddUniqueSemaphorePPC" => (1, true),
+        "SPrintF" | "AddHeadPPC" | "AddTailPPC" | "EnqueuePPC" | "SignalPPC" | "Signal68K"
+        | "PutMsgPPC" | "PutXMsgPPC" | "AddTimePPC" | "SubTimePPC" | "ProcurePPC" | "VacatePPC" => {
+            (2, false)
+        }
+        "FindNamePPC" | "FindTagItemPPC" | "SetSignalPPC" | "SetTaskPriPPC" | "SetHardware"
+        | "WaitTime" | "AllocXMsgPPC" | "CmpTimePPC" | "SetReplyPortPPC" | "SetNiceValue"
+        | "TrySemaphorePPC" | "AllocPooledPPC" | "PutPublicMsgPPC" => (2, true),
+        "InsertPPC" | "SetCache" | "CopyMemPPC" | "FreePooledPPC" => (3, false),
+        "AllocVecPPC" | "GetTagDataPPC" | "SetExceptPPC" | "CreatePoolPPC" => (3, true),
+        "RawDoFmtPPC" => (4, true),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,6 +780,18 @@ mod tests {
         ] {
             let entry = find_by_name(POWERPC_LVOS, name).expect(name);
             assert_eq!(entry.lvo, lvo, "{name}");
+        }
+    }
+
+    #[test]
+    fn each_powerpc_function_and_no_other_has_a_signature() {
+        for entry in POWERPC_LVOS {
+            assert_eq!(
+                ppc_signature(entry.name).is_some(),
+                entry.lvo <= FIRST_PPC_LVO,
+                "{}",
+                entry.name
+            );
         }
     }
 }
