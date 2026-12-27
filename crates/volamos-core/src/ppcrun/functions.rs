@@ -1668,6 +1668,11 @@ pub(super) mod tests {
         [&[0x2C79][..], &base, &run_ppc(SECOND_ARGS), &[RTS]].concat()
     }
 
+    /// The same when the first process has the semaphore: its second call.
+    fn second_when_owned() -> Vec<u16> {
+        [until(RESULTS + 4), second_runs_ppc()].concat()
+    }
+
     /// A function that leaves its results from `at` on.
     fn function_at(list: &[Call<'_>], at: u32) -> Vec<u32> {
         // `calls` puts each address into r4 with two instructions.
@@ -1681,8 +1686,16 @@ pub(super) mod tests {
         [&PROLOGUE()[..], &code, &EPILOGUE()].concat()
     }
 
+    /// 68k code that spins until the long at `address` is not 0: tst.l
+    /// address; beq.s to it.
+    pub(in crate::ppcrun) fn until(address: u32) -> Vec<u16> {
+        [&[0x4AB9][..], &high(address), &[0x67F8]].concat()
+    }
+
     /// Starts `second` as a process and runs `first` as PowerPC code. The
-    /// second one gets the CPU when the first waits.
+    /// second one gets the CPU when the first waits, or when its time is up,
+    /// which on a slow host can be anywhere: it does nothing before
+    /// [`FIRST_PPC`] is set, and must itself wait for more than that.
     pub(in crate::ppcrun) fn beside(
         first: &[Call<'_>],
         second: &[u16],
@@ -1717,7 +1730,8 @@ pub(super) mod tests {
             assert!(code.len() < 256);
             longs(mem, CODE_PPC, &code);
             longs(mem, ARGS, &[CODE_PPC]);
-            words_68k(mem, SECOND_68K, second);
+            let second = [&until(FIRST_PPC)[..], second].concat();
+            words_68k(mem, SECOND_68K, &second);
             longs(mem, SECOND_PPC, &function_at(second_ppc, OTHERS));
             longs(mem, SECOND_ARGS, &[SECOND_PPC]);
             longs(mem, TAGS, &[0x8000_03EB, SECOND_68K, 0, 0]); // NP_Entry
@@ -1976,7 +1990,7 @@ pub(super) mod tests {
                 last,
                 ("ReleaseSemaphorePPC", &[Is(SEM)]),
             ];
-            let rt = finish(beside(first, &second_runs_ppc(), second, |mem| {
+            let rt = finish(beside(first, &second_when_owned(), second, |mem| {
                 longs(mem, OTHERS, &[NONE, NONE, 0, NONE, NONE]);
             }));
             let mem = rt.memory();
@@ -2028,7 +2042,7 @@ pub(super) mod tests {
                 ("ReleaseSemaphorePPC", &[Is(SEM)]),
             ];
             let started = std::time::Instant::now();
-            let mut rt = beside(first, &second_runs_ppc(), second, |mem| {
+            let mut rt = beside(first, &second_when_owned(), second, |mem| {
                 let signal = [
                     &[0x2279][..], // movea.l FIRST,a1
                     &high(FIRST),
@@ -2074,7 +2088,7 @@ pub(super) mod tests {
             ("ReleaseSemaphorePPC", &[Is(SEM)]),
         ];
         // Without the Ctrl-C both would wait: the first for good.
-        let mut rt = beside(first, &second_runs_ppc(), second, |_| {});
+        let mut rt = beside(first, &second_when_owned(), second, |_| {});
         let calls = rt.ppc_calls_mut();
         let call = calls.iter_mut().find(|call| call.name == "TrySemaphorePPC");
         call.unwrap().handler = Some(Function::Own(try_it));
@@ -2121,7 +2135,7 @@ pub(super) mod tests {
             ("TrySemaphorePPC", &[Is(SEM), Is(20_000_000)]),
             ("ReleaseSemaphorePPC", &[Is(SEM)]),
         ];
-        let rt = finish(beside(first, &second_runs_ppc(), second, |_| {}));
+        let rt = finish(beside(first, &second_when_owned(), second, |_| {}));
         let [late, _, in_time] = others(&rt);
         assert_eq!([late, in_time], [ATTEMPT_FAILURE, ATTEMPT_SUCCESS]);
         let mem = rt.memory();
@@ -2164,7 +2178,9 @@ pub(super) mod tests {
             if unlocked {
                 list.push(unlock);
             }
-            let rt = finish(beside(&list, &second_runs_ppc(), second, |_| {}));
+            // When the first has the list locked.
+            let second_68k = [until(RESULTS), second_runs_ppc()].concat();
+            let rt = finish(beside(&list, &second_68k, second, |_| {}));
             assert_eq!(rt.memory().read_u32(SCRATCH), 0);
             let [_, waited] = others(&rt);
             assert_eq!(waited, MASK);

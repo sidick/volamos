@@ -14,7 +14,9 @@
 //!
 //! It is "forbidden to access PPC message ports by the standard exec message
 //! handling routines", but for `ReplyMsg`, with which a 68k task replies to a
-//! message from a PowerPC one. Here the others work as well.
+//! message from a PowerPC one. `PutMsg`, `GetMsg` and `WaitPort` would do as
+//! well here, but a device or a file system that replies to such a port does
+//! not signal its task: exec can't on an Amiga either.
 //!
 //! # Messages between the processors
 //!
@@ -403,6 +405,7 @@ mod tests {
         ];
         let second = [
             create_port(),
+            until(RESULTS),
             a_from(0, PORT),
             set_d(0, 8).to_vec(),
             powerpc(-72), // AllocXMsg
@@ -488,6 +491,8 @@ mod tests {
             ("CreateMsgPortPPC", &[]),
             ("SetReplyPortPPC", &[Is(COPY), at(OTHERS)]),
             ("SetReplyPortPPC", &[Is(COPY), at(OTHERS)]),
+            // The first has found its port.
+            (UNTIL, &[Is(RESULTS + 4 * 5)]),
             ("PutPublicMsgPPC", &[Is(NAME), Is(COPY)]),
             ("WaitPortPPC", &[at(OTHERS)]),
             ("GetMsgPPC", &[at(OTHERS)]),
@@ -514,7 +519,7 @@ mod tests {
         assert_eq!([early, twice, again], [NO_PORT, NO_PORT, YES]);
         assert_eq!([found, gone], [port, 0]);
         assert_eq!([waited, got], [COPY; 2]);
-        let [reply_port, before, after, sent, waited, got] = others(&rt);
+        let [reply_port, before, after, _, sent, waited, got] = others(&rt);
         assert_eq!([before, after, sent], [0x1234, reply_port, YES]);
         assert_eq!([waited, got], [COPY; 2]);
         assert_eq!(rt.memory().read_u8(COPY + LN_TYPE), NT_REPLYMSG);
@@ -561,6 +566,7 @@ mod tests {
             set_a(0, 0).to_vec(),
             powerpc(-72),
             d0_to(MESSAGE),
+            until(RESULTS),
             a_from(0, RESULTS),
             powerpc(-78), // FreeXMsg
             vec![RTS],
@@ -581,13 +587,15 @@ mod tests {
         let first: &[Call<'_>] = &[
             ("CreateMsgPortPPC", &[]),
             ("WaitPortPPC", &[Of(0)]),
-            (UNTIL, &[Is(OTHERS + 4)]),
+            // The end of the second one frees its memory.
+            (UNTIL, &[Is(OTHERS + 8)]),
             ("WaitTime", &[Is(0), Is(20_000)]),
             ("GetMsgPPC", &[Of(0)]),
             ("FreeXMsgPPC", &[Of(4)]),
         ];
         let second: &[Call<'_>] = &[
             ("AllocXMsgPPC", &[Is(8), Is(0)]),
+            (UNTIL, &[Is(RESULTS)]),
             ("PutXMsgPPC", &[at(RESULTS), at(OTHERS)]),
         ];
         let rt = finish(beside(first, &second_runs_ppc(), second, |_| {}));

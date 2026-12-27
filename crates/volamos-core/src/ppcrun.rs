@@ -2160,15 +2160,10 @@ mod tests {
             &call(-498), // CreateNewProc
             &[0x2C5F],
             &run_ppc(ARGS),
-            // clr.b tc_Flags(a2), so that no hook runs after it
-            &[0x422A, TC_FLAGS as u16],
             &[RTS],
         ]
         .concat();
-        // movea.l 4.w,a2; movea.l ThisTask(a2),a2 first: `a2` is kept.
-        let words = [&[0x2478, 4, 0x246A, 276][..], &words].concat();
         let mut rt = runtime(&words, |mem| {
-            longs(mem, CODE_PPC, &code);
             longs(mem, ARGS, &[CODE_PPC]);
             words_68k(
                 mem,
@@ -2177,13 +2172,32 @@ mod tests {
             );
             longs(mem, DATA + 0x200, &[0x8000_03EB, SECOND_68K, 0, 0]);
         });
-        // The hooks point at an ILLEGAL. Nothing switches before `RunPPC`.
+        // The hooks point at an ILLEGAL. The PowerPC code turns them on, and off
+        // at its end: a switch can come before and after it too.
         let task = rt.current_task();
         let mem = rt.memory_mut();
+        let flags = |value: u8| {
+            let [high, low] = load(12, task + TC_FLAGS);
+            // li r11,value; stb r11,0(r12)
+            [
+                high,
+                low,
+                d_form(14, 11, 0, value.into()),
+                d_form(38, 11, 12, 0),
+            ]
+        };
+        let (&end, code) = code.split_last().unwrap();
+        assert_eq!(end, BLR);
+        let code = [&flags(TF_SWITCH | TF_LAUNCH)[..], code, &flags(0), &[BLR]].concat();
+        longs(mem, CODE_PPC, &code);
         mem.write_u16(DATA + 0x300, 0x4AFC);
         mem.write_u32(task + TC_SWITCH_OFFSET, DATA + 0x300);
         mem.write_u32(task + TC_LAUNCH_OFFSET, DATA + 0x300);
-        mem.write_u8(task + TC_FLAGS, TF_SWITCH | TF_LAUNCH);
+        // If one is called, both processes may wait for each other for good.
+        rt.set_run_limits(RunLimits {
+            max_instructions: Some(200_000_000),
+            ..RunLimits::default()
+        });
         run(&mut rt);
         assert_eq!(reg(&rt, ARGS, 0), filled_sum(0x1000));
     }
