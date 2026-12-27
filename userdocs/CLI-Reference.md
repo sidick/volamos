@@ -2874,15 +2874,14 @@ Off by default, and CLI-only: a config file can't turn it on.
 ## `--ppc[=emu68|warpos|off]`
 
 Gives the guest `powerpc.library`, the WarpOS API for programs with PowerPC
-code, and runs that code. **Unfinished: most WarpOS programs do not run yet.**
-There is no floating point, which nearly every C program's startup uses, and
+code, and runs that code. **Unfinished: many WarpOS programs do not run yet.**
 PowerPC code can call only two of the library's functions so far (see
 [Supported Libraries](Supported-Libraries.md#powerpclibrary)). Whatever is
 missing stops the program with an error that names it:
 
 ```
 $ volamos --ppc --cpu 68040 prog
-volamos: prog: unexpected CPU stop at 0x08002dec: in PowerPC code: volamos can't run this instruction: Stfd (0xd8030080)
+volamos: prog: powerpc.library(-558) [ChangeStack] failed: called from PowerPC code at 0x08002ba4: volamos doesn't have this function yet
 ```
 
 - `--ppc`, `--ppc=emu68`: looks like PiStorm's library (Emu68): version
