@@ -16,19 +16,28 @@ use std::process::{Command, Output};
 /// jsr     -30(a6)         ; RunPPC
 /// none:   moveq #5,d0
 /// rts
-/// args:   dc.l $12345678  ; PP_Code
+///         dc.l 0
 /// name:   dc.b "powerpc.library",0
+/// args:   dc.l $12345678  ; PP_Code
+///         ds.b 140
 /// ```
 fn program_bytes() -> Vec<u8> {
     let words: [u16; 18] = [
         0x2C78, 0x0004, 0x43FA, 0x0022, 0x700F, 0x4EAE, 0xFDD8, 0x4A80, 0x670A, 0x2C40, 0x41FA,
-        0x000E, 0x4EAE, 0xFFE2, 0x7005, 0x4E75, 0x4E71, 0x4E71,
+        0x0022, 0x4EAE, 0xFFE2, 0x7005, 0x4E75, 0x4E71, 0x4E71,
     ];
     let mut code: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
     // args(pc) and name(pc) above are relative to their extension words
     assert_eq!(code.len(), 36);
-    code.extend(0x1234_5678u32.to_be_bytes());
+    code.extend([0; 4]);
     code.extend(b"powerpc.library\0");
+    code.extend(0x1234_5678u32.to_be_bytes());
+    code.extend([0; 140]);
+    executable(&code)
+}
+
+/// A program of one code hunk.
+fn executable(code: &[u8]) -> Vec<u8> {
     let longs = (code.len() / 4) as u32;
     let mut out: Vec<u8> = [0x3F3, 0, 1, 0, 0, longs, 0x3E9, longs]
         .iter()
@@ -59,8 +68,9 @@ fn the_library_does_not_open_without_ppc() {
     assert!(out.stderr.is_empty(), "{out:?}");
 }
 
+/// The program above runs code from an address with no memory.
 #[test]
-fn run_ppc_stops_the_program_and_says_why() {
+fn ppc_code_that_fails_stops_the_program_and_says_where() {
     for flags in [
         &["--cpu", "68040", "--ppc"][..],
         &["--cpu", "68040", "--ppc=warpos"],
@@ -70,11 +80,63 @@ fn run_ppc_stops_the_program_and_says_why() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_ne!(out.status.code(), Some(5), "{flags:?}: {stderr}");
         assert!(
-            stderr.contains("RunPPC") && stderr.contains("can't run PowerPC code yet"),
+            stderr.contains("0x12345678: in PowerPC code"),
             "{flags:?}: {stderr}"
         );
-        assert!(stderr.contains("0x12345678"), "{flags:?}: {stderr}");
     }
+}
+
+/// ```text
+/// movea.l 4.w,a6
+/// lea     name(pc),a1
+/// moveq   #15,d0
+/// jsr     -552(a6)        ; OpenLibrary
+/// movea.l d0,a6
+/// lea     args(pc),a0
+/// lea     code(pc),a1
+/// move.l  a1,(a0)         ; PP_Code
+/// jsr     -30(a6)         ; RunPPC
+/// lea     args(pc),a0
+/// move.l  20(a0),d0       ; PP_REGS[0]: r3
+/// rts
+/// nop
+/// code:   li r3,7
+///         blr
+/// name:   dc.b "powerpc.library",0
+/// args:   ds.b 144
+/// ```
+#[test]
+fn ppc_code_runs_and_returns_to_the_68k() {
+    let words: [u16; 24] = [
+        0x2C78, 0x0004, 0x43FA, 0x0032, 0x700F, 0x4EAE, 0xFDD8, 0x2C40, 0x41FA, 0x0036, 0x43FA,
+        0x001A, 0x2089, 0x4EAE, 0xFFE2, 0x41FA, 0x0028, 0x2028, 0x0014, 0x4E75, 0x4E71, 0x4E71,
+        0x4E71, 0x4E71,
+    ];
+    let mut code: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
+    code.extend(0x3860_0007u32.to_be_bytes());
+    code.extend(0x4E80_0020u32.to_be_bytes());
+    code.extend(b"powerpc.library\0");
+    code.extend([0; 144]);
+    let program = executable(&code);
+    let path = std::env::temp_dir().join(format!("volamos-ppc-runs-{}", std::process::id()));
+    fs::write(&path, program).unwrap();
+    for flags in [
+        &["--ppc"][..],
+        &["--ppc=warpos"],
+        &["--ppc", "--no-jit"],
+        &["--ppc", "--sanitize", "--sanitize-uninit"],
+        &["--ppc", "--timeout", "60"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_volamos"))
+            .args(["--no-config", "--cpu", "68040"])
+            .args(flags)
+            .arg(&path)
+            .output()
+            .expect("failed to run the volamos binary");
+        assert_eq!(out.status.code(), Some(7), "{flags:?}: {out:?}");
+        assert!(out.stderr.is_empty(), "{flags:?}: {out:?}");
+    }
+    let _ = fs::remove_file(&path);
 }
 
 #[test]

@@ -240,7 +240,7 @@ breakdown, the fd/SFD licensing analysis, and current status.
   `intuition.library`/math-library implementations.
 - `crates/volamos` — binary crate: the `volamos` CLI.
 - `crates/volamos-ppc` — library crate: the PowerPC interpreter for
-  WarpOS programs, not in use yet.
+  WarpOS programs (`--ppc`).
 
 ## License
 

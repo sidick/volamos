@@ -991,18 +991,33 @@ lists what is missing.
 
 Off unless asked for: [`--ppc`](CLI-Reference.md#-ppcemu68warposoff) gives the
 guest `powerpc.library`, the WarpOS API, and without it `OpenLibrary` fails, as
-on an Amiga with no PowerPC. **PowerPC code does not run yet**
-([#709](https://github.com/sidick/volamos/issues/709)): `RunPPC` stops the
-program with an error. These calls from 68k code work:
+on an Amiga with no PowerPC. It is unfinished
+([#709](https://github.com/sidick/volamos/issues/709)). PowerPC code runs, except
+floating point, and is preempted like any other task. A call or an instruction
+that is missing stops the program with an error that names it.
 
+From 68k code:
+
+- `RunPPC`: with registers and stack arguments, `PPF_LINEAR`, and a library
+  function in `PP_OFFSET`. Not `PPF_ASYNC` or `PPF_THROW`, and `PP_FREGS` are
+  not passed on. The PowerPC stack is as large as the 68k's, and at least
+  512 KiB, as with PiStorm's library.
 - `GetCPU`: the PowerPC it looks like, a G3 with Emu68's own bit, or with
   `--ppc=warpos` a 604e.
 - `AllocVec32`/`FreeVec32`: memory on a 32-byte boundary.
-- `GetPPCState`: idle, with no PowerPC program running.
+- `GetPPCState`: whether a process has a PowerPC side (it keeps it after its
+  first `RunPPC`), and whether one is running.
 - `SetCache68K`: the 68k's cache state, as exec's `CacheControl` and
   `CacheClearE` keep it. The address range is ignored.
 - `SPrintF68K`: to stderr, like exec's `RawPutChar`.
 - `PowerDebugMode`: accepted, and changes nothing.
+
+From PowerPC code:
+
+- `Run68K`: a 68k function or an Amiga library's, which may use `RunPPC`
+  itself. Not `PPF_ASYNC`, and `PP_FREGS` are not passed on.
+- `FindTaskPPC`: the caller's own task or one by name. `tp_Msgport` and the
+  times in the structure are 0.
 
 ## timer.device
 

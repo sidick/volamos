@@ -2874,14 +2874,15 @@ Off by default, and CLI-only: a config file can't turn it on.
 ## `--ppc[=emu68|warpos|off]`
 
 Gives the guest `powerpc.library`, the WarpOS API for programs with PowerPC
-code. **Unfinished: PowerPC code does not run yet.** The library opens and its
-simple 68k-side calls work (see
-[Supported Libraries](Supported-Libraries.md#powerpclibrary)), but a program
-that starts PowerPC code is stopped with an error:
+code, and runs that code. **Unfinished: most WarpOS programs do not run yet.**
+There is no floating point, which nearly every C program's startup uses, and
+PowerPC code can call only two of the library's functions so far (see
+[Supported Libraries](Supported-Libraries.md#powerpclibrary)). Whatever is
+missing stops the program with an error that names it:
 
 ```
 $ volamos --ppc --cpu 68040 prog
-volamos: prog: powerpc.library(-30) [RunPPC] failed: volamos can't run PowerPC code yet ...
+volamos: prog: unexpected CPU stop at 0x08002dec: in PowerPC code: volamos can't run this instruction: Stfd (0xd8030080)
 ```
 
 - `--ppc`, `--ppc=emu68`: looks like PiStorm's library (Emu68): version
@@ -2890,6 +2891,16 @@ volamos: prog: powerpc.library(-30) [RunPPC] failed: volamos can't run PowerPC c
 - `--ppc=off`: the default. Opening the library fails, as on an Amiga with no
   PowerPC, so a program that also has 68k code uses that. On the command line
   it overrides `PPC` in a config file.
+
+The other options and PowerPC code:
+
+- [`--clock-mhz`](#-clock-mhz-n) can't time it: a program that starts some is
+  stopped.
+- [`--sanitize`](#-sanitize) checks its memory accesses, but not its stack.
+- `--timeout` and `--max-instructions` cover it. `--profile`, `--coverage` and
+  `--stack-report` see only the 68k code.
+- Under `--gdbserver` it runs as part of the 68k's call of `RunPPC`: there are
+  no breakpoints in it, and the registers shown are the 68k's.
 
 Needs [`--cpu`](#-cpu-model) 68020 or later. The value goes after `=`: in `--ppc warpos`, `warpos` is the program.
 
