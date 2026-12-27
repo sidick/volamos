@@ -16,7 +16,7 @@ switchprobe >RAM:result.txt
 ```
 
 It takes about a minute and a half. `switchprobe QUICK` takes a second or so, to see whether it
-works; its times are less exact.
+works; its times are less exact. Ctrl-C stops it after the current line.
 
 Then send `result.txt` in (in issue #742, or as a PR adding it under `results/`), with what the
 machine is: the Amiga, the card or PiStorm with its CPUs and clocks, and where its
@@ -32,7 +32,7 @@ switchprobe 1
 exec 40.68 attnflags 007f eclock 709379
 powerpc.library 16.1 powerpc.library 16.1 (volamos)
 ppc cpu 00010000 pvr 00090000 clock 0 bus 100000000 icache 1 dcache 1
-first RunPPC      2.819 us
+first RunPPC     15.506 us
 # test                   bytes    best us   worst us   rounds
 RunPPC                       0      1.196      1.207     1024
 Run68K                       0      0.569      0.598     2048

@@ -146,6 +146,11 @@ static ULONG *buffer_ppc;          /* only written by the PowerPC */
 static ULONG eclock;               /* ticks a second */
 static ULONG least_ticks;
 static LONG failed;
+static LONG stopped;
+
+/* The C library would end the program at a Ctrl-C from within printf, and leave the memory and
+ * the library open. measure() looks for it instead. */
+void __chkabort(void) {}
 
 static ULONG now(void)
 {
@@ -222,6 +227,10 @@ static void measure(const char *name, Test test, ULONG bytes)
     ULONG times = 1, ticks, best = ~0UL, worst = 0;
     int run;
 
+    if (SetSignal(0, 0) & SIGBREAKF_CTRL_C)
+        stopped = 1;
+    if (stopped)
+        return;
     for (;;) {
         ULONG start = now();
         test(times, bytes);
@@ -286,17 +295,6 @@ static void print_machine(void)
 /* Whether both ways work at all: a wrong answer here would make the times worthless. */
 static int check(void)
 {
-    ULONG start = now(), ticks;
-
-    call_fill(1, 0);
-    ticks = now() - start;
-    if (failed) {
-        printf("RunPPC does not work\n");
-        return 0;
-    }
-    printf("first RunPPC");
-    print_time(ticks, 1);
-    printf(" us\n");
     call_fill(1, 2 * PPC_LINE);
     if (failed || buffer_ppc[0] != 1 || buffer_ppc[PPC_LINE / 4] != 1 ||
         buffer_ppc[2 * PPC_LINE / 4] != 0) {
@@ -319,7 +317,7 @@ static const ULONG sizes_ppc[] = {1024, 4096, 16384, 32768, 131072, 524288};
 
 static int run(int quick)
 {
-    ULONG n;
+    ULONG n, start, ticks;
 
     printf("switchprobe %d%s\n", PROBE_VERSION, quick ? " quick" : "");
     now();
@@ -332,7 +330,18 @@ static int run(int quick)
         printf("out of memory\n");
         return 20;
     }
+    /* Before anything else calls RunPPC, as print_machine() does. */
+    start = now();
+    call_fill(1, 0);
+    ticks = now() - start;
     print_machine();
+    if (failed) {
+        printf("RunPPC does not work\n");
+        return 20;
+    }
+    printf("first RunPPC");
+    print_time(ticks, 1);
+    printf(" us\n");
     if (!check())
         return 20;
     printf("%-22s %7s %10s %10s %8s\n", "# test", "bytes", "best us", "worst us", "rounds");
@@ -346,6 +355,10 @@ static int run(int quick)
         measure("PPC writes", t_fill_ppc, sizes_ppc[n]);
         measure("PPC writes, returns", t_runppc_ppc_writes, sizes_ppc[n]);
         measure("PPC writes, Run68K", t_run68k, sizes_ppc[n]);
+    }
+    if (stopped) {
+        printf("# stopped\n");
+        return 5;
     }
     printf("# done\n");
     return 0;
