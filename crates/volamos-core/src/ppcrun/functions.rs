@@ -40,7 +40,7 @@ use crate::execfmt::render_format;
 use crate::execlist::{self, LN_NAME, init_list_header};
 use crate::execmem::{alloc_aligned_block, copy_mem_handler, copy_unread, free_aligned_block};
 use crate::execsem::{self, Obtained};
-use crate::exectask::{self, TC_SIGRECVD};
+use crate::exectask::{self, TC_SIGALLOC, TC_SIGRECVD};
 use crate::guestmem::read_c_string;
 use crate::lvos::ArgReg;
 use crate::memory::AddressSpace;
@@ -130,6 +130,7 @@ pub(super) fn function<C: Cpu + 'static>(name: &str) -> Option<Function<C>> {
     use Function::{Mirror, Own};
     Some(match name {
         "Run68K" => Own(super::run_68k_handler),
+        "WaitFor68K" => Own(super::wait_for_68k_handler),
         "FindTaskPPC" => Own(find_task_ppc),
         "AllocSignalPPC" => Own(alloc_signal_ppc),
         "FreeSignalPPC" => Own(free_signal_ppc),
@@ -254,6 +255,23 @@ fn set_signal_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
     Ok(())
 }
 
+/// Does `call`, which changes the allocated signals of the running task, for
+/// both sides: that task is the process, but during an asynchronous call the
+/// PowerPC side alone.
+fn with_the_68k_signals<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    call: impl FnOnce(&mut HandlerContext<'_, C>) -> Result<(), DispatchError>,
+) -> Result<(), DispatchError> {
+    let side = ctx.current_task;
+    let task = ctx.ppc.pair(side).task_68k;
+    let allocated = ctx.mem.read_u32(task + TC_SIGALLOC);
+    ctx.mem.write_u32(side + TC_SIGALLOC, allocated);
+    call(ctx)?;
+    let allocated = ctx.mem.read_u32(side + TC_SIGALLOC);
+    ctx.mem.write_u32(task + TC_SIGALLOC, allocated);
+    Ok(())
+}
+
 /// `AllocSignalPPC` (LVO -468: `r4` = number, or -1 for any). `r3` = the
 /// number, or -1. For both sides: "a signal allocated on the 68K side is not
 /// free anymore for the mirror PPC task and vice versa".
@@ -262,7 +280,7 @@ fn alloc_signal_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
         exectask::alloc_signal_handler,
         &[ArgReg::D(DataRegister(0))],
     );
-    mirror.call(ctx, "AllocSignalPPC", -468)?;
+    with_the_68k_signals(ctx, |ctx| mirror.call(ctx, "AllocSignalPPC", -468))?;
     let task = ctx.current_task;
     let task_ppc = ctx.ppc.pair(task).task_ppc;
     pass_to_ppc(ctx.mem, task, task_ppc);
@@ -279,7 +297,7 @@ fn alloc_signal_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
 /// `FreeSignalPPC` (LVO -474: `r4` = number, or -1 for none).
 fn free_signal_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let mirror = Function::Mirror(exectask::free_signal_handler, &[ArgReg::D(DataRegister(0))]);
-    mirror.call(ctx, "FreeSignalPPC", -474)?;
+    with_the_68k_signals(ctx, |ctx| mirror.call(ctx, "FreeSignalPPC", -474))?;
     let task = ctx.current_task;
     let task_ppc = ctx.ppc.pair(task).task_ppc;
     pass_to_ppc(ctx.mem, task, task_ppc);
@@ -396,7 +414,7 @@ fn lock_task_list<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(
 
 /// `UnLockTaskList` (LVO -570).
 fn unlock_task_list<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let task = ctx.current_task;
+    let task = ctx.ppc.caller(ctx.current_task);
     super::unlock_task_list(ctx, task).map_err(|_| {
         let message = "the caller doesn't have the list locked".to_string();
         failed("UnLockTaskList", -570, message)
@@ -491,6 +509,7 @@ fn obtain<C: Cpu + 'static>(
 fn attempt<C: Cpu>(ctx: &mut HandlerContext<'_, C>, shared: bool) -> Result<(), DispatchError> {
     let sem = argument(ctx, 0);
     let task = ctx.current_task;
+    let task = ctx.ppc.caller(task);
     let owner = if shared { 0 } else { task };
     let status = match execsem::obtain_semaphore_impl(ctx.mem, sem, task, owner) {
         Ok(()) => ATTEMPT_SUCCESS,
@@ -522,7 +541,7 @@ fn try_semaphore_ppc<C: Cpu + 'static>(
 /// waiting state": here the program stops.
 fn release_semaphore_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let sem = argument(ctx, 0);
-    let task = ctx.current_task;
+    let task = ctx.ppc.caller(ctx.current_task);
     execsem::release_and_hand_over(ctx.mem, ctx.heap, ctx.tasks, sem, task).map_err(|owner| {
         let message = format!(
             "the caller doesn't have the semaphore {sem:#010x}: its ss_Owner is {owner:#010x}"
@@ -535,7 +554,7 @@ fn release_semaphore_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
 
 /// A block that PowerPC code has allocated.
 pub(super) struct Block {
-    /// The 68k task of its owner: for one from a pool, the pool's.
+    /// The `struct TaskPPC` of its owner: for one from a pool, the pool's.
     task: u32,
     kind: Kind,
 }
@@ -580,7 +599,7 @@ fn allocate<C: Cpu>(
     let Some(block) = alloc_aligned_block(ctx, size, attributes & EXEC_MEMF, align) else {
         return 0;
     };
-    let task = ctx.current_task;
+    let task = ctx.ppc.pair(ctx.current_task).task_ppc;
     ctx.ppc.blocks.insert(block, Block { task, kind });
     block
 }
@@ -652,7 +671,7 @@ fn free_vec_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
 /// `FreeAllMem` (LVO -654). "Frees all memory which was allocated by the
 /// calling task", pools too, with all that is in them.
 fn free_all_mem<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let task = ctx.current_task;
+    let task = ctx.ppc.pair(ctx.current_task).task_ppc;
     free_all(ctx, task);
     Ok(())
 }
@@ -1040,7 +1059,7 @@ pub(super) mod tests {
         let there = POWERPC_LVOS
             .iter()
             .filter(|entry| function::<M68kCpu>(entry.name).is_some());
-        assert_eq!(there.count(), 71);
+        assert_eq!(there.count(), 72);
     }
 
     #[test]
@@ -1702,6 +1721,17 @@ pub(super) mod tests {
         second_ppc: &[Call<'_>],
         setup: impl FnOnce(&mut FlatMemory),
     ) -> Runtime<M68kCpu> {
+        let first = [&PROLOGUE()[..], &calls(first), &EPILOGUE()].concat();
+        beside_with(&first, second, &function_at(second_ppc, OTHERS), setup)
+    }
+
+    /// [`beside`] with PowerPC functions instead of lists of calls.
+    pub(in crate::ppcrun) fn beside_with(
+        first: &[u32],
+        second: &[u16],
+        second_ppc: &[u32],
+        setup: impl FnOnce(&mut FlatMemory),
+    ) -> Runtime<M68kCpu> {
         const TAGS: u32 = SCRATCH + 0x1C0;
         let words = [
             &[0x23F9][..], // move.l ThisTask,FIRST
@@ -1726,13 +1756,14 @@ pub(super) mod tests {
             find.truncate(find.len() - 3);
             find.extend(load(4, FIRST_PPC));
             find.push(stw(3, 0, 4));
-            let code = [&PROLOGUE()[..], &find, &calls(first), &EPILOGUE()].concat();
+            let (prologue, rest) = first.split_at(PROLOGUE().len());
+            let code = [prologue, &find, rest].concat();
             assert!(code.len() < 256);
             longs(mem, CODE_PPC, &code);
             longs(mem, ARGS, &[CODE_PPC]);
             let second = [&until(FIRST_PPC)[..], second].concat();
             words_68k(mem, SECOND_68K, &second);
-            longs(mem, SECOND_PPC, &function_at(second_ppc, OTHERS));
+            longs(mem, SECOND_PPC, second_ppc);
             longs(mem, SECOND_ARGS, &[SECOND_PPC]);
             longs(mem, TAGS, &[0x8000_03EB, SECOND_68K, 0, 0]); // NP_Entry
             setup(mem);

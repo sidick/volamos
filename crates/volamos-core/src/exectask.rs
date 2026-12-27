@@ -1885,11 +1885,17 @@ fn run_switch_hook_then<C: Cpu + 'static>(
 fn leave_ended_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     ctx.continuations.drop_owned_by(ctx.current_task);
     crate::ppcrun::end_task(ctx, ctx.current_task);
+    leave_for_good(ctx)
+}
+
+/// Hands the CPU from the current task, which doesn't run again, to the next:
+/// see [`leave_ended_task`].
+pub(crate) fn leave_for_good<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     loop {
         if ctx.tasks.terminate_current(ctx.mem).is_ok() {
             return Ok(());
         }
-        if !ctx.timers.fire_earliest(ctx.mem, ctx.tasks) {
+        if !wait_for_an_event(ctx) {
             return Err(DispatchError::TaskDeadlock);
         }
     }
@@ -2336,6 +2342,45 @@ pub(crate) fn wait_a_slice<C: Cpu>(ctx: &mut HandlerContext<'_, C>, deadline: st
     }
 }
 
+/// The signals of the console's break keys.
+const CONSOLE_BREAKS: u32 =
+    SIGBREAKF_CTRL_C | SIGBREAKF_CTRL_D | SIGBREAKF_CTRL_E | SIGBREAKF_CTRL_F;
+
+/// While no task can run and one waits for a console break key (issue #315) on
+/// a raw console, which the user is to press: waits for the terminal, up to the
+/// earliest pending timer if there is one, and delivers whatever it raised, for
+/// the caller to look again. `false` with no raw console, or once that timer is
+/// due (or the terminal has hung up): the caller fires it.
+fn wait_for_break_key<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> bool {
+    if !crate::hostterm::stdin_is_raw() {
+        return false;
+    }
+    let deadline = ctx.timers.earliest_deadline();
+    // Under `--clock-mhz` the deadline is in emulated time, which the
+    // terminal wait (a host-time poll) cannot be given, and which does
+    // not pass while the guest waits: skip it and let the timer fire,
+    // the clock jumping to it. With no timer pending there is
+    // nothing to fire and the console is the only thing that can wake
+    // the task, on the host's time.
+    let wait_on_console = match deadline {
+        None => true,
+        Some(d) => !ctx.timers.is_emulated() && ctx.timers.now() < d,
+    };
+    if wait_on_console && crate::hostterm::wait_for_console_input_until(deadline) {
+        crate::hostterm::pump_console_breaks_now();
+        fold_pending_host_break(ctx.mem, ctx.tasks);
+        return true;
+    }
+    false
+}
+
+/// For a task that can't go on while no other can either: until the user or a
+/// timer may have woken one. `false` if nothing ever will.
+pub(crate) fn wait_for_an_event<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> bool {
+    (ctx.tasks.any_waits_for(CONSOLE_BREAKS) && wait_for_break_key(ctx))
+        || ctx.timers.fire_earliest(ctx.mem, ctx.tasks)
+}
+
 /// The wait of `Wait`, and of `WaitPPC` and `WaitTime`: for signals in `mask`,
 /// at most for `timeout`. `Some` has those that came, which are cleared, or 0
 /// when the time is up. On `None` the task is blocked, or software interrupts
@@ -2414,29 +2459,9 @@ pub(crate) fn wait_for_signals<C: Cpu + 'static>(
         // deadlock. Fire the earliest one and retry; this loop ends
         // either once something's satisfied or once there are no more
         // pending timers to fall back on.
-        // A guest waiting for a console break key (issue #315) on a raw
-        // console is also woken by the user: wait for the terminal, up to
-        // the earliest pending timer if there is one, deliver whatever it
-        // raised and look again. Once that timer is due (or the terminal
-        // has hung up) fall through to firing it.
-        if mask & (SIGBREAKF_CTRL_C | SIGBREAKF_CTRL_D | SIGBREAKF_CTRL_E | SIGBREAKF_CTRL_F) != 0
-            && crate::hostterm::stdin_is_raw()
-        {
-            let deadline = ctx.timers.earliest_deadline();
-            // Under `--clock-mhz` the deadline is in emulated time, which the
-            // terminal wait (a host-time poll) cannot be given, and which does
-            // not pass while the guest waits: skip it and let the timer fire,
-            // the clock jumping to it. With no timer pending there is
-            // nothing to fire and the console is the only thing that can wake
-            // the task, on the host's time.
-            let wait_on_console = match deadline {
-                None => true,
-                Some(d) => !ctx.timers.is_emulated() && ctx.timers.now() < d,
-            };
-            if wait_on_console && crate::hostterm::wait_for_console_input_until(deadline) {
-                crate::hostterm::pump_console_breaks_now();
-                continue;
-            }
+        // A guest waiting for a console break key is also woken by the user.
+        if mask & CONSOLE_BREAKS != 0 && wait_for_break_key(ctx) {
+            continue;
         }
         if let Some(deadline) = deadline {
             wait_a_slice(ctx, deadline);
@@ -2764,14 +2789,16 @@ fn rem_task_handler<C: Cpu + 'static>(
     }
 
     let mem_lists = mem_entry_lists(ctx.mem, task).map_err(fail)?;
+    // What it is to the semaphores, which PowerPC code may have asked for.
+    let waiter = ctx.ppc.caller(task);
     if let Some(sem) = ctx.tasks.blocked_on_semaphore(task) {
-        crate::execsem::remove_waiter(ctx.mem, ctx.heap, sem, task);
+        crate::execsem::remove_waiter(ctx.mem, ctx.heap, sem, waiter);
     }
     // A semaphore `ReleaseSemaphore` handed to this task while it slept,
     // which it never woke to collect, goes to the next waiter (or free)
     // -- otherwise it would stay owned by a task that no longer exists.
-    for sem in ctx.tasks.take_semaphore_grants_of(task) {
-        crate::execsem::release_and_hand_over(ctx.mem, ctx.heap, ctx.tasks, sem, task).map_err(
+    for sem in ctx.tasks.take_semaphore_grants_of(waiter) {
+        crate::execsem::release_and_hand_over(ctx.mem, ctx.heap, ctx.tasks, sem, waiter).map_err(
             |_| {
                 fail(format!(
                     "RemTask({task:#010x}): the semaphore {sem:#010x} handed to this task while \
@@ -3512,12 +3539,23 @@ impl PendingTimers {
             .retain(|e| e.completion != TimerCompletion::Delay(task));
     }
 
+    /// The `Delay` of `from`, if it is in one, is `to`'s: it makes the same
+    /// call again in its place ([`crate::ppcrun`]).
+    pub(crate) fn hand_over_delay(&mut self, from: u32, to: u32) {
+        for entry in &mut self.entries {
+            if entry.completion == TimerCompletion::Delay(from) {
+                entry.completion = TimerCompletion::Delay(to);
+                entry.owner_task = to;
+            }
+        }
+    }
+
     /// Removes (without completing) every entry owned by `task` --
     /// real `timer.device` abandons a process's in-flight requests
     /// when it dies rather than delivering them into memory it no
     /// longer owns; a `Delay` entry is dropped the same way (nothing
     /// left to wake). Called from [`task_exit_stub_handler`].
-    fn remove_owned_by(&mut self, task: u32) {
+    pub(crate) fn remove_owned_by(&mut self, task: u32) {
         self.entries.retain(|e| e.owner_task != task);
         self.io_waiters.remove(&task);
     }
@@ -10778,5 +10816,20 @@ mod tests {
             &|marker| load_d0_from(marker).to_vec(),
         );
         assert_eq!(code, 14, "the child's mask is not the parent's");
+    }
+
+    /// The rest of the time, not all of it again, for the task that takes the
+    /// call over (issue #709).
+    #[test]
+    fn a_delay_handed_over_keeps_its_deadline_709() {
+        let mut timers = PendingTimers::default();
+        let time = std::time::Duration::from_secs(10);
+        let deadline = timers.delay_deadline(1, time);
+        timers.hand_over_delay(1, 2);
+        assert_eq!(timers.delay_deadline(2, time * 2), deadline);
+        timers.remove_owned_by(1);
+        assert_eq!(timers.earliest_deadline(), Some(deadline));
+        timers.remove_delay(2);
+        assert_eq!(timers.earliest_deadline(), None);
     }
 }

@@ -28,6 +28,24 @@
 //! the return address of code that `RunPPC` started, the second that of a
 //! procedure `RawDoFmtPPC` calls.
 //!
+//! # Asynchronous calls
+//!
+//! With `PPF_ASYNC` both sides run at once, so there are two tasks: the
+//! PowerPC side becomes one of its own ([`split`]), under the address of its
+//! `struct TaskPPC`, beside the process. As soon as the side that made the
+//! call waits for it (`WaitForPPC`, `WaitFor68K`), the call is like one made
+//! without the flag from the start, and the two are one task again ([`join`]).
+//! They are too when the side called is done first.
+//!
+//! So a call back is no matter: "If an asynchronely called PPC function
+//! performs a 68K call, the call is only performed when WaitForPPC is called
+//! by the 68K process", and here it blocks until the two are one task, and is
+//! then made again ([`wait_for_the_other_side`]). It is the same the other way
+//! round.
+//!
+//! What the PowerPC side is blocked in, if it is, when the process takes it
+//! back ([`take_over`]), is a call that is made again too.
+//!
 //! The word before each address stays an unknown call's, so that 68k code
 //! calling one of these functions is told which.
 //!
@@ -41,16 +59,16 @@
 //! `RunPPC` and `Run68K` in `powerpc.doc`, and `struct TaskPPC` in
 //! `powerpc/tasksPPC.i`, both Haage & Partner's (WarpUP 5.1). For what these
 //! leave open (the size of the PowerPC stack, the answer to a caller that is
-//! no process, which signals move), PiStorm's library, as [`crate::powerpc`]
+//! no process, which signals move, and when), PiStorm's library, as [`crate::powerpc`]
 //! has it.
 //!
 //! # Limits
 //!
-//! - `PPF_ASYNC`, and `RunPPC`'s `PPF_THROW` (`Run68K` has none), stop the
-//!   program and say so.
+//! - `RunPPC`'s `PPF_THROW` (`Run68K` has none) stops the program and says so.
+//! - So does 68k code called by `Run68K` that returns without a `WaitForPPC`
+//!   for the asynchronous `RunPPC` it has made. PowerPC code that returns
+//!   without a `WaitFor68K` waits for the 68k code instead.
 //! - PowerPC time is not modelled: `RunPPC` refuses under `--clock-mhz`.
-//! - A PowerPC semaphore's `ss_Owner`, and the waiting tasks on its queue, are
-//!   the 68k tasks of the pairs, not their `struct TaskPPC`.
 //! - The sanitizer sees PowerPC accesses, but tracks only the 68k stack.
 
 use std::collections::BTreeMap;
@@ -68,11 +86,12 @@ use crate::execlist::{LN_NAME, LN_TYPE, add_tail_impl, init_list_header, remove_
 use crate::execmem::{MEMF_CLEAR, MEMF_PUBLIC, alloc_aligned_block, free_aligned_block};
 use crate::execsem::{
     Obtained, SIGNAL_SEMAPHORE_SIZE, init_semaphore_impl, is_free, obtain_or_block,
-    release_and_hand_over,
+    release_and_hand_over, remove_waiter,
 };
 use crate::exectask::{
     CLI_COMMAND_NAME_OFFSET, NT_PROCESS, PR_CLI_OFFSET, PendingTimers, TC_SIGALLOC, TC_SIGRECVD,
-    TC_SPLOWER, TC_SPUPPER, TC_STATE, TS_RUN,
+    TC_SPLOWER, TC_SPUPPER, TC_STATE, TS_RUN, fold_pending_host_break, leave_for_good,
+    wait_for_an_event,
 };
 use crate::guestmem::{addr_from_bptr, read_bstr, read_c_string, write_c_string};
 use crate::lvos::powerpc::{FIRST_PPC_LVO, POWERPC_LVOS};
@@ -104,6 +123,11 @@ mod pp {
 
 /// `PPERR_SUCCESS`.
 const PPERR_SUCCESS: u32 = 0;
+/// `PPERR_ASYNCERR`: "a synchrone PPC call was made after an asynchrone PPC
+/// call".
+const PPERR_ASYNCERR: u32 = 1;
+/// `PPERR_WAITERR`: "WaitForPPC is called after a synchrone PPC call".
+const PPERR_WAITERR: u32 = 2;
 /// `PPERR_MISCERR`.
 const PPERR_MISCERR: u32 = 3;
 
@@ -193,8 +217,10 @@ enum Frame {
     },
     /// The 68k runs, for a `Run68K`. The PowerPC's registers are in its [`Ppc`].
     Run68k {
-        /// The caller's `struct PowerPC`.
-        args: u32,
+        /// The caller's `struct PowerPC`. `None`: an asynchronous one that
+        /// the PowerPC code hasn't waited for before its end, which it goes
+        /// on with after this.
+        args: Option<u32>,
         /// The registers the 68k side has waiting in its `RunPPC`.
         parked: Box<RegisterSnapshot>,
         /// The number of its trampoline.
@@ -218,8 +244,46 @@ struct Stack {
     size: u32,
 }
 
+/// An asynchronous `RunPPC` that no `WaitForPPC` has been made for.
+enum AsyncRunPpc {
+    /// The two sides are [`split`]. Its [`Frame`] is the newest `RunPpc`.
+    Running,
+    /// The registers it ended with.
+    Done { state: Box<PpcState>, linear: bool },
+}
+
+/// An asynchronous `Run68K` that no `WaitFor68K` has been made for.
+enum AsyncRun68k {
+    /// The two sides are [`split`]. With what its [`Frame`] will have.
+    Running {
+        parked: Box<RegisterSnapshot>,
+        number: u64,
+    },
+    Done(Registers68k),
+}
+
+/// What a `Run68K` returns.
+struct Registers68k {
+    /// `d0`-`d7`, then `a0`-`a6`.
+    integer: [u32; 15],
+    /// As doubles. Without an FPU, the caller's structure keeps its values.
+    fp: Option<[u64; 8]>,
+}
+
+/// Bytes of the 68k stack that a PowerPC side has while it is a task of its
+/// own: see [`TaskScheduler::spawn_powerpc`].
+const SOFTINT_STACK_SIZE: u32 = 4096;
+
 /// The PowerPC side of a 68k process, from its first `RunPPC` to its end.
 struct PpcTask {
+    /// The process.
+    task_68k: u32,
+    /// While either is `Running`, the two sides are [`split`]. No more than
+    /// one is: the side called can't make a call before the other waits for it.
+    run_ppc: Option<AsyncRunPpc>,
+    run_68k: Option<AsyncRun68k>,
+    /// The block of its [`SOFTINT_STACK_SIZE`], once it has needed one.
+    softint_stack: Option<u32>,
     cpu: Ppc,
     frames: Vec<Frame>,
     /// The guest's `struct TaskPPC`.
@@ -289,7 +353,8 @@ pub struct PpcRuntime {
     blocks: BTreeMap<u32, functions::Block>,
     personality: Personality,
     started: Instant,
-    /// By the 68k task's address.
+    /// By the address of the task it is part of, the process or, while the two
+    /// are [`split`], its own `struct TaskPPC`.
     tasks: BTreeMap<u32, PpcTask>,
     last_id: u32,
 }
@@ -360,6 +425,26 @@ impl PpcRuntime {
     /// handled.
     fn state(&mut self, task: u32) -> &mut PpcState {
         &mut self.pair(task).cpu.state
+    }
+
+    /// The task that the PowerPC side of `task` is part of, if it has one.
+    fn powerpc_side(&self, task: u32) -> Option<u32> {
+        if self.tasks.contains_key(&task) {
+            return Some(task);
+        }
+        let mut sides = self.tasks.iter();
+        sides
+            .find(|(_, pair)| pair.task_68k == task)
+            .map(|(&side, _)| side)
+    }
+
+    /// Who the code that `task` is in is to a semaphore: "PPC semaphores" have
+    /// a `struct TaskPPC` as `ss_Owner`.
+    pub(crate) fn caller(&self, task: u32) -> u32 {
+        match self.tasks.get(&task) {
+            Some(pair) if pair.runs() => pair.task_ppc,
+            _ => task,
+        }
     }
 
     fn pair(&mut self, task: u32) -> &mut PpcTask {
@@ -824,10 +909,15 @@ fn create_pair<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Option<PpcTask> {
     mem.write_u32(node + TPTR_TASK, task_ppc);
     add_tail_impl(mem, ctx.ppc.task_list, node);
 
+    ctx.tasks.set_runs_as(task_ppc, task);
     let mut cpu = Ppc::default();
     cpu.set_stubs(ctx.ppc.stubs.clone());
     cpu.state.pvr = ctx.ppc.personality.pvr;
     Some(PpcTask {
+        task_68k: task,
+        run_ppc: None,
+        run_68k: None,
+        softint_stack: None,
         cpu,
         frames: Vec::new(),
         task_ppc,
@@ -882,15 +972,115 @@ fn free_unused_stacks<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32) {
 /// "Since V14, all the memory allocated by a task during its activity is freed
 /// at task removal" (the WarpOS guide).
 pub(crate) fn end_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32) {
-    if let Some(pair) = ctx.ppc.tasks.remove(&task) {
-        functions::free_all(ctx, task);
-        for stack in pair.stacks.into_iter().chain(pair.unused) {
-            free_aligned_block(ctx, stack.block.start);
+    let Some(side) = ctx.ppc.powerpc_side(task) else {
+        return;
+    };
+    if side != task {
+        // It still ran by itself.
+        stop_powerpc_side(ctx, side);
+        ctx.timers.remove_owned_by(side);
+    }
+    let pair = ctx.ppc.tasks.remove(&side).expect("just found");
+    let task_ppc = pair.task_ppc;
+    // One handed to it that it hasn't woken to take: to the next.
+    for sem in ctx.tasks.take_semaphore_grants_of(task_ppc) {
+        let _ = release_and_hand_over(ctx.mem, ctx.heap, ctx.tasks, sem, task_ppc);
+    }
+    ctx.tasks.forget_powerpc(task_ppc);
+    functions::free_all(ctx, task_ppc);
+    for stack in pair.stacks.into_iter().chain(pair.unused) {
+        free_aligned_block(ctx, stack.block.start);
+    }
+    if let Some(stack) = pair.softint_stack {
+        free_aligned_block(ctx, stack);
+    }
+    ctx.ppc.ended.push(task_ppc);
+    // It may have the list locked itself.
+    for owner in [task, task_ppc] {
+        while unlock_task_list(ctx, owner).is_ok() {}
+    }
+    forget_ended(ctx);
+}
+
+/// Makes the PowerPC side of the calling process, `task`, a task of its own
+/// that is ready to run, for an asynchronous call. [`make_softint_stack`] has
+/// succeeded.
+fn split<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32) {
+    let pair = ctx.ppc.tasks.remove(&task).expect("it makes the call");
+    let stack = pair.softint_stack.expect("made before the call");
+    let task_ppc = pair.task_ppc;
+    ctx.ppc.tasks.insert(task_ppc, pair);
+    ctx.tasks
+        .spawn_powerpc(task_ppc, stack..stack + SOFTINT_STACK_SIZE);
+}
+
+/// Makes the 68k stack that [`split`] needs. `false`: no memory.
+fn make_softint_stack<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32) -> bool {
+    if ctx.ppc.pair(task).softint_stack.is_some() {
+        return true;
+    }
+    let stack = alloc_aligned_block(ctx, SOFTINT_STACK_SIZE, MEMF_PUBLIC, 32);
+    ctx.ppc.pair(task).softint_stack = stack;
+    stack.is_some()
+}
+
+/// Makes the two sides that [`split`] has made two tasks one again, the
+/// process. The caller sees to the task there was for the PowerPC side:
+/// [`take_over`] or [`leave_for_good`].
+fn join(ppc: &mut PpcRuntime, tasks: &mut TaskScheduler, task_ppc: u32) {
+    let pair = ppc.tasks.remove(&task_ppc).expect("they are split");
+    let task = pair.task_68k;
+    ppc.tasks.insert(task, pair);
+    tasks.set_runs_as(task_ppc, task);
+}
+
+/// [`join`] by the process, which is the running task. What the PowerPC side
+/// was blocked in, if it was, is a call it makes again, now as the process: a
+/// time limit goes on, a place in a semaphore's queue is lost.
+fn take_over<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task_ppc: u32) {
+    let task = ctx.current_task;
+    stop_powerpc_side(ctx, task_ppc);
+    ctx.timers.hand_over_delay(task_ppc, task);
+    join(ctx.ppc, ctx.tasks, task_ppc);
+    pass_to_ppc(ctx.mem, task, task_ppc);
+}
+
+/// Takes the PowerPC side `task_ppc` from the scheduler: it is not running.
+/// A semaphore it has been handed stays its own.
+fn stop_powerpc_side<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task_ppc: u32) {
+    if let Some(sem) = ctx.tasks.blocked_on_semaphore(task_ppc) {
+        remove_waiter(ctx.mem, ctx.heap, sem, task_ppc);
+    }
+    ctx.tasks.stop_powerpc(task_ppc);
+    ctx.dos.parked_procs.remove(&task_ppc);
+}
+
+/// Blocks a side that has been called asynchronously and calls back until the
+/// other waits for it, and the two are one task. The caller must return at once: the call is made again then.
+fn wait_for_the_other_side<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+    name: &str,
+    lvo: i32,
+) -> Result<(), DispatchError> {
+    loop {
+        ctx.timers.fire_due(ctx.mem, ctx.tasks);
+        fold_pending_host_break(ctx.mem, ctx.tasks);
+        if crate::execint::retry_after_softints(ctx)? {
+            return Ok(());
         }
-        ctx.ppc.ended.push(pair.task_ppc);
-        // It may have the list locked itself.
-        while unlock_task_list(ctx, task).is_ok() {}
-        forget_ended(ctx);
+        let retry = ctx.retry();
+        if ctx
+            .tasks
+            .block_current_on_mirror(ctx.cpu, ctx.mem, retry)
+            .is_ok()
+        {
+            return Ok(());
+        }
+        if !wait_for_an_event(ctx) {
+            let message = "the other side of the process never waits for this asynchronous call: \
+                           no task can run, and no timer is pending";
+            return Err(failed(name, lvo, message.to_string()));
+        }
     }
 }
 
@@ -946,6 +1136,11 @@ pub(crate) fn run_softints<C: Cpu + 'static>(
 ///
 /// `PPERR_MISCERR` if the caller is no process or there is no memory for the
 /// PowerPC side: PiStorm's answers, the autodoc has nothing on either.
+///
+/// With `PPF_ASYNC` it returns at once ("68K process returns immediately"), and
+/// any other `RunPPC` before the `WaitForPPC` gets `PPERR_ASYNCERR`. Arguments
+/// on the stack are copied before that, so what the autodoc warns of can't
+/// happen to them. PiStorm's library refuses them.
 pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
@@ -955,9 +1150,6 @@ pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
     let field = |mem: &C::Memory, offset| mem.read_u32(args.wrapping_add(offset));
     let flags = field(ctx.mem, pp::FLAGS);
     let fail = |message: &str| Err(failed("RunPPC", LVO, message.to_string()));
-    if flags & pp::ASYNC != 0 {
-        return fail("volamos can't run PowerPC code asynchronously (PPF_ASYNC) yet");
-    }
     if flags & pp::THROW != 0 {
         return fail("volamos can't raise a PowerPC exception (PPF_THROW) yet");
     }
@@ -972,7 +1164,15 @@ pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
         ctx.cpu.set_data_register(DataRegister(0), PPERR_MISCERR);
         return Ok(());
     }
-    if !ctx.ppc.tasks.contains_key(&task) {
+    if let Some(side) = ctx.ppc.powerpc_side(task) {
+        if ctx.ppc.pair(side).run_ppc.is_some() {
+            ctx.cpu.set_data_register(DataRegister(0), PPERR_ASYNCERR);
+            return Ok(());
+        }
+        if side != task {
+            return wait_for_the_other_side(ctx, "RunPPC", LVO);
+        }
+    } else {
         // "No new tasks are created" while the list is locked.
         let lock = ctx.ppc.task_list_lock;
         let obtained =
@@ -988,6 +1188,11 @@ pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
             return Ok(());
         };
         ctx.ppc.tasks.insert(task, pair);
+    }
+    let asynchronous = flags & pp::ASYNC != 0;
+    if asynchronous && !make_softint_stack(ctx, task) {
+        ctx.cpu.set_data_register(DataRegister(0), PPERR_MISCERR);
+        return Ok(());
     }
     free_unused_stacks(ctx, task);
     let return_stub = ctx.ppc.stubs.start;
@@ -1065,19 +1270,32 @@ pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
         number: ctx.continuations.last_number() + 1,
     });
     pass_to_ppc(ctx.mem, task, task_ppc);
+    if asynchronous {
+        ctx.ppc.pair(task).run_ppc = Some(AsyncRunPpc::Running);
+        split(ctx, task);
+        ctx.cpu.set_data_register(DataRegister(0), PPERR_SUCCESS);
+        return Ok(());
+    }
     // The 68k side stays as it is, in this call, until the end.
     ctx.continuations.skip_epilogue_once();
     Ok(())
 }
 
 /// The code a `RunPPC` started has returned: "All registers are transferred
-/// back from PPC after the PPC call is completed", and the call returns.
-fn end_run_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let task = ctx.current_task;
-    let pair = ctx.ppc.pair(task);
+/// back from PPC after the PPC call is completed", and the call returns, or if
+/// it was asynchronous its `WaitForPPC` finds them.
+fn end_run_ppc<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let side = ctx.current_task;
+    let pair = ctx.ppc.pair(side);
     // Unless it left one without returning.
     while let Some(Frame::PutCh(_)) = pair.frames.last() {
         pair.frames.pop();
+    }
+    if let Some(AsyncRun68k::Running { parked, number }) = pair.run_68k.take() {
+        // The stack its 68k code runs on is the one this returns on: first a
+        // `WaitFor68K`, then here again.
+        ctx.ppc.pair(side).cpu.state.pc = ctx.ppc.stubs.start;
+        return become_run_68k(ctx, None, parked, number);
     }
     let Some(Frame::RunPpc {
         args,
@@ -1090,16 +1308,16 @@ fn end_run_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchEr
         unreachable!("PowerPC code runs only in a RunPPC");
     };
     let state = pair.leave_run_ppc(*outer, stacks);
-    for index in 0..REGISTER_MAP.len() {
-        if let Some(register) = register_for(index, linear) {
-            let at = args.wrapping_add(pp::REGS + 4 * index as u32);
-            ctx.mem.write_u32(at, state.gpr[register]);
-        }
+    let (task, task_ppc) = (pair.task_68k, pair.task_ppc);
+    if side != task {
+        let state = Box::new(state);
+        pair.run_ppc = Some(AsyncRunPpc::Done { state, linear });
+        give_to_68k(ctx, task_ppc, task);
+        join(ctx.ppc, ctx.tasks, task_ppc);
+        free_unused_stacks(ctx, task);
+        return leave_for_good(ctx);
     }
-    for (index, register) in FP_REGISTERS.enumerate() {
-        write_fp_register(ctx.mem, args, index, state.fpr[register]);
-    }
-    let task_ppc = pair.task_ppc;
+    write_ppc_registers(ctx.mem, args, linear, &state);
     move_signals(ctx.mem, task_ppc, task);
     free_unused_stacks(ctx, task);
     ctx.cpu.set_data_register(DataRegister(0), PPERR_SUCCESS);
@@ -1116,19 +1334,95 @@ fn end_run_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchEr
     Ok(())
 }
 
+/// [`move_signals`] to the 68k side when that is a task of its own, which may
+/// wait for one.
+fn give_to_68k<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task_ppc: u32, task: u32) {
+    move_signals(ctx.mem, task_ppc, task);
+    let received = ctx.mem.read_u32(task + TC_SIGRECVD);
+    ctx.tasks.wake_if_signal_matches(task, received);
+}
+
+/// Writes the registers a `RunPPC` returns to the structure at `args`.
+fn write_ppc_registers(mem: &mut dyn AddressSpace, args: u32, linear: bool, state: &PpcState) {
+    for index in 0..REGISTER_MAP.len() {
+        if let Some(register) = register_for(index, linear) {
+            let at = args.wrapping_add(pp::REGS + 4 * index as u32);
+            mem.write_u32(at, state.gpr[register]);
+        }
+    }
+    for (index, register) in FP_REGISTERS.enumerate() {
+        write_fp_register(mem, args, index, state.fpr[register]);
+    }
+}
+
+/// `WaitForPPC` (LVO -36: `A0` = `struct PowerPC`). "After an asynchrone PPC
+/// call was done (see RunPPC) this function must be called to wait for the
+/// completion of the PowerPC function. All registers transferred to the PowerPC
+/// with RunPPC are returned into the PowerPC Structure", which "has not to be
+/// initialized", so `PPF_LINEAR` is the call's.
+///
+/// `D0` = `PPERR_SUCCESS`, or `PPERR_WAITERR` with no such call to wait for.
+pub(crate) fn wait_for_ppc_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    const LVO: i32 = -36;
+    let task = ctx.current_task;
+    let args = ctx.cpu.address_register(AddressRegister(0));
+    let side = ctx.ppc.powerpc_side(task);
+    let status = match side.and_then(|side| ctx.ppc.pair(side).run_ppc.take()) {
+        None => PPERR_WAITERR,
+        Some(AsyncRunPpc::Done { state, linear }) => {
+            write_ppc_registers(ctx.mem, args, linear, &state);
+            PPERR_SUCCESS
+        }
+        Some(AsyncRunPpc::Running) => {
+            if ctx.cpu.sr() & 0x2000 != 0 {
+                let message = "called in supervisor mode, where a task can't wait for the PowerPC";
+                return Err(failed("WaitForPPC", LVO, message.to_string()));
+            }
+            take_over(ctx, side.expect("it has the call"));
+            // From here on as in `run_ppc_handler`.
+            let mut frames = ctx.ppc.pair(task).frames.iter_mut().rev();
+            let call = frames.find_map(|frame| match frame {
+                Frame::RunPpc { args, .. } => Some(args),
+                _ => None,
+            });
+            *call.expect("the call is still running") = args;
+            ctx.continuations.skip_epilogue_once();
+            return Ok(());
+        }
+    };
+    ctx.cpu.set_data_register(DataRegister(0), status);
+    Ok(())
+}
+
 /// `Run68K` (LVO -300: `r4` = `struct PowerPC`). `r3` = `PPERR_SUCCESS` once
 /// the 68k code has returned. "Runs a 680x0 function or an AMIGA-OS library
 /// function."
 ///
 /// It runs on the 68k stack the process has waiting in its `RunPPC`, so a
 /// library function sees an ordinary call by the same task.
+///
+/// With `PPF_ASYNC` the PowerPC code goes on at once, and any other `Run68K`
+/// before the `WaitFor68K` gets `PPERR_ASYNCERR`.
 fn run_68k_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let task = ctx.current_task;
-    let args = ctx.ppc.state(task).gpr[4];
+    let side = ctx.current_task;
+    let args = ctx.ppc.state(side).gpr[4];
     let field = |mem: &C::Memory, offset| mem.read_u32(args.wrapping_add(offset));
     let fail = |message: &str| Err(failed("Run68K", FIRST_PPC_LVO, message.to_string()));
-    if field(ctx.mem, pp::FLAGS) & pp::ASYNC != 0 {
-        return fail("volamos can't run 68k code asynchronously (PPF_ASYNC) yet");
+    let pair = ctx.ppc.pair(side);
+    if pair.run_68k.is_some() {
+        pair.cpu.state.gpr[3] = PPERR_ASYNCERR;
+        return Ok(());
+    }
+    let task = pair.task_68k;
+    if side != task {
+        return wait_for_the_other_side(ctx, "Run68K", FIRST_PPC_LVO);
+    }
+    let asynchronous = field(ctx.mem, pp::FLAGS) & pp::ASYNC != 0;
+    if asynchronous && !make_softint_stack(ctx, task) {
+        ctx.ppc.state(task).gpr[3] = PPERR_MISCERR;
+        return Ok(());
     }
 
     let parked = capture(ctx.cpu);
@@ -1173,49 +1467,128 @@ fn run_68k_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<
     }
     let entry = field(ctx.mem, pp::CODE).wrapping_add(field(ctx.mem, pp::OFFSET));
     let pair = ctx.ppc.pair(task);
-    pair.frames.push(Frame::Run68k {
-        args,
-        parked: Box::new(parked),
-        number: ctx.continuations.last_number() + 1,
-    });
+    let parked = Box::new(parked);
+    let number = ctx.continuations.last_number() + 1;
+    if asynchronous {
+        pair.run_68k = Some(AsyncRun68k::Running { parked, number });
+        pair.cpu.state.gpr[3] = PPERR_SUCCESS;
+    } else {
+        pair.frames.push(Frame::Run68k {
+            args: Some(args),
+            parked,
+            number,
+        });
+    }
     let task_ppc = pair.task_ppc;
     move_signals(ctx.mem, task_ppc, task);
     ctx.continuations
         .trampoline_now(ctx.cpu, ctx.mem, entry, end_run_68k);
+    if asynchronous {
+        split(ctx, task);
+    }
     Ok(())
 }
 
 /// The code a `Run68K` started has returned: its registers go to the caller's
-/// structure, and the waiting `RunPPC` gets its own back.
+/// structure, or if it was asynchronous to its `WaitFor68K`, and the waiting
+/// `RunPPC` gets its own back.
 fn end_run_68k<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let task = ctx.current_task;
-    let pair = ctx.ppc.pair(task);
+    let registers = Registers68k {
+        integer: std::array::from_fn(|index| match index as u8 {
+            index @ 0..=7 => ctx.cpu.data_register(DataRegister(index)),
+            index => ctx.cpu.address_register(AddressRegister(index - 8)),
+        }),
+        fp: ctx
+            .cpu
+            .has_fpu()
+            .then(|| ctx.cpu.fpu_state())
+            .flatten()
+            .map(|fpu| std::array::from_fn(|index| fpu.double(index))),
+    };
+    let side = ctx.ppc.powerpc_side(task).expect("it made the call");
+    let pair = ctx.ppc.pair(side);
+    if side != task {
+        let Some(AsyncRun68k::Running { parked, .. }) = pair.run_68k.take() else {
+            let message = "the 68k code returned without a WaitForPPC for the asynchronous \
+                           RunPPC it has made";
+            return Err(failed("Run68K", FIRST_PPC_LVO, message.to_string()));
+        };
+        pair.run_68k = Some(AsyncRun68k::Done(registers));
+        restore(ctx.cpu, &parked);
+        take_over(ctx, side);
+        return Ok(());
+    }
     // `drop_calls_after` has dropped any newer ones.
     let Some(Frame::Run68k { args, parked, .. }) = pair.frames.pop() else {
         unreachable!("a Run68K returns only while it is the newest call");
     };
-    pair.cpu.state.gpr[3] = PPERR_SUCCESS;
+    // Done, but never waited for.
+    pair.run_ppc = None;
     let task_ppc = pair.task_ppc;
-    for index in 0..15u8 {
-        let value = match index {
-            0..=7 => ctx.cpu.data_register(DataRegister(index)),
-            _ => ctx.cpu.address_register(AddressRegister(index - 8)),
-        };
-        let at = args.wrapping_add(pp::REGS + 4 * u32::from(index));
-        ctx.mem.write_u32(at, value);
-    }
-    // Without an FPU, the caller's structure keeps its values.
-    if ctx.cpu.has_fpu()
-        && let Some(fpu) = ctx.cpu.fpu_state()
-    {
-        for index in 0..fpu.fp.len() {
-            write_fp_register(ctx.mem, args, index, fpu.double(index));
-        }
+    if let Some(args) = args {
+        pair.cpu.state.gpr[3] = PPERR_SUCCESS;
+        write_68k_registers(ctx.mem, args, &registers);
     }
     pass_to_ppc(ctx.mem, task, task_ppc);
     restore(ctx.cpu, &parked);
     Ok(())
 }
+
+/// Writes what a `Run68K` returns to the structure at `args`.
+fn write_68k_registers(mem: &mut dyn AddressSpace, args: u32, registers: &Registers68k) {
+    for (index, &value) in (0..).zip(&registers.integer) {
+        mem.write_u32(args.wrapping_add(pp::REGS + 4 * index), value);
+    }
+    for (index, &value) in registers.fp.iter().flatten().enumerate() {
+        write_fp_register(mem, args, index, value);
+    }
+}
+
+/// `WaitFor68K` (LVO -306: `r4` = `struct PowerPC`): [`wait_for_ppc_handler`]
+/// the other way round. `r3` = the status.
+fn wait_for_68k_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let side = ctx.current_task;
+    let pair = ctx.ppc.pair(side);
+    let args = pair.cpu.state.gpr[4];
+    match pair.run_68k.take() {
+        None => pair.cpu.state.gpr[3] = PPERR_WAITERR,
+        Some(AsyncRun68k::Done(registers)) => {
+            pair.cpu.state.gpr[3] = PPERR_SUCCESS;
+            write_68k_registers(ctx.mem, args, &registers);
+        }
+        Some(AsyncRun68k::Running { parked, number }) => {
+            return become_run_68k(ctx, Some(args), parked, number);
+        }
+    }
+    Ok(())
+}
+
+/// Makes the asynchronous `Run68K` that still runs, of the PowerPC side that
+/// is the running task, one like any other, so that only the process goes on:
+/// see [`Frame::Run68k`].
+fn become_run_68k<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    args: Option<u32>,
+    parked: Box<RegisterSnapshot>,
+    number: u64,
+) -> Result<(), DispatchError> {
+    let task_ppc = ctx.current_task;
+    let pair = ctx.ppc.pair(task_ppc);
+    pair.frames.push(Frame::Run68k {
+        args,
+        parked,
+        number,
+    });
+    let task = pair.task_68k;
+    give_to_68k(ctx, task_ppc, task);
+    join(ctx.ppc, ctx.tasks, task_ppc);
+    ctx.tasks.wake_mirror(task);
+    leave_for_good(ctx)
+}
+
+#[cfg(test)]
+mod async_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1972,7 +2345,6 @@ mod tests {
                 "it reads from 0x70000000",
             ),
             (call_ppc(-780).to_vec(), 0, "powerpc.library(-780)"),
-            (vec![BLR], pp::ASYNC, "PPF_ASYNC"),
             (vec![BLR], pp::THROW, "PPF_THROW"),
         ] {
             let words = [run_ppc(ARGS), vec![RTS]].concat();

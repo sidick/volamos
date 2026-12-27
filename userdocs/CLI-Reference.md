@@ -2874,9 +2874,9 @@ Off by default, and CLI-only: a config file can't turn it on.
 ## `--ppc[=emu68|warpos|off]`
 
 Gives the guest `powerpc.library`, the WarpOS API for programs with PowerPC
-code, and runs that code. **Unfinished:** command-line programs that do one
-thing at a time run, such as vbcc's compiler, assembler and linker for WarpOS;
-those that start PowerPC tasks do not yet (see
+code, and runs that code. **Unfinished:** many command-line programs run, such
+as vbcc's compiler, assembler and linker for WarpOS; those that start PowerPC
+tasks with `CreateTaskPPC` do not yet (see
 [Supported Libraries](Supported-Libraries.md#powerpclibrary)). Whatever is
 missing stops the program with an error that names it:
 
@@ -2900,7 +2900,9 @@ The other options and PowerPC code:
 - `--timeout` and `--max-instructions` cover it. `--profile`, `--coverage` and
   `--stack-report` see only the 68k code.
 - Under `--gdbserver` it runs as part of the 68k's call of `RunPPC`: there are
-  no breakpoints in it, and the registers shown are the 68k's.
+  no breakpoints in it, and the registers shown are the 68k's. Code started
+  with `PPF_ASYNC` runs only while the 68k waits, for it or for something else:
+  stopped then, the debugger shows no useful registers.
 
 Needs [`--cpu`](#-cpu-model) 68020 or later. The value goes after `=`: in `--ppc warpos`, `warpos` is the program.
 
