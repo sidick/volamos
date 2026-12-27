@@ -337,7 +337,6 @@ fn snoop_task_calls_back_at_the_start_and_the_end() {
         snoop(OBJECT + 0x40, MADE + 12),
         snoop(OBJECT + 0x60, MADE + 16),
         create(TAGS),
-        put_ppc(SECOND_FLAG, 1),
         until_gone(2),
         call_on(lvo("EndSnoopTask"), MADE + 4, 0, LEFT - 4),
         call_on(lvo("EndSnoopTask"), MADE + 8, 0, LEFT - 4),
@@ -346,9 +345,7 @@ fn snoop_task_calls_back_at_the_start_and_the_end() {
         create(TAGS),
         until_gone(3),
     ];
-    // It could end while its creator is still in the callbacks for its start.
-    let task = [until_ppc(SECOND_FLAG)];
-    let mut rt = program(&main, &task, |mem| {
+    let mut rt = program(&main, &[], |mem| {
         put_code(mem, THIRD_PPC, &callback);
         mem.write_u32(FLAG, LEFT);
         mem.write_u32(MADE + 16, 99);
@@ -601,5 +598,164 @@ fn many_tasks_run_and_are_signalled() {
     let mut all: Vec<_> = (0..TASKS).map(|n| long(&rt, made(n))).collect();
     all.dedup();
     assert_eq!(all.len() as u32, TASKS);
+    assert_only_main_left(&mut rt);
+}
+
+/// Whatever a callback for its start does, the new task runs after that: its
+/// structure is there for all of them, and it can't end before it has started.
+#[test]
+fn a_new_task_starts_after_the_callbacks() {
+    let callback = [
+        wait_time(20_000, LEFT + 12),
+        [&load(4, FLAG)[..], &[lwz(6, 0, 4)], &leave(6, LEFT)].concat(),
+        call_with(FIND_TASK_PPC, NAME, LEFT + 4),
+    ];
+    let main = [
+        call_with(lvo("SnoopTask"), OBJECT, MADE + 4),
+        create(TAGS),
+        until_gone(2),
+    ];
+    let mut rt = program(&main, &[put_ppc(FLAG, 1)], |mem| {
+        put_code(mem, THIRD_PPC, &callback);
+        longs(mem, OBJECT, &[SNOOP, THIRD_PPC, SNOOP + 2, 1, 0]);
+        mem.write_u32(LEFT, 99);
+    });
+    run_clean(&mut rt);
+    assert_eq!(long(&rt, LEFT), 0);
+    assert_eq!(long(&rt, LEFT + 4), long(&rt, MADE));
+    assert_eq!(long(&rt, FLAG), 1);
+    assert_only_main_left(&mut rt);
+}
+
+/// A task to be deleted does nothing more while the callbacks for that run: it
+/// can't end by itself, which would call them again.
+#[test]
+fn a_task_to_be_deleted_is_held_during_the_callbacks() {
+    let callback = [
+        put_ppc(FLAG, 1),
+        wait_time(20_000, LEFT + 12),
+        [
+            &load(4, LEFT)[..],
+            &[lwz(6, 0, 4), addi(6, 6, 1), stw(6, 0, 4)],
+        ]
+        .concat(),
+    ];
+    let main = [
+        call_with(lvo("SnoopTask"), OBJECT, MADE + 4),
+        create(TAGS),
+        call_on(DELETE_TASK_PPC, MADE, 0, LEFT + 16),
+        call_with(FIND_TASK_BY_ID, 2, LEFT + 4),
+    ];
+    let mut rt = program(&main, &[until_ppc(FLAG), put_ppc(SECOND_FLAG, 1)], |mem| {
+        put_code(mem, THIRD_PPC, &callback);
+        longs(mem, OBJECT, &[SNOOP, THIRD_PPC, SNOOP + 2, 2, 0]);
+        mem.write_u32(LEFT + 4, 99);
+    });
+    run_clean(&mut rt);
+    assert_eq!(long(&rt, LEFT), 1);
+    assert_eq!(long(&rt, LEFT + 4), 0);
+    assert_eq!(long(&rt, SECOND_FLAG), 0);
+    assert_only_main_left(&mut rt);
+}
+
+/// The newer of two callbacks ends the older, which isn't called any more.
+#[test]
+fn end_snoop_task_is_for_the_event_under_way_too() {
+    let callback = [
+        call_on(lvo("EndSnoopTask"), MADE + 4, 0, LEFT + 4),
+        [
+            &load(4, LEFT)[..],
+            &[lwz(6, 0, 4), addi(6, 6, 1), stw(6, 0, 4)],
+        ]
+        .concat(),
+    ];
+    let main = [
+        call_with(lvo("SnoopTask"), OBJECT, MADE + 4),
+        call_with(lvo("SnoopTask"), OBJECT, MADE + 8),
+        create(TAGS),
+        until_gone(2),
+    ];
+    let mut rt = program(&main, &[], |mem| {
+        put_code(mem, THIRD_PPC, &callback);
+        longs(mem, OBJECT, &[SNOOP, THIRD_PPC, SNOOP + 2, 1, 0]);
+    });
+    run_clean(&mut rt);
+    assert_eq!(long(&rt, LEFT), 1);
+    assert_only_main_left(&mut rt);
+}
+
+/// Its code has returned, but its process can't end while the 68k is in
+/// `Forbid()`: to be deleted then is nothing new for it.
+#[test]
+fn a_task_that_is_just_ending_can_be_deleted() {
+    let main = [
+        until_ppc(FLAG),
+        create(TAGS),
+        wait_time(50_000, LEFT),
+        call_on(DELETE_TASK_PPC, MADE, 0, LEFT),
+        put_ppc(SECOND_FLAG, 1),
+    ];
+    let mut rt = program(&[], &[put_ppc(LEFT + 4, 1)], |mem| {
+        put_code(mem, CODE_PPC, &main);
+        mem.write_u32(ARGS + pp::FLAGS, pp::ASYNC);
+        let words = [
+            run_ppc(ARGS),
+            exec(-132), // Forbid
+            put(FLAG, 1),
+            until(SECOND_FLAG),
+            exec(-138), // Permit
+            wait_for_ppc(THIRD_ARGS),
+            delay(2),
+            vec![RTS],
+        ];
+        words_68k(mem, SECOND_68K + 0x200, &words.concat());
+    });
+    let at = find_run_ppc(rt.memory());
+    let jump = [&[0x4EF9][..], &high(SECOND_68K + 0x200)].concat();
+    words_68k(rt.memory_mut(), at, &jump);
+    run_clean(&mut rt);
+    assert_eq!(long(&rt, LEFT + 4), 1);
+    assert_eq!(rt.powerpc().tasks.len(), 1);
+}
+
+/// A debugger doesn't have tasks preempted, but these get their turns.
+#[test]
+fn under_a_debugger_tasks_that_spin_let_each_other_go_on() {
+    let main = [
+        create(TAGS),
+        until_ppc(FLAG),
+        put_ppc(SECOND_FLAG, 1),
+        until_gone(2),
+    ];
+    let mut rt = program(&main, &[put_ppc(FLAG, 1), until_ppc(SECOND_FLAG)], |_| {});
+    run_debugged(&mut rt);
+    assert_only_main_left(&mut rt);
+}
+
+/// A software interrupt runs on the stack of whichever task there is. When that
+/// is deleted in the middle of one, others still run.
+#[test]
+fn software_interrupts_go_on_after_the_task_they_ran_on() {
+    const PORT: u32 = OBJECT;
+    const INTERRUPT: u32 = OBJECT + 0x40;
+    let send = |message: u32| [&load(4, PORT)[..], &load(5, message), &call_ppc(-636)].concat();
+    let main = [
+        create(TAGS),
+        until_ppc(FLAG),
+        call_on(DELETE_TASK_PPC, MADE, 0, LEFT + 4),
+        put_ppc(SECOND_FLAG, 1),
+        send(OBJECT + 0x80),
+        until_ppc(LEFT),
+    ];
+    let mut rt = program(&main, &[send(OBJECT + 0x60)], |mem| {
+        mem.write_u8(PORT + 14, 1); // PA_SOFTINT
+        mem.write_u32(PORT + 16, INTERRUPT);
+        crate::execlist::init_list_header(mem, PORT + 20);
+        mem.write_u32(INTERRUPT + 18, SECOND_68K);
+        let interrupt = [put(FLAG, 1), until(SECOND_FLAG), put(LEFT, 1), vec![RTS]];
+        words_68k(mem, SECOND_68K, &interrupt.concat());
+    });
+    run_clean(&mut rt);
+    assert_eq!(long(&rt, LEFT), 1);
     assert_only_main_left(&mut rt);
 }

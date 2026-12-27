@@ -38,7 +38,7 @@ fn status(n: u32) -> Vec<u16> {
 }
 
 /// A call of exec's, with `powerpc.library`'s base back in `a6` after it.
-fn exec(lvo: i32) -> Vec<u16> {
+pub(super) fn exec(lvo: i32) -> Vec<u16> {
     [&[0x2F0E, 0x2C78, 4][..], &call(lvo), &[0x2C5F]].concat()
 }
 
@@ -686,22 +686,15 @@ fn a_semaphore_handed_to_a_powerpc_side_that_ends_is_released() {
     assert!(is_free(rt.memory(), SEM));
 }
 
-/// A debugger doesn't have tasks preempted, but the 68k still gets its turn
-/// beside PowerPC code that waits for it in a loop.
-#[test]
-fn under_a_debugger_powerpc_code_that_spins_lets_the_68k_go_on() {
+/// To the end, as a debugger has it run that sets no breakpoints.
+pub(super) fn run_debugged(rt: &mut Runtime<M68kCpu>) {
     use crate::dispatch::{DebugLimits, DebugStop};
-    let words = [
-        run_ppc(ARGS),
-        delay(1),
-        put(FLAG_68K, 1),
-        wait_for_ppc(RESULT),
-    ];
-    let code = [until_ppc(FLAG_68K), vec![addi(3, 0, 4)]];
-    let mut rt = program(&words, &code, |_| {});
     let started = Instant::now();
     loop {
-        assert!(started.elapsed().as_secs() < 60, "the 68k never ran again");
+        assert!(
+            started.elapsed().as_secs() < 60,
+            "something never ran again"
+        );
         let mut limits = DebugLimits {
             breakpoints: &[],
             budget: u64::MAX,
@@ -715,6 +708,21 @@ fn under_a_debugger_powerpc_code_that_spins_lets_the_68k_go_on() {
             }
         }
     }
+}
+
+/// A debugger doesn't have tasks preempted, but the 68k still gets its turn
+/// beside PowerPC code that waits for it in a loop.
+#[test]
+fn under_a_debugger_powerpc_code_that_spins_lets_the_68k_go_on() {
+    let words = [
+        run_ppc(ARGS),
+        delay(1),
+        put(FLAG_68K, 1),
+        wait_for_ppc(RESULT),
+    ];
+    let code = [until_ppc(FLAG_68K), vec![addi(3, 0, 4)]];
+    let mut rt = program(&words, &code, |_| {});
+    run_debugged(&mut rt);
     assert_eq!(reg(&rt, RESULT, 0), 4);
 }
 

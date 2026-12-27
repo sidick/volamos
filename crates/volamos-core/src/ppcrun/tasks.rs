@@ -29,7 +29,7 @@
 
 use super::functions::{answer, argument};
 use super::{
-    AsyncRun68k, CALL_FRAME, END_OF_TASK, FRAME_ALIGN, Frame, LINKAGE_AREA, PpcRuntime,
+    AsyncRun68k, CALL_FRAME, END_OF_TASK, FRAME_ALIGN, Frame, LINKAGE_AREA, PpcRuntime, PpcTask,
     REGISTER_ARGUMENTS, RETURN_FROM_SNOOP, RETURN_FROM_TASK, allocate_side, become_run_68k, failed,
     make_side, pp, task_ppc, unlock_task_list, wait_for_the_other_side,
 };
@@ -43,6 +43,7 @@ use crate::exectask::{
 };
 use crate::guestmem::read_c_string;
 use crate::memory::AddressSpace;
+use crate::taskswitch::TaskScheduler;
 use volamos_ppc::PpcState;
 
 /// `CreateTaskPPC`'s tags (`powerpc/tasksPPC.h`).
@@ -102,21 +103,68 @@ pub(super) struct Snoop {
 
 /// The [`Snoop`]s being called for one event.
 pub(super) struct SnoopCalls {
-    /// `(code, r2)` of those still to be called, the last first.
-    rest: Vec<(u32, u32)>,
+    /// The numbers of those still to be called, the last first.
+    rest: Vec<u32>,
     /// `r3` to `r6`.
     arguments: [u32; 4],
     /// `r1` for them.
     pub(super) frame: u32,
     /// The registers of the code that goes on after.
     pub(super) resume: Box<PpcState>,
-    /// The `struct TaskPPC` to be removed before that.
-    delete: Option<u32>,
+    then: Then,
     /// As in the other kinds of [`Frame`].
     pub(super) number: u64,
 }
 
+/// What is to be done when callbacks are.
+#[derive(Clone, Copy)]
+enum Then {
+    Nothing,
+    /// The task with this number is new, and starts. Before, it could end while
+    /// callbacks for its start are still to come.
+    Start(u32),
+    /// That one is removed. It has been held meanwhile: it can't end, and
+    /// another task can't get its memory.
+    Remove(u32),
+}
+
 impl PpcRuntime {
+    /// The task with this number.
+    fn by_id(&mut self, id: u32) -> Option<&mut PpcTask> {
+        self.tasks.values_mut().find(|pair| pair.id == id)
+    }
+
+    /// Holds the task with this number, or no longer.
+    fn hold(&mut self, scheduler: &mut TaskScheduler, id: u32, held: bool) {
+        if let Some(pair) = self.by_id(id) {
+            // Two tasks during an asynchronous call, one otherwise.
+            scheduler.set_held(pair.task_68k, held);
+            scheduler.set_held(pair.task_ppc, held);
+        }
+    }
+
+    /// These calls are over, though they haven't returned: a task that waits
+    /// for the end of callbacks goes on, also if it was to be removed.
+    pub(super) fn left_without_returning(
+        &mut self,
+        scheduler: &mut TaskScheduler,
+        frames: Vec<Frame>,
+    ) {
+        for frame in frames {
+            let Frame::Snoop(calls) = frame else {
+                continue;
+            };
+            if let Then::Start(id) | Then::Remove(id) = calls.then {
+                self.hold(scheduler, id, false);
+            }
+            if let Then::Remove(id) = calls.then
+                && let Some(pair) = self.by_id(id)
+            {
+                pair.ending = false;
+            }
+        }
+    }
+
     /// Whether `task_ppc` is on the guest's list of tasks: one that has ended
     /// can be while that is locked.
     fn has_task(&self, task_ppc: u32) -> bool {
@@ -156,7 +204,9 @@ pub(super) fn create_task_ppc<C: Cpu + 'static>(
         let side = ctx.current_task;
         let creator = ctx.ppc.pair(side).task_ppc;
         let code = tag_data(ctx.mem, tags, taskattr::CODE).unwrap_or(0);
-        call_snoops(ctx, SNOOP_START, [made, code, creator, CREATOR_PPC], None)?;
+        let id = ctx.mem.read_u32(made + task_ppc::ID);
+        let arguments = [made, code, creator, CREATOR_PPC];
+        call_snoops(ctx, SNOOP_START, arguments, Then::Start(id))?;
     }
     Ok(())
 }
@@ -244,6 +294,7 @@ fn create_from_tags<C: Cpu>(ctx: &mut HandlerContext<'_, C>, tags: u32) -> Optio
     let frame = (outermost - LINKAGE_AREA - REGISTER_ARGUMENTS) & !(FRAME_ALIGN - 1);
     mem.write_u32(frame, outermost);
     pair.cpu.state.gpr[1] = frame;
+    pair.created = true;
     pair.frames.push(Frame::Task {
         exit_code: tag(mem, taskattr::EXITCODE),
         r2,
@@ -300,11 +351,8 @@ pub(super) fn end_task_code<C: Cpu + 'static>(
 ) -> Result<(), DispatchError> {
     let side = ctx.current_task;
     let end = ctx.ppc.return_stub(RETURN_FROM_TASK);
+    ctx.ppc.drop_callbacks(ctx.tasks, side);
     let pair = ctx.ppc.pair(side);
-    // Unless it left one without returning.
-    while let Some(Frame::PutCh(_) | Frame::Snoop(_)) = pair.frames.last() {
-        pair.frames.pop();
-    }
     if let Some(Frame::Task { exit_code, r2 }) = pair.frames.last_mut()
         && let Some(exit_code) = exit_code.take()
     {
@@ -341,16 +389,22 @@ pub(super) fn delete_task_ppc<C: Cpu + 'static>(
     let Some(pair) = tasks.find(|pair| pair.task_ppc == task_ppc) else {
         return fail(format!("{task_ppc:#010x} is no PowerPC task"));
     };
-    if !matches!(pair.frames.first(), Some(Frame::Task { .. })) {
+    if !pair.created {
         return fail(format!(
             "{task_ppc:#010x} is the PowerPC side of a process, which CreateTaskPPC hasn't made: \
              it ends with that"
         ));
     }
+    if pair.ending {
+        // It is on its way: neither twice, nor the callbacks.
+        return Ok(());
+    }
     if task_ppc == own {
         return delete_self(ctx);
     }
-    call_snoops(ctx, SNOOP_EXIT, [task_ppc, 0, 0, 0], Some(task_ppc))
+    let id = pair.id;
+    ctx.ppc.by_id(id).expect("just found").ending = true;
+    call_snoops(ctx, SNOOP_EXIT, [task_ppc, 0, 0, 0], Then::Remove(id))
 }
 
 /// Has the calling task end once the callbacks are done.
@@ -359,8 +413,9 @@ fn delete_self<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
     let end = ctx.ppc.return_stub(END_OF_TASK);
     let pair = ctx.ppc.pair(side);
     pair.cpu.state.pc = end;
+    pair.ending = true;
     let task_ppc = pair.task_ppc;
-    call_snoops(ctx, SNOOP_EXIT, [task_ppc, 0, 0, 0], None)
+    call_snoops(ctx, SNOOP_EXIT, [task_ppc, 0, 0, 0], Then::Nothing)
 }
 
 /// The end of the calling task: only its process goes on, which then ends.
@@ -379,19 +434,30 @@ pub(super) fn finish_task<C: Cpu + 'static>(
         // It was called asynchronously by 68k code of its own process.
         return wait_for_the_other_side(ctx, "DeleteTaskPPC", -342);
     }
-    pair.frames.clear();
     pair.run_ppc = None;
+    let frames = std::mem::take(&mut pair.frames);
+    ctx.ppc.left_without_returning(ctx.tasks, frames);
     ctx.cpu.set_data_register(DataRegister(0), 0);
     ctx.cpu.set_pc(TASK_EXIT_STUB_ADDR);
     Ok(())
 }
 
-/// Ends another task, unless it has already ended.
-fn remove_other<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task_ppc: u32) {
-    let mut tasks = ctx.ppc.tasks.values();
-    if let Some(pair) = tasks.find(|pair| pair.task_ppc == task_ppc) {
-        let process = pair.task_68k;
-        end_from_outside(ctx, process);
+/// The callbacks are done.
+fn after_snoops<C: Cpu>(ctx: &mut HandlerContext<'_, C>, then: Then) {
+    match then {
+        Then::Nothing => {}
+        Then::Start(id) => {
+            // Unless another task is removing it, which holds it too.
+            if ctx.ppc.by_id(id).is_some_and(|pair| !pair.ending) {
+                ctx.ppc.hold(ctx.tasks, id, false);
+            }
+        }
+        Then::Remove(id) => {
+            // Unless its process has been removed meanwhile.
+            if let Some(process) = ctx.ppc.by_id(id).map(|pair| pair.task_68k) {
+                end_from_outside(ctx, process);
+            }
+        }
     }
 }
 
@@ -439,24 +505,26 @@ pub(super) fn snoop_run_ppc<C: Cpu>(
 ) -> Result<(), DispatchError> {
     let task = ctx.current_task;
     let task_ppc = ctx.ppc.pair(task).task_ppc;
-    call_snoops(ctx, SNOOP_START, [task_ppc, code, task, CREATOR_68K], None)
+    let arguments = [task_ppc, code, task, CREATOR_68K];
+    call_snoops(ctx, SNOOP_START, arguments, Then::Nothing)
 }
 
 /// Has the running task's PowerPC side call every callback of this kind, the
-/// newest first, then remove the task `delete`, and go on where it is.
+/// newest first, then do what `then` says, and go on where it is.
 fn call_snoops<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     kind: u32,
     arguments: [u32; 4],
-    delete: Option<u32>,
+    then: Then,
 ) -> Result<(), DispatchError> {
     let of_kind = ctx.ppc.snoops.iter().filter(|snoop| snoop.kind == kind);
-    let rest: Vec<_> = of_kind.map(|snoop| (snoop.code, snoop.data)).collect();
+    let rest: Vec<_> = of_kind.map(|snoop| snoop.id).collect();
     if rest.is_empty() {
-        if let Some(task_ppc) = delete {
-            remove_other(ctx, task_ppc);
-        }
+        after_snoops(ctx, then);
         return Ok(());
+    }
+    if let Then::Start(id) | Then::Remove(id) = then {
+        ctx.ppc.hold(ctx.tasks, id, true);
     }
     let number = ctx.continuations.last_number() + 1;
     let pair = ctx.ppc.pair(ctx.current_task);
@@ -474,25 +542,28 @@ fn call_snoops<C: Cpu>(
         arguments,
         frame,
         resume: Box::new(pair.cpu.state.clone()),
-        delete,
+        then,
         number,
     }));
     next_snoop(ctx);
     Ok(())
 }
 
-/// Starts the next callback of the newest [`SnoopCalls`], or ends them.
+/// Starts the next callback of the newest [`SnoopCalls`] that `EndSnoopTask`
+/// has not been called for meanwhile, or ends them.
 fn next_snoop<C: Cpu>(ctx: &mut HandlerContext<'_, C>) {
     let end = ctx.ppc.return_stub(RETURN_FROM_SNOOP);
-    let pair = ctx.ppc.pair(ctx.current_task);
-    let Some(Frame::Snoop(mut calls)) = pair.frames.pop() else {
+    let Some(Frame::Snoop(mut calls)) = ctx.ppc.pair(ctx.current_task).frames.pop() else {
         unreachable!("its callers have seen one");
     };
-    let Some((code, data)) = calls.rest.pop() else {
+    let snoops = &ctx.ppc.snoops;
+    let next = std::iter::from_fn(|| calls.rest.pop())
+        .find_map(|id| snoops.iter().find(|snoop| snoop.id == id))
+        .map(|snoop| (snoop.code, snoop.data));
+    let pair = ctx.ppc.pair(ctx.current_task);
+    let Some((code, data)) = next else {
         pair.cpu.state = *calls.resume;
-        if let Some(task_ppc) = calls.delete {
-            remove_other(ctx, task_ppc);
-        }
+        after_snoops(ctx, calls.then);
         return;
     };
     let mut state = PpcState::clone(&calls.resume);

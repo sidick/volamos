@@ -295,6 +295,12 @@ const SOFTINT_STACK_SIZE: u32 = 4096;
 struct PpcTask {
     /// The process.
     task_68k: u32,
+    /// Its `tp_Id`: no two have the same, ever.
+    id: u32,
+    /// Whether it is a task that `CreateTaskPPC` made.
+    created: bool,
+    /// Whether it is about to end, or to be removed.
+    ending: bool,
     /// While either is `Running`, the two sides are [`split`]. No more than
     /// one is: the side called can't make a call before the other waits for it.
     run_ppc: Option<AsyncRunPpc>,
@@ -444,6 +450,11 @@ impl PpcRuntime {
         tasks.any(|(&task, pair)| pair.runs() && scheduler.can_run(task))
     }
 
+    /// Whether there is a task that `CreateTaskPPC` made.
+    pub(crate) fn any_created(&self) -> bool {
+        self.tasks.values().any(|pair| pair.created)
+    }
+
     /// The return address with this index: see [`RETURN_STUBS`].
     fn return_stub(&self, index: u32) -> u32 {
         self.stubs.start + 4 * index
@@ -484,7 +495,12 @@ impl PpcRuntime {
     /// The call the runtime made into `task`'s 68k code with this number has
     /// returned. Any between the processors since then that hasn't was left
     /// without returning, and is over.
-    pub(crate) fn drop_calls_after(&mut self, task: u32, returned: u64) {
+    pub(crate) fn drop_calls_after(
+        &mut self,
+        scheduler: &mut TaskScheduler,
+        task: u32,
+        returned: u64,
+    ) {
         let Some(pair) = self.tasks.get_mut(&task) else {
             return;
         };
@@ -496,11 +512,27 @@ impl PpcRuntime {
             | Frame::SoftInts { number } => *number > returned,
             Frame::Task { .. } => false,
         };
+        let mut left = Vec::new();
         while pair.frames.last().is_some_and(after) {
-            if let Some(Frame::RunPpc { outer, stacks, .. }) = pair.frames.pop() {
-                pair.leave_run_ppc(*outer, stacks);
+            match pair.frames.pop() {
+                Some(Frame::RunPpc { outer, stacks, .. }) => {
+                    pair.leave_run_ppc(*outer, stacks);
+                }
+                frame => left.extend(frame),
             }
         }
+        self.left_without_returning(scheduler, left);
+    }
+
+    /// The procedures and callbacks that `task`'s PowerPC code has been called
+    /// in since the last call between the processors are over: that has
+    /// returned, so they were left without returning.
+    fn drop_callbacks(&mut self, scheduler: &mut TaskScheduler, task: u32) {
+        let frames = &mut self.pair(task).frames;
+        let callback = |frame: &Frame| matches!(frame, Frame::PutCh(_) | Frame::Snoop(_));
+        let kept = frames.iter().rposition(|frame| !callback(frame));
+        let left = frames.split_off(kept.map_or(0, |last| last + 1));
+        self.left_without_returning(scheduler, left);
     }
 
     /// `Signal` for `target`, if that is a `struct TaskPPC`. "All signals,
@@ -974,6 +1006,9 @@ fn make_side<C: Cpu>(
     cpu.state.pvr = ctx.ppc.personality.pvr;
     PpcTask {
         task_68k: task,
+        id,
+        created: false,
+        ending: false,
         run_ppc: None,
         run_68k: None,
         softint_stack: None,
@@ -1041,6 +1076,7 @@ pub(crate) fn end_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32) {
     }
     let pair = ctx.ppc.tasks.remove(&side).expect("just found");
     let task_ppc = pair.task_ppc;
+    ctx.ppc.left_without_returning(ctx.tasks, pair.frames);
     // One handed to it that it hasn't woken to take: to the next.
     for sem in ctx.tasks.take_semaphore_grants_of(task_ppc) {
         let _ = release_and_hand_over(ctx.mem, ctx.heap, ctx.tasks, sem, task_ppc);
@@ -1358,11 +1394,8 @@ pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
 /// it was asynchronous its `WaitForPPC` finds them.
 fn end_run_ppc<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let side = ctx.current_task;
+    ctx.ppc.drop_callbacks(ctx.tasks, side);
     let pair = ctx.ppc.pair(side);
-    // Unless it left one without returning.
-    while let Some(Frame::PutCh(_) | Frame::Snoop(_)) = pair.frames.last() {
-        pair.frames.pop();
-    }
     if let Some(AsyncRun68k::Running { parked, number }) = pair.run_68k.take() {
         // The stack its 68k code runs on is the one this returns on: first a
         // `WaitFor68K`, then here again.

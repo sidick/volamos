@@ -2584,7 +2584,8 @@ fn continuation_stub_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<
     let Some(entry) = ctx.continuations.pop_for(ctx.current_task, sp) else {
         return Err(DispatchError::EmptyContinuationStack { pc: ctx.pc });
     };
-    ctx.ppc.drop_calls_after(ctx.current_task, entry.number);
+    ctx.ppc
+        .drop_calls_after(ctx.tasks, ctx.current_task, entry.number);
     let result = (entry.continuation)(ctx);
     ctx.continuations.skip_epilogue = entry.skip_epilogue;
     result
@@ -6903,9 +6904,9 @@ impl<C: Cpu + 'static> Runtime<C> {
             SliceEnd::Call(index) => index,
             SliceEnd::Preempted if debug.is_some() => {
                 // But the 68k gets its turn beside asynchronous code, which
-                // may be waiting for it.
+                // may be waiting for it, and so do tasks of `CreateTaskPPC`'s.
                 self.timers.fire_due(&mut self.mem, &mut self.tasks);
-                if self.tasks.is_powerpc_only(self.task)
+                if (self.tasks.is_powerpc_only(self.task) || self.ppc.any_created())
                     && self
                         .tasks
                         .preempt_if_ready_outranks_or_ties(&self.cpu, &self.mem, true)
