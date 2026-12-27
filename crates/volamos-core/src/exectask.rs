@@ -2178,7 +2178,9 @@ fn set_except_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
 /// conformance suite (`bsdsocktest`'s own `alloc_signal()`/`AllocSignal
 /// (-1)` wrapper, real SAS/C-compiled) failing every single signal
 /// allocation, even the very first one on a freshly booted task.
-fn alloc_signal_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn alloc_signal_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let requested = (ctx.cpu.data_register(DataRegister(0)) as u8) as i8 as i32;
     let task = ctx.current_task;
     let alloc = ctx.mem.read_u32(task + TC_SIGALLOC);
@@ -2215,7 +2217,9 @@ fn alloc_signal_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
 /// rather than an error, since there's no bit to clear. Same real `BYTE`
 /// parameter caveat as [`alloc_signal_handler`] -- only `D0`'s low byte
 /// is meaningful.
-fn free_signal_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn free_signal_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let signal_num = (ctx.cpu.data_register(DataRegister(0)) as u8) as i8 as i32;
     if !(0..32).contains(&signal_num) {
         return Ok(());
@@ -2282,19 +2286,59 @@ fn free_trap_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
 pub(crate) fn wait_handler<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
-    let signal_set = ctx.cpu.data_register(DataRegister(0));
+    let mask = ctx.cpu.data_register(DataRegister(0));
     let task = ctx.current_task;
-    fold_pending_host_break(ctx.mem, ctx.tasks);
+    if let Some(signals) = wait_for_signals(ctx, task, mask, None)? {
+        ctx.cpu.set_data_register(DataRegister(0), signals);
+    }
+    Ok(())
+}
+
+/// For a wait until `deadline` while no task can run: until then, or the first
+/// timer, or for a short while. The caller then looks for the host's Ctrl-C,
+/// which may wake a task, this one or another.
+pub(crate) fn wait_a_slice<C: Cpu>(ctx: &mut HandlerContext<'_, C>, deadline: std::time::Instant) {
+    const SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+    let until = deadline.min(ctx.timers.now() + SLICE);
+    if !ctx.timers.fire_earliest_bounded(ctx.mem, ctx.tasks, until) {
+        ctx.timers.sleep_until(until);
+    }
+}
+
+/// The wait of `Wait`, and of `WaitPPC` and `WaitTime`: for signals in `mask`,
+/// at most for `timeout`. `Some` has those that came, which are cleared, or 0
+/// when the time is up. On `None` the task is blocked, or software interrupts
+/// run first: the caller must return at once, without changing any register,
+/// and the call is made again.
+///
+/// `receiver` is the structure whose signals count: the task itself, or its
+/// `struct TaskPPC` ([`crate::ppcrun`]), which then gets the task's first.
+pub(crate) fn wait_for_signals<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+    receiver: u32,
+    mask: u32,
+    timeout: Option<std::time::Duration>,
+) -> Result<Option<u32>, DispatchError> {
+    let task = ctx.current_task;
     ctx.timers.fire_due(ctx.mem, ctx.tasks);
+    // A `Delay` entry, which the call finds again when it is made again.
+    let deadline = timeout.map(|timeout| ctx.timers.delay_deadline(task, timeout));
 
     loop {
-        let recvd = ctx.mem.read_u32(task + TC_SIGRECVD);
-        let satisfied = recvd & signal_set;
-        if satisfied != 0 {
-            ctx.mem.write_u32(task + TC_SIGRECVD, recvd & !satisfied);
-            ctx.mem.write_u32(task + TC_SIGWAIT, 0);
-            ctx.cpu.set_data_register(DataRegister(0), satisfied);
-            return Ok(());
+        fold_pending_host_break(ctx.mem, ctx.tasks);
+        if receiver != task {
+            crate::ppcrun::pass_to_ppc(ctx.mem, task, receiver);
+        }
+        let recvd = ctx.mem.read_u32(receiver + TC_SIGRECVD);
+        let satisfied = recvd & mask;
+        if satisfied != 0 || deadline.is_some_and(|d| ctx.timers.now() >= d) {
+            ctx.mem
+                .write_u32(receiver + TC_SIGRECVD, recvd & !satisfied);
+            ctx.mem.write_u32(receiver + TC_SIGWAIT, 0);
+            if deadline.is_some() {
+                ctx.timers.remove_delay(task);
+            }
+            return Ok(Some(satisfied));
         }
 
         // Nothing satisfied: record what we were waiting for
@@ -2302,9 +2346,9 @@ pub(crate) fn wait_handler<C: Cpu + 'static>(
         // exactly like this while the task is actually suspended),
         // then try to block and switch to another runnable task
         // (issue #121) rather than failing outright.
-        // `block_current_on_signal` takes `ctx.trap_pc`, not
-        // `ctx.cpu.pc()`, as the resume address -- see that method's
-        // and `crate::taskswitch`'s doc for why: resuming this task
+        // The block functions take `ctx.retry()`, not
+        // `ctx.cpu.pc()`, as the resume point -- see
+        // `crate::taskswitch`'s doc for why: resuming this task
         // later means re-trapping into this exact `Wait` call from
         // scratch, which is also why there's nothing here that
         // "remembers" to deliver `satisfied` on wake -- the re-entered
@@ -2312,15 +2356,21 @@ pub(crate) fn wait_handler<C: Cpu + 'static>(
         // A software interrupt still to run (one the timer check just
         // queued, issue #463) may be what signals us: run it first.
         if crate::execint::retry_after_softints(ctx)? {
-            return Ok(());
+            return Ok(None);
         }
-        ctx.mem.write_u32(task + TC_SIGWAIT, signal_set);
-        if ctx
-            .tasks
-            .block_current_on_signal(ctx.cpu, ctx.mem, ctx.retry(), signal_set)
-            .is_ok()
-        {
-            return Ok(());
+        ctx.mem.write_u32(receiver + TC_SIGWAIT, mask);
+        let retry = ctx.retry();
+        let blocked = match deadline {
+            None => ctx
+                .tasks
+                .block_current_on_signal(ctx.cpu, ctx.mem, retry, mask),
+            // Woken by either, as this must be.
+            Some(_) => ctx
+                .tasks
+                .block_current_on_select(ctx.cpu, ctx.mem, retry, mask),
+        };
+        if blocked.is_ok() {
+            return Ok(None);
         }
 
         // No other task is runnable. If a timer request is still
@@ -2338,8 +2388,7 @@ pub(crate) fn wait_handler<C: Cpu + 'static>(
         // the earliest pending timer if there is one, deliver whatever it
         // raised and look again. Once that timer is due (or the terminal
         // has hung up) fall through to firing it.
-        if signal_set & (SIGBREAKF_CTRL_C | SIGBREAKF_CTRL_D | SIGBREAKF_CTRL_E | SIGBREAKF_CTRL_F)
-            != 0
+        if mask & (SIGBREAKF_CTRL_C | SIGBREAKF_CTRL_D | SIGBREAKF_CTRL_E | SIGBREAKF_CTRL_F) != 0
             && crate::hostterm::stdin_is_raw()
         {
             let deadline = ctx.timers.earliest_deadline();
@@ -2355,9 +2404,12 @@ pub(crate) fn wait_handler<C: Cpu + 'static>(
             };
             if wait_on_console && crate::hostterm::wait_for_console_input_until(deadline) {
                 crate::hostterm::pump_console_breaks_now();
-                fold_pending_host_break(ctx.mem, ctx.tasks);
                 continue;
             }
+        }
+        if let Some(deadline) = deadline {
+            wait_a_slice(ctx, deadline);
+            continue;
         }
         if !ctx.timers.fire_earliest(ctx.mem, ctx.tasks) {
             // No other task could ever satisfy this, and no pending
@@ -2371,7 +2423,7 @@ pub(crate) fn wait_handler<C: Cpu + 'static>(
                 lvo: -318,
                 handler_name: "Wait".to_string(),
                 message: format!(
-                    "Wait({signal_set:#010x}) would deadlock: no other task is runnable, no \
+                    "Wait({mask:#010x}) would deadlock: no other task is runnable, no \
                      timer request is pending, and none of the requested signals are \
                      currently pending in tc_SigRecvd"
                 ),
@@ -2392,9 +2444,15 @@ pub(crate) fn wait_handler<C: Cpu + 'static>(
 /// what it's waiting for. The target only actually runs once some
 /// later switch point (on either task) picks it -- see
 /// `crate::taskswitch`'s module doc.
-fn signal_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+///
+/// A `struct TaskPPC` will do for a task too: "Calling exec/Signal with a PPC
+/// task structure as first argument will work" (`WaitPPC` in `powerpc.doc`).
+pub(crate) fn signal_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let target = ctx.cpu.address_register(AddressRegister(1));
     let signals = ctx.cpu.data_register(DataRegister(0));
+    if ctx.ppc.signal(ctx.mem, ctx.tasks, target, signals) {
+        return Ok(());
+    }
 
     if target != ctx.current_task && !ctx.tasks.is_known(target) {
         return Err(DispatchError::HandlerFailed {
@@ -4137,7 +4195,7 @@ pub fn register_exectask_handlers<C: Cpu + 'static>(
 
 #[cfg(test)]
 #[allow(clippy::vec_init_then_push)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The only test that touches the process-wide hook (issue #458).
@@ -4224,7 +4282,7 @@ mod tests {
     /// holds the returned guard for its whole body (a `let _guard = ...`
     /// at the top of the test, dropped implicitly at the end of the
     /// function).
-    fn lock_host_break() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn lock_host_break() -> std::sync::MutexGuard<'static, ()> {
         let guard = HOST_BREAK_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());

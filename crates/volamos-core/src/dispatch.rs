@@ -6845,6 +6845,14 @@ impl<C: Cpu + 'static> Runtime<C> {
         debug: Option<&DebugLimits<'_>>,
     ) -> Result<bool, RuntimeError> {
         use crate::ppcrun::{SliceEnd, run_slice};
+        if crate::execint::softints_pending(&self.tasks.softints) {
+            self.continuations.set_owner(self.task);
+            let mut call_detail = None;
+            let pc = self.ppc.location(self.task).0;
+            let mut ctx = handler_context!(self, out, pc, call_detail);
+            crate::ppcrun::run_softints(&mut ctx)?;
+            return Ok(true);
+        }
         // As for the 68k, no preemption under the debugger.
         let deadline = match debug {
             Some(limits) => limits.deadline,

@@ -49,6 +49,8 @@
 //! - `PPF_ASYNC`, and `RunPPC`'s `PPF_THROW` (`Run68K` has none), stop the
 //!   program and say so.
 //! - PowerPC time is not modelled: `RunPPC` refuses under `--clock-mhz`.
+//! - A PowerPC semaphore's `ss_Owner`, and the waiting tasks on its queue, are
+//!   the 68k tasks of the pairs, not their `struct TaskPPC`.
 //! - The sanitizer sees PowerPC accesses, but tracks only the 68k stack.
 
 use std::collections::BTreeMap;
@@ -64,6 +66,10 @@ use crate::cpu::{
 use crate::dispatch::{DispatchError, HandlerContext};
 use crate::execlist::{LN_NAME, LN_TYPE, add_tail_impl, init_list_header, remove_impl};
 use crate::execmem::{MEMF_CLEAR, MEMF_PUBLIC, alloc_aligned_block, free_aligned_block};
+use crate::execsem::{
+    Obtained, SIGNAL_SEMAPHORE_SIZE, init_semaphore_impl, is_free, obtain_or_block,
+    release_and_hand_over,
+};
 use crate::exectask::{
     CLI_COMMAND_NAME_OFFSET, NT_PROCESS, PR_CLI_OFFSET, PendingTimers, TC_SIGALLOC, TC_SIGRECVD,
     TC_SPLOWER, TC_SPUPPER, TC_STATE, TS_RUN,
@@ -72,6 +78,7 @@ use crate::guestmem::{addr_from_bptr, read_bstr, read_c_string, write_c_string};
 use crate::lvos::powerpc::{FIRST_PPC_LVO, POWERPC_LVOS};
 use crate::memory::AddressSpace;
 use crate::powerpc::{POWERPC_LIBRARY, Personality};
+use crate::taskswitch::TaskScheduler;
 
 mod functions;
 
@@ -195,6 +202,12 @@ enum Frame {
     },
     /// The PowerPC runs the procedure of a `RawDoFmtPPC`.
     PutCh(functions::PutCh),
+    /// The 68k runs software interrupts, on the stack of its side of the task:
+    /// see [`run_softints`].
+    SoftInts {
+        /// The number of the first one's trampoline.
+        number: u64,
+    },
 }
 
 /// A PowerPC stack.
@@ -263,6 +276,13 @@ pub struct PpcRuntime {
     stubs: Range<u32>,
     /// The guest's list of its PowerPC tasks, for `LockTaskList`.
     task_list: u32,
+    /// The semaphore `LockTaskList` obtains.
+    task_list_lock: u32,
+    /// The `struct TaskPPC` of tasks that ended while that was held: they stay
+    /// on the list until it is free.
+    ended: Vec<u32>,
+    /// The guest's list of public PowerPC semaphores.
+    semaphore_list: u32,
     /// Memory that PowerPC code has allocated, by address.
     blocks: BTreeMap<u32, functions::Block>,
     personality: Personality,
@@ -278,6 +298,9 @@ impl Default for PpcRuntime {
             base: 0,
             stubs: 0..0,
             task_list: 0,
+            task_list_lock: 0,
+            ended: Vec::new(),
+            semaphore_list: 0,
             blocks: BTreeMap::new(),
             personality: Personality::EMU68,
             started: Instant::now(),
@@ -302,6 +325,10 @@ impl PpcRuntime {
         self.stubs = at..at + stub_bytes();
         self.task_list = self.stubs.end;
         init_list_header(mem, self.task_list);
+        self.semaphore_list = self.task_list + LIST_SIZE;
+        init_list_header(mem, self.semaphore_list);
+        self.task_list_lock = self.semaphore_list + LIST_SIZE;
+        init_semaphore_impl(mem, self.task_list_lock);
         // The first ones are return addresses, which no vector has.
         for (entry, stub) in ppc_functions().zip((at + 4 * RETURN_STUBS..).step_by(4)) {
             let vector = base.wrapping_add(entry.lvo as u32);
@@ -346,12 +373,53 @@ impl PpcRuntime {
         let after = |frame: &Frame| match frame {
             Frame::RunPpc { number, .. }
             | Frame::Run68k { number, .. }
-            | Frame::PutCh(functions::PutCh { number, .. }) => *number > returned,
+            | Frame::PutCh(functions::PutCh { number, .. })
+            | Frame::SoftInts { number } => *number > returned,
         };
         while pair.frames.last().is_some_and(after) {
             if let Some(Frame::RunPpc { outer, stacks, .. }) = pair.frames.pop() {
                 pair.leave_run_ppc(*outer, stacks);
             }
+        }
+    }
+
+    /// `Signal` for `target`, if that is a `struct TaskPPC`. "All signals,
+    /// which are sent to a task currently waiting for its mirror task to
+    /// complete, are transferred automatically to the mirror task" (`SignalPPC`
+    /// in `powerpc.doc`): the shared ones go to the side that runs.
+    pub(crate) fn signal<M: AddressSpace>(
+        &self,
+        mem: &mut M,
+        tasks: &mut TaskScheduler,
+        target: u32,
+        signals: u32,
+    ) -> bool {
+        let pair = self.tasks.iter().find(|(_, p)| p.task_ppc == target);
+        if pair.is_none() && !self.ended.contains(&target) {
+            return false;
+        }
+        let received = mem.read_u32(target + TC_SIGRECVD) | signals;
+        mem.write_u32(target + TC_SIGRECVD, received);
+        let Some((&task, pair)) = pair else {
+            // It has ended, and is still on the locked list.
+            return true;
+        };
+        if pair.runs() {
+            tasks.wake_if_signal_matches(task, received);
+        } else {
+            move_signals(mem, target, task);
+            tasks.wake_if_signal_matches(task, mem.read_u32(task + TC_SIGRECVD));
+        }
+        true
+    }
+
+    /// The software interrupts `task` ran for are done: the side that ran
+    /// before goes on.
+    pub(crate) fn softints_done(&mut self, task: u32) {
+        if let Some(pair) = self.tasks.get_mut(&task)
+            && let Some(Frame::SoftInts { .. }) = pair.frames.last()
+        {
+            pair.frames.pop();
         }
     }
 
@@ -390,10 +458,13 @@ fn stub_bytes() -> u32 {
     4 * (RETURN_STUBS + ppc_functions().count() as u32)
 }
 
-/// The size of [`PpcRuntime`]'s own guest memory: the addresses and a
-/// `struct List`.
+/// The size of a `struct List`, up to a multiple of 4.
+const LIST_SIZE: u32 = 16;
+
+/// The size of [`PpcRuntime`]'s own guest memory: the addresses, two
+/// `struct List`s and a `struct SignalSemaphore`.
 pub(crate) fn guest_bytes() -> u32 {
-    stub_bytes() + 16
+    stub_bytes() + 2 * LIST_SIZE + SIGNAL_SEMAPHORE_SIZE.next_multiple_of(4)
 }
 
 type PpcHandler<C> = fn(&mut HandlerContext<'_, C>) -> Result<(), DispatchError>;
@@ -453,6 +524,14 @@ pub(crate) fn ppc_calls<C: Cpu + 'static>() -> Vec<PpcCall<C>> {
             handler: functions::function(entry.name),
         }))
         .collect()
+}
+
+/// An error of another library's handler that `name` called.
+fn renamed(error: DispatchError, name: &str, lvo: i32) -> DispatchError {
+    match error {
+        DispatchError::HandlerFailed { message, .. } => failed(name, lvo, message),
+        other => other,
+    }
 }
 
 fn failed(name: &str, lvo: i32, message: String) -> DispatchError {
@@ -671,6 +750,14 @@ fn move_signals(mem: &mut dyn AddressSpace, from: u32, to: u32) {
     }
 }
 
+/// What the 68k side has for the PowerPC side: its pending signals, and which
+/// are allocated, "kept coherent on both CPU's" (`AllocSignalPPC`).
+pub(crate) fn pass_to_ppc(mem: &mut dyn AddressSpace, task: u32, task_ppc: u32) {
+    move_signals(mem, task, task_ppc);
+    let allocated = mem.read_u32(task + TC_SIGALLOC);
+    mem.write_u32(task_ppc + TC_SIGALLOC, allocated);
+}
+
 /// The name of the program `task` runs, or its own.
 fn program_name(mem: &dyn AddressSpace, task: u32) -> Vec<u8> {
     let cli = addr_from_bptr(mem.read_u32(task + PR_CLI_OFFSET));
@@ -795,9 +882,57 @@ pub(crate) fn end_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32) {
         for stack in pair.stacks.into_iter().chain(pair.unused) {
             free_aligned_block(ctx, stack.block.start);
         }
-        remove_impl(ctx.mem, pair.task_ppc + TASK_PTR_OFFSET);
-        free_aligned_block(ctx, pair.task_ppc);
+        ctx.ppc.ended.push(pair.task_ppc);
+        // It may have the list locked itself.
+        while unlock_task_list(ctx, task).is_ok() {}
+        forget_ended(ctx);
     }
+}
+
+/// `UnLockTaskList` for `task`; the error is who has it locked.
+fn unlock_task_list<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32) -> Result<(), u32> {
+    let lock = ctx.ppc.task_list_lock;
+    release_and_hand_over(ctx.mem, ctx.heap, ctx.tasks, lock, task)?;
+    forget_ended(ctx);
+    Ok(())
+}
+
+/// Takes the tasks that have ended off the list, unless it is locked: "no
+/// resources of removed tasks are freed between LockTaskList and
+/// UnLockTaskList" (autodoc).
+fn forget_ended<C: Cpu>(ctx: &mut HandlerContext<'_, C>) {
+    if !is_free(ctx.mem, ctx.ppc.task_list_lock) {
+        return;
+    }
+    for task_ppc in std::mem::take(&mut ctx.ppc.ended) {
+        remove_impl(ctx.mem, task_ppc + TASK_PTR_OFFSET);
+        free_aligned_block(ctx, task_ppc);
+    }
+}
+
+/// Runs the software interrupts that wait (issue #463) for a task in PowerPC
+/// code: a real machine's 68k would, whatever the PowerPC does. Their handlers
+/// are 68k code, on the stack of the side that waits in `RunPPC`, whose
+/// registers they leave as they were.
+pub(crate) fn run_softints<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    let number = ctx.continuations.last_number() + 1;
+    let task = ctx.current_task;
+    // Where the last one's `rts` in the run loop goes "back" to. The 68k
+    // doesn't run from there: it is what `pc` was.
+    let sp = ctx.cpu.address_register(AddressRegister(7)).wrapping_sub(4);
+    ctx.mem.write_u32(sp, ctx.cpu.pc());
+    ctx.cpu.set_address_register(AddressRegister(7), sp);
+    ctx.ppc.pair(task).frames.push(Frame::SoftInts { number });
+    crate::execint::run_pending_softints(ctx)?;
+    // The `rts` at the end of a library call, which starts the first.
+    let sp = ctx.cpu.address_register(AddressRegister(7));
+    let entry = ctx.mem.read_u32(sp);
+    ctx.cpu
+        .set_address_register(AddressRegister(7), sp.wrapping_add(4));
+    ctx.cpu.set_pc(entry);
+    Ok(())
 }
 
 /// `RunPPC` (LVO -30: `A0` = `struct PowerPC`). `D0` = `PPERR_SUCCESS` once
@@ -806,7 +941,7 @@ pub(crate) fn end_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32) {
 ///
 /// `PPERR_MISCERR` if the caller is no process or there is no memory for the
 /// PowerPC side: PiStorm's answers, the autodoc has nothing on either.
-pub(crate) fn run_ppc_handler<C: Cpu>(
+pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
     const LVO: i32 = -30;
@@ -833,7 +968,17 @@ pub(crate) fn run_ppc_handler<C: Cpu>(
         return Ok(());
     }
     if !ctx.ppc.tasks.contains_key(&task) {
-        let Some(pair) = create_pair(ctx) else {
+        // "No new tasks are created" while the list is locked.
+        let lock = ctx.ppc.task_list_lock;
+        let obtained =
+            obtain_or_block(ctx, lock, false, None).map_err(|e| renamed(e, "RunPPC", LVO))?;
+        if obtained == Obtained::Blocked {
+            return Ok(());
+        }
+        let pair = create_pair(ctx);
+        let unlocked = unlock_task_list(ctx, task);
+        debug_assert_eq!(unlocked, Ok(()), "just locked");
+        let Some(pair) = pair else {
             ctx.cpu.set_data_register(DataRegister(0), PPERR_MISCERR);
             return Ok(());
         };
@@ -914,7 +1059,7 @@ pub(crate) fn run_ppc_handler<C: Cpu>(
         stacks: pair.stacks.len(),
         number: ctx.continuations.last_number() + 1,
     });
-    move_signals(ctx.mem, task, task_ppc);
+    pass_to_ppc(ctx.mem, task, task_ppc);
     // The 68k side stays as it is, in this call, until the end.
     ctx.continuations.skip_epilogue_once();
     Ok(())
@@ -1062,7 +1207,7 @@ fn end_run_68k<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchEr
             write_fp_register(ctx.mem, args, index, fpu.double(index));
         }
     }
-    move_signals(ctx.mem, task, task_ppc);
+    pass_to_ppc(ctx.mem, task, task_ppc);
     restore(ctx.cpu, &parked);
     Ok(())
 }
@@ -1163,10 +1308,10 @@ mod tests {
         [&set_a(0, args)[..], &call(-30)].concat()
     }
     /// `move.l aN,addr` for `a6`, `move.l d0,addr`.
-    fn store_a6(addr: u32) -> [u16; 3] {
+    pub(super) fn store_a6(addr: u32) -> [u16; 3] {
         [0x23CE, (addr >> 16) as u16, addr as u16]
     }
-    fn store_d0(addr: u32) -> [u16; 3] {
+    pub(super) fn store_d0(addr: u32) -> [u16; 3] {
         [0x23C0, (addr >> 16) as u16, addr as u16]
     }
     /// `movem.l d2-d7/a2-a5,addr`.
@@ -1593,37 +1738,9 @@ mod tests {
         assert_eq!(mem.read_u32(mem.read_u32(node)), 0, "the only one listed");
     }
 
-    /// A function that waits for the 68k task's signals in `r4`: the
-    /// library's own is still missing.
-    fn wait_ppc<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-        let task = ctx.current_task;
-        let mask = ctx.ppc.state(task).gpr[4];
-        let received = loop {
-            let received = ctx.mem.read_u32(task + TC_SIGRECVD);
-            if received & mask != 0 {
-                break received;
-            }
-            let retry = ctx.retry();
-            assert_eq!(retry, crate::taskswitch::Retry::InPowerPc);
-            let blocked = ctx
-                .tasks
-                .block_current_on_signal(ctx.cpu, ctx.mem, retry, mask);
-            if blocked.is_ok() {
-                return Ok(());
-            }
-            // The other may be in a `Delay`.
-            if !ctx.timers.fire_earliest(ctx.mem, ctx.tasks) {
-                return Err(failed("WaitPPC", 0, "nobody else can run".to_string()));
-            }
-        };
-        ctx.mem.write_u32(task + TC_SIGRECVD, received & !mask);
-        ctx.ppc.state(task).gpr[3] = received & mask;
-        Ok(())
-    }
-
     /// Gate D of issue #709: PowerPC code that waits lets a 68k task run, which
     /// wakes it, and goes on from the call with the registers of both sides.
-    /// By a function of its own and by the mirror of exec's `Wait`.
+    /// By the real function and by the mirror of exec's `Wait`.
     #[test]
     fn ppc_code_that_blocks_goes_on_when_a_68k_task_wakes_it() {
         const MASK: u32 = 1 << 20;
@@ -1633,7 +1750,7 @@ mod tests {
         let this_task = EXEC_LIBRARY_BASE + crate::dispatch::EXEC_BASE_THISTASK_OFFSET;
         let wait = crate::exectask::wait_handler::<M68kCpu>;
         for function in [
-            functions::Function::Own(wait_ppc::<M68kCpu>),
+            functions::function("WaitPPC").unwrap(),
             // `Wait` has one argument; the others are for registers that `RunPPC`'s
             // caller must get back.
             functions::Function::Mirror(
@@ -1724,21 +1841,6 @@ mod tests {
                 assert_eq!(results, [MASK, MASK, 0x1234_5678, round + 1]);
             }
         }
-    }
-
-    /// With nobody to wake it, it says so.
-    #[test]
-    fn ppc_code_that_waits_for_nobody_is_a_deadlock() {
-        let words = [run_ppc(ARGS), vec![RTS]].concat();
-        let mut rt = runtime(&words, |mem| {
-            let code = [&PROLOGUE()[..], &load(4, 1 << 20), &call_ppc(-492)].concat();
-            longs(mem, CODE_PPC, &code);
-            longs(mem, ARGS, &[CODE_PPC]);
-        });
-        let calls = rt.ppc_calls_mut();
-        let call = calls.iter_mut().find(|call| call.lvo == -492).unwrap();
-        call.handler = Some(functions::Function::Own(wait_ppc::<M68kCpu>));
-        assert!(error(&mut rt).contains("nobody else can run"));
     }
 
     #[test]
