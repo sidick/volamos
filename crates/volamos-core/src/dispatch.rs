@@ -1803,6 +1803,18 @@ impl<C: Cpu> LibraryTable<C> {
         slot
     }
 
+    /// `library/Function` for the function at `lvo` of the library at `base`,
+    /// or `library(lvo)` when its name isn't known. `None` for a base that
+    /// isn't one of this table's libraries.
+    fn describe_function(&self, base: u32, lvo: i32) -> Option<String> {
+        let (library, _) = self.bases.iter().find(|&(_, &b)| b == base)?;
+        let table = self.tables.get(&base);
+        Some(match table.and_then(|table| find_by_lvo(table, lvo)) {
+            Some(function) => format!("{library}/{}", function.name),
+            None => format!("{library}({lvo})"),
+        })
+    }
+
     /// Convenience wrapper around [`LibraryTable::register`] that looks up
     /// `name`'s LVO in `table` (an [`LvoEntry`] table, e.g.
     /// [`crate::lvos::dos::DOS_LVOS`]) instead of requiring the caller to
@@ -2254,6 +2266,13 @@ impl LibraryRegistry {
         if base != 0 && self.loaded.get(name).is_some_and(|l| l.base != base) {
             self.opener_bases.insert(base, name.to_string());
         }
+    }
+
+    /// The name of the loaded library whose own base `base` is, or one its
+    /// Open returned.
+    pub(crate) fn loaded_library_of(&self, base: u32) -> Option<&str> {
+        self.loaded_library_by_base(base)
+            .or_else(|| self.opener_bases.get(&base).map(String::as_str))
     }
 
     /// The name of the loaded library that a `CloseLibrary` of `base`
@@ -3548,6 +3567,20 @@ pub struct Runtime<C: Cpu> {
     /// which is how its segments are found again
     /// ([`Runtime::exempt_cpu_library_from_sanitizer`]).
     cpu_library_name: Option<String>,
+}
+
+/// How often one place in the program has called the other processor, as
+/// reported by [`Runtime::powerpc_switches`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PowerPcSwitch {
+    pub call: crate::ppcrun::SwitchCall,
+    /// The address of the instruction that makes the call.
+    pub caller: u32,
+    /// What it runs there: the address of the code, or of a library's vector.
+    pub target: u32,
+    /// The function's name, if that is a library's.
+    pub function: Option<String>,
+    pub count: u64,
 }
 
 /// One distinct stack region's high-water mark, as reported by
@@ -4911,6 +4944,39 @@ impl<C: Cpu + 'static> Runtime<C> {
         Some(self.stack_usage.values().copied().collect())
     }
 
+    /// Opts into `--ppc-report`'s counts: see [`Self::powerpc_switches`].
+    pub fn count_powerpc_switches(&mut self) {
+        self.ppc.count_switches();
+    }
+
+    /// The `RunPPC` and `Run68K` calls made, by the place that made them and
+    /// what they ran, the most frequent first (issue #742). Calls that failed
+    /// aren't there. `None` unless [`Self::count_powerpc_switches`] was called.
+    ///
+    /// Each is two switches between the processors, there and back, which
+    /// cost nothing here but a lot on a PowerPC card.
+    pub fn powerpc_switches(&self) -> Option<Vec<PowerPcSwitch>> {
+        let mut switches: Vec<_> = self
+            .ppc
+            .switches()?
+            .iter()
+            .map(|(switch, &count)| PowerPcSwitch {
+                call: switch.call,
+                caller: switch.caller,
+                target: switch.code.wrapping_add(switch.offset),
+                function: match (&switch.library, switch.offset as i32) {
+                    (_, 0) => None,
+                    (Some(library), lvo) => Some(format!("{library}({lvo})")),
+                    (None, lvo) => self.table.describe_function(switch.code, lvo),
+                },
+                count,
+            })
+            .collect();
+        // Stable: those with the same count stay in the order of the map.
+        switches.sort_by_key(|switch| std::cmp::Reverse(switch.count));
+        Some(switches)
+    }
+
     /// Populates `PROGDIR:` (issue #17): if `host_dir` (the launched
     /// binary's own containing directory -- a host path, since
     /// `<program>` on the CLI is resolved directly against the host
@@ -6086,6 +6152,11 @@ impl<C: Cpu + 'static> Runtime<C> {
     #[cfg(test)]
     pub(crate) fn register_device_for_test(&mut self, driver: crate::execio::DeviceDriver<C>) {
         crate::execio::register_device(&mut self.table, &mut self.mem, &mut self.devices, driver);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registry_for_test(&mut self) -> &mut LibraryRegistry {
+        &mut self.registry
     }
 
     pub fn memory(&self) -> &C::Memory {

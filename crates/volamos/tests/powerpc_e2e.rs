@@ -182,3 +182,26 @@ fn a_profile_counts_the_calls_as_native() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("powerpc.library/GetCPU x2"), "{stderr}");
 }
+
+/// The call is made, though what it runs fails: the report is there after an
+/// error too.
+#[test]
+fn ppc_report_counts_the_calls_and_says_where_they_are() {
+    let out = run("report", &["--cpu", "68040", "--ppc", "--ppc-report"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(98), "{stderr}");
+    assert!(
+        stderr.contains("volamos: calls between the processors: RunPPC x1, Run68K x0\n"),
+        "{stderr}"
+    );
+    // The offset of the `jsr -30(a6)`.
+    assert!(stderr.contains("hunk 0+0x18): 0x12345678\n"), "{stderr}");
+}
+
+#[test]
+fn ppc_report_without_ppc_is_refused() {
+    let out = run("report-off", &["--cpu", "68040", "--ppc-report"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(98), "{stderr}");
+    assert!(stderr.contains("--ppc-report needs --ppc"), "{stderr}");
+}

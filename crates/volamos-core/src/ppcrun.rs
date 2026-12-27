@@ -380,6 +380,74 @@ impl PpcTask {
     }
 }
 
+/// Which of the two calls from one processor to the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SwitchCall {
+    RunPpc,
+    Run68k,
+}
+
+impl SwitchCall {
+    /// The function's name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RunPpc => "RunPPC",
+            Self::Run68k => "Run68K",
+        }
+    }
+}
+
+/// A place that calls the other processor, and what it runs there.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Switch {
+    pub call: SwitchCall,
+    /// The address of the instruction that makes the call.
+    pub caller: u32,
+    /// `PP_CODE` and `PP_OFFSET`: with an offset, a library's base and the
+    /// function's.
+    pub code: u32,
+    pub offset: u32,
+    /// The library's name, if it was loaded from disk: it may be gone by the
+    /// time of the report, and another at its address.
+    pub library: Option<String>,
+}
+
+/// Where the `jsr` is that returns to `return_addr`: the four bytes of a
+/// `jsr d16(an)`, which is how a library is called, or else the two of a
+/// `jsr (an)`.
+fn jsr_before(mem: &dyn AddressSpace, return_addr: u32) -> u32 {
+    let at = return_addr.wrapping_sub(4);
+    let opcode = u16::from_be_bytes([mem.peek_u8(at), mem.peek_u8(at.wrapping_add(1))]);
+    match opcode {
+        0x4EA8..=0x4EAF => at,
+        _ => return_addr.wrapping_sub(2),
+    }
+}
+
+/// Counts a call that has been made, not one that failed or has to wait first.
+fn count_switch<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    call: SwitchCall,
+    caller: u32,
+    (code, offset): (u32, u32),
+) {
+    let Some(switches) = &mut ctx.ppc.switches else {
+        return;
+    };
+    let library = match offset {
+        0 => None,
+        _ => ctx.registry.loaded_library_of(code).map(str::to_string),
+    };
+    let switch = Switch {
+        call,
+        caller,
+        code,
+        offset,
+        library,
+    };
+    *switches.entry(switch).or_default() += 1;
+}
+
 /// Everything the runtime has about the PowerPC. Always there; without
 /// `--ppc` nothing can add a task to it.
 pub struct PpcRuntime {
@@ -408,6 +476,9 @@ pub struct PpcRuntime {
     /// The callbacks of `SnoopTask`, the oldest first.
     snoops: Vec<tasks::Snoop>,
     last_snoop: u32,
+    /// For `--ppc-report`, how often each place has called the other
+    /// processor. `None`: not asked for.
+    switches: Option<BTreeMap<Switch, u64>>,
 }
 
 impl Default for PpcRuntime {
@@ -427,6 +498,7 @@ impl Default for PpcRuntime {
             last_id: 0,
             snoops: Vec::new(),
             last_snoop: 0,
+            switches: None,
         }
     }
 }
@@ -457,6 +529,16 @@ impl PpcRuntime {
             let vector = base.wrapping_add(entry.lvo as u32);
             mem.write_u32(vector + 2, stub);
         }
+    }
+
+    /// Counts the switches from here on: see [`Self::switches`].
+    pub(crate) fn count_switches(&mut self) {
+        self.switches.get_or_insert_default();
+    }
+
+    /// Each place that has called the other processor, and how often.
+    pub(crate) fn switches(&self) -> Option<&BTreeMap<Switch, u64>> {
+        self.switches.as_ref()
     }
 
     /// Whether `task` is in PowerPC code.
@@ -1479,6 +1561,11 @@ pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
         number: ctx.continuations.last_number() + 1,
     });
     pass_to_ppc(ctx.mem, task, task_ppc);
+    let return_addr = ctx
+        .mem
+        .read_u32(ctx.cpu.address_register(AddressRegister(7)));
+    let caller = jsr_before(ctx.mem, return_addr);
+    count_switch(ctx, SwitchCall::RunPpc, caller, (code, offset));
     if new {
         tasks::snoop_run_ppc(ctx, entry)?;
     }
@@ -1675,7 +1762,10 @@ fn run_68k_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<
         }
         ctx.cpu.set_fpu_state(&fpu);
     }
-    let entry = field(ctx.mem, pp::CODE).wrapping_add(field(ctx.mem, pp::OFFSET));
+    let (code, offset) = (field(ctx.mem, pp::CODE), field(ctx.mem, pp::OFFSET));
+    let entry = code.wrapping_add(offset);
+    let caller = ctx.ppc.state(task).lr.wrapping_sub(4);
+    count_switch(ctx, SwitchCall::Run68k, caller, (code, offset));
     let pair = ctx.ppc.pair(task);
     let parked = Box::new(parked);
     let number = ctx.continuations.last_number() + 1;
@@ -2144,6 +2234,102 @@ mod tests {
         assert_eq!(out, b"hello from the PowerPC\n");
         assert_eq!(reg(&rt, ARGS, 0), PPERR_SUCCESS, "r3 from Run68K");
         assert!(calls.contains(&"powerpc.library(ppc)/Run68K".to_string()));
+    }
+
+    /// By place and by what runs there, the busiest first; and a call that
+    /// fails is none.
+    #[test]
+    fn switches_are_counted_by_caller_and_target() {
+        const PUT_STR: i32 = -948;
+        let words = [
+            run_ppc(ARGS),
+            vec![0x7401], // moveq #1,d2
+            run_ppc(ARGS),
+            vec![0x51CA, -12i32 as u16], // dbf d2,<that run_ppc>
+            vec![RTS],
+        ]
+        .concat();
+        let mut rt = runtime(&words, |mem| {
+            let code = [
+                &PROLOGUE()[..],
+                &run_68k(SECOND_ARGS),
+                &run_68k(THIRD_ARGS),
+                &EPILOGUE(),
+            ]
+            .concat();
+            longs(mem, CODE_PPC, &code);
+            longs(mem, ARGS, &[CODE_PPC]);
+            longs(mem, SECOND_ARGS, &[SECOND_68K]);
+            longs(mem, THIRD_ARGS, &[DOS_LIBRARY_BASE, PUT_STR as u32]);
+            longs(mem, THIRD_ARGS + pp::REGS, &[0, DATA]); // d1
+            words_68k(mem, SECOND_68K, &[RTS]);
+            write_c_string(mem, DATA, b"x");
+        });
+        assert_eq!(rt.powerpc_switches(), None, "not asked for");
+        rt.count_powerpc_switches();
+        assert_eq!(rt.powerpc_switches(), Some(Vec::new()));
+        run(&mut rt);
+
+        // `jsr -30(a6)` and `bctrl`
+        let jsrs: Vec<u32> = (CODE_68K..CODE_68K + 0x200)
+            .step_by(2)
+            .filter(|&a| rt.memory().read_u32(a) == 0x4EAE_FFE2)
+            .collect();
+        let bctrls: Vec<u32> = (CODE_PPC..CODE_PPC + 0x100)
+            .step_by(4)
+            .filter(|&a| rt.memory().read_u32(a) == BCTRL)
+            .collect();
+        let found: Vec<_> = rt
+            .powerpc_switches()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.call, s.caller, s.target, s.function, s.count))
+            .collect();
+        let put_str = DOS_LIBRARY_BASE.wrapping_add(PUT_STR as u32);
+        use SwitchCall::{Run68k, RunPpc};
+        assert_eq!(
+            found,
+            [
+                (Run68k, bctrls[0], SECOND_68K, None, 3),
+                (
+                    Run68k,
+                    bctrls[1],
+                    put_str,
+                    Some("dos.library/PutStr".to_string()),
+                    3
+                ),
+                (RunPpc, jsrs[1], CODE_PPC, None, 2),
+                (RunPpc, jsrs[0], CODE_PPC, None, 1),
+            ]
+        );
+    }
+
+    /// The library is closed and expunged, and another loaded where it was.
+    #[test]
+    fn a_switch_keeps_the_name_of_a_library_that_is_gone() {
+        const BASE: u32 = SECOND_68K + 0x100;
+        let words = [run_ppc(ARGS), vec![RTS]].concat();
+        let mut rt = runtime(&words, |mem| {
+            let code = [&PROLOGUE()[..], &run_68k(SECOND_ARGS), &EPILOGUE()].concat();
+            longs(mem, CODE_PPC, &code);
+            longs(mem, ARGS, &[CODE_PPC]);
+            longs(mem, SECOND_ARGS, &[BASE, -30i32 as u32]);
+            words_68k(mem, BASE - 30, &[RTS]);
+        });
+        rt.count_powerpc_switches();
+        rt.registry_for_test()
+            .register_loaded("first.library", BASE, 0, None);
+        run(&mut rt);
+        let registry = rt.registry_for_test();
+        registry.unregister_loaded("first.library");
+        registry.register_loaded("second.library", BASE, 0, None);
+        let functions: Vec<_> = rt
+            .powerpc_switches()
+            .unwrap()
+            .into_iter()
+            .filter_map(|switch| switch.function)
+            .collect();
+        assert_eq!(functions, ["first.library(-30)"]);
     }
 
     /// Fills `r14`-`r30` with `seed` and up.
