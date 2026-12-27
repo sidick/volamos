@@ -427,15 +427,18 @@ mod tests {
         // the 1970 -> 1978 day count (8 years, 1972 and 1976 leap)
         // spelled out here rather than taken from
         // dosdate::UNIX_TO_AMIGA_EPOCH_DAYS -- an error in that
-        // constant should fail this test, not be inherited by it.
+        // constant should fail this test, not be inherited by it. The
+        // chip reads local time (issue #287), so the host's offset from
+        // UTC is added: without it this passes only where that is zero.
         let unix_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("host clock is past the Unix epoch")
-            .as_secs();
-        let expected = unix_secs - (8 * 365 + 2) * 86_400;
+            .as_secs() as i64;
+        let offset = crate::dosdate::local_offset_secs_at(unix_secs);
+        let expected = unix_secs + offset - (8 * 365 + 2) * 86_400;
         assert!(
-            u64::from(chip).abs_diff(expected) <= 2,
-            "ReadBattClock ({chip}) should be seconds since 1978-01-01, i.e. about \
+            i64::from(chip).abs_diff(expected) <= 2,
+            "ReadBattClock ({chip}) should be local seconds since 1978-01-01, i.e. about \
              {expected} -- a Unix-epoch value would be {unix_secs}"
         );
     }
