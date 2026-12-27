@@ -188,6 +188,14 @@ impl PpcTask {
     fn runs(&self) -> bool {
         matches!(self.frames.last(), Some(Frame::RunPpc { .. }))
     }
+
+    /// Goes back to the registers from before a `RunPPC`, and returns those it
+    /// ended with. FPSCR stays: it is the task's, rounding mode and all.
+    fn leave_run_ppc(&mut self, outer: PpcState) -> PpcState {
+        let state = std::mem::replace(&mut self.cpu.state, outer);
+        self.cpu.state.fpscr = state.fpscr;
+        state
+    }
 }
 
 /// Everything the runtime has about the PowerPC. Always there; without
@@ -269,7 +277,7 @@ impl PpcRuntime {
         };
         while pair.frames.last().is_some_and(after) {
             if let Some(Frame::RunPpc { outer, .. }) = pair.frames.pop() {
-                pair.cpu.state = *outer;
+                pair.leave_run_ppc(*outer);
             }
         }
     }
@@ -791,7 +799,7 @@ fn end_run_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchEr
     else {
         unreachable!("PowerPC code runs only in a RunPPC");
     };
-    let state = std::mem::replace(&mut pair.cpu.state, *outer);
+    let state = pair.leave_run_ppc(*outer);
     for index in 0..REGISTER_MAP.len() {
         if let Some(register) = register_for(index, linear) {
             let at = args.wrapping_add(pp::REGS + 4 * index as u32);
@@ -801,7 +809,6 @@ fn end_run_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchEr
     for (index, register) in FP_REGISTERS.enumerate() {
         write_fp_register(ctx.mem, args, index, state.fpr[register]);
     }
-    pair.cpu.state.fpscr = state.fpscr;
     let task_ppc = pair.task_ppc;
     move_signals(ctx.mem, task_ppc, task);
     ctx.cpu.set_data_register(DataRegister(0), PPERR_SUCCESS);
@@ -1732,11 +1739,13 @@ mod tests {
             longs(
                 mem,
                 CODE_PPC,
-                &[&PROLOGUE()[..], &run_68k(SECOND_ARGS), &[0]].concat(),
+                // mtfsfi 7,1 first: round toward 0
+                &[&[0xFF80_110C], &PROLOGUE()[..], &run_68k(SECOND_ARGS), &[0]].concat(),
             );
             longs(mem, ARGS, &[CODE_PPC]);
             longs(mem, SECOND_ARGS, &[leave]);
-            longs(mem, SECOND_PPC, &[mr(3, 1), BLR]);
+            // and mffs f1
+            longs(mem, SECOND_PPC, &[mr(3, 1), 0xFC20_048E, BLR]);
             longs(mem, THIRD_ARGS, &[SECOND_PPC]);
         });
         assert_eq!(run(&mut rt), PPERR_SUCCESS);
@@ -1745,6 +1754,8 @@ mod tests {
         assert!(pair.frames.is_empty());
         let sp = reg(&rt, THIRD_ARGS, 0);
         assert!(pair.stack_top - sp <= 128, "at the top of the stack again");
+        let fpscr = peek_fp_register(rt.memory(), THIRD_ARGS, 0);
+        assert_eq!(fpscr & 3, 1, "the rounding mode is the task's");
     }
 
     /// A process's `tc_Launch` is for its 68k side, which PowerPC code keeps
