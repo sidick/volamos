@@ -1885,6 +1885,12 @@ fn run_switch_hook_then<C: Cpu + 'static>(
 fn leave_ended_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     ctx.continuations.drop_owned_by(ctx.current_task);
     crate::ppcrun::end_task(ctx, ctx.current_task);
+    leave_for_good(ctx)
+}
+
+/// Hands the CPU from the current task, which doesn't run again, to the next:
+/// see [`leave_ended_task`].
+pub(crate) fn leave_for_good<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     loop {
         if ctx.tasks.terminate_current(ctx.mem).is_ok() {
             return Ok(());
@@ -2764,14 +2770,16 @@ fn rem_task_handler<C: Cpu + 'static>(
     }
 
     let mem_lists = mem_entry_lists(ctx.mem, task).map_err(fail)?;
+    // What it is to the semaphores, which PowerPC code may have asked for.
+    let waiter = ctx.ppc.caller(task);
     if let Some(sem) = ctx.tasks.blocked_on_semaphore(task) {
-        crate::execsem::remove_waiter(ctx.mem, ctx.heap, sem, task);
+        crate::execsem::remove_waiter(ctx.mem, ctx.heap, sem, waiter);
     }
     // A semaphore `ReleaseSemaphore` handed to this task while it slept,
     // which it never woke to collect, goes to the next waiter (or free)
     // -- otherwise it would stay owned by a task that no longer exists.
-    for sem in ctx.tasks.take_semaphore_grants_of(task) {
-        crate::execsem::release_and_hand_over(ctx.mem, ctx.heap, ctx.tasks, sem, task).map_err(
+    for sem in ctx.tasks.take_semaphore_grants_of(waiter) {
+        crate::execsem::release_and_hand_over(ctx.mem, ctx.heap, ctx.tasks, sem, waiter).map_err(
             |_| {
                 fail(format!(
                     "RemTask({task:#010x}): the semaphore {sem:#010x} handed to this task while \
@@ -3512,12 +3520,23 @@ impl PendingTimers {
             .retain(|e| e.completion != TimerCompletion::Delay(task));
     }
 
+    /// The `Delay` of `from`, if it is in one, is `to`'s: it makes the same
+    /// call again in its place ([`crate::ppcrun`]).
+    pub(crate) fn hand_over_delay(&mut self, from: u32, to: u32) {
+        for entry in &mut self.entries {
+            if entry.completion == TimerCompletion::Delay(from) {
+                entry.completion = TimerCompletion::Delay(to);
+                entry.owner_task = to;
+            }
+        }
+    }
+
     /// Removes (without completing) every entry owned by `task` --
     /// real `timer.device` abandons a process's in-flight requests
     /// when it dies rather than delivering them into memory it no
     /// longer owns; a `Delay` entry is dropped the same way (nothing
     /// left to wake). Called from [`task_exit_stub_handler`].
-    fn remove_owned_by(&mut self, task: u32) {
+    pub(crate) fn remove_owned_by(&mut self, task: u32) {
         self.entries.retain(|e| e.owner_task != task);
         self.io_waiters.remove(&task);
     }
@@ -10778,5 +10797,20 @@ mod tests {
             &|marker| load_d0_from(marker).to_vec(),
         );
         assert_eq!(code, 14, "the child's mask is not the parent's");
+    }
+
+    /// The rest of the time, not all of it again, for the task that takes the
+    /// call over (issue #709).
+    #[test]
+    fn a_delay_handed_over_keeps_its_deadline_709() {
+        let mut timers = PendingTimers::default();
+        let time = std::time::Duration::from_secs(10);
+        let deadline = timers.delay_deadline(1, time);
+        timers.hand_over_delay(1, 2);
+        assert_eq!(timers.delay_deadline(2, time * 2), deadline);
+        timers.remove_owned_by(1);
+        assert_eq!(timers.earliest_deadline(), Some(deadline));
+        timers.remove_delay(2);
+        assert_eq!(timers.earliest_deadline(), None);
     }
 }

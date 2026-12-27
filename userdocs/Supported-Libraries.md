@@ -1005,8 +1005,14 @@ processor's.
 From 68k code:
 
 - `RunPPC`: with registers and stack arguments, `PPF_LINEAR`, and a library
-  function in `PP_OFFSET`. Not `PPF_ASYNC` or `PPF_THROW`. The PowerPC stack is
-  as large as the 68k's, and at least 512 KiB, as with PiStorm's library.
+  function in `PP_OFFSET`. Not `PPF_THROW`. The PowerPC stack is as large as the
+  68k's, and at least 512 KiB, as with PiStorm's library.
+- `RunPPC` with `PPF_ASYNC`, and `WaitForPPC`: the PowerPC code runs beside the
+  68k's, in turns of a millisecond, whatever the priorities. `Forbid()` and
+  `Disable()` don't hold it off, so a loop inside one that waits for it ends.
+  If it calls `Run68K`, that is done during `WaitForPPC`, as WarpOS documents.
+  Another `RunPPC` before that gives `PPERR_ASYNCERR`, and a `WaitForPPC` with
+  nothing to wait for `PPERR_WAITERR`.
 - `GetCPU`: the PowerPC it looks like, a G3 with Emu68's own bit, or with
   `--ppc=warpos` a 604e.
 - `AllocVec32`/`FreeVec32`: memory on a 32-byte boundary.
@@ -1021,7 +1027,8 @@ From PowerPC code:
 
 - `Run68K`: a 68k function or an Amiga library's, which may use `RunPPC`
   itself. `PP_FREGS` go to and from the FPU if there is one
-  ([`--fpu`](CLI-Reference.md#-fpu-no-fpu)). Not `PPF_ASYNC`.
+  ([`--fpu`](CLI-Reference.md#-fpu-no-fpu)). With `PPF_ASYNC`, and `WaitFor68K`,
+  the 68k function runs beside the PowerPC code, by the same rules as `RunPPC`.
 - `FindTaskPPC`: the caller's own task or one by name. `tp_Msgport` and the
   times in the structure are 0.
 - `AllocSignalPPC`, `FreeSignalPPC`, `SetSignalPPC`, `SignalPPC`, `Signal68K`,
@@ -1033,8 +1040,7 @@ From PowerPC code:
   `AddUniqueSemaphorePPC`, `RemSemaphorePPC`, `FindSemaphorePPC`,
   `ObtainSemaphorePPC`, `ObtainSemaphoreSharedPPC`, `AttemptSemaphorePPC`,
   `AttemptSemaphoreSharedPPC`, `TrySemaphorePPC`, `ReleaseSemaphorePPC`):
-  `ss_Owner` is the process, not its PowerPC task. Releasing one the caller
-  doesn't have stops the program.
+  releasing one the caller doesn't have stops the program.
 - `ChangeStack`: moves the frames in use to a larger stack. The old one stays
   until the task ends.
 - Message ports (`CreateMsgPortPPC`, `DeleteMsgPortPPC`, `AddPortPPC`,
@@ -1063,7 +1069,8 @@ From PowerPC code:
 - `SetCache`, `ChangeMMU`, `SetExcMMU`, `ClearExcMMU`: accepted, and change
   nothing.
 
-Tasks of their own and exceptions (`SetExceptPPC` too) are still missing.
+Tasks of their own (`CreateTaskPPC`) and exceptions (`SetExceptPPC` too) are
+still missing.
 
 ## timer.device
 

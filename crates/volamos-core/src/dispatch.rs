@@ -981,6 +981,11 @@ pub const CONTINUATION_STUB_ADDR: u32 = 0x0504;
 /// slice can run a little long, never short.
 pub(crate) const QUANTUM: std::time::Duration = std::time::Duration::from_millis(80);
 
+/// The same while a task on the other processor waits, the 68k or the PowerPC
+/// ([`crate::taskswitch`]'s "Two processors"): on a real machine it wouldn't
+/// wait at all, and each may be spinning until the other has done something.
+pub(crate) const OTHER_PROCESSOR_QUANTUM: std::time::Duration = std::time::Duration::from_millis(1);
+
 /// How often a run with more than one task looks at the host break flag
 /// while the guest runs without trapping (see [`Runtime::quantum_end`]'s
 /// neighbour in the run loop): the folding itself happens at traps, as
@@ -4716,8 +4721,7 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// taken, and `--sanitize` still watches stack accesses.
     fn check_stack(&mut self, a7: u32) -> Result<(), DispatchError> {
         let task = self.task;
-        let lower = self.mem.read_u32(task + exectask::TC_SPLOWER);
-        let upper = self.mem.read_u32(task + exectask::TC_SPUPPER);
+        let (lower, upper) = self.tasks.read_stack_bounds(&self.mem, task);
         if a7 >= lower && a7 <= upper {
             if !self.private_stacks.is_empty() {
                 self.private_stacks.remove(&task);
@@ -6662,9 +6666,19 @@ impl<C: Cpu + 'static> Runtime<C> {
         // its own.
         let mut deadline = self.timers.earliest_deadline();
         if self.tasks.has_ready_rival(&self.mem) {
-            let end = *self
+            let other_processor = self.tasks.has_ready_task_on_the_other_processor();
+            let quantum = if other_processor {
+                OTHER_PROCESSOR_QUANTUM
+            } else {
+                QUANTUM
+            };
+            let mut end = *self
                 .quantum_end
-                .get_or_insert_with(|| self.timers.now() + QUANTUM);
+                .get_or_insert_with(|| self.timers.now() + quantum);
+            if other_processor {
+                end = end.min(self.timers.now() + quantum);
+                self.quantum_end = Some(end);
+            }
             deadline = Some(deadline.map_or(end, |d| d.min(end)));
         } else {
             self.quantum_end = None;
@@ -6746,6 +6760,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         if quantum_over {
             self.quantum_end = None;
         }
+        self.tasks.set_in_powerpc(self.in_powerpc_code());
         if !supervisor
             && self
                 .tasks
@@ -6757,6 +6772,12 @@ impl<C: Cpu + 'static> Runtime<C> {
             self.relaunch_running_task();
         }
         Ok(())
+    }
+
+    /// Test hook: the timers.
+    #[cfg(test)]
+    pub(crate) fn timers(&self) -> &crate::exectask::PendingTimers {
+        &self.timers
     }
 
     /// Test hook: the PowerPC side of each process.
@@ -6785,6 +6806,7 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// Makes the switches a library call asked for once it has returned to its
     /// caller, 68k or PowerPC code.
     fn switch_if_requested(&mut self) -> Result<(), RuntimeError> {
+        self.tasks.set_in_powerpc(self.in_powerpc_code());
         // Issue #121: a voluntary yield (`Permit` after
         // `Forbid`+`SysFlags|=SFB_SAR`, or `SetTaskPri` to
         // the task's own current priority) requested during
@@ -6845,7 +6867,10 @@ impl<C: Cpu + 'static> Runtime<C> {
         debug: Option<&DebugLimits<'_>>,
     ) -> Result<bool, RuntimeError> {
         use crate::ppcrun::{SliceEnd, run_slice};
-        if crate::execint::softints_pending(&self.tasks.softints) {
+        // On the 68k, which another task may have for itself.
+        if crate::execint::softints_pending(&self.tasks.softints)
+            && !self.tasks.another_holds_the_68k()
+        {
             self.continuations.set_owner(self.task);
             let mut call_detail = None;
             let pc = self.ppc.location(self.task).0;
@@ -6898,13 +6923,24 @@ impl<C: Cpu + 'static> Runtime<C> {
                 detail: call_detail,
             });
         }
-        if self.tasks.has_pending_switch() {
+        if self.tasks.is_exiting() {
+            // It has become part of its process again.
+            self.apply_pending_task_switch()?;
+        } else if self.tasks.has_pending_switch() {
             // It blocked: the task makes the same call again when it next
             // runs, as in 68k code (see `crate::taskswitch::Retry`).
             self.ppc.call_again(self.task, stub);
             self.apply_pending_task_switch()?;
         } else {
             self.switch_if_requested()?;
+            // Back in 68k code, which another task may have for itself.
+            if self.tasks.current() == self.task
+                && !self.in_powerpc_code()
+                && self.tasks.another_holds_the_68k()
+                && self.tasks.yield_to_ready(&self.cpu, &self.mem)
+            {
+                self.apply_pending_task_switch()?;
+            }
         }
         Ok(true)
     }
@@ -6987,7 +7023,9 @@ impl<C: Cpu + 'static> Runtime<C> {
             );
             // `handled_trap` and the rest wait: to a debugger, all the PowerPC
             // code runs within the 68k's call of `RunPPC`.
-            if self.in_powerpc_code() {
+            let in_powerpc = self.in_powerpc_code();
+            self.tasks.set_in_powerpc(in_powerpc);
+            if in_powerpc {
                 if !self.run_powerpc(out, trace.as_deref_mut(), debug.as_deref())? {
                     return Ok(DebugStop::BudgetExhausted);
                 }
@@ -7259,10 +7297,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                         // On a stack of the program's own, that stack's block.
                         let (sp_lower, sp_upper) = match self.private_stacks.get(&self.task) {
                             Some(&block) => block,
-                            None => (
-                                self.mem.read_u32(self.task + exectask::TC_SPLOWER),
-                                self.mem.read_u32(self.task + exectask::TC_SPUPPER),
-                            ),
+                            None => self.tasks.read_stack_bounds(&self.mem, self.task),
                         };
                         self.record_stack_usage(self.task, a7, sp_lower, sp_upper);
                     }

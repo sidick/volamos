@@ -245,6 +245,9 @@ pub(crate) enum Obtained {
 /// failed block (nothing else runnable) leaves the semaphore exactly as
 /// it found it.
 ///
+/// To a semaphore PowerPC code is a task of its own, its `struct TaskPPC`
+/// ([`crate::ppcrun`]).
+///
 /// With a `timeout` (`powerpc.library`'s `TrySemaphorePPC`, [`crate::ppcrun`])
 /// the task gives up when that has passed.
 pub(crate) fn obtain_or_block<C: Cpu + 'static>(
@@ -253,39 +256,40 @@ pub(crate) fn obtain_or_block<C: Cpu + 'static>(
     shared: bool,
     timeout: Option<std::time::Duration>,
 ) -> Result<Obtained, DispatchError> {
-    let task = ctx.current_task;
+    let entry = ctx.current_task;
+    let task = ctx.ppc.caller(entry);
     let (lvo, handler_name) = if shared {
         (-678, "ObtainSemaphoreShared")
     } else {
         (-564, "ObtainSemaphore")
     };
 
-    let waited = ctx.tasks.end_timed_semaphore_wait(task, sem);
+    let waited = ctx.tasks.end_timed_semaphore_wait(entry, sem);
     if ctx.tasks.take_semaphore_grant(task, sem) {
         if timeout.is_some() {
-            ctx.timers.remove_delay(task);
+            ctx.timers.remove_delay(entry);
         }
         return Ok(Obtained::Yes);
     }
     if waited {
         // What woke it was no grant: the time is up.
-        ctx.timers.remove_delay(task);
+        ctx.timers.remove_delay(entry);
         remove_waiter(ctx.mem, ctx.heap, sem, task);
         return Ok(Obtained::TimedOut);
     }
     // A `Delay` entry, which the call finds again when it is made again.
-    let deadline = timeout.map(|timeout| ctx.timers.delay_deadline(task, timeout));
+    let deadline = timeout.map(|timeout| ctx.timers.delay_deadline(entry, timeout));
 
     loop {
         let Err(owner) = obtain_semaphore_impl(ctx.mem, sem, task, if shared { 0 } else { task })
         else {
             if deadline.is_some() {
-                ctx.timers.remove_delay(task);
+                ctx.timers.remove_delay(entry);
             }
             return Ok(Obtained::Yes);
         };
         if deadline.is_some_and(|d| ctx.timers.now() >= d) {
-            ctx.timers.remove_delay(task);
+            ctx.timers.remove_delay(entry);
             return Ok(Obtained::TimedOut);
         }
         if deadline.is_some() {

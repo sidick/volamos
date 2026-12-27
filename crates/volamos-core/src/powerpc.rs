@@ -268,6 +268,7 @@ pub(crate) fn register_powerpc_handlers<C: Cpu + 'static>(
         };
     }
     reg!("RunPPC", crate::ppcrun::run_ppc_handler::<C>);
+    reg!("WaitForPPC", crate::ppcrun::wait_for_ppc_handler::<C>);
     reg!("GetCPU", move |ctx: &mut HandlerContext<'_, C>| {
         get_cpu_handler(ctx, personality.cpu)
     });
