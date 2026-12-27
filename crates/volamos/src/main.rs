@@ -5301,6 +5301,19 @@ fn run(opts: &Options) -> Result<i32, String> {
             {
                 report::set_detail(detail);
             }
+            let registers = runtime.failed_powerpc_registers(|address| {
+                loaded
+                    .as_ref()
+                    .and_then(|load| load.lookup_location(&hunk_file, address))
+                    .map(|loc| format_location(&loc))
+                    .or_else(|| {
+                        let place = runtime.locate_image_pc(address);
+                        place.as_ref().map(format_image_location)
+                    })
+            });
+            if let Some(registers) = registers {
+                eprint!("volamos: PowerPC registers:\n{registers}");
+            }
             other.map_err(|e| format!("{}: {e}", opts.program))
         }
     };

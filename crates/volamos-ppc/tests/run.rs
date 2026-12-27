@@ -112,10 +112,14 @@ fn stops_at_what_it_cannot_execute_and_changes_nothing() {
     let cases = [
         (0, Stop::Illegal(Insn(0))),
         // mfmsr r1
-        (0x7C20_00A6, Stop::Unsupported(Op::Mfmsr, Insn(0x7C20_00A6))),
+        (0x7C20_00A6, Stop::Privileged(Op::Mfmsr, Insn(0x7C20_00A6))),
         // mfspr r3,272 (SPRG0) and mtspr 272,r3
-        (0x7C70_42A6, Stop::Unsupported(Op::Mfspr, Insn(0x7C70_42A6))),
-        (0x7C70_43A6, Stop::Unsupported(Op::Mtspr, Insn(0x7C70_43A6))),
+        (0x7C70_42A6, Stop::Privileged(Op::Mfspr, Insn(0x7C70_42A6))),
+        (0x7C70_43A6, Stop::Privileged(Op::Mtspr, Insn(0x7C70_43A6))),
+        // mfspr r3,1009 (HID1); mfspr r3,22 (DEC); mfspr r3,0 (the 601's MQ)
+        (0x7C71_FAA6, Stop::Privileged(Op::Mfspr, Insn(0x7C71_FAA6))),
+        (0x7C76_02A6, Stop::Privileged(Op::Mfspr, Insn(0x7C76_02A6))),
+        (0x7C60_02A6, Stop::Unsupported(Op::Mfspr, Insn(0x7C60_02A6))),
         // bcctrl counting CTR down, an invalid form
         (0x4E00_0421, Stop::Illegal(Insn(0x4E00_0421))),
         // lwzu r3,4(r3) and stwu r3,4(0), invalid forms
@@ -149,6 +153,7 @@ fn stops_at_what_it_cannot_execute_and_changes_nothing() {
             pc: 0x1000,
             reservation: Some(0x1000),
             pvr: 6,
+            supervisor: false,
         };
         let before = ppc.state.clone();
         assert_eq!(ppc.run(&mut Program(vec![word]), 9), (stop, 0));
@@ -209,4 +214,29 @@ fn a_reservation_lasts_until_a_store_or_the_caller_takes_it() {
     ppc.state.reservation = None;
     ppc.run(&mut memory, 1);
     assert_eq!((memory.0[4], ppc.state.cr), (41, 0));
+}
+
+#[test]
+fn supervisor_mode_has_a_few_more_instructions() {
+    // mfmsr r3; mfspr r4,1009 (HID1); mfspr r5,1008 (HID0)
+    let program = vec![0x7C60_00A6, 0x7C91_FAA6, 0x7CB0_FAA6];
+    let mut ppc = at(0x1000);
+    ppc.state.supervisor = true;
+    ppc.state.gpr = [7; 32];
+    assert_eq!(ppc.run(&mut Program(program), 3), (Stop::Limit, 3));
+    assert_eq!(ppc.state.gpr[3] & 0x4000, 0, "the problem state bit");
+    assert_ne!(ppc.state.gpr[3] & 0x2000, 0, "floating point is available");
+    assert_eq!(ppc.state.gpr[4..6], [0, 0]);
+
+    // mtmsr r3; mtspr 1008,r3; mfspr r3,272
+    for (word, op) in [
+        (0x7C60_0124, Op::Mtmsr),
+        (0x7C70_FBA6, Op::Mtspr),
+        (0x7C70_42A6, Op::Mfspr),
+    ] {
+        let mut ppc = at(0x1000);
+        ppc.state.supervisor = true;
+        let stop = Stop::Unsupported(op, Insn(word));
+        assert_eq!(ppc.run(&mut Program(vec![word]), 1), (stop, 0));
+    }
 }

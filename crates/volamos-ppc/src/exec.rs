@@ -22,6 +22,17 @@ const SPR_CTR: u32 = 9;
 const SPR_TBL: u32 = 268;
 const SPR_TBU: u32 = 269;
 const SPR_PVR: u32 = 287;
+/// Of the 603e, 604e and 750, among others. HID1 has the clock's multiplier.
+const SPR_HID0: u32 = 1008;
+const SPR_HID1: u32 = 1009;
+/// The bit in a special register's number that makes it a supervisor's (PEM
+/// 8.2, mfspr).
+const SPR_PRIVILEGED: u32 = 0x10;
+
+/// The machine state register in supervisor mode (PEM 2.3.1): interrupts (EE),
+/// floating point (FP), machine checks (ME) and address translation (IR, DR)
+/// on, and recoverable (RI).
+const MSR_SUPERVISOR: u32 = 0x8000 | 0x2000 | 0x1000 | 0x20 | 0x10 | 0x2;
 
 /// A rotate instruction's mask: ones from bit `mb` to bit `me`, around the end
 /// of the word if `mb` is the later.
@@ -33,6 +44,15 @@ fn mask(mb: u32, me: u32) -> u32 {
 }
 
 impl PpcState {
+    /// For an `mfspr` or `mtspr` of a register that isn't here.
+    fn no_such_spr(&self, op: Op, insn: Insn) -> Stop {
+        if insn.spr() & SPR_PRIVILEGED != 0 && !self.supervisor {
+            Stop::Privileged(op, insn)
+        } else {
+            Stop::Unsupported(op, insn)
+        }
+    }
+
     /// `(rA|0)`: a register, but 0 for r0.
     #[inline]
     fn a_or_zero(&self, insn: Insn) -> u32 {
@@ -458,14 +478,15 @@ impl PpcState {
                     SPR_TBL => bus.time_base() as u32,
                     SPR_TBU => (bus.time_base() >> 32) as u32,
                     SPR_PVR => self.pvr,
-                    _ => return Err(Stop::Unsupported(op, insn)),
+                    SPR_HID0 | SPR_HID1 if self.supervisor => 0,
+                    _ => return Err(self.no_such_spr(op, insn)),
                 }
             }
             Op::Mtspr => match insn.spr() {
                 SPR_XER => self.xer = rs & XER_MASK,
                 SPR_LR => self.lr = rs,
                 SPR_CTR => self.ctr = rs,
-                _ => return Err(Stop::Unsupported(op, insn)),
+                _ => return Err(self.no_such_spr(op, insn)),
             },
 
             Op::Mftb => {
@@ -696,7 +717,11 @@ impl PpcState {
             Op::Mtfsb1 => self.set_fpscr_bit(insn),
 
             // A supervisor's.
-            Op::Rfi | Op::Mfmsr | Op::Mtmsr | Op::Dcbi | Op::Eciwx | Op::Ecowx => {
+            Op::Rfi | Op::Mfmsr | Op::Mtmsr | Op::Dcbi if !self.supervisor => {
+                return Err(Stop::Privileged(op, insn));
+            }
+            Op::Mfmsr => self.gpr[d] = MSR_SUPERVISOR,
+            Op::Rfi | Op::Mtmsr | Op::Dcbi | Op::Eciwx | Op::Ecowx => {
                 return Err(Stop::Unsupported(op, insn));
             }
         }

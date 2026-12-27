@@ -616,6 +616,33 @@ impl PpcRuntime {
             .map_or((0, 0), |t| (t.cpu.state.pc, t.cpu.state.lr))
     }
 
+    /// `task`'s registers but for the floating-point ones, in lines, with
+    /// `locate`'s names for `pc` and `lr`.
+    pub(crate) fn describe_registers(
+        &self,
+        task: u32,
+        locate: impl Fn(u32) -> Option<String>,
+    ) -> Option<String> {
+        use std::fmt::Write as _;
+        let state = &self.tasks.get(&task)?.cpu.state;
+        let mut text = String::new();
+        for (name, address) in [("pc", state.pc), ("lr", state.lr)] {
+            let place = locate(address).map_or(String::new(), |place| format!(" ({place})"));
+            let _ = writeln!(text, "  {name:<5} {address:08x}{place}");
+        }
+        let _ = writeln!(
+            text,
+            "  ctr   {:08x}  cr {:08x}  xer {:08x}  fpscr {:08x}",
+            state.ctr, state.cr, state.xer, state.fpscr
+        );
+        for (row, values) in state.gpr.chunks(8).enumerate() {
+            let first = format!("r{}", 8 * row);
+            let values: Vec<_> = values.iter().map(|value| format!("{value:08x}")).collect();
+            let _ = writeln!(text, "  {first:<5} {}", values.join(" "));
+        }
+        Some(text)
+    }
+
     /// Has the function `task`'s PowerPC code called return to its caller.
     pub(crate) fn return_to_caller(&mut self, task: u32) {
         let state = self.state(task);
@@ -804,6 +831,12 @@ pub(crate) fn run_slice<M: AddressSpace>(
             Stop::Trap(insn) => format!("a trap instruction ({:#010x}) fired", insn.0),
             Stop::SystemCall => "a system call (sc), which WarpOS programs don't use".to_string(),
             Stop::Illegal(insn) => format!("{:#010x} is not an instruction", insn.0),
+            Stop::Privileged(op, insn) => {
+                format!(
+                    "an instruction for supervisor mode, {op:?} ({:#010x}), in user mode",
+                    insn.0
+                )
+            }
             Stop::Unsupported(op, insn) => {
                 format!(
                     "volamos can't run this instruction: {op:?} ({:#010x})",
@@ -2520,8 +2553,13 @@ mod tests {
     fn what_ppc_code_cannot_do_stops_the_program_and_says_where() {
         for (code, flags, expected) in [
             (vec![0], 0, "0x00000000 is not an instruction"),
-            // mfmsr r3
-            (vec![0x7C60_00A6], 0, "volamos can't run this instruction: "),
+            // mfmsr r3; eciwx r3,0,r3
+            (vec![0x7C60_00A6], 0, "for supervisor mode, Mfmsr"),
+            (
+                vec![0x7C60_1A6C],
+                0,
+                "volamos can't run this instruction: Eciwx",
+            ),
             (vec![0x7FE0_0008], 0, "a trap instruction"),
             (vec![0x4400_0002], 0, "a system call"),
             (

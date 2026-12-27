@@ -218,10 +218,38 @@ pub(super) fn function<C: Cpu + 'static>(name: &str) -> Option<Function<C>> {
         "SetScheduling" => Own(|_| Ok(())),
         // PowerPC code sees memory as it is, without caches or an MMU.
         "SetCache" | "ChangeMMU" | "SetExcMMU" | "ClearExcMMU" => Own(|_| Ok(())),
+        "Super" => Own(super_mode),
+        "User" => Own(user_mode),
+        // There are no exception handlers yet for it to be called from.
+        "IsExceptionMode" => Own(|ctx| {
+            answer(ctx, 0);
+            Ok(())
+        }),
         // `InitSemaphorePPC` has allocated nothing here.
         "FreeSemaphorePPC" => Own(|_| Ok(())),
         _ => return None,
     })
+}
+
+/// `Super` (LVO -528). `r3` = the key for [`user_mode`]: 0, or -1 if the
+/// caller was in supervisor mode already, as with PiStorm's library; the
+/// autodoc doesn't say. What works there is in [`volamos_ppc::PpcState`].
+///
+/// Each `RunPPC` starts in user mode, and one that ends has its caller's again.
+fn super_mode<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let task = ctx.current_task;
+    let was = std::mem::replace(&mut ctx.ppc.state(task).supervisor, true);
+    answer(ctx, if was { u32::MAX } else { 0 });
+    Ok(())
+}
+
+/// `User` (LVO -534: `r4` = the key of the matching `Super`).
+fn user_mode<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let task = ctx.current_task;
+    if argument(ctx, 0) == 0 {
+        ctx.ppc.state(task).supervisor = false;
+    }
+    Ok(())
 }
 
 // --- The task ---
@@ -1087,7 +1115,7 @@ pub(super) mod tests {
         let there = POWERPC_LVOS
             .iter()
             .filter(|entry| function::<M68kCpu>(entry.name).is_some());
-        assert_eq!(there.count(), 80);
+        assert_eq!(there.count(), 83);
     }
 
     #[test]
@@ -1294,6 +1322,39 @@ pub(super) mod tests {
         assert_eq!([long(B), long(B + 4)], [u32::MAX - 1, 400_000]);
         assert_ne!(long(NOW), 0);
         assert!(long(NOW + 4) < 1_000_000);
+    }
+
+    /// Only the key of the `Super` that changed the mode changes it back.
+    #[test]
+    fn super_and_user_switch_the_mode() {
+        let mut body = calls(&[
+            ("Super", &[]),
+            ("Super", &[]),
+            ("User", &[Is(u32::MAX)]),
+            ("Super", &[]),
+            ("User", &[Is(0)]),
+            ("Super", &[]),
+            ("IsExceptionMode", &[]),
+        ]);
+        body.push(0x7C60_00A6); // mfmsr r3
+
+        let mut rt = program(&body, |_| {});
+        run(&mut rt);
+        let [first, second, _, third, _, fourth, exception] = results(&rt);
+        assert_eq!([first, second, third], [0, u32::MAX, u32::MAX]);
+        assert_eq!([fourth, exception], [0, 0]);
+        assert_eq!(rt.failed_powerpc_registers(|_| None), None);
+
+        let mut rt = program(&[0x7C60_00A6], |_| {});
+        let error = error(&mut rt);
+        assert!(error.contains("for supervisor mode, Mfmsr"), "{error}");
+        let place = |_| Some("here".to_string());
+        let registers = rt.failed_powerpc_registers(place).unwrap();
+        let first = registers.lines().next().unwrap();
+        let pc = first.strip_prefix("  pc    ").unwrap();
+        let pc = u32::from_str_radix(pc.strip_suffix(" (here)").unwrap(), 16);
+        assert_eq!(rt.memory().read_u32(pc.unwrap()), 0x7C60_00A6);
+        assert_eq!(registers.lines().count(), 7, "{registers}");
     }
 
     #[test]
