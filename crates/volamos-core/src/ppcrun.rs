@@ -398,7 +398,7 @@ impl SwitchCall {
 }
 
 /// A place that calls the other processor, and what it runs there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Switch {
     pub call: SwitchCall,
     /// The address of the instruction that makes the call.
@@ -407,6 +407,9 @@ pub(crate) struct Switch {
     /// function's.
     pub code: u32,
     pub offset: u32,
+    /// The library's name, if it was loaded from disk: it may be gone by the
+    /// time of the report, and another at its address.
+    pub library: Option<String>,
 }
 
 /// Where the `jsr` is that returns to `return_addr`: the four bytes of a
@@ -419,6 +422,30 @@ fn jsr_before(mem: &dyn AddressSpace, return_addr: u32) -> u32 {
         0x4EA8..=0x4EAF => at,
         _ => return_addr.wrapping_sub(2),
     }
+}
+
+/// Counts a call that has been made, not one that failed or has to wait first.
+fn count_switch<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    call: SwitchCall,
+    caller: u32,
+    (code, offset): (u32, u32),
+) {
+    let Some(switches) = &mut ctx.ppc.switches else {
+        return;
+    };
+    let library = match offset {
+        0 => None,
+        _ => ctx.registry.loaded_library_of(code).map(str::to_string),
+    };
+    let switch = Switch {
+        call,
+        caller,
+        code,
+        offset,
+        library,
+    };
+    *switches.entry(switch).or_default() += 1;
 }
 
 /// Everything the runtime has about the PowerPC. Always there; without
@@ -512,13 +539,6 @@ impl PpcRuntime {
     /// Each place that has called the other processor, and how often.
     pub(crate) fn switches(&self) -> Option<&BTreeMap<Switch, u64>> {
         self.switches.as_ref()
-    }
-
-    /// A call that has been made, not one that failed or has to wait first.
-    fn count(&mut self, switch: Switch) {
-        if let Some(switches) = &mut self.switches {
-            *switches.entry(switch).or_default() += 1;
-        }
     }
 
     /// Whether `task` is in PowerPC code.
@@ -1544,12 +1564,8 @@ pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
     let return_addr = ctx
         .mem
         .read_u32(ctx.cpu.address_register(AddressRegister(7)));
-    ctx.ppc.count(Switch {
-        call: SwitchCall::RunPpc,
-        caller: jsr_before(ctx.mem, return_addr),
-        code,
-        offset,
-    });
+    let caller = jsr_before(ctx.mem, return_addr);
+    count_switch(ctx, SwitchCall::RunPpc, caller, (code, offset));
     if new {
         tasks::snoop_run_ppc(ctx, entry)?;
     }
@@ -1749,12 +1765,7 @@ fn run_68k_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<
     let (code, offset) = (field(ctx.mem, pp::CODE), field(ctx.mem, pp::OFFSET));
     let entry = code.wrapping_add(offset);
     let caller = ctx.ppc.state(task).lr.wrapping_sub(4);
-    ctx.ppc.count(Switch {
-        call: SwitchCall::Run68k,
-        caller,
-        code,
-        offset,
-    });
+    count_switch(ctx, SwitchCall::Run68k, caller, (code, offset));
     let pair = ctx.ppc.pair(task);
     let parked = Box::new(parked);
     let number = ctx.continuations.last_number() + 1;
@@ -2291,6 +2302,34 @@ mod tests {
                 (RunPpc, jsrs[0], CODE_PPC, None, 1),
             ]
         );
+    }
+
+    /// The library is closed and expunged, and another loaded where it was.
+    #[test]
+    fn a_switch_keeps_the_name_of_a_library_that_is_gone() {
+        const BASE: u32 = SECOND_68K + 0x100;
+        let words = [run_ppc(ARGS), vec![RTS]].concat();
+        let mut rt = runtime(&words, |mem| {
+            let code = [&PROLOGUE()[..], &run_68k(SECOND_ARGS), &EPILOGUE()].concat();
+            longs(mem, CODE_PPC, &code);
+            longs(mem, ARGS, &[CODE_PPC]);
+            longs(mem, SECOND_ARGS, &[BASE, -30i32 as u32]);
+            words_68k(mem, BASE - 30, &[RTS]);
+        });
+        rt.count_powerpc_switches();
+        rt.registry_for_test()
+            .register_loaded("first.library", BASE, 0, None);
+        run(&mut rt);
+        let registry = rt.registry_for_test();
+        registry.unregister_loaded("first.library");
+        registry.register_loaded("second.library", BASE, 0, None);
+        let functions: Vec<_> = rt
+            .powerpc_switches()
+            .unwrap()
+            .into_iter()
+            .filter_map(|switch| switch.function)
+            .collect();
+        assert_eq!(functions, ["first.library(-30)"]);
     }
 
     /// Fills `r14`-`r30` with `seed` and up.

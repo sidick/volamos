@@ -2268,6 +2268,13 @@ impl LibraryRegistry {
         }
     }
 
+    /// The name of the loaded library whose own base `base` is, or one its
+    /// Open returned.
+    pub(crate) fn loaded_library_of(&self, base: u32) -> Option<&str> {
+        self.loaded_library_by_base(base)
+            .or_else(|| self.opener_bases.get(&base).map(String::as_str))
+    }
+
     /// The name of the loaded library that a `CloseLibrary` of `base`
     /// closes: the library's own base, or a per-opener base its Open
     /// returned. A per-opener base is forgotten, since it is being closed.
@@ -4957,24 +4964,17 @@ impl<C: Cpu + 'static> Runtime<C> {
                 call: switch.call,
                 caller: switch.caller,
                 target: switch.code.wrapping_add(switch.offset),
-                function: (switch.offset != 0)
-                    .then(|| self.library_function(switch.code, switch.offset as i32))
-                    .flatten(),
+                function: match (&switch.library, switch.offset as i32) {
+                    (_, 0) => None,
+                    (Some(library), lvo) => Some(format!("{library}({lvo})")),
+                    (None, lvo) => self.table.describe_function(switch.code, lvo),
+                },
                 count,
             })
             .collect();
         // Stable: those with the same count stay in the order of the map.
         switches.sort_by_key(|switch| std::cmp::Reverse(switch.count));
         Some(switches)
-    }
-
-    /// The name of the function at `lvo` of the library at `base`, one of
-    /// volamos's or one loaded from disk that is still open.
-    fn library_function(&self, base: u32, lvo: i32) -> Option<String> {
-        self.table.describe_function(base, lvo).or_else(|| {
-            let name = self.registry.loaded_library_by_base(base)?;
-            Some(format!("{name}({lvo})"))
-        })
     }
 
     /// Populates `PROGDIR:` (issue #17): if `host_dir` (the launched
@@ -6152,6 +6152,11 @@ impl<C: Cpu + 'static> Runtime<C> {
     #[cfg(test)]
     pub(crate) fn register_device_for_test(&mut self, driver: crate::execio::DeviceDriver<C>) {
         crate::execio::register_device(&mut self.table, &mut self.mem, &mut self.devices, driver);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registry_for_test(&mut self) -> &mut LibraryRegistry {
+        &mut self.registry
     }
 
     pub fn memory(&self) -> &C::Memory {
