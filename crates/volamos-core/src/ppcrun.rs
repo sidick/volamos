@@ -80,7 +80,7 @@ use crate::memory::AddressSpace;
 use crate::powerpc::{POWERPC_LIBRARY, Personality};
 use crate::taskswitch::TaskScheduler;
 
-mod functions;
+pub(crate) mod functions;
 
 /// `struct PowerPC` (`powerpc/powerpc.i`), what both calls take and return.
 mod pp {
@@ -283,6 +283,8 @@ pub struct PpcRuntime {
     ended: Vec<u32>,
     /// The guest's list of public PowerPC semaphores.
     semaphore_list: u32,
+    /// The guest's list of public PowerPC message ports.
+    port_list: u32,
     /// Memory that PowerPC code has allocated, by address.
     blocks: BTreeMap<u32, functions::Block>,
     personality: Personality,
@@ -301,6 +303,7 @@ impl Default for PpcRuntime {
             task_list_lock: 0,
             ended: Vec::new(),
             semaphore_list: 0,
+            port_list: 0,
             blocks: BTreeMap::new(),
             personality: Personality::EMU68,
             started: Instant::now(),
@@ -327,7 +330,9 @@ impl PpcRuntime {
         init_list_header(mem, self.task_list);
         self.semaphore_list = self.task_list + LIST_SIZE;
         init_list_header(mem, self.semaphore_list);
-        self.task_list_lock = self.semaphore_list + LIST_SIZE;
+        self.port_list = self.semaphore_list + LIST_SIZE;
+        init_list_header(mem, self.port_list);
+        self.task_list_lock = self.port_list + LIST_SIZE;
         init_semaphore_impl(mem, self.task_list_lock);
         // The first ones are return addresses, which no vector has.
         for (entry, stub) in ppc_functions().zip((at + 4 * RETURN_STUBS..).step_by(4)) {
@@ -461,10 +466,10 @@ fn stub_bytes() -> u32 {
 /// The size of a `struct List`, up to a multiple of 4.
 const LIST_SIZE: u32 = 16;
 
-/// The size of [`PpcRuntime`]'s own guest memory: the addresses, two
+/// The size of [`PpcRuntime`]'s own guest memory: the addresses, three
 /// `struct List`s and a `struct SignalSemaphore`.
 pub(crate) fn guest_bytes() -> u32 {
-    stub_bytes() + 2 * LIST_SIZE + SIGNAL_SEMAPHORE_SIZE.next_multiple_of(4)
+    stub_bytes() + 3 * LIST_SIZE + SIGNAL_SEMAPHORE_SIZE.next_multiple_of(4)
 }
 
 type PpcHandler<C> = fn(&mut HandlerContext<'_, C>) -> Result<(), DispatchError>;
@@ -1237,7 +1242,7 @@ mod tests {
 
     // --- PowerPC instructions ---
 
-    fn d_form(op: u32, rt: u32, ra: u32, imm: i32) -> u32 {
+    pub(super) fn d_form(op: u32, rt: u32, ra: u32, imm: i32) -> u32 {
         op << 26 | rt << 21 | ra << 16 | (imm as u32 & 0xFFFF)
     }
     pub(super) fn addi(rd: u32, ra: u32, imm: i32) -> u32 {
@@ -1966,7 +1971,7 @@ mod tests {
                 0,
                 "it reads from 0x70000000",
             ),
-            (call_ppc(-600).to_vec(), 0, "powerpc.library(-600)"),
+            (call_ppc(-780).to_vec(), 0, "powerpc.library(-780)"),
             (vec![BLR], pp::ASYNC, "PPF_ASYNC"),
             (vec![BLR], pp::THROW, "PPF_THROW"),
         ] {
@@ -2155,15 +2160,10 @@ mod tests {
             &call(-498), // CreateNewProc
             &[0x2C5F],
             &run_ppc(ARGS),
-            // clr.b tc_Flags(a2), so that no hook runs after it
-            &[0x422A, TC_FLAGS as u16],
             &[RTS],
         ]
         .concat();
-        // movea.l 4.w,a2; movea.l ThisTask(a2),a2 first: `a2` is kept.
-        let words = [&[0x2478, 4, 0x246A, 276][..], &words].concat();
         let mut rt = runtime(&words, |mem| {
-            longs(mem, CODE_PPC, &code);
             longs(mem, ARGS, &[CODE_PPC]);
             words_68k(
                 mem,
@@ -2172,13 +2172,32 @@ mod tests {
             );
             longs(mem, DATA + 0x200, &[0x8000_03EB, SECOND_68K, 0, 0]);
         });
-        // The hooks point at an ILLEGAL. Nothing switches before `RunPPC`.
+        // The hooks point at an ILLEGAL. The PowerPC code turns them on, and off
+        // at its end: a switch can come before and after it too.
         let task = rt.current_task();
         let mem = rt.memory_mut();
+        let flags = |value: u8| {
+            let [high, low] = load(12, task + TC_FLAGS);
+            // li r11,value; stb r11,0(r12)
+            [
+                high,
+                low,
+                d_form(14, 11, 0, value.into()),
+                d_form(38, 11, 12, 0),
+            ]
+        };
+        let (&end, code) = code.split_last().unwrap();
+        assert_eq!(end, BLR);
+        let code = [&flags(TF_SWITCH | TF_LAUNCH)[..], code, &flags(0), &[BLR]].concat();
+        longs(mem, CODE_PPC, &code);
         mem.write_u16(DATA + 0x300, 0x4AFC);
         mem.write_u32(task + TC_SWITCH_OFFSET, DATA + 0x300);
         mem.write_u32(task + TC_LAUNCH_OFFSET, DATA + 0x300);
-        mem.write_u8(task + TC_FLAGS, TF_SWITCH | TF_LAUNCH);
+        // If one is called, both processes may wait for each other for good.
+        rt.set_run_limits(RunLimits {
+            max_instructions: Some(200_000_000),
+            ..RunLimits::default()
+        });
         run(&mut rt);
         assert_eq!(reg(&rt, ARGS, 0), filled_sum(0x1000));
     }

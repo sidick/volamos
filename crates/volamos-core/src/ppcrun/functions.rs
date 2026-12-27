@@ -1,5 +1,5 @@
 //! The functions of `powerpc.library` that PowerPC code calls, but for
-//! `Run68K` (issue #709): signals, semaphores, memory, lists, tags, time,
+//! `Run68K` (issue #709): signals, semaphores, messages ([`messages`]), memory, lists, tags, time,
 //! information about the processor and the task's own state.
 //!
 //! # Mirrors
@@ -24,6 +24,8 @@
 //! `powerpc.doc`, `powerpc/*.h` and `powerpc/*.i`, as for [`super`].
 //! `ChangeStack` is not in the autodoc: its results are in
 //! `powerpc/tasksPPC.h`, and what it moves is as PiStorm's library has it.
+
+pub(crate) mod messages;
 
 use std::io::Write as _;
 use std::time::Duration;
@@ -153,6 +155,22 @@ pub(super) fn function<C: Cpu + 'static>(name: &str) -> Option<Function<C>> {
         "AttemptSemaphoreSharedPPC" => Own(|ctx| attempt(ctx, true)),
         "TrySemaphorePPC" => Own(try_semaphore_ppc),
         "ReleaseSemaphorePPC" => Own(release_semaphore_ppc),
+
+        "CreateMsgPortPPC" => Own(messages::create_msg_port_ppc),
+        "DeleteMsgPortPPC" => Own(messages::delete_msg_port_ppc),
+        "AddPortPPC" => Own(messages::add_port_ppc),
+        "AddUniquePortPPC" => Own(messages::add_unique_port_ppc),
+        "RemPortPPC" => Own(messages::rem_port_ppc),
+        "FindPortPPC" => Own(messages::find_port_ppc),
+        "WaitPortPPC" => Own(messages::wait_port_ppc),
+        "PutMsgPPC" => Own(messages::put_msg_ppc),
+        "PutPublicMsgPPC" => Own(messages::put_public_msg_ppc),
+        "GetMsgPPC" => Own(messages::get_msg_ppc),
+        "ReplyMsgPPC" => Own(messages::reply_msg_ppc),
+        "SetReplyPortPPC" => Own(messages::set_reply_port_ppc),
+        "AllocXMsgPPC" => Own(messages::alloc_xmsg_ppc),
+        "FreeXMsgPPC" => Own(messages::free_xmsg_ppc),
+        "PutXMsgPPC" => Own(messages::put_xmsg_ppc),
 
         "AllocVecPPC" => Own(alloc_vec_ppc),
         "FreeVecPPC" => Own(free_vec_ppc),
@@ -419,10 +437,10 @@ fn add_semaphore_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     Ok(())
 }
 
-/// The public semaphore called `name`, or 0.
-fn public_semaphore<C: Cpu>(ctx: &HandlerContext<'_, C>, name: u32) -> u32 {
+/// The first on `list` with the name at `name`, or 0.
+fn public_node<C: Cpu>(ctx: &HandlerContext<'_, C>, list: u32, name: u32) -> u32 {
     let name = read_c_string(ctx.mem, name);
-    execlist::find_name_impl(ctx.mem, ctx.ppc.semaphore_list, &name)
+    execlist::find_name_impl(ctx.mem, list, &name)
 }
 
 /// `AddUniqueSemaphorePPC` (LVO -858: `r4` = semaphore). `r3` =
@@ -431,7 +449,7 @@ fn public_semaphore<C: Cpu>(ctx: &HandlerContext<'_, C>, name: u32) -> u32 {
 fn add_unique_semaphore_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let sem = argument(ctx, 0);
     let name = ctx.mem.read_u32(sem.wrapping_add(LN_NAME));
-    if public_semaphore(ctx, name) != 0 {
+    if public_node(ctx, ctx.ppc.semaphore_list, name) != 0 {
         answer(ctx, UNISEM_NOTUNIQUE);
         return Ok(());
     }
@@ -450,7 +468,7 @@ fn rem_semaphore_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
 /// `FindSemaphorePPC` (LVO -396: `r4` = name). `r3` = the semaphore, or 0.
 fn find_semaphore_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let name = argument(ctx, 0);
-    let found = public_semaphore(ctx, name);
+    let found = public_node(ctx, ctx.ppc.semaphore_list, name);
     answer(ctx, found);
     Ok(())
 }
@@ -930,7 +948,7 @@ pub(super) fn end_put_ch<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::tests::*;
     use super::*;
     use crate::backend::M68kCpu;
@@ -942,19 +960,21 @@ mod tests {
 
     const MEMF_CLEAR: u32 = 1 << 16;
     /// Where [`calls`] leaves the results.
-    const RESULTS: u32 = DATA;
+    pub(in crate::ppcrun) const RESULTS: u32 = DATA;
     /// Free for a test's data.
-    const SCRATCH: u32 = DATA + 0x100;
+    pub(in crate::ppcrun) const SCRATCH: u32 = DATA + 0x100;
 
     /// An argument: a value, or the result of the call with this index.
     #[derive(Clone, Copy)]
-    enum Arg {
+    pub(in crate::ppcrun) enum Arg {
         Is(u32),
         Of(u32),
+        /// As `Of`, and this many bytes on.
+        Past(u32, u32),
     }
-    use Arg::{Is, Of};
+    use Arg::{Is, Of, Past};
     /// A function's name and arguments.
-    type Call<'a> = (&'a str, &'a [Arg]);
+    pub(in crate::ppcrun) type Call<'a> = (&'a str, &'a [Arg]);
 
     fn lvo(name: &str) -> i32 {
         let entry = POWERPC_LVOS.iter().find(|entry| entry.name == name);
@@ -962,10 +982,10 @@ mod tests {
     }
 
     /// In place of a function: spins until the long at the argument is not 0.
-    const UNTIL: &str = "(until)";
+    pub(in crate::ppcrun) const UNTIL: &str = "(until)";
 
     /// PowerPC code for these calls, that leaves each `r3` in [`RESULTS`].
-    fn calls(list: &[Call<'_>]) -> Vec<u32> {
+    pub(in crate::ppcrun) fn calls(list: &[Call<'_>]) -> Vec<u32> {
         let mut code = Vec::new();
         for (index, (name, args)) in list.iter().enumerate() {
             for (register, arg) in (4..).zip(*args) {
@@ -974,6 +994,11 @@ mod tests {
                     Of(result) => {
                         code.extend(load(register, RESULTS + 4 * result));
                         code.push(lwz(register, 0, register));
+                    }
+                    Past(result, offset) => {
+                        code.extend(load(register, RESULTS + 4 * result));
+                        code.push(lwz(register, 0, register));
+                        code.push(d_form(14, register, register, offset as i32));
                     }
                 }
             }
@@ -990,7 +1015,10 @@ mod tests {
     }
 
     /// A program whose PowerPC function is `body`.
-    fn program(body: &[u32], setup: impl FnOnce(&mut FlatMemory)) -> Runtime<M68kCpu> {
+    pub(in crate::ppcrun) fn program(
+        body: &[u32],
+        setup: impl FnOnce(&mut FlatMemory),
+    ) -> Runtime<M68kCpu> {
         let words = [run_ppc(ARGS), vec![RTS]].concat();
         runtime(&words, |mem| {
             let code = [&PROLOGUE()[..], body, &EPILOGUE()].concat();
@@ -1001,18 +1029,18 @@ mod tests {
         })
     }
 
-    fn results<const N: usize>(rt: &Runtime<M68kCpu>) -> [u32; N] {
+    pub(in crate::ppcrun) fn results<const N: usize>(rt: &Runtime<M68kCpu>) -> [u32; N] {
         std::array::from_fn(|i| rt.memory().read_u32(RESULTS + 4 * i as u32))
     }
 
     /// As many as `function` names: none is misspelt, which would leave the
     /// real one missing.
     #[test]
-    fn the_functions_the_vbcc_startup_needs_are_there() {
+    fn no_function_in_the_table_is_misspelt() {
         let there = POWERPC_LVOS
             .iter()
             .filter(|entry| function::<M68kCpu>(entry.name).is_some());
-        assert_eq!(there.count(), 56);
+        assert_eq!(there.count(), 71);
     }
 
     #[test]
@@ -1623,21 +1651,26 @@ mod tests {
 
     const MASK: u32 = 1 << 20;
     /// The first process's 68k task and its `struct TaskPPC`.
-    const FIRST: u32 = SCRATCH + 0x100;
+    pub(in crate::ppcrun) const FIRST: u32 = SCRATCH + 0x100;
     const FIRST_PPC: u32 = SCRATCH + 0x104;
     /// For the second process's results.
-    const OTHERS: u32 = SCRATCH + 0x110;
+    pub(in crate::ppcrun) const OTHERS: u32 = SCRATCH + 0x110;
     const SEM: u32 = SCRATCH + 0x140;
 
-    fn high(value: u32) -> [u16; 2] {
+    pub(in crate::ppcrun) fn high(value: u32) -> [u16; 2] {
         [(value >> 16) as u16, value as u16]
     }
 
     /// 68k code for the second process: `RunPPC(SECOND_ARGS)`.
-    fn second_runs_ppc() -> Vec<u16> {
+    pub(in crate::ppcrun) fn second_runs_ppc() -> Vec<u16> {
         // movea.l the base,a6
         let base = high(SECOND_ARGS + super::super::pp::REGS + 4 * 14);
         [&[0x2C79][..], &base, &run_ppc(SECOND_ARGS), &[RTS]].concat()
+    }
+
+    /// The same when the first process has the semaphore: its second call.
+    fn second_when_owned() -> Vec<u16> {
+        [until(RESULTS + 4), second_runs_ppc()].concat()
     }
 
     /// A function that leaves its results from `at` on.
@@ -1653,9 +1686,17 @@ mod tests {
         [&PROLOGUE()[..], &code, &EPILOGUE()].concat()
     }
 
+    /// 68k code that spins until the long at `address` is not 0: tst.l
+    /// address; beq.s to it.
+    pub(in crate::ppcrun) fn until(address: u32) -> Vec<u16> {
+        [&[0x4AB9][..], &high(address), &[0x67F8]].concat()
+    }
+
     /// Starts `second` as a process and runs `first` as PowerPC code. The
-    /// second one gets the CPU when the first waits.
-    fn beside(
+    /// second one gets the CPU when the first waits, or when its time is up,
+    /// which on a slow host can be anywhere: it does nothing before
+    /// [`FIRST_PPC`] is set, and must itself wait for more than that.
+    pub(in crate::ppcrun) fn beside(
         first: &[Call<'_>],
         second: &[u16],
         second_ppc: &[Call<'_>],
@@ -1689,7 +1730,8 @@ mod tests {
             assert!(code.len() < 256);
             longs(mem, CODE_PPC, &code);
             longs(mem, ARGS, &[CODE_PPC]);
-            words_68k(mem, SECOND_68K, second);
+            let second = [&until(FIRST_PPC)[..], second].concat();
+            words_68k(mem, SECOND_68K, &second);
             longs(mem, SECOND_PPC, &function_at(second_ppc, OTHERS));
             longs(mem, SECOND_ARGS, &[SECOND_PPC]);
             longs(mem, TAGS, &[0x8000_03EB, SECOND_68K, 0, 0]); // NP_Entry
@@ -1697,13 +1739,13 @@ mod tests {
         })
     }
 
-    fn others<const N: usize>(rt: &Runtime<M68kCpu>) -> [u32; N] {
+    pub(in crate::ppcrun) fn others<const N: usize>(rt: &Runtime<M68kCpu>) -> [u32; N] {
         std::array::from_fn(|i| rt.memory().read_u32(OTHERS + 4 * i as u32))
     }
 
     /// The runtime afterwards: the 68k's registers as they were, and only the
     /// first process left.
-    fn finish(mut rt: Runtime<M68kCpu>) -> Runtime<M68kCpu> {
+    pub(in crate::ppcrun) fn finish(mut rt: Runtime<M68kCpu>) -> Runtime<M68kCpu> {
         run(&mut rt);
         assert_eq!(saved(&rt, OTHERS + 0x80), SAVED);
         assert_eq!(rt.powerpc().tasks.len(), 1);
@@ -1712,7 +1754,7 @@ mod tests {
 
     /// `task` points to where the address of the task is. `Of` is an offset
     /// from the results in longs.
-    fn at(address: u32) -> Arg {
+    pub(in crate::ppcrun) fn at(address: u32) -> Arg {
         Of((address - RESULTS) / 4)
     }
 
@@ -1948,7 +1990,7 @@ mod tests {
                 last,
                 ("ReleaseSemaphorePPC", &[Is(SEM)]),
             ];
-            let rt = finish(beside(first, &second_runs_ppc(), second, |mem| {
+            let rt = finish(beside(first, &second_when_owned(), second, |mem| {
                 longs(mem, OTHERS, &[NONE, NONE, 0, NONE, NONE]);
             }));
             let mem = rt.memory();
@@ -2000,7 +2042,7 @@ mod tests {
                 ("ReleaseSemaphorePPC", &[Is(SEM)]),
             ];
             let started = std::time::Instant::now();
-            let mut rt = beside(first, &second_runs_ppc(), second, |mem| {
+            let mut rt = beside(first, &second_when_owned(), second, |mem| {
                 let signal = [
                     &[0x2279][..], // movea.l FIRST,a1
                     &high(FIRST),
@@ -2046,7 +2088,7 @@ mod tests {
             ("ReleaseSemaphorePPC", &[Is(SEM)]),
         ];
         // Without the Ctrl-C both would wait: the first for good.
-        let mut rt = beside(first, &second_runs_ppc(), second, |_| {});
+        let mut rt = beside(first, &second_when_owned(), second, |_| {});
         let calls = rt.ppc_calls_mut();
         let call = calls.iter_mut().find(|call| call.name == "TrySemaphorePPC");
         call.unwrap().handler = Some(Function::Own(try_it));
@@ -2093,7 +2135,7 @@ mod tests {
             ("TrySemaphorePPC", &[Is(SEM), Is(20_000_000)]),
             ("ReleaseSemaphorePPC", &[Is(SEM)]),
         ];
-        let rt = finish(beside(first, &second_runs_ppc(), second, |_| {}));
+        let rt = finish(beside(first, &second_when_owned(), second, |_| {}));
         let [late, _, in_time] = others(&rt);
         assert_eq!([late, in_time], [ATTEMPT_FAILURE, ATTEMPT_SUCCESS]);
         let mem = rt.memory();
@@ -2136,7 +2178,9 @@ mod tests {
             if unlocked {
                 list.push(unlock);
             }
-            let rt = finish(beside(&list, &second_runs_ppc(), second, |_| {}));
+            // When the first has the list locked.
+            let second_68k = [until(RESULTS), second_runs_ppc()].concat();
+            let rt = finish(beside(&list, &second_68k, second, |_| {}));
             assert_eq!(rt.memory().read_u32(SCRATCH), 0);
             let [_, waited] = others(&rt);
             assert_eq!(waited, MASK);

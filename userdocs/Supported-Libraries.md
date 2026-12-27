@@ -1037,6 +1037,13 @@ From PowerPC code:
   doesn't have stops the program.
 - `ChangeStack`: moves the frames in use to a larger stack. The old one stays
   until the task ends.
+- Message ports (`CreateMsgPortPPC`, `DeleteMsgPortPPC`, `AddPortPPC`,
+  `AddUniquePortPPC`, `RemPortPPC`, `FindPortPPC`, `WaitPortPPC`) and messages
+  (`PutMsgPPC`, `PutPublicMsgPPC`, `GetMsgPPC`, `ReplyMsgPPC`,
+  `SetReplyPortPPC`).
+- Messages between the processors (`AllocXMsgPPC`, `FreeXMsgPPC`, `PutXMsgPPC`,
+  and `AllocXMsg`, `FreeXMsg`, `PutXMsg` for the 68k): either side can free
+  them, and one under way stays when its sender ends.
 - `LockTaskList`/`UnLockTaskList`: a list of the PowerPC tasks. While it is
   locked, a process that needs a new one waits, and one that ends stays on it.
 - `AllocVecPPC`, `FreeVecPPC`, `FreeAllMem`, `CreatePoolPPC`, `DeletePoolPPC`,
@@ -1056,8 +1063,7 @@ From PowerPC code:
 - `SetCache`, `ChangeMMU`, `SetExcMMU`, `ClearExcMMU`: accepted, and change
   nothing.
 
-Tasks of their own, messages and exceptions (`SetExceptPPC` too) are still
-missing.
+Tasks of their own and exceptions (`SetExceptPPC` too) are still missing.
 
 ## timer.device
 
