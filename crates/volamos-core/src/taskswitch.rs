@@ -407,6 +407,10 @@ pub struct TaskScheduler {
     /// [`TaskState::BlockedOnSemaphore`]) and must be able to tell
     /// "I was handed it" from "this is a fresh, contended obtain".
     semaphore_grants: std::collections::BTreeSet<(u32, u32)>,
+    /// The semaphore each task waits for with a time limit
+    /// ([`TaskState::BlockedOnSemaphore`]), from when it blocks until it runs
+    /// again: once its time is up it is ready, but still on the queue.
+    timed_semaphore_waits: BTreeMap<u32, u32>,
     /// Software interrupts queued by `Cause` or a `PA_SOFTINT` port and
     /// not yet run (issue #463): see [`crate::execint::SoftInts`].
     pub(crate) softints: crate::execint::SoftInts,
@@ -493,6 +497,7 @@ impl TaskScheduler {
             incoming_forbid_nest: 0,
             incoming_disable_nest: 0,
             semaphore_grants: std::collections::BTreeSet::new(),
+            timed_semaphore_waits: BTreeMap::new(),
             softints: crate::execint::SoftInts::default(),
             retries: Vec::new(),
             debugged: false,
@@ -878,9 +883,16 @@ impl TaskScheduler {
     /// about it. A no-op for an unknown task.
     pub fn remove(&mut self, task: u32) {
         self.others.remove(&task);
+        self.timed_semaphore_waits.remove(&task);
         self.added_tasks.remove(&task);
         self.retries.retain(|&(owner, _)| owner != task);
         self.semaphore_grants.retain(|&(owner, _)| owner != task);
+    }
+
+    /// Whether `task`, which runs again, was waiting for `sem` with a time
+    /// limit. It no longer is.
+    pub(crate) fn end_timed_semaphore_wait(&mut self, task: u32, sem: u32) -> bool {
+        self.timed_semaphore_waits.remove(&task) == Some(sem)
     }
 
     /// The stack bounds [`Self::spawn_ready`] recorded for `task`, if
@@ -950,7 +962,11 @@ impl TaskScheduler {
         timed: bool,
     ) -> Result<(), Deadlock> {
         let state = TaskState::BlockedOnSemaphore { sem, timed };
-        self.block_current(cpu, mem, retry, state)
+        self.block_current(cpu, mem, retry, state)?;
+        if timed {
+            self.timed_semaphore_waits.insert(self.current, sem);
+        }
+        Ok(())
     }
 
     /// As [`Self::block_current_on_signal`], but for `Delay` finding
@@ -1336,11 +1352,12 @@ impl TaskScheduler {
     }
 
     /// The semaphore `task` is blocked in `ObtainSemaphore*` on, if that
-    /// is its state -- for `RemTask(other)` to unlink its request.
+    /// is its state, or was until its time ran out -- for `RemTask(other)` to
+    /// unlink its request.
     pub fn blocked_on_semaphore(&self, task: u32) -> Option<u32> {
         match self.others.get(&task)?.state {
             TaskState::BlockedOnSemaphore { sem, .. } => Some(sem),
-            _ => None,
+            _ => self.timed_semaphore_waits.get(&task).copied(),
         }
     }
 
@@ -1918,6 +1935,26 @@ mod tests {
 
     /// A task parked in `WaitSelect` (issue #651) wakes for a signal in its mask or
     /// for its slice's timer, and for nothing else.
+    /// Until it runs, its request is on the semaphore's queue, where `RemTask`
+    /// must find it.
+    #[test]
+    fn a_task_whose_time_for_a_semaphore_is_up_still_waits_for_it_709() {
+        let (waiter, other, sem) = (0x1000, 0x2000, 0x3000);
+        let mut tasks = TaskScheduler::new(waiter);
+        let mem = FlatMemory::new(0x4000);
+        let cpu = M68kCpu::new();
+        tasks.spawn_ready(other, zero_snapshot(), 0, 0x1000);
+        tasks
+            .block_current_on_semaphore(&cpu, &mem, Retry::At(0), sem, true)
+            .expect("the other task is ready");
+        switch_now(&mut tasks);
+        tasks.wake_task(waiter);
+        assert!(tasks.has_ready_rival(&mem));
+        assert_eq!(tasks.blocked_on_semaphore(waiter), Some(sem));
+        assert!(tasks.end_timed_semaphore_wait(waiter, sem));
+        assert_eq!(tasks.blocked_on_semaphore(waiter), None);
+    }
+
     #[test]
     fn a_task_blocked_on_select_wakes_for_a_signal_or_the_timer() {
         let (main, waiter) = (0x1000, 0x2000);

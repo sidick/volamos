@@ -365,7 +365,7 @@ fn change_stack<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
 ///
 /// Until `UnLockTaskList` a `RunPPC` that would make another waits, and one
 /// that ends stays on the list with its `struct TaskPPC`.
-fn lock_task_list<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+fn lock_task_list<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let lock = ctx.ppc.task_list_lock;
     let obtained = execsem::obtain_or_block(ctx, lock, false, None)
         .map_err(|error| renamed(error, "LockTaskList", -564))?;
@@ -456,7 +456,7 @@ fn find_semaphore_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
 }
 
 /// `ObtainSemaphorePPC` and `ObtainSemaphoreSharedPPC` (`r4` = semaphore).
-fn obtain<C: Cpu>(
+fn obtain<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
     name: &str,
     lvo: i32,
@@ -484,7 +484,9 @@ fn attempt<C: Cpu>(ctx: &mut HandlerContext<'_, C>, shared: bool) -> Result<(), 
 
 /// `TrySemaphorePPC` (LVO -750: `r4` = semaphore, `r5` = microseconds). `r3` =
 /// whether the caller has got it in that time.
-fn try_semaphore_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+fn try_semaphore_ppc<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let sem = argument(ctx, 0);
     let timeout = Duration::from_micros(argument(ctx, 1).into());
     let obtained = execsem::obtain_or_block(ctx, sem, false, Some(timeout))
@@ -1808,7 +1810,7 @@ mod tests {
         // The other one waits too, longer, then signals.
         let list: &[Call<'_>] = &[
             ("WaitTime", &[Is(MASK), Is(20_000)]),
-            ("WaitTime", &[Is(MASK), Is(600_000_000)]),
+            ("WaitTime", &[Is(MASK), Is(20_000_000)]),
             // Not what is left of that.
             ("WaitTime", &[Is(MASK), Is(1000)]),
         ];
@@ -1930,7 +1932,7 @@ mod tests {
             (("ObtainSemaphorePPC", &[Is(SEM)][..]), None),
             (("ObtainSemaphoreSharedPPC", &[Is(SEM)]), None),
             (
-                ("TrySemaphorePPC", &[Is(SEM), Is(600_000_000)]),
+                ("TrySemaphorePPC", &[Is(SEM), Is(20_000_000)]),
                 Some(ATTEMPT_SUCCESS),
             ),
         ] {
@@ -1958,6 +1960,120 @@ mod tests {
         }
     }
 
+    /// The software interrupt that has the owner release it comes while the
+    /// other task asks for it: that one has to run it.
+    #[test]
+    fn software_interrupts_run_while_ppc_code_waits_for_a_semaphore() {
+        const NODE: u32 = SCRATCH + 0x20;
+        fn queue(ctx: &mut HandlerContext<'_, M68kCpu>) {
+            if ctx.mem.read_u32(SCRATCH) == 0 {
+                ctx.mem.write_u32(SCRATCH, 1);
+                ctx.tasks.softints.queue(ctx.mem, NODE).unwrap();
+            }
+        }
+        fn try_it(ctx: &mut HandlerContext<'_, M68kCpu>) -> Result<(), DispatchError> {
+            queue(ctx);
+            try_semaphore_ppc(ctx)
+        }
+        fn obtain_it(ctx: &mut HandlerContext<'_, M68kCpu>) -> Result<(), DispatchError> {
+            queue(ctx);
+            obtain(ctx, "ObtainSemaphorePPC", -378, false)
+        }
+        let first: &[Call<'_>] = &[
+            ("InitSemaphorePPC", &[Is(SEM)]),
+            ("AttemptSemaphorePPC", &[Is(SEM)]),
+            ("WaitPPC", &[Is(MASK)]),
+            ("ReleaseSemaphorePPC", &[Is(SEM)]),
+        ];
+        for (name, handler) in [
+            ("TrySemaphorePPC", try_it as PpcHandler<M68kCpu>),
+            ("ObtainSemaphorePPC", obtain_it),
+        ] {
+            let second: &[Call<'_>] = &[
+                (name, &[Is(SEM), Is(20_000_000)]),
+                ("ReleaseSemaphorePPC", &[Is(SEM)]),
+            ];
+            let started = std::time::Instant::now();
+            let mut rt = beside(first, &second_runs_ppc(), second, |mem| {
+                let signal = [
+                    &[0x2279][..], // movea.l FIRST,a1
+                    &high(FIRST),
+                    &set_d(0, MASK),
+                    &call(-324),
+                    &[RTS],
+                ]
+                .concat();
+                words_68k(mem, SECOND_68K + 0x200, &signal);
+                mem.write_u8(NODE + 8, 2); // NT_INTERRUPT
+                longs(mem, NODE + 14, &[0, SECOND_68K + 0x200]);
+            });
+            let calls = rt.ppc_calls_mut();
+            let call = calls.iter_mut().find(|call| call.name == name).unwrap();
+            call.handler = Some(Function::Own(handler));
+            let rt = finish(rt);
+            assert!(started.elapsed() < Duration::from_secs(60), "{name}");
+            if name == "TrySemaphorePPC" {
+                assert_eq!(others(&rt), [ATTEMPT_SUCCESS]);
+            }
+            assert!(execsem::is_free(rt.memory(), SEM));
+        }
+    }
+
+    /// The main task, which has the semaphore, waits for Ctrl-C alone.
+    #[test]
+    fn a_ctrl_c_wakes_the_owner_while_another_task_tries_a_semaphore() {
+        let _guard = exectask::tests::lock_host_break();
+        fn try_it(ctx: &mut HandlerContext<'_, M68kCpu>) -> Result<(), DispatchError> {
+            if ctx.mem.read_u32(SCRATCH) == 0 {
+                ctx.mem.write_u32(SCRATCH, 1);
+                exectask::put_back_host_break();
+            }
+            try_semaphore_ppc(ctx)
+        }
+        let first: &[Call<'_>] = &[
+            ("InitSemaphorePPC", &[Is(SEM)]),
+            ("AttemptSemaphorePPC", &[Is(SEM)]),
+            ("WaitPPC", &[Is(1 << 12)]),
+            ("ReleaseSemaphorePPC", &[Is(SEM)]),
+        ];
+        let second: &[Call<'_>] = &[
+            ("TrySemaphorePPC", &[Is(SEM), Is(5_000_000)]),
+            ("ReleaseSemaphorePPC", &[Is(SEM)]),
+        ];
+        // Without the Ctrl-C both would wait: the first for good.
+        let mut rt = beside(first, &second_runs_ppc(), second, |_| {});
+        let calls = rt.ppc_calls_mut();
+        let call = calls.iter_mut().find(|call| call.name == "TrySemaphorePPC");
+        call.unwrap().handler = Some(Function::Own(try_it));
+        let rt = finish(rt);
+        assert_eq!(others(&rt), [ATTEMPT_SUCCESS]);
+        assert_eq!(results::<3>(&rt)[2], 1 << 12);
+    }
+
+    /// The same while the other task waits for the time alone.
+    #[test]
+    fn a_ctrl_c_wakes_the_main_task_while_another_waits_for_the_time() {
+        let _guard = exectask::tests::lock_host_break();
+        fn wait_it(ctx: &mut HandlerContext<'_, M68kCpu>) -> Result<(), DispatchError> {
+            if ctx.mem.read_u32(SCRATCH) == 0 {
+                ctx.mem.write_u32(SCRATCH, 1);
+                exectask::put_back_host_break();
+            }
+            wait_time(ctx)
+        }
+        let first: &[Call<'_>] = &[("WaitPPC", &[Is(1 << 12)])];
+        let second: &[Call<'_>] = &[("WaitTime", &[Is(0), Is(20_000_000)])];
+        let started = std::time::Instant::now();
+        let mut rt = beside(first, &second_runs_ppc(), second, |_| {});
+        let calls = rt.ppc_calls_mut();
+        let call = calls.iter_mut().find(|call| call.name == "WaitTime");
+        call.unwrap().handler = Some(Function::Own(wait_it));
+        run(&mut rt);
+        // The program ends with the main task, long before that time.
+        assert_eq!(results(&rt), [1 << 12]);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
     /// The time runs out while the owner is busy, not asleep.
     #[test]
     fn try_semaphore_gives_up_while_another_task_runs() {
@@ -1970,7 +2086,7 @@ mod tests {
         let second: &[Call<'_>] = &[
             ("TrySemaphorePPC", &[Is(SEM), Is(5000)]),
             ("FindTaskPPC", &[Is(0)]),
-            ("TrySemaphorePPC", &[Is(SEM), Is(600_000_000)]),
+            ("TrySemaphorePPC", &[Is(SEM), Is(20_000_000)]),
             ("ReleaseSemaphorePPC", &[Is(SEM)]),
         ];
         let rt = finish(beside(first, &second_runs_ppc(), second, |_| {}));
@@ -2005,6 +2121,8 @@ mod tests {
             ("LockTaskList", &[]),
             ("SignalPPC", &[at(OTHERS), Is(MASK)]),
             ("WaitTime", &[Is(0), Is(30_000)]),
+            // Nobody gets this one, but the structure is still there.
+            ("SignalPPC", &[at(OTHERS), Is(MASK)]),
         ];
         let second: &[Call<'_>] = &[("FindTaskPPC", &[Is(0)]), ("WaitPPC", &[Is(MASK)])];
         let unlock = ("UnLockTaskList", &[][..]);

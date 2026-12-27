@@ -225,7 +225,7 @@ fn release_semaphore_impl<M: AddressSpace>(mem: &mut M, sem: u32, task: u32) -> 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Obtained {
     Yes,
-    /// The task waits for it. The caller must return at once: the call is made
+    /// The task waits for it, or runs software interrupts first. The caller must return at once: the call is made
     /// again once the task has it or its time is up.
     Blocked,
     /// Not within the `timeout`.
@@ -247,7 +247,7 @@ pub(crate) enum Obtained {
 ///
 /// With a `timeout` (`powerpc.library`'s `TrySemaphorePPC`, [`crate::ppcrun`])
 /// the task gives up when that has passed.
-pub(crate) fn obtain_or_block<C: Cpu>(
+pub(crate) fn obtain_or_block<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
     sem: u32,
     shared: bool,
@@ -260,28 +260,42 @@ pub(crate) fn obtain_or_block<C: Cpu>(
         (-564, "ObtainSemaphore")
     };
 
+    let waited = ctx.tasks.end_timed_semaphore_wait(task, sem);
     if ctx.tasks.take_semaphore_grant(task, sem) {
         if timeout.is_some() {
             ctx.timers.remove_delay(task);
         }
         return Ok(Obtained::Yes);
     }
-    if timeout.is_some() && ctx.timers.has_delay(task) {
-        // It waited, and what woke it was no grant: the time is up.
+    if waited {
+        // What woke it was no grant: the time is up.
         ctx.timers.remove_delay(task);
         remove_waiter(ctx.mem, ctx.heap, sem, task);
         return Ok(Obtained::TimedOut);
     }
-    let deadline = timeout.map(|timeout| ctx.timers.now() + timeout);
+    // A `Delay` entry, which the call finds again when it is made again.
+    let deadline = timeout.map(|timeout| ctx.timers.delay_deadline(task, timeout));
 
     loop {
         let Err(owner) = obtain_semaphore_impl(ctx.mem, sem, task, if shared { 0 } else { task })
         else {
+            if deadline.is_some() {
+                ctx.timers.remove_delay(task);
+            }
             return Ok(Obtained::Yes);
         };
-        let left = deadline.map(|d| d.saturating_duration_since(ctx.timers.now()));
-        if left.is_some_and(|left| left.is_zero()) {
+        if deadline.is_some_and(|d| ctx.timers.now() >= d) {
+            ctx.timers.remove_delay(task);
             return Ok(Obtained::TimedOut);
+        }
+        if deadline.is_some() {
+            // It may wake the task that has the semaphore.
+            crate::exectask::fold_pending_host_break(ctx.mem, ctx.tasks);
+        }
+        // A software interrupt still to run (issue #463) may be what has the
+        // semaphore released.
+        if crate::execint::retry_after_softints(ctx)? {
+            return Ok(Obtained::Blocked);
         }
 
         let request =
@@ -299,12 +313,9 @@ pub(crate) fn obtain_or_block<C: Cpu>(
 
         if ctx
             .tasks
-            .block_current_on_semaphore(ctx.cpu, ctx.mem, ctx.retry(), sem, left.is_some())
+            .block_current_on_semaphore(ctx.cpu, ctx.mem, ctx.retry(), sem, deadline.is_some())
             .is_ok()
         {
-            if let Some(left) = left {
-                ctx.timers.delay_deadline(task, left);
-            }
             ctx.mem.write_u32(
                 request + SR_WAITER,
                 task | if shared { SM_SHARED } else { 0 },
@@ -320,13 +331,9 @@ pub(crate) fn obtain_or_block<C: Cpu>(
             .expect("the SemaphoreRequest was just allocated");
 
         if let Some(deadline) = deadline {
-            // Nobody else can run: another's timer, or the time runs out.
-            if !ctx
-                .timers
-                .fire_earliest_bounded(ctx.mem, ctx.tasks, deadline)
-            {
-                ctx.timers.sleep_until(deadline);
-            }
+            // Nobody else can run: another's timer or the host's Ctrl-C may
+            // change that, or the time runs out.
+            crate::exectask::wait_a_slice(ctx, deadline);
             continue;
         }
         if !ctx.timers.fire_earliest(ctx.mem, ctx.tasks) {
@@ -368,7 +375,9 @@ pub(crate) fn obtain_or_block<C: Cpu>(
 /// [`obtain_or_block`] and this module's docs. Only fails loudly if no
 /// other task is runnable and no pending timer could ever change that
 /// either, exactly `wait_handler`'s own deadlock posture.
-fn obtain_semaphore_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+fn obtain_semaphore_handler<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let sem = ctx.cpu.address_register(AddressRegister(0));
     obtain_or_block(ctx, sem, false, None).map(drop)
 }
@@ -378,7 +387,7 @@ fn obtain_semaphore_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(
 /// a shared one, or one the current task holds exclusively, nests. On
 /// contention, queues and blocks exactly as [`obtain_semaphore_handler`]
 /// does.
-fn obtain_semaphore_shared_handler<C: Cpu>(
+fn obtain_semaphore_shared_handler<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
     let sem = ctx.cpu.address_register(AddressRegister(0));

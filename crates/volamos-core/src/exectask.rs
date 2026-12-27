@@ -2294,9 +2294,16 @@ pub(crate) fn wait_handler<C: Cpu + 'static>(
     Ok(())
 }
 
-/// How long a wait with a timeout sleeps at a time when only the host's Ctrl-C
-/// could still end it early.
-const WAIT_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+/// For a wait until `deadline` while no task can run: until then, or the first
+/// timer, or for a short while. The caller then looks for the host's Ctrl-C,
+/// which may wake a task, this one or another.
+pub(crate) fn wait_a_slice<C: Cpu>(ctx: &mut HandlerContext<'_, C>, deadline: std::time::Instant) {
+    const SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+    let until = deadline.min(ctx.timers.now() + SLICE);
+    if !ctx.timers.fire_earliest_bounded(ctx.mem, ctx.tasks, until) {
+        ctx.timers.sleep_until(until);
+    }
+}
 
 /// The wait of `Wait`, and of `WaitPPC` and `WaitTime`: for signals in `mask`,
 /// at most for `timeout`. `Some` has those that came, which are cleared, or 0
@@ -2401,13 +2408,7 @@ pub(crate) fn wait_for_signals<C: Cpu + 'static>(
             }
         }
         if let Some(deadline) = deadline {
-            let until = match mask {
-                0 => deadline,
-                _ => deadline.min(ctx.timers.now() + WAIT_SLICE),
-            };
-            if !ctx.timers.fire_earliest_bounded(ctx.mem, ctx.tasks, until) {
-                ctx.timers.sleep_until(until);
-            }
+            wait_a_slice(ctx, deadline);
             continue;
         }
         if !ctx.timers.fire_earliest(ctx.mem, ctx.tasks) {
@@ -4194,7 +4195,7 @@ pub fn register_exectask_handlers<C: Cpu + 'static>(
 
 #[cfg(test)]
 #[allow(clippy::vec_init_then_push)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The only test that touches the process-wide hook (issue #458).
@@ -4281,7 +4282,7 @@ mod tests {
     /// holds the returned guard for its whole body (a `let _guard = ...`
     /// at the top of the test, dropped implicitly at the end of the
     /// function).
-    fn lock_host_break() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn lock_host_break() -> std::sync::MutexGuard<'static, ()> {
         let guard = HOST_BREAK_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());

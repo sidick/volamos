@@ -394,11 +394,16 @@ impl PpcRuntime {
         target: u32,
         signals: u32,
     ) -> bool {
-        let Some((&task, pair)) = self.tasks.iter().find(|(_, p)| p.task_ppc == target) else {
+        let pair = self.tasks.iter().find(|(_, p)| p.task_ppc == target);
+        if pair.is_none() && !self.ended.contains(&target) {
             return false;
-        };
+        }
         let received = mem.read_u32(target + TC_SIGRECVD) | signals;
         mem.write_u32(target + TC_SIGRECVD, received);
+        let Some((&task, pair)) = pair else {
+            // It has ended, and is still on the locked list.
+            return true;
+        };
         if pair.runs() {
             tasks.wake_if_signal_matches(task, received);
         } else {
@@ -936,7 +941,7 @@ pub(crate) fn run_softints<C: Cpu + 'static>(
 ///
 /// `PPERR_MISCERR` if the caller is no process or there is no memory for the
 /// PowerPC side: PiStorm's answers, the autodoc has nothing on either.
-pub(crate) fn run_ppc_handler<C: Cpu>(
+pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
     const LVO: i32 = -30;
