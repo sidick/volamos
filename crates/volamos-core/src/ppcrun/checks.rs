@@ -10,14 +10,24 @@
 //! left that. PowerOpen has 220 bytes for that, those of all the registers a
 //! function must keep; PiStorm's library leaves 256 alone.
 //!
-//! The limit is each [`Stack`]'s, and stays with it while other code runs, so
-//! nothing is lost when a task or the 68k has its turn. It moves with `r1`,
+//! Where `r1` was last is each [`Stack`]'s, and stays with it while other code
+//! runs, so nothing is lost when a task or the 68k has its turn. It is noticed
 //! before the next instruction. That is too late for the one instruction that
-//! stores beyond it: `stwu r1,-N(r1)` (or `stwux`) makes a frame and stores the
-//! link to the one before in it. So this looks at those before they run.
+//! stores beyond the red zone: `stwu r1,-N(r1)` (or `stwux`) makes a frame and
+//! stores the link to the one before in it. So this looks at those before they
+//! run.
 //!
-//! On a stack the program has made itself nothing is checked: where it ends is
-//! not known.
+//! When `r1` goes up, frames have been left only if the links lead from where
+//! it was to where it is. If not, it is
+//!
+//! - half of a value that takes two instructions,
+//! - a stack for a coroutine, say, in an array of a frame that is still in use,
+//!   or
+//! - the end of an array of variable size, and of a frame without a link, which
+//!   are missed. The next frame that is left there makes up for it.
+//!
+//! On a stack the program has made itself, in a frame or elsewhere, nothing is
+//! checked: where it ends is not known.
 //!
 //! As the bytes just below `r1` may be in use, those of a frame that has been
 //! left keep what they had there. So `--sanitize-uninit` doesn't notice that a
@@ -27,7 +37,8 @@
 //!
 //! `bl` leaves the return address in `lr`, and a function that calls others
 //! saves it where it wants. So a [`Call`] has the value of `r1` and the
-//! address, and the first place that address is stored to. At a `blr` it is
+//! address, and the first place that address is stored to; so has code that the
+//! runtime starts, which returns to one of its stubs. At a `blr` it is
 //! an overwritten return address if
 //!
 //! - `r1` is what it was at the call,
@@ -66,12 +77,39 @@ struct Call {
 
 /// The calls that a task's code is in, the innermost last.
 #[derive(Default)]
-pub(super) struct Calls(VecDeque<Call>);
+pub(super) struct Calls {
+    calls: VecDeque<Call>,
+    /// See [`Self::starts`].
+    starts: bool,
+}
 
 impl Calls {
+    /// The runtime has set the registers for a function to start, with a return
+    /// address in `lr`.
+    pub(super) fn starts(&mut self) {
+        self.starts = true;
+    }
+
+    fn push(&mut self, sp: u32, return_address: u32) {
+        self.drop_below(sp);
+        if self.calls.len() == MAX_CALLS {
+            self.calls.pop_front();
+        }
+        self.calls.push_back(Call {
+            sp,
+            return_address,
+            slot: None,
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.calls.len()
+    }
+
     /// `ChangeStack` has moved the part of the stack in use.
     pub(super) fn moved(&mut self, moved: impl Fn(u32) -> u32) {
-        for call in &mut self.0 {
+        for call in &mut self.calls {
             call.sp = moved(call.sp);
             call.slot = call.slot.map(&moved);
         }
@@ -79,8 +117,8 @@ impl Calls {
 
     /// Those whose frames are gone are over, however that came.
     fn drop_below(&mut self, sp: u32) {
-        while self.0.back().is_some_and(|call| call.sp < sp) {
-            self.0.pop_back();
+        while self.calls.back().is_some_and(|call| call.sp < sp) {
+            self.calls.pop_back();
         }
     }
 }
@@ -88,17 +126,36 @@ impl Calls {
 impl Stack {
     /// `r1` is, or is going to be, `sp`, which is on this stack.
     fn track<M: AddressSpace + ?Sized>(&mut self, mem: &mut M, sp: u32) {
+        let start = self.block.start;
+        let limit = |sp: u32| sp.saturating_sub(RED_ZONE).max(start);
+        let new = limit(sp);
+        let before = match self.tracked {
+            None => start,
+            Some(before) if sp > before && !self.leads_to(mem, before, sp) => return,
+            Some(before) => limit(before),
+        };
         let Some(shadow) = mem.shadow_mut() else {
             return;
         };
-        let start = self.block.start;
-        let limit = sp.saturating_sub(RED_ZONE).max(start);
-        let before = self.live_from.replace(limit).unwrap_or(start);
-        if limit < before {
-            shadow.revive_stack(limit, before - limit);
-        } else if limit > before {
-            shadow.mark_unaddressable(before, limit - before, PoisonReason::BelowStackPointer);
+        self.tracked = Some(sp);
+        if new < before {
+            shadow.revive_stack(new, before - new);
+        } else {
+            shadow.mark_unaddressable(before, new - before, PoisonReason::BelowStackPointer);
         }
+    }
+
+    /// Whether the frame at `sp` is one that the links lead to from the one at
+    /// `frame`.
+    fn leads_to<M: AddressSpace + ?Sized>(&self, mem: &M, mut frame: u32, sp: u32) -> bool {
+        while frame < sp {
+            let caller = peek(mem, frame);
+            if caller <= frame || caller > self.block.end - 4 {
+                return false;
+            }
+            frame = caller;
+        }
+        frame == sp
     }
 }
 
@@ -156,6 +213,9 @@ impl<'a> Checks<'a> {
     /// The instruction at `pc` is the next.
     pub(super) fn before<M: AddressSpace>(&mut self, mem: &mut M, state: &PpcState) -> Seen {
         let sp = state.gpr[1];
+        if std::mem::take(&mut self.calls.starts) {
+            self.calls.push(sp, state.lr & !3);
+        }
         if self.sp.replace(sp) != Some(sp) {
             track(self.stacks, mem, sp);
         }
@@ -198,8 +258,31 @@ impl<'a> Checks<'a> {
         }
     }
 
-    /// It has run, and not called one of the library's functions, which would
-    /// have returned by itself.
+    /// It has run, and the next is one of the runtime's stubs. A function of the
+    /// library's returns by itself.
+    pub(super) fn after_to_stub<M: AddressSpace>(
+        &mut self,
+        mem: &mut M,
+        seen: &Seen,
+        state: &PpcState,
+    ) {
+        match seen.kind {
+            Kind::Return => self.returned(mem, seen),
+            Kind::Call => {}
+            // A jump there, in a function that is only for that: it has been
+            // called, and the library's returns to the caller.
+            Kind::Other => {
+                let called =
+                    |call: &Call| call.sp == state.gpr[1] && call.return_address == state.lr & !3;
+                self.calls.drop_below(state.gpr[1]);
+                if self.calls.calls.back().is_some_and(called) {
+                    self.calls.calls.pop_back();
+                }
+            }
+        }
+    }
+
+    /// It has run, and the next is one of the program's.
     pub(super) fn after<M: AddressSpace>(&mut self, mem: &mut M, seen: &Seen, pc: u32) {
         let next = seen.pc.wrapping_add(4);
         if pc == next {
@@ -207,17 +290,7 @@ impl<'a> Checks<'a> {
             return;
         }
         match seen.kind {
-            Kind::Call => {
-                self.calls.drop_below(seen.sp);
-                if self.calls.0.len() == MAX_CALLS {
-                    self.calls.0.pop_front();
-                }
-                self.calls.0.push_back(Call {
-                    sp: seen.sp,
-                    return_address: next,
-                    slot: None,
-                });
-            }
+            Kind::Call => self.calls.push(seen.sp, next),
             Kind::Return => self.returned(mem, seen),
             Kind::Other => {}
         }
@@ -226,7 +299,7 @@ impl<'a> Checks<'a> {
     /// A `blr` has gone to `seen.lr`.
     fn returned<M: AddressSpace>(&mut self, mem: &mut M, seen: &Seen) {
         self.calls.drop_below(seen.sp);
-        let calls = &mut self.calls.0;
+        let calls = &mut self.calls.calls;
         // Several, if functions without a frame call others.
         let here = || {
             (0..calls.len())
@@ -251,7 +324,7 @@ impl<'a> Checks<'a> {
     }
 
     fn stored(&mut self, value: u32, address: u32) {
-        let recent = self.calls.0.iter_mut().rev().take(RECENT);
+        let recent = self.calls.calls.iter_mut().rev().take(RECENT);
         for call in recent {
             if call.return_address == value {
                 call.slot.get_or_insert(address);
@@ -262,7 +335,7 @@ impl<'a> Checks<'a> {
 }
 
 /// Not a read of the program's, for the sanitizer to judge.
-fn peek<M: AddressSpace>(mem: &M, address: u32) -> u32 {
+fn peek<M: AddressSpace + ?Sized>(mem: &M, address: u32) -> u32 {
     u32::from_be_bytes(std::array::from_fn(|i| {
         mem.peek_u8(address.wrapping_add(i as u32))
     }))

@@ -329,3 +329,179 @@ fn the_stack_report_has_powerpc_stacks() {
     assert!((1..512).contains(&other.unwrap().bytes_used()));
     assert!(report.iter().any(|entry| !entry.powerpc));
 }
+
+/// `r1` set in two steps, higher in between than it ends, leaves the frames
+/// above alone; and so does one that goes to an array in a frame, as a stack.
+#[test]
+fn a_higher_r1_that_leaves_no_frame_is_no_mistake() {
+    let callee = SECOND_PPC + 0x100;
+    let two_steps = vec![
+        stwu(1, -0x8000, 1),
+        d_form(15, 1, 1, 1), // addis r1,r1,1
+        addi(1, 1, -0x8000),
+        BLR,
+    ];
+    // r30: a variable below the array, which the other function reads.
+    let own_stack = [
+        &[
+            mflr(0),
+            stw(0, 8, 1),
+            stwu(1, -0x4000, 1),
+            addi(30, 1, 0x200),
+        ][..],
+        &[stw(30, 0, 30), mr(28, 1), addi(1, 1, 0x3F00)],
+        &code_at(callee + 0x80),
+        &[
+            mr(1, 28),
+            lwz(5, 0, 30),
+            addi(1, 1, 0x4000),
+            lwz(0, 8, 1),
+            mtlr(0),
+            BLR,
+        ],
+    ]
+    .concat();
+    let other = [
+        stwu(1, -0x400, 1),
+        lwz(5, 0, 30),
+        stw(5, 8, 1),
+        addi(1, 1, 0x400),
+        BLR,
+    ];
+    for code in [two_steps, own_stack] {
+        // What the caller has in its frame.
+        let main = [
+            vec![stwu(1, -0x2000, 1), stw(1, 0x1000, 1), stw(1, 0x1FF0, 1)],
+            code_at(callee),
+            code_at(callee),
+            vec![lwz(5, 0x1000, 1), lwz(5, 0x1FF0, 1), addi(1, 1, 0x2000)],
+        ];
+        let mut rt = program(&main, &[], |mem| {
+            longs(mem, callee, &code);
+            longs(mem, callee + 0x80, &other);
+        });
+        let found = violations_with(&mut rt, true);
+        assert!(found.is_empty(), "{found:?}");
+    }
+}
+
+/// `RunPPC`'s function, that of a new task, its exit code, and a procedure of
+/// `RawDoFmtPPC`'s have their return addresses from the runtime.
+#[test]
+fn functions_the_runtime_starts_are_checked_too() {
+    // r5 = the address the function was to return to: the runtime's stub.
+    let smash = |then: u32| {
+        let slot = [mflr(0), stw(0, 8, 1), mr(5, 0), stwu(1, -64, 1)];
+        [&slot[..], &load(6, then), &[stw(6, 72, 1)], &EPILOGUE()].concat()
+    };
+    let go_on = [&[mtctr(5), 0x4E80_0420][..]].concat(); // bctr
+    let elsewhere = SECOND_PPC + 0x180;
+    let format = DATA + 0x500;
+    for at in [CODE_PPC, SECOND_PPC, THIRD_PPC] {
+        let base = SECOND_ARGS + pp::REGS + 4 * 14;
+        let print = [
+            &load(31, base)[..],
+            &[lwz(31, 0, 31)],
+            &load(4, format),
+            &load(5, format),
+            &load(6, THIRD_PPC),
+            &load(7, DATA),
+            &call_ppc(-840),
+        ]
+        .concat();
+        let main = [create(TAGS), until_gone(2), print];
+        let mut rt = program(&main, &[], |mem| {
+            longs(mem, THIRD_PPC, &[BLR]);
+            longs(mem, at, &smash(elsewhere));
+            longs(mem, elsewhere, &go_on);
+            crate::guestmem::write_c_string(mem, format, b"x");
+        });
+        let found = violations(&mut rt);
+        assert!(!found.is_empty(), "{at:#x}");
+        for violation in &found {
+            assert_eq!(violation.kind, ViolationKind::ReturnAddressCorrupted);
+            assert!((at..at + 0x80).contains(&violation.pc), "{violation:?}");
+            assert_eq!(violation.actual_return_addr, Some(elsewhere));
+        }
+    }
+}
+
+/// Calls of the library through a function that only jumps there don't pile up,
+/// and push out those around them.
+#[test]
+fn calls_through_a_jump_are_over_when_the_library_returns() {
+    let glue = SECOND_PPC + 0x1C0;
+    // FindTaskPPC, which must have r3 and r4 each time.
+    let jump = [
+        mr(3, 31),
+        addi(4, 0, 0),
+        lwz(0, -348 + 2, 31),
+        mtctr(0),
+        0x4E80_0420,
+    ];
+    let call = [&load(12, glue)[..], &[mtctr(12), 0x4E80_0421]].concat();
+    let mut rt = program(&[call.repeat(20)], &[], |mem| longs(mem, glue, &jump));
+    // Stopped in the last: the task is still there, in its function.
+    let end = find(&rt, CODE_PPC, addi(1, 1, 64));
+    rt.memory_mut().write_u32(end, 0);
+    rt.memory_mut().enable_sanitizer();
+    error(&mut rt);
+    let task = rt.powerpc().tasks.values().next().unwrap();
+    assert_eq!(task.calls.len(), 1, "only the function itself");
+}
+
+/// Code that waits for a nested `RunPPC` stays where it is on the stack when
+/// that one calls `ChangeStack`.
+#[test]
+fn change_stack_in_a_nested_run_ppc_leaves_the_others_calls() {
+    let callee = SECOND_PPC + 0x100;
+    let elsewhere = SECOND_PPC + 0x1C0;
+    let code = [
+        &[mflr(0), stw(0, 8, 1), stwu(1, -64, 1), mr(30, 0)][..],
+        &load(4, SECOND_ARGS),
+        &call_ppc(-300),
+        &load(5, elsewhere),
+        &[stw(5, 72, 1)],
+        &EPILOGUE(),
+    ]
+    .concat();
+    let mut rt = program(&[code_at(callee)], &[], |mem| {
+        longs(mem, callee, &code);
+        longs(mem, elsewhere, &[mtctr(30), 0x4E80_0420]);
+        put_code(mem, THIRD_PPC, &[call_with(-558, 0x10_0000, LEFT)]);
+        let words = [&library()[..], &run_ppc(THIRD_ARGS), &[RTS]].concat();
+        words_68k(mem, SECOND_68K, &words);
+        longs(mem, SECOND_ARGS, &[SECOND_68K]);
+        longs(mem, THIRD_ARGS, &[THIRD_PPC]);
+    });
+    let found = violations(&mut rt);
+    assert_eq!(long(&rt, LEFT), u32::MAX);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].kind, ViolationKind::ReturnAddressCorrupted);
+}
+
+/// A block that is one task's stack and then a larger one's counts for each;
+/// and a stack that has overflowed shows as that, not as hardly used.
+#[test]
+fn the_stack_report_tells_stacks_apart_and_shows_an_overflow() {
+    let deep = [
+        &[mflr(0), stw(0, 8, 1), mr(30, 1)][..],
+        &load(5, 0x1_1000),
+        // subf r1,r5,r1
+        &[31 << 26 | 1 << 21 | 5 << 16 | 1 << 11 | 40 << 1],
+        &call_ppc(-348),
+        &[mr(1, 30), lwz(0, 8, 1), mtlr(0), BLR],
+    ]
+    .concat();
+    let main = [create(TAGS), until_gone(2)];
+    let mut rt = program(&main, &[code_at(SECOND_PPC + 0x100)], |mem| {
+        longs(mem, SECOND_PPC + 0x100, &deep);
+    });
+    rt.enable_stack_report();
+    run(&mut rt);
+    let report = rt.stack_usage_report().unwrap();
+    let over = report.iter().filter(|e| e.bytes_used() > e.bytes_total());
+    let over: Vec<_> = over.collect();
+    assert_eq!(over.len(), 1, "{report:?}");
+    assert!(over[0].powerpc);
+}

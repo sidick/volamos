@@ -261,9 +261,9 @@ struct Stack {
     block: Range<u32>,
     /// The size asked for, a little less.
     size: u32,
-    /// Under the sanitizer, where the part starts that may be used: see
-    /// [`checks`]. `None` before it is.
-    live_from: Option<u32>,
+    /// Under the sanitizer, where `r1` was last: see [`checks`]. `None` before
+    /// it has been here.
+    tracked: Option<u32>,
 }
 
 /// An asynchronous `RunPPC` that no `WaitForPPC` has been made for.
@@ -342,10 +342,22 @@ impl PpcTask {
             .find(|stack| (stack.block.start..=stack.block.end).contains(&sp))
     }
 
-    /// The one that `r1` is on, with that, unless the program has made it.
+    /// `r1` and the stack it is on. Or, if it is on none, the one that it is
+    /// not far below, which it may have overflowed.
     fn stack_in_use(&self) -> Option<(u32, Range<u32>)> {
+        const FAR: u32 = 0x1_0000;
         let sp = self.cpu.state.gpr[1];
-        Some((sp, self.stack_at(sp)?.block.clone()))
+        let below = |stack: &&Stack| {
+            let start = stack.block.start;
+            (start.saturating_sub(FAR)..start).contains(&sp)
+        };
+        let stack = self.stack_at(sp).or_else(|| {
+            self.stacks
+                .iter()
+                .filter(below)
+                .min_by_key(|s| s.block.start)
+        })?;
+        Some((sp, stack.block.clone()))
     }
 
     /// The end of the stack for the outermost `RunPPC`.
@@ -464,7 +476,8 @@ impl PpcRuntime {
     }
 
     /// For `--stack-report`: `task`'s `struct TaskPPC`, `r1`, and the PowerPC
-    /// stack that is on. `None` for one the program has made itself.
+    /// stack that is on, or a little below. `None` for one the program has made
+    /// itself.
     pub(crate) fn stack_in_use(&self, task: u32) -> Option<(u32, u32, Range<u32>)> {
         let pair = self.tasks.get(&task)?;
         let (sp, block) = pair.stack_in_use()?;
@@ -836,7 +849,12 @@ fn run_instructions<M: AddressSpace>(
         match cpu.run(&mut bus, 1) {
             (Stop::Limit, _) => checks.after(bus.mem, &seen, cpu.state.pc),
             // `n`: a call the instruction made is reported with it.
-            (stop, n) => return (stop, executed + n),
+            (stop, n) => {
+                if n != 0 && matches!(stop, Stop::Stub) {
+                    checks.after_to_stub(bus.mem, &seen, &cpu.state);
+                }
+                return (stop, executed + n);
+            }
         }
     }
     (Stop::Limit, count)
@@ -1060,7 +1078,7 @@ fn create_stack<C: Cpu>(
     let stack = Stack {
         block: start..end,
         size,
-        live_from: None,
+        tracked: None,
     };
     show_stack(ctx.mem, task_ppc, &stack);
     Some(stack)
@@ -1394,6 +1412,10 @@ pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
     let task_ppc = pair.task_ppc;
     let entry = state.pc;
     pair.cpu.state = state;
+    if pair.frames.is_empty() {
+        pair.calls = checks::Calls::default();
+    }
+    pair.calls.starts();
     pair.frames.push(Frame::RunPpc {
         args,
         linear,

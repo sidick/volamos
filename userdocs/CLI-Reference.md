@@ -2280,7 +2280,8 @@ one stack says nothing about usage on another, so they're never summed
 together. PowerPC stacks (see [`--ppc`](#-ppcemu68warposoff)) have lines of
 their own, `PowerPC stack at`, with the address of the `struct TaskPPC` as the
 task; the lowest `r1` is seen at calls of `powerpc.library`, and a stack that
-PowerPC code has made for itself is left out. Printed to stderr, like every other instrumentation flag's
+PowerPC code has made for itself is left out. More than 100% is an overflow:
+it doesn't stop the program, as it does for a 68k stack. Printed to stderr, like every other instrumentation flag's
 exit report, so it never mixes into the guest program's own stdout
 output.
 

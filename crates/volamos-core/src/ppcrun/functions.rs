@@ -406,7 +406,15 @@ fn change_stack<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
             _ => break,
         }
     }
-    pair.calls.moved(moved);
+    // But for those that wait for a nested `RunPPC`.
+    let nested_in = pair.frames.iter().rev().find_map(|frame| match frame {
+        Frame::RunPpc { outer, .. } => Some(outer.gpr[1]),
+        _ => None,
+    });
+    let nested_in = nested_in.filter(|at| (sp..=old_end).contains(at));
+    let waits = |at: u32| nested_in.is_some_and(|waiting| at >= waiting);
+    pair.calls
+        .moved(|at| if waits(at) { at } else { moved(at) });
     pair.cpu.state.gpr[1] = new_sp;
     answer(ctx, CHSTACK_SUCCESS);
     Ok(())
@@ -959,6 +967,7 @@ fn next_character<C: Cpu>(ctx: &mut HandlerContext<'_, C>) {
         state.gpr[1] = call.frame;
         state.pc = call.procedure;
         state.lr = end_put_ch;
+        pair.calls.starts();
     } else {
         state.gpr[3] = call.end;
         state.gpr[1] = call.sp;
