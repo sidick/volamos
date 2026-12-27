@@ -564,6 +564,11 @@ struct Options {
     /// reason: diagnostic instrumentation, not something a stale
     /// `~/.volamos`/`.volamos` should be able to silently turn on.
     stack_report: bool,
+    /// `--ppc-report`: count and print the calls between the 68k and the
+    /// PowerPC at exit -- see
+    /// [`volamos_core::dispatch::Runtime::powerpc_switches`]. CLI-only, as
+    /// `stack_report` is.
+    ppc_report: bool,
     /// `--net[=MODE]`: whether the guest gets `bsdsocket.library`, and
     /// what its sockets reach. CLI-only: see `config::Overrides::net`.
     net: Net,
@@ -1562,6 +1567,20 @@ struct Cli {
     )]
     stack_report: bool,
 
+    /// Report the calls between the 68k and the PowerPC at exit (needs --ppc)
+    #[arg(
+        long = "ppc-report",
+        action = ArgAction::SetTrue,
+        help_heading = "Instrumentation",
+        long_help = "At exit, print how many RunPPC and Run68K calls the program made, and which \
+                      places made the most, with what they ran. Each of them is a switch to the \
+                      other processor and back. That costs nothing in volamos, but a lot on a \
+                      PowerPC card, so a program that makes very many may be slow there. Needs \
+                      --ppc. Only the top-level program is reported, not programs it starts with \
+                      System() or Execute(). Off by default and CLI-only."
+    )]
+    ppc_report: bool,
+
     /// Play the program's audio through the host's audio device (AHI programs, through
     /// the built-in `volamos.audio` driver)
     #[arg(
@@ -1625,8 +1644,8 @@ struct Cli {
         long_help = "Write one JSON document to FILE when the run ends, alongside the usual \
                       text output on stderr: how it ended (the guest's exit status, volamos's \
                       own and why), the sanitizer's findings with a count per detector, \
-                      --stack-report's usage, --clock-mhz's cycles and cache and native-call \
-                      totals, and the configuration the run used. The file is also written \
+                      --stack-report's usage, --ppc-report's calls, --clock-mhz's cycles and \
+                      cache and native-call totals, and the configuration the run used. The file is also written \
                       when the run fails, and when the process is ended by a signal or by \
                       --timeout on a guest blocked in a host call, though a run ended that way \
                       has only the outcome and the configuration. Only the top-level program is \
@@ -3144,6 +3163,7 @@ fn resolve(
         mem_wait: mem_wait.as_ref().map(|spec| spec.in_clocks(clock_mhz)),
         fpsp,
         stack_report,
+        ppc_report: false,
         net: overrides.net.unwrap_or_default(),
         ppc: overrides.ppc.unwrap_or_default(),
         term_escapes: overrides.term_escapes.unwrap_or_default(),
@@ -3394,6 +3414,23 @@ fn format_location(loc: &Location) -> String {
         Location::Symbol { name, offset } if *offset == 0 => name.clone(),
         Location::Symbol { name, offset } => format!("{name}+{offset:#x}"),
     }
+}
+
+/// Names an address of code, from the program's debug info or symbols, or
+/// failing those the hunk it is in. `program` is as for
+/// [`report_sanitizer_violations`].
+fn locate<C: volamos_core::cpu::Cpu + 'static>(
+    runtime: &Runtime<C>,
+    program: Option<(&loader::HunkFile, &loader::LoadResult)>,
+    address: u32,
+) -> Option<String> {
+    program
+        .and_then(|(file, load)| load.lookup_location(file, address))
+        .map(|loc| format_location(&loc))
+        .or_else(|| {
+            let place = runtime.locate_image_pc(address);
+            place.as_ref().map(format_image_location)
+        })
 }
 
 /// Prints a `--sanitize` run's violations to stderr (nothing if there were
@@ -4817,6 +4854,9 @@ fn build_runtime_with_vfs(
     if opts.stack_report {
         runtime.enable_stack_report();
     }
+    if opts.ppc_report {
+        runtime.count_powerpc_switches();
+    }
     opts.sanitize.reserve_debug_ports(&mut runtime)?;
     if let Some(vfs_config) = vfs_config {
         let vfs =
@@ -5302,14 +5342,11 @@ fn run(opts: &Options) -> Result<i32, String> {
                 report::set_detail(detail);
             }
             let registers = runtime.failed_powerpc_registers(|address| {
-                loaded
-                    .as_ref()
-                    .and_then(|load| load.lookup_location(&hunk_file, address))
-                    .map(|loc| format_location(&loc))
-                    .or_else(|| {
-                        let place = runtime.locate_image_pc(address);
-                        place.as_ref().map(format_image_location)
-                    })
+                locate(
+                    &runtime,
+                    loaded.as_ref().map(|load| (&hunk_file, load)),
+                    address,
+                )
             });
             if let Some(registers) = registers {
                 eprint!("volamos: PowerPC registers:\n{registers}");
@@ -5336,12 +5373,17 @@ fn run(opts: &Options) -> Result<i32, String> {
         );
     }
     report_stack_usage(&runtime);
+    let switches = PpcSwitches::of(&runtime, loaded.as_ref().map(|load| (&hunk_file, load)));
+    if let Some(switches) = &switches {
+        eprint!("{}", switches.report());
+    }
     let audio = runtime.finish_audio();
     if audio_requested(opts) {
         report_audio(opts, &audio);
     }
     if report::active() {
         report::set_audio(audio_json(opts, &audio));
+        report::set_powerpc(report::Json::opt(switches, |s| s.json()));
         report::set_sections(
             sanitizer_json(&runtime, loaded.as_ref().map(|load| (&hunk_file, load))),
             stack_json(&runtime),
@@ -5453,6 +5495,101 @@ fn report_stack_usage<C: volamos_core::cpu::Cpu + 'static>(runtime: &Runtime<C>)
             entry.sp_lower,
             entry.task
         );
+    }
+}
+
+/// `--ppc-report`'s calls, the most frequent first, each with the names of the
+/// place that made it and of the code it ran.
+struct PpcSwitches(
+    Vec<(
+        volamos_core::dispatch::PowerPcSwitch,
+        Option<String>,
+        Option<String>,
+    )>,
+);
+
+impl PpcSwitches {
+    /// How many places the text report has a line for: the busiest are the
+    /// ones that matter. `--report-json` has all of them.
+    const LINES: usize = 10;
+
+    /// `None` without `--ppc-report`.
+    fn of<C: volamos_core::cpu::Cpu + 'static>(
+        runtime: &Runtime<C>,
+        program: Option<(&loader::HunkFile, &loader::LoadResult)>,
+    ) -> Option<Self> {
+        let switches = runtime.powerpc_switches()?.into_iter().map(|switch| {
+            let caller = locate(runtime, program, switch.caller);
+            let target = switch
+                .function
+                .clone()
+                .or_else(|| locate(runtime, program, switch.target));
+            (switch, caller, target)
+        });
+        Some(Self(switches.collect()))
+    }
+
+    fn total(&self, call: volamos_core::ppcrun::SwitchCall) -> u64 {
+        let of_that = self.0.iter().filter(|(switch, ..)| switch.call == call);
+        of_that.map(|(switch, ..)| switch.count).sum()
+    }
+
+    /// The text report, in lines, for stderr as the other exit reports.
+    fn report(&self) -> String {
+        use std::fmt::Write as _;
+        use volamos_core::ppcrun::SwitchCall;
+        let mut text = format!(
+            "volamos: calls between the processors: RunPPC x{}, Run68K x{}\n",
+            self.total(SwitchCall::RunPpc),
+            self.total(SwitchCall::Run68k)
+        );
+        let place = |address: u32, name: &Option<String>| match name {
+            Some(name) => format!("{address:#010x} ({name})"),
+            None => format!("{address:#010x}"),
+        };
+        for (switch, caller, target) in self.0.iter().take(Self::LINES) {
+            let target = match &switch.function {
+                Some(function) => function.clone(),
+                None => place(switch.target, target),
+            };
+            let _ = writeln!(
+                text,
+                "volamos:   {} x{} at {}: {target}",
+                switch.call.name(),
+                switch.count,
+                place(switch.caller, caller)
+            );
+        }
+        if let Some(rest) = self.0.get(Self::LINES..).filter(|rest| !rest.is_empty()) {
+            let calls: u64 = rest.iter().map(|(switch, ..)| switch.count).sum();
+            let _ = writeln!(
+                text,
+                "volamos:   and x{calls} at {} more places",
+                rest.len()
+            );
+        }
+        text
+    }
+
+    /// `--report-json`'s `powerpc` section.
+    fn json(&self) -> report::Json {
+        use report::Json;
+        use volamos_core::ppcrun::SwitchCall;
+        let calls = self.0.iter().map(|(switch, caller, target)| {
+            Json::object([
+                ("function", Json::str(switch.call.name())),
+                ("calls", Json::UInt(switch.count)),
+                ("pc", Json::UInt(u64::from(switch.caller))),
+                ("location", Json::opt(caller.clone(), Json::Str)),
+                ("target", Json::UInt(u64::from(switch.target))),
+                ("target_location", Json::opt(target.clone(), Json::Str)),
+            ])
+        });
+        Json::object([
+            ("run_ppc", Json::UInt(self.total(SwitchCall::RunPpc))),
+            ("run_68k", Json::UInt(self.total(SwitchCall::Run68k))),
+            ("by_place", Json::Array(calls.collect())),
+        ])
     }
 }
 
@@ -5932,6 +6069,7 @@ fn main() -> ExitCode {
     let timeout_on_command_line = cli.timeout.is_some();
     let gdbserver_nowait = cli.gdbserver_nowait;
     let report_json = cli.report_json.take();
+    let ppc_report = cli.ppc_report;
     let audio_wav = cli.audio_wav.take();
     let audio_stems = cli.audio_stems.take();
     let audio_live = cli.audio;
@@ -6008,6 +6146,13 @@ fn main() -> ExitCode {
         }
     };
     opts.report_json = report_json;
+    opts.ppc_report = ppc_report;
+    if opts.ppc_report && opts.ppc.personality().is_none() {
+        let msg = "--ppc-report needs --ppc: without it the program has no PowerPC to call";
+        eprintln!("volamos: {msg}");
+        report::write_config_error(i32::from(RUNTIME_ERROR_EXIT_CODE), msg.to_string());
+        return ExitCode::from(RUNTIME_ERROR_EXIT_CODE);
+    }
     opts.audio_wav = audio_wav;
     opts.audio_stems = audio_stems;
     opts.audio_live = audio_live;
@@ -8206,6 +8351,35 @@ mod tests {
             parse_args_raw(args(&["--stack-report", "prog"])).unwrap();
         assert!(stack_report);
         let _ = overrides;
+    }
+
+    // --- --ppc-report (issue #742) ---
+
+    #[test]
+    fn ppc_switches_beyond_the_busiest_are_summed_up() {
+        use volamos_core::ppcrun::SwitchCall;
+        let switches = (0..12u32).map(|n| {
+            let switch = volamos_core::dispatch::PowerPcSwitch {
+                call: SwitchCall::Run68k,
+                caller: 0x1000 + 4 * n,
+                target: 0x2000,
+                function: (n == 1).then(|| "dos.library/Read".to_string()),
+                count: u64::from(20 - n),
+            };
+            let caller = (n == 0).then(|| "loop.c:7".to_string());
+            (switch, caller, None)
+        });
+        let report = PpcSwitches(switches.collect()).report();
+        let lines: Vec<_> = report.lines().collect();
+        assert_eq!(
+            lines[..3],
+            [
+                "volamos: calls between the processors: RunPPC x0, Run68K x174",
+                "volamos:   Run68K x20 at 0x00001000 (loop.c:7): 0x00002000",
+                "volamos:   Run68K x19 at 0x00001004: dos.library/Read",
+            ]
+        );
+        assert_eq!(lines[11..], ["volamos:   and x19 at 2 more places"]);
     }
 
     // --- --uae-debug (issue #140) ---

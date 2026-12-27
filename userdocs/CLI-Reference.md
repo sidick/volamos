@@ -11,7 +11,7 @@ volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target
         [--max-instructions N] [--date WHEN [--date-advance]] [--jit|--no-jit] [--clock-mhz N] [--sanitize]
         [--sanitize-uninit] [--sanitize-lowmem] [--sanitize-wild]
         [--sanitize-ignore-pc ADDR] [--dirty-heap] [--uae-debug]
-        [--emu68-debug] [--stack-report] [--report-json FILE]
+        [--emu68-debug] [--stack-report] [--ppc-report] [--report-json FILE]
         [--profile FILE] [--coverage FILE] [--geiger-profile FILE [--geiger-rate HZ]]
         [--gdbserver [ADDR:]PORT [--gdbserver-nowait]] [--net[=host|loopback]]
         [--ppc[=emu68|warpos|off]]
@@ -2296,6 +2296,42 @@ it doesn't stop the program, as it does for a 68k stack. Printed to stderr, like
 exit report, so it never mixes into the guest program's own stdout
 output.
 
+## `--ppc-report`
+
+At exit, prints how many calls the program made from one processor to the
+other, `RunPPC` from 68k code and `Run68K` from PowerPC code, and which places
+made the most. Needs [`--ppc`](#-ppcemu68warposoff). Default: off.
+
+```sh
+volamos --cpu 68040 --ppc --ppc-report hello
+```
+```
+Hello
+volamos: calls between the processors: RunPPC x1, Run68K x19
+volamos:   Run68K x3 at 0x08006b08 (exit+0x134): dos.library/IsInteractive
+volamos:   RunPPC x1 at 0x08002c1a (hello hunk 0+0xea): 0x08002cd8 (__stext)
+volamos:   Run68K x1 at 0x08003474 (__initcommandline+0xa0): exec.library/FindTask
+...
+volamos:   and x8 at 8 more places
+```
+
+Each of these calls is a switch to the other processor and back. In volamos
+that costs nothing, but on a PowerPC card each one is slow: the other processor
+has to be signalled, and caches flushed. A program that calls `Run68K` for every
+byte it reads runs well here and crawls there.
+
+A line is one place in the code, with what it called: a library's function, or
+the address of other code. Addresses are named from the program's line
+information or symbols, or else by hunk and offset. The ten places with the most
+calls are shown; [`--report-json`](#-report-json-file) has all of them. Calls
+that return an error without running anything aren't counted. Nor are functions
+other than these two that involve the other processor, such as `Signal68K` and
+`PutXMsg`.
+
+Printed to stderr, also when the program ends in an error. Only the top-level
+program is reported, not those it starts with `System()` or `Execute()`.
+CLI-only.
+
 ## `--report-json FILE`
 
 Writes one JSON document to `FILE` when the run ends: how it ended, what
@@ -2328,6 +2364,7 @@ something that was not asked for are `null`, never missing.
 | `sanitizer` | `null` without [`--sanitize`](#-sanitize); see below |
 | `stack` | `null` without `--stack-report`, else a list of the regions: `lower`, `task`, `bytes_used`, `bytes_total`, `powerpc` (whether it is a PowerPC stack) (an empty list when no library call was ever dispatched) |
 | `clock` | `null` without [`--clock-mhz`](#-clock-mhz-n), else `cycles`, `clock_hz`, `emulated_seconds`, `instructions`, `bus_reads`, `bus_writes`, `mem_timing` (the [`--mem-wait`](#-mem-wait-spec) cache figures: `data_reads`, `line_fills`, `line_hits`, `writes`, `dirty_line_writebacks`; `null` when there was nothing to report) and `native_calls` (`total`, `copy_mem_bytes`, and `by_function`: each `function` with its `calls`) |
+| `powerpc` | `null` without [`--ppc-report`](#-ppc-report), else `run_ppc` and `run_68k` (the number of calls) and `by_place`, the most frequent first: each with `function` (`RunPPC` or `Run68K`), `calls`, `pc` and `location` (where the call is), `target` and `target_location` (what it runs; a location is `null` if it has no name) |
 | `audio` | `null` without [`--audio`](#-audio), [`--audio-wav`](#-audio-wav-file) or [`--audio-stems`](#-audio-stems-dir), else `sink` (`wav`, `host` or `wav+host`), `file` (`null` without `--audio-wav`), `stems_dir` (`null` without `--audio-stems`), `rate`, `passes`, `frames`, `skipped_passes`, `late_passes`, `format_errors`, `underruns`, `underrun_frames`, `overruns`, `overrun_frames` (all 0 for a file) and `error` (the sink's failure, else `null`) |
 
 `outcome.reason` is one of:
@@ -2940,6 +2977,7 @@ The other options and PowerPC code:
   stopped.
 - [`--sanitize`](#-sanitize) and [`--stack-report`](#-stack-report) cover it
   and its stacks.
+- [`--ppc-report`](#-ppc-report) counts the calls between the two processors.
 - `--timeout` and `--max-instructions` cover it too. `--profile` and
   `--coverage` see only the 68k code.
 - Under `--gdbserver` it runs as part of the 68k's call of `RunPPC`: there are
