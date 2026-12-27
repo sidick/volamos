@@ -1204,7 +1204,9 @@ fn free_pooled_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// explicit propagation for this access instead: an `Uninit` source
 /// byte stays `Uninit` at the destination, and an `Unaddressable` one
 /// (e.g. a copy sourced from freed memory) still reports.
-fn copy_mem_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn copy_mem_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let source = ctx.cpu.address_register(AddressRegister(0));
     let dest = ctx.cpu.address_register(AddressRegister(1));
     let size = ctx.cpu.data_register(DataRegister(0));
@@ -1227,17 +1229,23 @@ fn copy_mem_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
         });
     }
 
+    copy_unread(ctx.mem, source, dest, size);
+    Ok(())
+}
+
+/// Copies memory that is there without looking at it, which is what
+/// [`copy_mem_handler`] says of the sanitizer.
+pub(crate) fn copy_unread<M: AddressSpace>(mem: &mut M, source: u32, dest: u32, size: u32) {
     let mut buf = Vec::with_capacity(size as usize);
     for i in 0..size {
-        buf.push(ctx.mem.peek_u8(source.wrapping_add(i)));
+        buf.push(mem.peek_u8(source.wrapping_add(i)));
     }
     for (i, b) in buf.into_iter().enumerate() {
-        ctx.mem.poke_u8(dest.wrapping_add(i as u32), b);
+        mem.poke_u8(dest.wrapping_add(i as u32), b);
     }
-    if let Some(shadow) = ctx.mem.shadow_mut() {
+    if let Some(shadow) = mem.shadow_mut() {
         shadow.copy_range(source, dest, size);
     }
-    Ok(())
 }
 
 /// `exec.library`'s `CacheControl` (LVO -648: `D0` = `cacheBits`, `D1`

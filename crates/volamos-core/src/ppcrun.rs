@@ -1,6 +1,7 @@
 //! Running PowerPC code beside the 68k (issue #709): `RunPPC`, `Run68K`, and
 //! what the run loop needs to know about them. The library around them is
-//! [`crate::powerpc`], the processor is the `volamos-ppc` crate.
+//! [`crate::powerpc`], the processor is the `volamos-ppc` crate, and the
+//! functions PowerPC code calls, but for `Run68K`, are in [`functions`].
 //!
 //! # One task, two processors
 //!
@@ -24,7 +25,8 @@
 //! PowerPC code calls a function by the address at `base + LVO + 2`. Here that
 //! is one of a block of addresses, 4 bytes each, where the interpreter stops
 //! ([`volamos_ppc::Stop::Stub`]) and [`PpcCall`] says what to do. The first is
-//! the return address of code that `RunPPC` started.
+//! the return address of code that `RunPPC` started, the second that of a
+//! procedure `RawDoFmtPPC` calls.
 //!
 //! The word before each address stays an unknown call's, so that 68k code
 //! calling one of these functions is told which.
@@ -55,7 +57,7 @@ use crate::cpu::{
     AddressRegister, Cpu, DataRegister, LimitKind, RegisterSnapshot, RunLimits, capture, restore,
 };
 use crate::dispatch::{DispatchError, HandlerContext};
-use crate::execlist::{LN_NAME, LN_TYPE};
+use crate::execlist::{LN_NAME, LN_TYPE, add_tail_impl, init_list_header, remove_impl};
 use crate::execmem::{MEMF_CLEAR, MEMF_PUBLIC, alloc_aligned_block, free_aligned_block};
 use crate::exectask::{
     CLI_COMMAND_NAME_OFFSET, NT_PROCESS, PR_CLI_OFFSET, PendingTimers, TC_SIGALLOC, TC_SIGRECVD,
@@ -64,7 +66,9 @@ use crate::exectask::{
 use crate::guestmem::{addr_from_bptr, read_bstr, read_c_string, write_c_string};
 use crate::lvos::powerpc::{FIRST_PPC_LVO, POWERPC_LVOS};
 use crate::memory::AddressSpace;
-use crate::powerpc::POWERPC_LIBRARY;
+use crate::powerpc::{POWERPC_LIBRARY, Personality};
+
+mod functions;
 
 /// `struct PowerPC` (`powerpc/powerpc.i`), what both calls take and return.
 mod pp {
@@ -116,10 +120,18 @@ const FP_REGISTERS: Range<usize> = 1..9;
 mod task_ppc {
     pub const STACKSIZE: u32 = 92;
     pub const STACKMEM: u32 = 96;
+    pub const TASKPTR: u32 = 104;
     pub const POWERPCBASE: u32 = 188;
     pub const ID: u32 = 208;
     pub const SIZE: u32 = 242;
 }
+
+/// Where a task's `struct TaskPtr` is in the block of its `struct TaskPPC`,
+/// and after that its name.
+const TASK_PTR_OFFSET: u32 = task_ppc::SIZE + 2;
+const TASK_NAME_OFFSET: u32 = TASK_PTR_OFFSET + 18;
+/// `TaskPtr.tptr_Task`, after a `struct Node` (`powerpc/tasksPPC.i`).
+const TPTR_TASK: u32 = 14;
 
 /// `NT_PPCTASK` (`powerpc/tasksPPC.i`).
 const NT_PPCTASK: u8 = 100;
@@ -142,6 +154,10 @@ const FRAME_ALIGN: u32 = 32;
 /// The time base counts every fourth clock of the bus on the 603, 604 and 750,
 /// and a bus of 100 MHz makes that 40 ns.
 const NANOS_PER_TICK: u128 = 40;
+
+/// Bytes the runtime takes on the PowerPC stack to call a function: a frame's
+/// linkage area and room for the register arguments.
+const CALL_FRAME: u32 = 64;
 
 /// The most PowerPC instructions run before looking at the deadline and the
 /// run's limits again: the 68k's own batch.
@@ -170,6 +186,16 @@ enum Frame {
         /// The number of its trampoline.
         number: u64,
     },
+    /// The PowerPC runs the procedure of a `RawDoFmtPPC`.
+    PutCh(functions::PutCh),
+}
+
+/// A PowerPC stack.
+struct Stack {
+    /// The block, from its start to the end of the stack.
+    block: Range<u32>,
+    /// The size asked for, a little less.
+    size: u32,
 }
 
 /// The PowerPC side of a 68k process, from its first `RunPPC` to its end.
@@ -178,15 +204,30 @@ struct PpcTask {
     frames: Vec<Frame>,
     /// The guest's `struct TaskPPC`.
     task_ppc: u32,
-    /// The block of its stack.
-    stack: u32,
-    /// `r1` at the outermost call.
-    stack_top: u32,
+    /// The newest is the one the outermost `RunPPC` starts on. Those before it
+    /// are what `ChangeStack` left: code that waits may still be on one, so
+    /// they stay until the end.
+    stacks: Vec<Stack>,
 }
 
 impl PpcTask {
     fn runs(&self) -> bool {
-        matches!(self.frames.last(), Some(Frame::RunPpc { .. }))
+        matches!(
+            self.frames.last(),
+            Some(Frame::RunPpc { .. } | Frame::PutCh(_))
+        )
+    }
+
+    /// Which of its stacks `sp` is on.
+    fn stack_at(&self, sp: u32) -> Option<&Stack> {
+        self.stacks
+            .iter()
+            .find(|stack| (stack.block.start..=stack.block.end).contains(&sp))
+    }
+
+    /// The end of the stack for the outermost `RunPPC`.
+    fn stack_top(&self) -> u32 {
+        self.stacks.last().expect("made with one").block.end
     }
 
     /// Goes back to the registers from before a `RunPPC`, and returns those it
@@ -204,7 +245,11 @@ pub struct PpcRuntime {
     base: u32,
     /// See the module doc: the first is the return address.
     stubs: Range<u32>,
-    pvr: u32,
+    /// The guest's list of its PowerPC tasks, for `LockTaskList`.
+    task_list: u32,
+    /// Memory that PowerPC code has allocated, by address.
+    blocks: BTreeMap<u32, functions::Block>,
+    personality: Personality,
     started: Instant,
     /// By the 68k task's address.
     tasks: BTreeMap<u32, PpcTask>,
@@ -216,7 +261,9 @@ impl Default for PpcRuntime {
         Self {
             base: 0,
             stubs: 0..0,
-            pvr: 0,
+            task_list: 0,
+            blocks: BTreeMap::new(),
+            personality: Personality::EMU68,
             started: Instant::now(),
             tasks: BTreeMap::new(),
             last_id: 0,
@@ -225,14 +272,22 @@ impl Default for PpcRuntime {
 }
 
 impl PpcRuntime {
-    /// Sets up for the library at `base`, whose functions for PowerPC code
-    /// get the addresses from `stubs` on ([`stub_bytes`] of them).
-    pub(crate) fn enable(&mut self, mem: &mut dyn AddressSpace, base: u32, stubs: u32, pvr: u32) {
+    /// Sets up for the library at `base`. From `at` on it has [`guest_bytes`]:
+    /// the addresses of its functions for PowerPC code, and a list header.
+    pub(crate) fn enable(
+        &mut self,
+        mem: &mut dyn AddressSpace,
+        base: u32,
+        at: u32,
+        personality: Personality,
+    ) {
         self.base = base;
-        self.pvr = pvr;
-        self.stubs = stubs..stubs + stub_bytes();
-        // The first is the return address, which no vector has.
-        for (entry, stub) in ppc_functions().zip((stubs + 4..).step_by(4)) {
+        self.personality = personality;
+        self.stubs = at..at + stub_bytes();
+        self.task_list = self.stubs.end;
+        init_list_header(mem, self.task_list);
+        // The first ones are return addresses, which no vector has.
+        for (entry, stub) in ppc_functions().zip((at + 4 * RETURN_STUBS..).step_by(4)) {
             let vector = base.wrapping_add(entry.lvo as u32);
             mem.write_u32(vector + 2, stub);
         }
@@ -273,7 +328,9 @@ impl PpcRuntime {
             return;
         };
         let after = |frame: &Frame| match frame {
-            Frame::RunPpc { number, .. } | Frame::Run68k { number, .. } => *number > returned,
+            Frame::RunPpc { number, .. }
+            | Frame::Run68k { number, .. }
+            | Frame::PutCh(functions::PutCh { number, .. }) => *number > returned,
         };
         while pair.frames.last().is_some_and(after) {
             if let Some(Frame::RunPpc { outer, .. }) = pair.frames.pop() {
@@ -301,9 +358,18 @@ fn ppc_functions() -> impl Iterator<Item = &'static crate::lvos::LvoEntry> {
     POWERPC_LVOS.iter().filter(|e| e.lvo <= FIRST_PPC_LVO)
 }
 
+/// How many of the addresses are return addresses: see the module doc.
+const RETURN_STUBS: u32 = 2;
+
 /// The size of the block of addresses that stand for functions.
-pub(crate) fn stub_bytes() -> u32 {
-    4 * (1 + ppc_functions().count() as u32)
+fn stub_bytes() -> u32 {
+    4 * (RETURN_STUBS + ppc_functions().count() as u32)
+}
+
+/// The size of [`PpcRuntime`]'s own guest memory: the addresses and a
+/// `struct List`.
+pub(crate) fn guest_bytes() -> u32 {
+    stub_bytes() + 16
 }
 
 type PpcHandler<C> = fn(&mut HandlerContext<'_, C>) -> Result<(), DispatchError>;
@@ -314,7 +380,7 @@ type PpcHandler<C> = fn(&mut HandlerContext<'_, C>) -> Result<(), DispatchError>
 pub(crate) struct PpcCall<C: Cpu> {
     pub name: &'static str,
     pub lvo: i32,
-    handler: Option<PpcHandler<C>>,
+    handler: Option<functions::Function<C>>,
 }
 
 impl<C: Cpu> Clone for PpcCall<C> {
@@ -328,7 +394,7 @@ impl<C: Cpu> Copy for PpcCall<C> {}
 impl<C: Cpu> PpcCall<C> {
     pub(crate) fn call(&self, ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
         match self.handler {
-            Some(handler) => handler(ctx),
+            Some(function) => function.call(ctx, self.name, self.lvo),
             None => {
                 let (caller, _) = ctx.ppc.location(ctx.current_task);
                 Err(failed(
@@ -346,20 +412,21 @@ impl<C: Cpu> PpcCall<C> {
 
 /// What to do at each of [`PpcRuntime`]'s addresses, in order.
 pub(crate) fn ppc_calls<C: Cpu + 'static>() -> Vec<PpcCall<C>> {
-    let end = PpcCall {
-        name: "<end of RunPPC>",
-        lvo: 0,
-        handler: Some(end_run_ppc::<C> as PpcHandler<C>),
-    };
-    std::iter::once(end)
+    let return_stubs: [(_, PpcHandler<C>); RETURN_STUBS as usize] = [
+        ("<end of RunPPC>", end_run_ppc::<C>),
+        ("<end of PutChProc>", functions::end_put_ch::<C>),
+    ];
+    return_stubs
+        .into_iter()
+        .map(|(name, handler)| PpcCall {
+            name,
+            lvo: 0,
+            handler: Some(functions::Function::Own(handler)),
+        })
         .chain(ppc_functions().map(|entry| PpcCall {
             name: entry.name,
             lvo: entry.lvo,
-            handler: match entry.name {
-                "Run68K" => Some(run_68k_handler::<C> as PpcHandler<C>),
-                "FindTaskPPC" => Some(find_task_ppc_handler::<C>),
-                _ => None,
-            },
+            handler: functions::function(entry.name),
         }))
         .collect()
 }
@@ -608,57 +675,82 @@ fn create_pair<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Option<PpcTask> {
         .mem
         .read_u32(task + TC_SPUPPER)
         .wrapping_sub(ctx.mem.read_u32(task + TC_SPLOWER));
-    let stack_size = (size_68k | 0x8_0000) & !127;
-    let block_size = stack_size.checked_add(2048)?;
     let mut name = program_name(ctx.mem, task);
     name.extend(b"_PPC");
 
     let task_ppc = alloc_aligned_block(
         ctx,
-        task_ppc::SIZE + name.len() as u32 + 1,
+        TASK_NAME_OFFSET + name.len() as u32 + 1,
         MEMF_PUBLIC | MEMF_CLEAR,
         32,
     )?;
-    let Some(stack) = alloc_aligned_block(ctx, block_size, MEMF_PUBLIC, 32) else {
+    let Some(stack) = create_stack(ctx, task_ppc, size_68k | 0x8_0000) else {
         free_aligned_block(ctx, task_ppc);
         return None;
     };
-    let stack_top = stack + block_size;
 
     let id = ctx.ppc.last_id + 1;
     ctx.ppc.last_id = id;
     let base = ctx.ppc.base;
     let mem = &mut *ctx.mem;
-    let name_addr = task_ppc + task_ppc::SIZE;
+    let name_addr = task_ppc + TASK_NAME_OFFSET;
     write_c_string(mem, name_addr, &name);
     mem.write_u8(task_ppc + LN_TYPE, NT_PPCTASK);
     mem.write_u32(task_ppc + LN_NAME, name_addr);
     mem.write_u8(task_ppc + TC_STATE, TS_RUN);
     let allocated = mem.read_u32(task + TC_SIGALLOC);
     mem.write_u32(task_ppc + TC_SIGALLOC, allocated);
-    mem.write_u32(task_ppc + TC_SPLOWER, stack);
-    mem.write_u32(task_ppc + TC_SPUPPER, stack_top);
-    mem.write_u32(task_ppc + task_ppc::STACKSIZE, stack_size);
-    mem.write_u32(task_ppc + task_ppc::STACKMEM, stack);
     mem.write_u32(task_ppc + task_ppc::POWERPCBASE, base);
     mem.write_u32(task_ppc + task_ppc::ID, id);
+    let node = task_ppc + TASK_PTR_OFFSET;
+    mem.write_u32(task_ppc + task_ppc::TASKPTR, node);
+    mem.write_u32(node + LN_NAME, name_addr);
+    mem.write_u32(node + TPTR_TASK, task_ppc);
+    add_tail_impl(mem, ctx.ppc.task_list, node);
 
     let mut cpu = Ppc::default();
     cpu.set_stubs(ctx.ppc.stubs.clone());
-    cpu.state.pvr = ctx.ppc.pvr;
+    cpu.state.pvr = ctx.ppc.personality.pvr;
     Some(PpcTask {
         cpu,
         frames: Vec::new(),
         task_ppc,
-        stack,
-        stack_top,
+        stacks: vec![stack],
     })
 }
 
-/// Forgets the PowerPC side of `task`, which has ended, and frees its memory.
+/// Allocates a PowerPC stack of `size` bytes and makes it `task_ppc`'s.
+fn create_stack<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    task_ppc: u32,
+    size: u32,
+) -> Option<Stack> {
+    let size = size.checked_next_multiple_of(128)?;
+    let block_size = size.checked_add(2048)?;
+    let start = alloc_aligned_block(ctx, block_size, MEMF_PUBLIC, 32)?;
+    let end = start + block_size;
+    // The outermost frame has none before it.
+    ctx.mem.write_u32(end - FRAME_ALIGN, 0);
+    ctx.mem.write_u32(task_ppc + TC_SPLOWER, start);
+    ctx.mem.write_u32(task_ppc + TC_SPUPPER, end);
+    ctx.mem.write_u32(task_ppc + task_ppc::STACKSIZE, size);
+    ctx.mem.write_u32(task_ppc + task_ppc::STACKMEM, start);
+    Some(Stack {
+        block: start..end,
+        size,
+    })
+}
+
+/// Forgets the PowerPC side of `task`, which has ended, and frees its memory:
+/// "Since V14, all the memory allocated by a task during its activity is freed
+/// at task removal" (the WarpOS guide).
 pub(crate) fn end_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32) {
     if let Some(pair) = ctx.ppc.tasks.remove(&task) {
-        free_aligned_block(ctx, pair.stack);
+        functions::free_all(ctx, task);
+        for stack in pair.stacks {
+            free_aligned_block(ctx, stack.block.start);
+        }
+        remove_impl(ctx.mem, pair.task_ppc + TASK_PTR_OFFSET);
         free_aligned_block(ctx, pair.task_ppc);
     }
 }
@@ -709,7 +801,7 @@ pub(crate) fn run_ppc_handler<C: Cpu>(
     let outer = pair.cpu.state.clone();
     let caller_frame = match pair.frames.last() {
         Some(_) => outer.gpr[1],
-        None => pair.stack_top - FRAME_ALIGN,
+        None => pair.stack_top() - FRAME_ALIGN,
     };
     let from = field(ctx.mem, pp::STACKPTR);
     let mut size = field(ctx.mem, pp::STACKSIZE);
@@ -722,11 +814,7 @@ pub(crate) fn run_ppc_handler<C: Cpu>(
         ));
     }
     // The waiting code may have a stack of its own, of unknown size.
-    let bottom = if (pair.stack..=pair.stack_top).contains(&caller_frame) {
-        pair.stack
-    } else {
-        0
-    };
+    let bottom = pair.stack_at(caller_frame).map_or(0, |s| s.block.start);
     let needed = u64::from(size.max(REGISTER_ARGUMENTS)) + u64::from(LINKAGE_AREA + FRAME_ALIGN);
     if u64::from(caller_frame - bottom) < needed
         || !ctx
@@ -790,6 +878,10 @@ pub(crate) fn run_ppc_handler<C: Cpu>(
 fn end_run_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let task = ctx.current_task;
     let pair = ctx.ppc.pair(task);
+    // Unless it left one without returning.
+    while let Some(Frame::PutCh(_)) = pair.frames.last() {
+        pair.frames.pop();
+    }
     let Some(Frame::RunPpc {
         args,
         linear,
@@ -926,51 +1018,27 @@ fn end_run_68k<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchEr
     Ok(())
 }
 
-/// `FindTaskPPC` (LVO -348: `r4` = name). `r3` = the `struct TaskPPC` with
-/// that name, or 0; for `NULL` the caller's own. Case matters, as in exec's
-/// `FindTask`, which it "is the mirror function of".
-///
-/// `tp_Msgport` and the times in the structure are 0: nothing sets them yet.
-fn find_task_ppc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let task = ctx.current_task;
-    let name = ctx.ppc.state(task).gpr[4];
-    let found = if name == 0 {
-        ctx.ppc.pair(task).task_ppc
-    } else {
-        let name = read_c_string(ctx.mem, name);
-        ctx.ppc
-            .tasks
-            .values()
-            .map(|pair| pair.task_ppc)
-            .find(|&t| read_c_string(ctx.mem, ctx.mem.read_u32(t + LN_NAME)) == name)
-            .unwrap_or(0)
-    };
-    ctx.ppc.state(task).gpr[3] = found;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backend::{CpuType, M68kCpu, TRAP_TABLE_END};
     use crate::dispatch::{DOS_LIBRARY_BASE, EXEC_LIBRARY_BASE, Runtime, StartConfig};
     use crate::memory::FlatMemory;
-    use crate::powerpc::Personality;
 
     /// Where the parts of a test's program are.
     const CODE_68K: u32 = TRAP_TABLE_END;
     const SECOND_68K: u32 = CODE_68K + 0x400;
-    const CODE_PPC: u32 = CODE_68K + 0x800;
-    const SECOND_PPC: u32 = CODE_68K + 0xC00;
+    pub(super) const CODE_PPC: u32 = CODE_68K + 0x800;
+    pub(super) const SECOND_PPC: u32 = CODE_68K + 0xC00;
     /// `struct PowerPC`s.
-    const ARGS: u32 = CODE_68K + 0x1000;
+    pub(super) const ARGS: u32 = CODE_68K + 0x1000;
     const SECOND_ARGS: u32 = CODE_68K + 0x1100;
     const THIRD_ARGS: u32 = CODE_68K + 0x1200;
-    const DATA: u32 = CODE_68K + 0x1400;
+    pub(super) const DATA: u32 = CODE_68K + 0x1400;
     const END: u32 = CODE_68K + 0x2000;
 
-    const RTS: u16 = 0x4E75;
-    const BLR: u32 = 0x4E80_0020;
+    pub(super) const RTS: u16 = 0x4E75;
+    pub(super) const BLR: u32 = 0x4E80_0020;
     const BCTRL: u32 = 0x4E80_0421;
 
     // --- PowerPC instructions ---
@@ -978,19 +1046,19 @@ mod tests {
     fn d_form(op: u32, rt: u32, ra: u32, imm: i32) -> u32 {
         op << 26 | rt << 21 | ra << 16 | (imm as u32 & 0xFFFF)
     }
-    fn addi(rd: u32, ra: u32, imm: i32) -> u32 {
+    pub(super) fn addi(rd: u32, ra: u32, imm: i32) -> u32 {
         d_form(14, rd, ra, imm)
     }
-    fn lwz(rd: u32, offset: i32, ra: u32) -> u32 {
+    pub(super) fn lwz(rd: u32, offset: i32, ra: u32) -> u32 {
         d_form(32, rd, ra, offset)
     }
-    fn stw(rs: u32, offset: i32, ra: u32) -> u32 {
+    pub(super) fn stw(rs: u32, offset: i32, ra: u32) -> u32 {
         d_form(36, rs, ra, offset)
     }
     fn stwu(rs: u32, offset: i32, ra: u32) -> u32 {
         d_form(37, rs, ra, offset)
     }
-    fn mr(rd: u32, rs: u32) -> u32 {
+    pub(super) fn mr(rd: u32, rs: u32) -> u32 {
         31 << 26 | rs << 21 | rd << 16 | rs << 11 | 444 << 1
     }
     fn add(rd: u32, ra: u32, rb: u32) -> u32 {
@@ -1009,14 +1077,14 @@ mod tests {
         0x7C09_03A6 | rs << 21
     }
     /// `lis`, `ori`.
-    fn load(rd: u32, value: u32) -> [u32; 2] {
+    pub(super) fn load(rd: u32, value: u32) -> [u32; 2] {
         [
             d_form(15, rd, 0, (value >> 16) as i32),
             d_form(24, rd, rd, value as i32),
         ]
     }
     /// Calls the library function at `lvo`, with the library's base in `r31`.
-    fn call_ppc(lvo: i32) -> [u32; 4] {
+    pub(super) fn call_ppc(lvo: i32) -> [u32; 4] {
         [mr(3, 31), lwz(0, lvo + 2, 31), mtctr(0), BCTRL]
     }
     /// `Run68K(args)`.
@@ -1024,8 +1092,8 @@ mod tests {
         [&load(4, args)[..], &call_ppc(-300)].concat()
     }
     /// The frame a function that calls others makes, and its end.
-    const PROLOGUE: fn() -> [u32; 3] = || [mflr(0), stw(0, 8, 1), stwu(1, -64, 1)];
-    const EPILOGUE: fn() -> [u32; 4] = || [addi(1, 1, 64), lwz(0, 8, 1), mtlr(0), BLR];
+    pub(super) const PROLOGUE: fn() -> [u32; 3] = || [mflr(0), stw(0, 8, 1), stwu(1, -64, 1)];
+    pub(super) const EPILOGUE: fn() -> [u32; 4] = || [addi(1, 1, 64), lwz(0, 8, 1), mtlr(0), BLR];
 
     // --- 68k instructions ---
 
@@ -1042,7 +1110,7 @@ mod tests {
         [0x4EAE, lvo as u16]
     }
     /// `lea args,a0`, `jsr -30(a6)`: `RunPPC`.
-    fn run_ppc(args: u32) -> Vec<u16> {
+    pub(super) fn run_ppc(args: u32) -> Vec<u16> {
         [&set_a(0, args)[..], &call(-30)].concat()
     }
     /// `move.l aN,addr` for `a6`, `move.l d0,addr`.
@@ -1053,7 +1121,7 @@ mod tests {
         [0x23C0, (addr >> 16) as u16, addr as u16]
     }
     /// `movem.l d2-d7/a2-a5,addr`.
-    fn store_saved(addr: u32) -> [u16; 4] {
+    pub(super) fn store_saved(addr: u32) -> [u16; 4] {
         [0x48F9, 0x3CFC, (addr >> 16) as u16, addr as u16]
     }
 
@@ -1062,7 +1130,7 @@ mod tests {
             mem.write_u16(addr, word);
         }
     }
-    fn longs(mem: &mut FlatMemory, at: u32, longs: &[u32]) {
+    pub(super) fn longs(mem: &mut FlatMemory, at: u32, longs: &[u32]) {
         for (addr, &long) in (at..).step_by(4).zip(longs) {
             mem.write_u32(addr, long);
         }
@@ -1070,7 +1138,7 @@ mod tests {
 
     /// Opens the library, leaves its base in `a6` and in `r31`'s place of all
     /// three argument structures, and runs `words`.
-    fn runtime(words: &[u16], setup: impl FnOnce(&mut FlatMemory)) -> Runtime<M68kCpu> {
+    pub(super) fn runtime(words: &[u16], setup: impl FnOnce(&mut FlatMemory)) -> Runtime<M68kCpu> {
         runtime_on(M68kCpu::with_config(CpuType::M68040, false), words, setup)
     }
 
@@ -1108,20 +1176,20 @@ mod tests {
         rt
     }
 
-    fn run(rt: &mut Runtime<M68kCpu>) -> u32 {
+    pub(super) fn run(rt: &mut Runtime<M68kCpu>) -> u32 {
         rt.run(&mut Vec::new(), None).expect("run should succeed") as u32
     }
 
-    fn error(rt: &mut Runtime<M68kCpu>) -> String {
+    pub(super) fn error(rt: &mut Runtime<M68kCpu>) -> String {
         rt.run(&mut Vec::new(), None).unwrap_err().to_string()
     }
 
-    fn reg(rt: &Runtime<M68kCpu>, args: u32, index: u32) -> u32 {
+    pub(super) fn reg(rt: &Runtime<M68kCpu>, args: u32, index: u32) -> u32 {
         rt.memory().read_u32(args + pp::REGS + 4 * index)
     }
 
     /// The test's `d2`-`d7`/`a2`-`a5`, and the code that sets them.
-    const SAVED: [u32; 10] = [
+    pub(super) const SAVED: [u32; 10] = [
         0xD2D2_0001,
         0xD3D3_0002,
         0xD4D4_0003,
@@ -1133,7 +1201,7 @@ mod tests {
         0xA4A4_0009,
         0xA5A5_000A,
     ];
-    fn set_saved() -> Vec<u16> {
+    pub(super) fn set_saved() -> Vec<u16> {
         SAVED
             .iter()
             .enumerate()
@@ -1143,7 +1211,7 @@ mod tests {
             })
             .collect()
     }
-    fn saved(rt: &Runtime<M68kCpu>, at: u32) -> [u32; 10] {
+    pub(super) fn saved(rt: &Runtime<M68kCpu>, at: u32) -> [u32; 10] {
         std::array::from_fn(|i| rt.memory().read_u32(at + 4 * i as u32))
     }
 
@@ -1455,11 +1523,25 @@ mod tests {
         let base = SECOND_ARGS + pp::REGS + 4 * 14;
         second.extend([(base >> 16) as u16, base as u16]);
         second.extend(run_ppc(SECOND_ARGS));
-        let code = take_turns_ppc(0x2000, DATA + 0x104, DATA + 0x100);
+        // It leaves memory behind.
+        let code = [
+            &PROLOGUE()[..],
+            &[addi(4, 0, 100), addi(5, 0, 0), addi(6, 0, 0)],
+            &call_ppc(-324), // AllocVecPPC
+            &EPILOGUE()[..3],
+            &take_turns_ppc(0x2000, DATA + 0x104, DATA + 0x100),
+        ]
+        .concat();
         let rt = beside_another_process(second, &code);
         assert_eq!(reg(&rt, SECOND_ARGS, 0), filled_sum(0x2000));
-        let left: Vec<u32> = rt.powerpc().tasks.keys().copied().collect();
+        let ppc = rt.powerpc();
+        let left: Vec<u32> = ppc.tasks.values().map(|pair| pair.task_ppc).collect();
         assert_eq!(left.len(), 1, "the one that ended took its side along");
+        assert!(ppc.blocks.is_empty(), "and its memory");
+        let mem = rt.memory();
+        let node = mem.read_u32(ppc.task_list);
+        assert_eq!(mem.read_u32(node + TPTR_TASK), left[0]);
+        assert_eq!(mem.read_u32(mem.read_u32(node)), 0, "the only one listed");
     }
 
     #[test]
@@ -1753,7 +1835,10 @@ mod tests {
         let pair = rt.powerpc().tasks.values().next().unwrap();
         assert!(pair.frames.is_empty());
         let sp = reg(&rt, THIRD_ARGS, 0);
-        assert!(pair.stack_top - sp <= 128, "at the top of the stack again");
+        assert!(
+            pair.stack_top() - sp <= 128,
+            "at the top of the stack again"
+        );
         let fpscr = peek_fp_register(rt.memory(), THIRD_ARGS, 0);
         assert_eq!(fpscr & 3, 1, "the rounding mode is the task's");
     }

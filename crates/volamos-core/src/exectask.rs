@@ -3873,7 +3873,9 @@ fn write_timeval(mem: &mut dyn AddressSpace, addr: u32, secs: u32, micro: u32) {
 /// the time-arithmetic functions the RKRM documents calling as library
 /// vectors off `TimerBase = io_Device` -- see
 /// [`crate::dispatch::TIMER_DEVICE_BASE`].
-fn add_time_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn add_time_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let dest = ctx.cpu.address_register(AddressRegister(0));
     let src = ctx.cpu.address_register(AddressRegister(1));
     let (dsecs, dmicro) = read_timeval(ctx.mem, dest);
@@ -3892,7 +3894,9 @@ fn add_time_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
 /// `io_Device`) is how the real `PhxAss` assembler computes its "N
 /// lines in X sec" stats line -- the previously-unimplemented vector
 /// behind the long-open `PcOutOfBounds`-after-Pass-2 crash.
-fn sub_time_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn sub_time_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let dest = ctx.cpu.address_register(AddressRegister(0));
     let src = ctx.cpu.address_register(AddressRegister(1));
     let (dsecs, dmicro) = read_timeval(ctx.mem, dest);
@@ -3912,7 +3916,9 @@ fn sub_time_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
 /// `*A0` is earlier -- the documented (inverted-looking) convention,
 /// confirmed by the RKRM Devices chapter's own worked example ("-1 ...
 /// means the first parameter has greater time value than second").
-fn cmp_time_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn cmp_time_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let dest = ctx.cpu.address_register(AddressRegister(0));
     let src = ctx.cpu.address_register(AddressRegister(1));
     let d = read_timeval(ctx.mem, dest);
@@ -3930,7 +3936,9 @@ fn cmp_time_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
 /// timeval*`). Fills `*A0` with the current system time -- the direct
 /// library-call form of `TR_GETSYSTIME` (V36+), same clock, same
 /// AmigaOS-epoch convention (see [`host_time_secs_micro`]).
-fn get_sys_time_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn get_sys_time_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let dest = ctx.cpu.address_register(AddressRegister(0));
     let (secs, micro) = host_time_secs_micro();
     write_timeval(ctx.mem, dest, secs, micro);

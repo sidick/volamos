@@ -150,6 +150,7 @@ fn alloc_vec32_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// that is not a live block stops the program, as in exec's `FreeVec`.
 fn free_vec32_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let block = ctx.cpu.address_register(AddressRegister(1));
+    ctx.ppc.forget_block(block);
     if block == 0 || free_aligned_block(ctx, block) {
         return Ok(());
     }
@@ -169,12 +170,18 @@ fn free_vec32_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
 /// `RawPutChar` goes. That skips the NUL `RawDoFmt` ends with, as here.
 fn sprintf_68k_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     use std::io::Write as _;
-    let format = read_c_string(ctx.mem, ctx.cpu.address_register(AddressRegister(0)));
+    let format = ctx.cpu.address_register(AddressRegister(0));
     let values = ctx.cpu.address_register(AddressRegister(1));
-    let (mut text, _) = render_format(ctx.mem, &format, values);
-    text.retain(|&byte| byte != 0);
-    let _ = std::io::stderr().write_all(&text);
+    let _ = std::io::stderr().write_all(&serial_text(ctx.mem, format, values));
     Ok(())
+}
+
+/// What `SPrintF68K` and `SPrintF` print.
+pub(crate) fn serial_text(mem: &dyn AddressSpace, format: u32, values: u32) -> Vec<u8> {
+    let format = read_c_string(mem, format);
+    let (mut text, _) = render_format(mem, &format, values);
+    text.retain(|&byte| byte != 0);
+    text
 }
 
 /// `PPCSTATEF_POWERSAVE` (`powerpc/powerpc.h`): the PowerPC is idle.

@@ -1760,9 +1760,8 @@ struct Cli {
         value_enum,
         help_heading = "CPU and memory",
         long_help = "Enable powerpc.library, the WarpOS API for PowerPC code. Unfinished: \
-                      PowerPC code runs, but of the library's functions \
-                      it can call only Run68K and FindTaskPPC. Anything else stops the program \
-                      with an error. \
+                      PowerPC tasks, signals and messages are missing, among others, and stop \
+                      the program with an error. \
                       Off by default, so that a program with 68k code too uses that.\n\n\
                       --ppc and --ppc=emu68 look like PiStorm's library (Emu68), --ppc=warpos \
                       like WarpOS on a 604e card. --ppc=off turns off PPC=true in a config \
