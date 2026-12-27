@@ -8,6 +8,8 @@ authors.workspace = true
 description = "Core library for volamos: CPU/memory abstractions and AmigaOS library emulation"
 
 [dependencies]
+# The PowerPC behind `powerpc.library` (`crate::ppcrun`, issue #709).
+volamos-ppc = { workspace = true }
 # "jit" pulls in the crate's Cranelift-backed trace compiler for
 # `CpuCore::run_batch`. Linked unconditionally (not a volamos-core cargo
 # feature) so `--jit` is a single binary's runtime choice, matching every

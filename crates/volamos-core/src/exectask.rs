@@ -1853,6 +1853,7 @@ fn run_switch_hook_then<C: Cpu + 'static>(
 /// for them ([`crate::dispatch::ContinuationStack::drop_owned_by`]).
 fn leave_ended_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     ctx.continuations.drop_owned_by(ctx.current_task);
+    crate::ppcrun::end_task(ctx, ctx.current_task);
     loop {
         if ctx.tasks.terminate_current(ctx.mem).is_ok() {
             return Ok(());
@@ -2697,6 +2698,7 @@ fn rem_task_handler<C: Cpu + 'static>(
     ctx.bsdsocket.forget_task(task);
     ctx.dos.parked_procs.remove(&task);
     ctx.continuations.drop_owned_by(task);
+    crate::ppcrun::end_task(ctx, task);
     for list in mem_lists {
         crate::execmem::free_entry_impl(ctx, list)?;
     }

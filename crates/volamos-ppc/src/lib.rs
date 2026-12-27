@@ -9,7 +9,7 @@
 //!
 //! **So far** it executes everything a user-mode program can but floating
 //! point, which decodes, and stops as [`Stop::Unsupported`], as supervisor
-//! instructions do. Nothing in volamos uses the crate yet.
+//! instructions do. volamos-core's `ppcrun` module is its user.
 //!
 //! # Caches and alignment
 //!

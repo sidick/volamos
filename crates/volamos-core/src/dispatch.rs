@@ -1326,6 +1326,37 @@ pub struct HandlerContext<'a, C: Cpu> {
     /// Set by `ColdReboot` ([`crate::exectask`]): the run ends as a reset
     /// would end it. See [`Runtime::cold_rebooted`].
     pub cold_reboot: &'a mut bool,
+    /// The PowerPC side of each process that has one, and its registers
+    /// ([`crate::ppcrun`]). Always here, and empty without `--ppc`.
+    pub ppc: &'a mut crate::ppcrun::PpcRuntime,
+}
+
+/// The [`HandlerContext`] of a call at `$pc` for the running task, made of
+/// [`Runtime`]'s fields. A macro, as a method would borrow all of `$runtime`.
+macro_rules! handler_context {
+    ($runtime:ident, $out:expr, $pc:expr, $call_detail:ident) => {
+        HandlerContext {
+            cpu: &mut $runtime.cpu,
+            mem: &mut $runtime.mem,
+            out: $out,
+            heap: &mut $runtime.heap,
+            registry: &mut $runtime.registry,
+            pc: $pc,
+            trap_pc: $pc,
+            tasks: &mut $runtime.tasks,
+            dos: &mut $runtime.dos,
+            current_task: $runtime.task,
+            call_detail: &mut $call_detail,
+            continuations: &mut $runtime.continuations,
+            bsdsocket: &mut $runtime.bsdsocket,
+            intuition: &mut $runtime.intuition,
+            timers: &mut $runtime.timers,
+            devices: &$runtime.devices,
+            disks: &mut $runtime.disks,
+            cold_reboot: &mut $runtime.cold_reboot,
+            ppc: &mut $runtime.ppc,
+        }
+    };
 }
 
 /// A host-side implementation of one AmigaOS library call.
@@ -3289,6 +3320,10 @@ pub struct Runtime<C: Cpu> {
     /// exists regardless of whether [`Self::enable_bsdsocket`] was ever
     /// called.
     bsdsocket: BsdSocketState,
+    /// The PowerPC beside `cpu` (`--ppc`, [`crate::ppcrun`]).
+    ppc: crate::ppcrun::PpcRuntime,
+    /// What the functions PowerPC code can call do. Empty without `--ppc`.
+    ppc_calls: Vec<crate::ppcrun::PpcCall<C>>,
     /// Host-side `intuition.library` state -- see
     /// [`HandlerContext::intuition`]'s doc.
     intuition: crate::intuition::IntuitionState,
@@ -4348,6 +4383,8 @@ impl<C: Cpu + 'static> Runtime<C> {
             },
             continuations: ContinuationStack::new(),
             bsdsocket: BsdSocketState::new(),
+            ppc: crate::ppcrun::PpcRuntime::default(),
+            ppc_calls: Vec::new(),
             intuition: crate::intuition::IntuitionState::new(),
             timers: {
                 let mut timers = exectask::PendingTimers::new();
@@ -4523,7 +4560,10 @@ impl<C: Cpu + 'static> Runtime<C> {
             "{POWERPC_LIBRARY} {}.{} (volamos)\r\n",
             personality.version, personality.revision
         );
-        let size = NEGATIVE_SIZE + PPCBASE_SIZE + id.len() as u32 + 1;
+        // The addresses PowerPC code calls, 4 bytes each, then the id string.
+        let stubs = PPCBASE_SIZE;
+        let id_string = stubs + crate::ppcrun::stub_bytes();
+        let size = NEGATIVE_SIZE + id_string + id.len() as u32 + 1;
         let block = self
             .heap
             .alloc_aligned_for(&mut self.mem, size, size, 0, BASE_ALIGN)
@@ -4548,7 +4588,10 @@ impl<C: Cpu + 'static> Runtime<C> {
         self.mem
             .write_u16(base + LIB_REVISION_OFFSET, personality.revision);
         crate::powerpc::write_ppcbase_fields(&mut self.mem, base);
-        let id_string = base + PPCBASE_SIZE;
+        self.ppc
+            .enable(&mut self.mem, base, base + stubs, personality.pvr);
+        self.ppc_calls = crate::ppcrun::ppc_calls();
+        let id_string = base + id_string;
         crate::guestmem::write_c_string(&mut self.mem, id_string, id.as_bytes());
         self.mem.write_u32(base + LIB_IDSTRING_OFFSET, id_string);
         crate::execlib::init_lib_sum(&mut self.mem, base);
@@ -6548,6 +6591,197 @@ impl<C: Cpu + 'static> Runtime<C> {
         self.run_until_stop(out, trace, Some(limits))
     }
 
+    /// When the running task has to be stopped, if at all, to see whether
+    /// another gets the CPU.
+    fn next_deadline(&mut self) -> Option<Instant> {
+        // Issue #461: the earliest pending timer request or
+        // `Delay` deadline is the one event that can make a
+        // task ready while another spins without calling
+        // the system, and a ready task of equal or higher
+        // priority gets the CPU when the running task's
+        // quantum ends; stop at whichever comes first and
+        // look (see `Self::preempted`).
+        // Not under the debugger, whose single steps are
+        // its own.
+        let mut deadline = self.timers.earliest_deadline();
+        if self.tasks.has_ready_rival(&self.mem) {
+            let end = *self
+                .quantum_end
+                .get_or_insert_with(|| self.timers.now() + QUANTUM);
+            deadline = Some(deadline.map_or(end, |d| d.min(end)));
+        } else {
+            self.quantum_end = None;
+        }
+        // A host break (SIGINT) is folded at traps; a task
+        // that spins while the main task waits for it never
+        // traps, so poll the flag too while there is more
+        // than one task.
+        if self.host_break_folding && self.tasks.has_others() {
+            let now = self.timers.now();
+            let poll = *self
+                .host_break_poll
+                .get_or_insert_with(|| now + HOST_BREAK_POLL);
+            let poll = if poll <= now {
+                let next = now + HOST_BREAK_POLL;
+                self.host_break_poll = Some(next);
+                next
+            } else {
+                poll
+            };
+            deadline = Some(deadline.map_or(poll, |d| d.min(poll)));
+        } else {
+            self.host_break_poll = None;
+        }
+        // A task with a `tc_Launch` (`ixemul`'s signal
+        // delivery) is called on resuming after every
+        // interruption on a real machine, and a running one is
+        // interrupted about ten times a second even with
+        // nothing else of its own running (measured on
+        // Kickstart 3.1): `LAUNCH_TICK`.
+        //
+        // Armed only while a launch could be made (user mode, no
+        // trampolined call of guest code in progress): a
+        // deadline left in the past would stop the CPU at every
+        // batch for as long as a `Supervisor()` routine ran.
+        if self.running_task_wants_launch()
+            && !self.in_supervisor_mode()
+            && !self.in_powerpc_code()
+            && !self.continuations.has_pending_for(self.task)
+        {
+            let due = *self
+                .launch_poll
+                .get_or_insert_with(|| self.timers.now() + self.launch_tick);
+            deadline = Some(deadline.map_or(due, |d| d.min(due)));
+        } else {
+            self.launch_poll = None;
+        }
+        deadline
+    }
+
+    /// The running task was stopped at [`Self::next_deadline`].
+    fn preempted(&mut self) -> Result<(), RuntimeError> {
+        // A timer came due or the quantum ended while the
+        // guest ran: complete what is due, and if a ready
+        // task outranks or ties the running one, it takes
+        // the CPU here -- real exec would have switched
+        // from the timer interrupt (a higher priority) or
+        // at the end of the quantum (an equal one). Real
+        // exec's interrupt scheduler only switches out of
+        // user mode, and so does this: a task runs in user
+        // mode (issue #422), so the S bit does say, and a
+        // `Supervisor()` routine or guest exception handler
+        // that spins past a deadline holds the CPU until it
+        // leaves supervisor mode (see
+        // `Runtime::in_supervisor_mode`). A software interrupt the completion queued (a
+        // `PA_SOFTINT` reply port) runs at the next library
+        // call, as one queued by any other host-side
+        // completion does.
+        self.settle_launch();
+        self.timers.fire_due(&mut self.mem, &mut self.tasks);
+        if self.host_break_folding {
+            exectask::fold_pending_host_break(&mut self.mem, &mut self.tasks);
+        }
+        let quantum_over = self.quantum_end.is_some_and(|end| self.timers.now() >= end);
+        // Not out of supervisor mode, as real exec does not
+        // dispatch from there (a `Supervisor()` routine, an
+        // exception handler): the stop is just one more soon.
+        let supervisor = self.in_supervisor_mode();
+        if quantum_over {
+            self.quantum_end = None;
+        }
+        if !supervisor
+            && self
+                .tasks
+                .preempt_if_ready_outranks_or_ties(&self.cpu, &self.mem, quantum_over)
+        {
+            self.apply_pending_task_switch()?;
+        } else if !supervisor && self.launch_is_due() {
+            self.launch_poll = None;
+            self.relaunch_running_task();
+        }
+        Ok(())
+    }
+
+    /// Test hook: the PowerPC side of each process.
+    #[cfg(test)]
+    pub(crate) fn powerpc(&self) -> &crate::ppcrun::PpcRuntime {
+        &self.ppc
+    }
+
+    fn limit_reached(&self, kind: crate::cpu::LimitKind, pc: u32) -> RuntimeError {
+        RuntimeError::LimitReached {
+            kind,
+            pc,
+            instructions: self
+                .run_limits
+                .used
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// Whether the running task is in PowerPC code ([`crate::ppcrun`]). Not
+    /// while its `tc_Switch` or `tc_Launch` is called, on the 68k.
+    fn in_powerpc_code(&self) -> bool {
+        self.ppc.runs(self.task)
+            && self.tasks.launch_in_flight().is_none()
+            && !self.tasks.switch_hook_in_flight()
+    }
+
+    /// One turn of the run loop for PowerPC code: runs it until it calls a
+    /// function, which is then done, or the task is stopped. `false`: it was
+    /// still running at the debugger's [`DebugLimits::deadline`].
+    fn run_powerpc(
+        &mut self,
+        out: &mut dyn Write,
+        trace: Option<&mut (dyn FnMut(&TraceEvent) + '_)>,
+        debug: Option<&DebugLimits<'_>>,
+    ) -> Result<bool, RuntimeError> {
+        use crate::ppcrun::{SliceEnd, run_slice};
+        // As for the 68k, no preemption under the debugger.
+        let deadline = match debug {
+            Some(limits) => limits.deadline,
+            None => self.next_deadline(),
+        };
+        let end = run_slice(
+            &mut self.ppc,
+            &mut self.mem,
+            self.task,
+            &self.timers,
+            deadline,
+            &self.run_limits,
+        );
+        let index = match end {
+            SliceEnd::Call(index) => index,
+            SliceEnd::Preempted if debug.is_some() => return Ok(false),
+            SliceEnd::Preempted => {
+                self.preempted()?;
+                return Ok(true);
+            }
+            SliceEnd::Limit(kind) => {
+                return Err(self.limit_reached(kind, self.ppc.location(self.task).0));
+            }
+            SliceEnd::Failed { reason, pc } => {
+                return Err(RuntimeError::UnexpectedStop { reason, pc });
+            }
+        };
+        let call = self.ppc_calls[index];
+        let (stub, _) = self.ppc.location(self.task);
+        self.ppc.return_to_caller(self.task);
+        self.continuations.set_owner(self.task);
+        let mut call_detail = None;
+        let mut ctx = handler_context!(self, out, stub, call_detail);
+        call.call(&mut ctx)?;
+        if let Some(trace) = trace {
+            trace(&CallInfo {
+                library: format!("{}(ppc)", crate::powerpc::POWERPC_LIBRARY),
+                lvo: call.lvo,
+                handler_name: call.name.to_string(),
+                detail: call_detail,
+            });
+        }
+        Ok(true)
+    }
+
     fn run_until_stop(
         &mut self,
         out: &mut dyn Write,
@@ -6624,68 +6858,17 @@ impl<C: Cpu + 'static> Runtime<C> {
                 EXEC_LIBRARY_BASE + EXEC_BASE_TASKREADY_OFFSET,
                 EXEC_LIBRARY_BASE + EXEC_BASE_TASKWAIT_OFFSET,
             );
+            // `handled_trap` and the rest wait: to a debugger, all the PowerPC
+            // code runs within the 68k's call of `RunPPC`.
+            if self.in_powerpc_code() {
+                if !self.run_powerpc(out, trace.as_deref_mut(), debug.as_deref())? {
+                    return Ok(DebugStop::BudgetExhausted);
+                }
+                continue;
+            }
             let stop = match &mut debug {
                 None => {
-                    // Issue #461: the earliest pending timer request or
-                    // `Delay` deadline is the one event that can make a
-                    // task ready while another spins without calling
-                    // the system, and a ready task of equal or higher
-                    // priority gets the CPU when the running task's
-                    // quantum ends; stop at whichever comes first and
-                    // look (see `StopReason::Preempted`'s arm below).
-                    // Not under the debugger, whose single steps are
-                    // its own.
-                    let mut deadline = self.timers.earliest_deadline();
-                    if self.tasks.has_ready_rival(&self.mem) {
-                        let end = *self
-                            .quantum_end
-                            .get_or_insert_with(|| self.timers.now() + QUANTUM);
-                        deadline = Some(deadline.map_or(end, |d| d.min(end)));
-                    } else {
-                        self.quantum_end = None;
-                    }
-                    // A host break (SIGINT) is folded at traps; a task
-                    // that spins while the main task waits for it never
-                    // traps, so poll the flag too while there is more
-                    // than one task.
-                    if self.host_break_folding && self.tasks.has_others() {
-                        let now = self.timers.now();
-                        let poll = *self
-                            .host_break_poll
-                            .get_or_insert_with(|| now + HOST_BREAK_POLL);
-                        let poll = if poll <= now {
-                            let next = now + HOST_BREAK_POLL;
-                            self.host_break_poll = Some(next);
-                            next
-                        } else {
-                            poll
-                        };
-                        deadline = Some(deadline.map_or(poll, |d| d.min(poll)));
-                    } else {
-                        self.host_break_poll = None;
-                    }
-                    // A task with a `tc_Launch` (`ixemul`'s signal
-                    // delivery) is called on resuming after every
-                    // interruption on a real machine, and a running one is
-                    // interrupted about ten times a second even with
-                    // nothing else of its own running (measured on
-                    // Kickstart 3.1): `LAUNCH_TICK`.
-                    //
-                    // Armed only while a launch could be made (user mode, no
-                    // trampolined call of guest code in progress): a
-                    // deadline left in the past would stop the CPU at every
-                    // batch for as long as a `Supervisor()` routine ran.
-                    if self.running_task_wants_launch()
-                        && !self.in_supervisor_mode()
-                        && !self.continuations.has_pending_for(self.task)
-                    {
-                        let due = *self
-                            .launch_poll
-                            .get_or_insert_with(|| self.timers.now() + self.launch_tick);
-                        deadline = Some(deadline.map_or(due, |d| d.min(due)));
-                    } else {
-                        self.launch_poll = None;
-                    }
+                    let deadline = self.next_deadline();
                     self.cpu.set_preempt_deadline(deadline);
                     self.cpu.run(&mut self.mem)
                 }
@@ -6830,59 +7013,12 @@ impl<C: Cpu + 'static> Runtime<C> {
                     });
                 }
                 StopReason::Preempted => {
-                    // A timer came due or the quantum ended while the
-                    // guest ran: complete what is due, and if a ready
-                    // task outranks or ties the running one, it takes
-                    // the CPU here -- real exec would have switched
-                    // from the timer interrupt (a higher priority) or
-                    // at the end of the quantum (an equal one). Real
-                    // exec's interrupt scheduler only switches out of
-                    // user mode, and so does this: a task runs in user
-                    // mode (issue #422), so the S bit does say, and a
-                    // `Supervisor()` routine or guest exception handler
-                    // that spins past a deadline holds the CPU until it
-                    // leaves supervisor mode (see
-                    // `Runtime::in_supervisor_mode`). A software interrupt the completion queued (a
-                    // `PA_SOFTINT` reply port) runs at the next library
-                    // call, as one queued by any other host-side
-                    // completion does.
-                    self.settle_launch();
-                    self.timers.fire_due(&mut self.mem, &mut self.tasks);
-                    if self.host_break_folding {
-                        exectask::fold_pending_host_break(&mut self.mem, &mut self.tasks);
-                    }
-                    let quantum_over = self.quantum_end.is_some_and(|end| self.timers.now() >= end);
-                    // Not out of supervisor mode, as real exec does not
-                    // dispatch from there (a `Supervisor()` routine, an
-                    // exception handler): the stop is just one more soon.
-                    let supervisor = self.in_supervisor_mode();
-                    if quantum_over {
-                        self.quantum_end = None;
-                    }
-                    if !supervisor
-                        && self.tasks.preempt_if_ready_outranks_or_ties(
-                            &self.cpu,
-                            &self.mem,
-                            quantum_over,
-                        )
-                    {
-                        self.apply_pending_task_switch()?;
-                    } else if !supervisor && self.launch_is_due() {
-                        self.launch_poll = None;
-                        self.relaunch_running_task();
-                    }
+                    self.preempted()?;
                     handled_trap = false;
                     continue;
                 }
                 StopReason::LimitReached(kind) => {
-                    return Err(RuntimeError::LimitReached {
-                        kind,
-                        pc: self.cpu.pc(),
-                        instructions: self
-                            .run_limits
-                            .used
-                            .load(std::sync::atomic::Ordering::Relaxed),
-                    });
+                    return Err(self.limit_reached(kind, self.cpu.pc()));
                 }
                 StopReason::Trap(info) => {
                     self.settle_launch();
@@ -7006,26 +7142,7 @@ impl<C: Cpu + 'static> Runtime<C> {
 
                     let mut call_detail = None;
                     self.continuations.set_owner(self.task);
-                    let mut ctx = HandlerContext {
-                        cpu: &mut self.cpu,
-                        mem: &mut self.mem,
-                        out,
-                        heap: &mut self.heap,
-                        registry: &mut self.registry,
-                        pc: info.pc,
-                        trap_pc: info.pc,
-                        tasks: &mut self.tasks,
-                        dos: &mut self.dos,
-                        current_task: self.task,
-                        call_detail: &mut call_detail,
-                        continuations: &mut self.continuations,
-                        bsdsocket: &mut self.bsdsocket,
-                        intuition: &mut self.intuition,
-                        timers: &mut self.timers,
-                        devices: &self.devices,
-                        disks: &mut self.disks,
-                        cold_reboot: &mut self.cold_reboot,
-                    };
+                    let mut ctx = handler_context!(self, out, info.pc, call_detail);
                     let pushes_before = ctx.continuations.pushes;
                     let call_info = self.table.dispatch(opcode, &mut ctx)?;
                     // `Forbid`/`Permit`/`Disable`/`Enable` and the like

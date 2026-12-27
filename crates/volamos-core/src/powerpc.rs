@@ -1,7 +1,7 @@
 //! `powerpc.library`, the WarpOS API for running PowerPC code from 68k
-//! programs (issue #709): what exists so far is the library itself and the
-//! 68k-side calls that need no PowerPC. **PowerPC code does not run yet**:
-//! `RunPPC` stops the program and says so.
+//! programs (issue #709): the library itself and the 68k-side calls that need
+//! no PowerPC. `RunPPC`, and all that PowerPC code calls, is
+//! [`crate::ppcrun`].
 //!
 //! # Opt-in
 //!
@@ -61,6 +61,8 @@ pub struct Personality {
     pub revision: u16,
     /// What `GetCPU` returns.
     pub cpu: u32,
+    /// The processor version register, which `mfpvr` reads.
+    pub pvr: u32,
 }
 
 impl Personality {
@@ -70,6 +72,8 @@ impl Personality {
         version: 17,
         revision: 15,
         cpu: CPUF_EMU68 | CPUF_G3,
+        // Emu68's own version number, in the half that says which processor.
+        pvr: 0xEE68_0000,
     };
 
     /// Haage & Partner's last release (WarpUP 5.1) on a 604e card.
@@ -77,6 +81,8 @@ impl Personality {
         version: 16,
         revision: 1,
         cpu: CPUF_604E,
+        // The 604e's, with no revision.
+        pvr: 0x0009_0000,
     };
 }
 
@@ -106,24 +112,6 @@ const PPC_DOSLIB_OFFSET: u32 = 38;
 pub(crate) fn write_ppcbase_fields(mem: &mut dyn AddressSpace, base: u32) {
     mem.write_u32(base + PPC_SYSLIB_OFFSET, EXEC_LIBRARY_BASE);
     mem.write_u32(base + PPC_DOSLIB_OFFSET, DOS_LIBRARY_BASE);
-}
-
-/// `RunPPC` (LVO -30: `A0` = `struct PPCArgs`). Stops the program: there is
-/// no PowerPC to run it on yet, and no result code says so. A program's own
-/// 68k version is what it runs without `--ppc`.
-fn run_ppc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let args = ctx.cpu.address_register(AddressRegister(0));
-    // PP_Code
-    let code = ctx.mem.read_u32(args);
-    Err(DispatchError::HandlerFailed {
-        library: POWERPC_LIBRARY.to_string(),
-        lvo: -30,
-        handler_name: "RunPPC".to_string(),
-        message: format!(
-            "volamos can't run PowerPC code yet (at {code:#010x}): a program that also has 68k \
-             code uses it without --ppc"
-        ),
-    })
 }
 
 /// `GetCPU` (LVO -42). `D0` = the `CPUF_` bits of [`Personality::cpu`].
@@ -191,12 +179,25 @@ fn sprintf_68k_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 
 /// `PPCSTATEF_POWERSAVE` (`powerpc/powerpc.h`): the PowerPC is idle.
 const PPCSTATEF_POWERSAVE: u32 = 1 << 0;
+/// `PPCSTATEF_APPACTIVE`: "PPC application tasks are currently active resp.
+/// installed in the system".
+const PPCSTATEF_APPACTIVE: u32 = 1 << 1;
+/// `PPCSTATEF_APPRUNNING`: one of them "is ready or running".
+const PPCSTATEF_APPRUNNING: u32 = 1 << 2;
 
-/// `GetPPCState` (LVO -90). `D0` = `PPCSTATEF_` bits. No PowerPC task can
-/// exist yet, so the PowerPC is idle, with no application on it.
+/// `GetPPCState` (LVO -90). `D0` = `PPCSTATEF_` bits. A process keeps its
+/// PowerPC side after its first `RunPPC`.
 fn get_ppc_state_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    ctx.cpu
-        .set_data_register(DataRegister(0), PPCSTATEF_POWERSAVE);
+    let mut state = 0;
+    if ctx.ppc.any_task() {
+        state |= PPCSTATEF_APPACTIVE;
+    }
+    state |= if ctx.ppc.any_running() {
+        PPCSTATEF_APPRUNNING
+    } else {
+        PPCSTATEF_POWERSAVE
+    };
+    ctx.cpu.set_data_register(DataRegister(0), state);
     Ok(())
 }
 
@@ -258,7 +259,7 @@ pub(crate) fn register_powerpc_handlers<C: Cpu + 'static>(
                 .unwrap_or_else(|e| panic!("{} should be in POWERPC_LVOS: {e}", $name));
         };
     }
-    reg!("RunPPC", run_ppc_handler::<C>);
+    reg!("RunPPC", crate::ppcrun::run_ppc_handler::<C>);
     reg!("GetCPU", move |ctx: &mut HandlerContext<'_, C>| {
         get_cpu_handler(ctx, personality.cpu)
     });

@@ -119,7 +119,7 @@ produces `target/x86_64-pc-windows-gnu/release/volamos.exe`.
   parsing, volume/assign setup, the nested-run callback for `System()`/
   `Execute()`/`RunCommand`).
 - `crates/volamos-ppc` — library crate: a PowerPC interpreter, for WarpOS
-  programs. Not in use yet: `RunPPC` still stops the program.
+  programs (`--ppc`).
 - `fixtures/` — pre-built AmigaOS test programs plus their `.s`
   source and Python generators.
 - `docs/plan.md` — developer design notes and the full project history

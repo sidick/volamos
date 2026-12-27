@@ -10,6 +10,7 @@ authors = ["Simon Dick"]
 
 [workspace.dependencies]
 volamos-core = { path = "crates/volamos-core" }
+volamos-ppc = { path = "crates/volamos-ppc" }
 
 [profile.release]
 lto = true
