@@ -13,13 +13,17 @@ later-3.x behavior, verified empirically against real binaries.
 
 ## Project layout
 
-Rust 2024 Cargo workspace, two crates:
+Rust 2024 Cargo workspace, three crates:
 
 - `crates/volamos-core/` — the runtime: CPU/memory abstractions, HUNK
   loader, trap dispatch, and all AmigaOS library handlers. Most unit
   tests live here, beside the code they cover.
 - `crates/volamos/` — the CLI binary: clap-based arg parsing in
   `main.rs`, `.volamos` config-file loading in `config.rs`.
+- `crates/volamos-ppc/` — the PowerPC interpreter for `powerpc.library`
+  (issue #709), free of volamos types and not in use yet. Its instruction
+  vectors are in `tests/vectors/`; `tools/compare_ppc_qemu.py` (local-only)
+  checks it against QEMU.
 
 Also: `fixtures/` (tiny committed guest binaries, their `.s` sources, and
 `gen_*.py` generators), `userdocs/` (the MkDocs user-facing site),
