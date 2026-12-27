@@ -2754,8 +2754,17 @@ fn open_library_common<C: Cpu>(
     // (issue #553): `LIBS:dos.library` is the built-in one, and `DOS.library`
     // is none.
     let built_in_only = is_built_in_only_library(name);
-    let name = if built_in_only {
-        crate::execlib::leaf_name(name)
+    // So are `--ppc`'s two, but for `--libs-dir`: a file of theirs is for a
+    // PowerPC card.
+    let leaf = crate::execlib::leaf_name(name);
+    let for_powerpc = [
+        crate::powerpc::POWERPC_LIBRARY,
+        crate::powerpc::WARP_LIBRARY,
+    ]
+    .contains(&leaf)
+        && ctx.registry.lookup(leaf).is_some();
+    let name = if built_in_only || for_powerpc {
+        leaf
     } else {
         name
     };

@@ -552,4 +552,14 @@ mod tests {
             assert!(err.contains(&format!("warp.library({lvo})")), "{err}");
         }
     }
+
+    /// As exec finds a library in its list, whatever file there is.
+    #[test]
+    fn both_libraries_open_by_a_path_too() {
+        for name in [&b"LIBS:warp.library"[..], b"LIBS:powerpc.library"] {
+            let mut rt = with_warp_library(5, &[0x200E, RTS]); // move.l a6,d0
+            crate::guestmem::write_c_string(rt.memory_mut(), 0x1_8000, name);
+            assert_ne!(run(&mut rt), 0, "{name:?}");
+        }
+    }
 }
