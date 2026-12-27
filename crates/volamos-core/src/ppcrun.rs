@@ -173,6 +173,8 @@ enum Frame {
         /// The PowerPC's registers before: those of the code that waits in a
         /// `Run68K`, if any.
         outer: Box<PpcState>,
+        /// How many stacks there were.
+        stacks: usize,
         /// The number the next trampoline had then
         /// (`ContinuationStack::last_number`).
         number: u64,
@@ -206,8 +208,11 @@ struct PpcTask {
     task_ppc: u32,
     /// The newest is the one the outermost `RunPPC` starts on. Those before it
     /// are what `ChangeStack` left: code that waits may still be on one, so
-    /// they stay until the end.
+    /// they stay until the end, or that of the nested `RunPPC` it was called
+    /// in.
     stacks: Vec<Stack>,
+    /// To be freed: see [`free_unused_stacks`].
+    unused: Vec<Stack>,
 }
 
 impl PpcTask {
@@ -232,7 +237,13 @@ impl PpcTask {
 
     /// Goes back to the registers from before a `RunPPC`, and returns those it
     /// ended with. FPSCR stays: it is the task's, rounding mode and all.
-    fn leave_run_ppc(&mut self, outer: PpcState) -> PpcState {
+    ///
+    /// The code that waits, if any, is still on the stack it was on, so those
+    /// that `ChangeStack` made since are of no more use.
+    fn leave_run_ppc(&mut self, outer: PpcState, stacks: usize) -> PpcState {
+        if !self.frames.is_empty() {
+            self.unused.extend(self.stacks.drain(stacks..));
+        }
         let state = std::mem::replace(&mut self.cpu.state, outer);
         self.cpu.state.fpscr = state.fpscr;
         state
@@ -333,8 +344,8 @@ impl PpcRuntime {
             | Frame::PutCh(functions::PutCh { number, .. }) => *number > returned,
         };
         while pair.frames.last().is_some_and(after) {
-            if let Some(Frame::RunPpc { outer, .. }) = pair.frames.pop() {
-                pair.leave_run_ppc(*outer);
+            if let Some(Frame::RunPpc { outer, stacks, .. }) = pair.frames.pop() {
+                pair.leave_run_ppc(*outer, stacks);
             }
         }
     }
@@ -716,6 +727,7 @@ fn create_pair<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Option<PpcTask> {
         frames: Vec::new(),
         task_ppc,
         stacks: vec![stack],
+        unused: Vec::new(),
     })
 }
 
@@ -731,14 +743,34 @@ fn create_stack<C: Cpu>(
     let end = start + block_size;
     // The outermost frame has none before it.
     ctx.mem.write_u32(end - FRAME_ALIGN, 0);
-    ctx.mem.write_u32(task_ppc + TC_SPLOWER, start);
-    ctx.mem.write_u32(task_ppc + TC_SPUPPER, end);
-    ctx.mem.write_u32(task_ppc + task_ppc::STACKSIZE, size);
-    ctx.mem.write_u32(task_ppc + task_ppc::STACKMEM, start);
-    Some(Stack {
+    let stack = Stack {
         block: start..end,
         size,
-    })
+    };
+    show_stack(ctx.mem, task_ppc, &stack);
+    Some(stack)
+}
+
+/// Puts `stack` into `task_ppc`'s fields.
+fn show_stack(mem: &mut dyn AddressSpace, task_ppc: u32, stack: &Stack) {
+    mem.write_u32(task_ppc + TC_SPLOWER, stack.block.start);
+    mem.write_u32(task_ppc + TC_SPUPPER, stack.block.end);
+    mem.write_u32(task_ppc + task_ppc::STACKSIZE, stack.size);
+    mem.write_u32(task_ppc + task_ppc::STACKMEM, stack.block.start);
+}
+
+/// Frees the stacks that calls now over have left behind.
+fn free_unused_stacks<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32) {
+    let pair = ctx.ppc.pair(task);
+    let unused = std::mem::take(&mut pair.unused);
+    if unused.is_empty() {
+        return;
+    }
+    let stack = pair.stacks.last().expect("made with one");
+    show_stack(ctx.mem, pair.task_ppc, stack);
+    for stack in unused {
+        free_aligned_block(ctx, stack.block.start);
+    }
 }
 
 /// Forgets the PowerPC side of `task`, which has ended, and frees its memory:
@@ -747,7 +779,7 @@ fn create_stack<C: Cpu>(
 pub(crate) fn end_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32) {
     if let Some(pair) = ctx.ppc.tasks.remove(&task) {
         functions::free_all(ctx, task);
-        for stack in pair.stacks {
+        for stack in pair.stacks.into_iter().chain(pair.unused) {
             free_aligned_block(ctx, stack.block.start);
         }
         remove_impl(ctx.mem, pair.task_ppc + TASK_PTR_OFFSET);
@@ -794,6 +826,7 @@ pub(crate) fn run_ppc_handler<C: Cpu>(
         };
         ctx.ppc.tasks.insert(task, pair);
     }
+    free_unused_stacks(ctx, task);
     let return_stub = ctx.ppc.stubs.start;
     let pair = ctx.ppc.pair(task);
 
@@ -865,6 +898,7 @@ pub(crate) fn run_ppc_handler<C: Cpu>(
         args,
         linear,
         outer: Box::new(outer),
+        stacks: pair.stacks.len(),
         number: ctx.continuations.last_number() + 1,
     });
     move_signals(ctx.mem, task, task_ppc);
@@ -886,12 +920,13 @@ fn end_run_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchEr
         args,
         linear,
         outer,
+        stacks,
         ..
     }) = pair.frames.pop()
     else {
         unreachable!("PowerPC code runs only in a RunPPC");
     };
-    let state = pair.leave_run_ppc(*outer);
+    let state = pair.leave_run_ppc(*outer, stacks);
     for index in 0..REGISTER_MAP.len() {
         if let Some(register) = register_for(index, linear) {
             let at = args.wrapping_add(pp::REGS + 4 * index as u32);
@@ -903,6 +938,7 @@ fn end_run_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchEr
     }
     let task_ppc = pair.task_ppc;
     move_signals(ctx.mem, task_ppc, task);
+    free_unused_stacks(ctx, task);
     ctx.cpu.set_data_register(DataRegister(0), PPERR_SUCCESS);
 
     // The `rts` that `run_ppc_handler` had the run loop leave out.
@@ -1027,13 +1063,13 @@ mod tests {
 
     /// Where the parts of a test's program are.
     const CODE_68K: u32 = TRAP_TABLE_END;
-    const SECOND_68K: u32 = CODE_68K + 0x400;
+    pub(super) const SECOND_68K: u32 = CODE_68K + 0x400;
     pub(super) const CODE_PPC: u32 = CODE_68K + 0x800;
     pub(super) const SECOND_PPC: u32 = CODE_68K + 0xC00;
     /// `struct PowerPC`s.
     pub(super) const ARGS: u32 = CODE_68K + 0x1000;
-    const SECOND_ARGS: u32 = CODE_68K + 0x1100;
-    const THIRD_ARGS: u32 = CODE_68K + 0x1200;
+    pub(super) const SECOND_ARGS: u32 = CODE_68K + 0x1100;
+    pub(super) const THIRD_ARGS: u32 = CODE_68K + 0x1200;
     pub(super) const DATA: u32 = CODE_68K + 0x1400;
     const END: u32 = CODE_68K + 0x2000;
 
@@ -1098,15 +1134,15 @@ mod tests {
     // --- 68k instructions ---
 
     /// `move.l #value,dN`.
-    fn set_d(n: u16, value: u32) -> [u16; 3] {
+    pub(super) fn set_d(n: u16, value: u32) -> [u16; 3] {
         [0x203C | (n << 9), (value >> 16) as u16, value as u16]
     }
     /// `movea.l #value,aN`.
-    fn set_a(n: u16, value: u32) -> [u16; 3] {
+    pub(super) fn set_a(n: u16, value: u32) -> [u16; 3] {
         [0x207C | (n << 9), (value >> 16) as u16, value as u16]
     }
     /// `jsr lvo(a6)`.
-    fn call(lvo: i32) -> [u16; 2] {
+    pub(super) fn call(lvo: i32) -> [u16; 2] {
         [0x4EAE, lvo as u16]
     }
     /// `lea args,a0`, `jsr -30(a6)`: `RunPPC`.
@@ -1125,7 +1161,7 @@ mod tests {
         [0x48F9, 0x3CFC, (addr >> 16) as u16, addr as u16]
     }
 
-    fn words_68k(mem: &mut FlatMemory, at: u32, words: &[u16]) {
+    pub(super) fn words_68k(mem: &mut FlatMemory, at: u32, words: &[u16]) {
         for (addr, &word) in (at..).step_by(2).zip(words) {
             mem.write_u16(addr, word);
         }

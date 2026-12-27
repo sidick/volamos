@@ -217,7 +217,7 @@ const CHSTACK_NOMEM: u32 = 0;
 ///
 /// The part in use is copied and its frames' links are set to the copy. A
 /// pointer to something on the stack still points to the old one, which stays
-/// until the task ends. Code that has made a stack of its own can't be moved.
+/// until the task ends, or the `RunPPC` if it is a nested one. Code that has made a stack of its own can't be moved.
 fn change_stack<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let task = ctx.current_task;
     let size = argument(ctx, 0);
@@ -254,6 +254,18 @@ fn change_stack<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
     }
     let pair = ctx.ppc.pair(task);
     pair.stacks.push(new);
+    // The procedures it is called in go back to where their frames are now.
+    let moved = |at: u32| match (sp..=old_end).contains(&at) {
+        true => new_end - (old_end - at),
+        false => at,
+    };
+    for frame in pair.frames.iter_mut().rev() {
+        let Frame::PutCh(call) = frame else {
+            break;
+        };
+        call.frame = moved(call.frame);
+        call.sp = moved(call.sp);
+    }
     pair.cpu.state.gpr[1] = new_sp;
     answer(ctx, CHSTACK_SUCCESS);
     Ok(())
@@ -275,7 +287,7 @@ fn lock_task_list<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
 
 /// A block that PowerPC code has allocated.
 pub(super) struct Block {
-    /// The 68k task of its owner.
+    /// The 68k task of its owner: for one from a pool, the pool's.
     task: u32,
     kind: Kind,
 }
@@ -390,7 +402,7 @@ fn free_vec_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
 }
 
 /// `FreeAllMem` (LVO -654). "Frees all memory which was allocated by the
-/// calling task", pools too.
+/// calling task", pools too, with all that is in them.
 fn free_all_mem<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let task = ctx.current_task;
     free_all(ctx, task);
@@ -431,8 +443,8 @@ fn alloc_pooled_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
         return Ok(());
     }
     let Some(&Block {
+        task,
         kind: Kind::Pool(attributes),
-        ..
     }) = ctx.ppc.blocks.get(&pool)
     else {
         let message = format!("{pool:#010x} is not a pool (never made, or already deleted)");
@@ -452,7 +464,6 @@ fn alloc_pooled_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
     if let Some(shadow) = ctx.mem.shadow_mut() {
         shadow.mark_unaddressable(start, POOLED_HEADER - 4, PoisonReason::Redzone);
     }
-    let task = ctx.current_task;
     ctx.ppc.blocks.insert(block, Block { task, kind });
     answer(ctx, block);
     Ok(())
@@ -604,6 +615,11 @@ fn raw_do_fmt_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
     if procedure == 1 {
         return Ok(());
     }
+    if procedure == 0 && data == 0 {
+        // As exec's `RawDoFmt` here: the text would go over the vectors.
+        let message = "PutChProc and PutChData are both 0: nowhere to put the text";
+        return Err(failed("RawDoFmtPPC", -840, message.to_string()));
+    }
     let format = read_c_string(ctx.mem, format);
     let (mut text, end) = render_format(ctx.mem, &format, values);
     text.push(0);
@@ -619,7 +635,9 @@ fn raw_do_fmt_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
     let pair = ctx.ppc.pair(task);
     let sp = pair.cpu.state.gpr[1];
     let frame = sp.wrapping_sub(CALL_FRAME) & !(FRAME_ALIGN - 1);
-    if !ctx.mem.is_mapped(frame, CALL_FRAME) {
+    // The program may have a stack of its own, of unknown size.
+    let bottom = pair.stack_at(sp).map_or(0, |stack| stack.block.start);
+    if frame < bottom || frame > sp || !ctx.mem.is_mapped(frame, CALL_FRAME) {
         let message = format!("no room on the stack ({sp:#010x}) to call PutChProc");
         return Err(failed("RawDoFmtPPC", -840, message));
     }
@@ -1201,6 +1219,147 @@ mod tests {
         run(&mut rt);
         let pair = rt.powerpc().tasks.values().next().unwrap();
         assert!(pair.frames.is_empty());
+    }
+
+    /// `ChangeStack` in the procedure of a `RawDoFmtPPC`: that and its caller
+    /// go on on the new stack.
+    #[test]
+    fn change_stack_in_a_procedure_of_raw_do_fmt() {
+        const FORMAT: u32 = SCRATCH;
+        const OUT: u32 = SCRATCH + 32;
+        let list = [(
+            "RawDoFmtPPC",
+            &[Is(FORMAT), Is(0), Is(SECOND_PPC), Is(OUT)][..],
+        )];
+        let body = [&calls(&list)[..], &[mr(22, 1)]].concat();
+        let mut rt = program(&body, |mem| {
+            write_c_string(mem, FORMAT, b"xy");
+            let code = [
+                &PROLOGUE()[..],
+                &[stb(4, 0, 3), addi(28, 3, 1)],
+                &load(4, 0x10_0000),
+                &call_ppc(lvo("ChangeStack")),
+                &[mr(3, 28)],
+                &EPILOGUE(),
+            ]
+            .concat();
+            longs(mem, SECOND_PPC, &code);
+        });
+        run(&mut rt);
+        assert_eq!(read_c_string(rt.memory(), OUT), b"xy");
+        let pair = rt.powerpc().tasks.values().next().unwrap();
+        assert_eq!(pair.stacks.len(), 2);
+        assert!(pair.stacks[1].block.contains(&reg(&rt, ARGS, 2)));
+    }
+
+    /// The stack a nested call has made for itself is freed when it returns.
+    #[test]
+    fn a_nested_run_ppc_takes_its_stacks_along() {
+        let body = [
+            &load(4, SECOND_ARGS)[..],
+            &call_ppc(-300),
+            &load(4, SECOND_ARGS),
+            &call_ppc(-300),
+            &calls(&[("FindTaskPPC", &[Is(0)])]),
+        ]
+        .concat();
+        let mut rt = program(&body, |mem| {
+            words_68k(mem, SECOND_68K, &[run_ppc(THIRD_ARGS), vec![RTS]].concat());
+            longs(mem, SECOND_ARGS, &[SECOND_68K]);
+            let code = [
+                &PROLOGUE()[..],
+                &load(4, 0x10_0000),
+                &call_ppc(lvo("ChangeStack")),
+                &[mr(22, 3)],
+                &EPILOGUE(),
+            ]
+            .concat();
+            longs(mem, SECOND_PPC, &code);
+            longs(mem, THIRD_ARGS, &[SECOND_PPC]);
+        });
+        run(&mut rt);
+        assert_eq!(reg(&rt, THIRD_ARGS, 2), CHSTACK_SUCCESS);
+        let pair = rt.powerpc().tasks.values().next().unwrap();
+        assert_eq!((pair.stacks.len(), pair.unused.len()), (1, 0));
+        let [task] = results(&rt);
+        assert_eq!(
+            rt.memory()
+                .read_u32(task + super::super::task_ppc::STACKMEM),
+            pair.stacks[0].block.start
+        );
+    }
+
+    #[test]
+    fn raw_do_fmt_needs_somewhere_to_write_and_room_on_the_stack() {
+        let args = |procedure| [Is(SCRATCH), Is(0), Is(procedure), Is(0)];
+        let body = calls(&[("RawDoFmtPPC", &args(0))]);
+        assert!(error(&mut program(&body, |_| {})).contains("nowhere to put the text"));
+        // r1 = tc_SPLower + 32
+        let body = [
+            &calls(&[("FindTaskPPC", &[Is(0)])])[..],
+            &[
+                lwz(1, crate::exectask::TC_SPLOWER as i32, 3),
+                addi(1, 1, 32),
+            ],
+            &calls(&[("RawDoFmtPPC", &args(SECOND_PPC))]),
+        ]
+        .concat();
+        assert!(error(&mut program(&body, |_| {})).contains("no room on the stack"));
+    }
+
+    /// A process that has allocated from another's pool ends: the block stays,
+    /// for the owner to free.
+    #[test]
+    fn a_block_of_another_tasks_pool_goes_with_the_pool() {
+        const POOL: Arg = Of(64);
+        const BLOCK: Arg = Of(65);
+        const FREE: u32 = SECOND_PPC + 0x200;
+        let tags = SCRATCH + 0x80;
+        let words = [
+            &run_ppc(ARGS)[..],
+            &[0x2F0E], // move.l a6,-(sp)
+            &set_a(6, crate::dispatch::DOS_LIBRARY_BASE),
+            &set_d(1, tags),
+            &call(-498), // CreateNewProc
+            &set_d(1, 2),
+            &call(-198), // Delay, for the other to end
+            &[0x2C5F],
+            &run_ppc(THIRD_ARGS),
+            &[RTS],
+        ]
+        .concat();
+        let mut rt = runtime(&words, |mem| {
+            // Each leaves its result in SCRATCH or after it, for the next.
+            let mut function = |at, args, list, result: u32| {
+                let code = [
+                    &PROLOGUE()[..],
+                    &calls(&[list]),
+                    &load(5, result),
+                    &[stw(3, 0, 5)],
+                    &EPILOGUE(),
+                ]
+                .concat();
+                longs(mem, at, &code);
+                longs(mem, args, &[at]);
+            };
+            let create = ("CreatePoolPPC", &[Is(0), Is(4096), Is(4096)][..]);
+            function(CODE_PPC, ARGS, create, SCRATCH);
+            let alloc = ("AllocPooledPPC", &[POOL, Is(9)][..]);
+            function(SECOND_PPC, SECOND_ARGS, alloc, SCRATCH + 4);
+            let free = ("FreePooledPPC", &[POOL, BLOCK, Is(9)][..]);
+            function(FREE, THIRD_ARGS, free, SCRATCH + 8);
+            // movea.l the base,a6
+            let base = SECOND_ARGS + 20 + 4 * 14;
+            let mut second = vec![0x2C79, (base >> 16) as u16, base as u16];
+            second.extend(run_ppc(SECOND_ARGS));
+            second.push(RTS);
+            words_68k(mem, SECOND_68K, &second);
+            longs(mem, tags, &[0x8000_03EB, SECOND_68K, 0, 0]); // NP_Entry
+        });
+        run(&mut rt);
+        assert_ne!(rt.memory().read_u32(SCRATCH + 4), 0);
+        assert_eq!(rt.powerpc().tasks.len(), 1);
+        assert_eq!(rt.powerpc().blocks.len(), 1, "the pool");
     }
 
     /// What vbcc's `realloc` reads is no error; before it, and after the
