@@ -623,6 +623,29 @@ done
 
 `Ctrl+D` at the prompt ends it. See [`--shell`](CLI-Reference.md#-shell).
 
+## PowerUP programs
+
+PowerPC programs for phase5's `ppc.library` (PowerUP) are ELF files. volamos has
+no such library, but Frank Wille's emulation of it under WarpOS runs with
+[`--ppc`](CLI-Reference.md#-ppcemu68warposoff). You need two files from Aminet:
+
+- `ppc.library` from `util/libs/ppclibemu.lha`, in a directory for `LIBS:`
+- `PPCLoad` from `misc/os/ppc-dev-4619.lha`, which starts an ELF file
+
+```sh
+$ ls libs
+ppc.library
+$ volamos --ppc --cpu 68040 -a LIBS:libs PPCLoad hello_world.elf
+Hello World!
+Result:0x0
+```
+
+This has been tried only with the emulation's own test programs. An old one may
+print nothing: the emulation gives a program `NIL:` for its output, and only
+later startup code opens the console instead. With
+[`--sanitize`](CLI-Reference.md#-sanitize) there are reports of reads just before
+blocks of memory, at `LIBS:ppc.library`: it looks for a mark of its own there.
+
 ## Next steps
 
 - [CLI Reference](CLI-Reference.md) for every flag in full detail.

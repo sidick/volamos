@@ -2898,6 +2898,21 @@ $ volamos --ppc --cpu 68040 prog
 volamos: prog: powerpc.library(-780) [SetExceptPPC] failed: called from PowerPC code at 0x08002ba4: volamos doesn't have this function yet
 ```
 
+PowerPC code that crashes stops the program too, with its registers:
+
+```
+$ volamos --ppc --cpu 68040 dsi
+volamos: PowerPC registers:
+  pc    08002bc4 (dsi hunk 1+0x1c)
+  lr    08002734
+  ctr   00000000  cr 00000000  xer 00000000  fpscr 00000000
+  r0    08002734 080930a4 00000000 d0000000 00000000 00000000 00000000 00000000
+  r8    00000000 00000000 00000000 00000000 00000000 080934bc 00000000 00000000
+  r16   00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+  r24   00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+volamos: dsi: unexpected CPU stop at 0x08002bc4: in PowerPC code: it reads from 0xd0000000, where there is no memory
+```
+
 - `--ppc`, `--ppc=emu68`: looks like PiStorm's library (Emu68): version
   17.15, a G3.
 - `--ppc=warpos`: looks like WarpOS on a PowerPC card: version 16.1, a 604e.

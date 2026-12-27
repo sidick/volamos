@@ -3400,6 +3400,8 @@ pub struct Runtime<C: Cpu> {
     ppc: crate::ppcrun::PpcRuntime,
     /// What the functions PowerPC code can call do. Empty without `--ppc`.
     ppc_calls: Vec<crate::ppcrun::PpcCall<C>>,
+    /// See [`Self::failed_powerpc_registers`].
+    powerpc_failed: bool,
     /// Host-side `intuition.library` state -- see
     /// [`HandlerContext::intuition`]'s doc.
     intuition: crate::intuition::IntuitionState,
@@ -4475,6 +4477,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             bsdsocket: BsdSocketState::new(),
             ppc: crate::ppcrun::PpcRuntime::default(),
             ppc_calls: Vec::new(),
+            powerpc_failed: false,
             intuition: crate::intuition::IntuitionState::new(),
             timers: {
                 let mut timers = exectask::PendingTimers::new();
@@ -6058,6 +6061,17 @@ impl<C: Cpu + 'static> Runtime<C> {
         self.dos.locate_image_pc(pc)
     }
 
+    /// After a run that ended in an error in PowerPC code: its registers, in
+    /// lines, with `locate`'s names for the addresses of code.
+    pub fn failed_powerpc_registers(
+        &self,
+        locate: impl Fn(u32) -> Option<String>,
+    ) -> Option<String> {
+        self.powerpc_failed
+            .then(|| self.ppc.describe_registers(self.task, locate))
+            .flatten()
+    }
+
     /// The CPU, for a debugger to read the registers of a stopped guest.
     pub fn cpu(&self) -> &C {
         &self.cpu
@@ -6994,6 +7008,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                 return Err(self.limit_reached(kind, self.ppc.location(self.task).0));
             }
             SliceEnd::Failed { reason, pc } => {
+                self.powerpc_failed = true;
                 return Err(RuntimeError::UnexpectedStop { reason, pc });
             }
         };

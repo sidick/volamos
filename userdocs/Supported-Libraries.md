@@ -1089,7 +1089,19 @@ From PowerPC code:
 - `SetCache`, `ChangeMMU`, `SetExcMMU`, `ClearExcMMU`: accepted, and change
   nothing.
 
-Exceptions (`SetExceptPPC`, `CausePPCInterrupt` and others) are still missing.
+- `Super`, `User`: in supervisor mode, `mfmsr` works, and `mfspr` of HID0 and
+  HID1 gives 0. Any other instruction only a supervisor has stops the program.
+- `IsExceptionMode`: never.
+
+Exceptions (`SetExcHandler`, `SetExceptPPC`, `SetHardware`,
+`CausePPCInterrupt` and others) are still missing. PowerPC code that crashes
+stops the program, with its registers.
+
+### PowerUP programs
+
+Programs for phase5's `ppc.library` are ELF files, which volamos doesn't load
+itself. But Frank Wille's emulation of that library under WarpOS runs, and
+starts them: see [Examples](Examples.md#powerup-programs).
 
 ## timer.device
 

@@ -83,6 +83,10 @@ fn ppc_code_that_fails_stops_the_program_and_says_where() {
             stderr.contains("0x12345678: in PowerPC code"),
             "{flags:?}: {stderr}"
         );
+        assert!(
+            stderr.contains("PowerPC registers:\n  pc    12345678\n  lr    "),
+            "{flags:?}: {stderr}"
+        );
     }
 }
 

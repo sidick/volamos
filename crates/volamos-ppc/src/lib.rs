@@ -117,6 +117,10 @@ pub struct PpcState {
     /// The processor version register, which a program can only read. Strictly
     /// a supervisor's, but programs do ask.
     pub pvr: u32,
+    /// Whether it is in supervisor mode, where a few more instructions work:
+    /// `mfmsr`, and `mfspr` of HID0 and HID1, which are 0. The others are
+    /// still [`Stop::Unsupported`].
+    pub supervisor: bool,
 }
 
 /// Why [`Ppc::run`] returned. In each case [`PpcState::pc`] is the instruction
@@ -153,7 +157,10 @@ pub enum Stop {
     /// Not an instruction, or a form of one that means nothing: a processor's
     /// illegal instruction exception.
     Illegal(Insn),
-    /// An instruction this interpreter doesn't execute: a supervisor's.
+    /// A supervisor's instruction in user mode: a processor's privileged
+    /// instruction exception.
+    Privileged(Op, Insn),
+    /// An instruction this interpreter doesn't execute.
     Unsupported(Op, Insn),
 }
 
