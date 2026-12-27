@@ -1,0 +1,13 @@
+[package]
+name = "volamos-ppc"
+# Not published and not part of a release's version, so not in
+# release-please-config.json: it stays at 0.0.0.
+version = "0.0.0"
+publish = false
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "User-mode 32-bit PowerPC interpreter for volamos"
+
+[dependencies]
