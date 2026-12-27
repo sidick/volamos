@@ -1,7 +1,7 @@
 //! What each instruction does: PEM chapter 8, under the mnemonic in question.
 
 use crate::decode::{Insn, Op};
-use crate::{PpcState, Stop, XER_CA, XER_MASK, XER_OV, XER_SO};
+use crate::{Bus, CACHE_BLOCK, PpcState, Stop, XER_CA, XER_MASK, XER_OV, XER_SO};
 
 /// `BO` bits (PEM 4.2.4.2, table 4-20), as values of the 5-bit field: don't
 /// look at the condition; the condition wanted; don't touch CTR; whether CTR
@@ -15,6 +15,12 @@ const BO_CTR_ZERO: usize = 0b00010;
 const SPR_XER: u32 = 1;
 const SPR_LR: u32 = 8;
 const SPR_CTR: u32 = 9;
+/// The time base's halves, by `mftb`'s numbers. `mfspr` has them too: the
+/// manual warns that processors may not tell the two apart (PEM, mftb), and
+/// LLVM's assembler writes `mfspr` for a 750.
+const SPR_TBL: u32 = 268;
+const SPR_TBU: u32 = 269;
+const SPR_PVR: u32 = 287;
 
 /// A rotate instruction's mask: ones from bit `mb` to bit `me`, around the end
 /// of the word if `mb` is the later.
@@ -138,15 +144,124 @@ impl PpcState {
         ctr_ok && condition_ok
     }
 
-    /// Executes `insn`, which is an `op`, and moves `pc` on. On `Err` nothing
-    /// has changed.
+    /// A load into rD of what `read` finds at `ea`. With `UPDATE`, `ea` goes
+    /// into rA, which must then be neither r0 nor rD (an invalid form: which
+    /// of the two values would it get?).
     #[inline]
-    pub(crate) fn execute(&mut self, op: Op, insn: Insn) -> Result<(), Stop> {
+    fn load<const UPDATE: bool>(
+        &mut self,
+        insn: Insn,
+        ea: u32,
+        read: impl FnOnce(u32) -> Option<u32>,
+    ) -> Result<(), Stop> {
+        if UPDATE && (insn.a() == 0 || insn.a() == insn.d()) {
+            return Err(Stop::Illegal(insn));
+        }
+        let value = read(ea).ok_or(Stop::BadAccess {
+            addr: ea,
+            write: false,
+        })?;
+        if UPDATE {
+            self.gpr[insn.a()] = ea;
+        }
+        self.gpr[insn.d()] = value;
+        Ok(())
+    }
+
+    /// A store of rS by `write` at `ea`, with `UPDATE` as for [`Self::load`],
+    /// but that rA may be rS: the old value is stored.
+    #[inline]
+    fn store<const UPDATE: bool>(
+        &mut self,
+        insn: Insn,
+        ea: u32,
+        write: impl FnOnce(u32, u32) -> Option<()>,
+    ) -> Result<(), Stop> {
+        if UPDATE && insn.a() == 0 {
+            return Err(Stop::Illegal(insn));
+        }
+        write(ea, self.gpr[insn.d()]).ok_or(Stop::BadAccess {
+            addr: ea,
+            write: true,
+        })?;
+        if UPDATE {
+            self.gpr[insn.a()] = ea;
+        }
+        Ok(())
+    }
+
+    /// `lswi`, `lswx`: `count` bytes into the registers from rD, going on
+    /// from r31 to r0, with zeros in what is left of the last.
+    fn load_string<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        insn: Insn,
+        ea: u32,
+        count: u32,
+    ) -> Result<(), Stop> {
+        let mut gpr = self.gpr;
+        for i in 0..count {
+            let addr = ea.wrapping_add(i);
+            let byte = bus
+                .read8(addr)
+                .ok_or(Stop::BadAccess { addr, write: false })?;
+            let register = &mut gpr[(insn.d() + i as usize / 4) % 32];
+            if i % 4 == 0 {
+                *register = 0;
+            }
+            *register |= u32::from(byte) << (24 - 8 * (i % 4));
+        }
+        self.gpr = gpr;
+        Ok(())
+    }
+
+    /// `stswi`, `stswx`: the reverse.
+    fn store_string<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        insn: Insn,
+        ea: u32,
+        count: u32,
+    ) -> Result<(), Stop> {
+        for i in 0..count {
+            let addr = ea.wrapping_add(i);
+            let register = self.gpr[(insn.d() + i as usize / 4) % 32];
+            bus.write8(addr, (register >> (24 - 8 * (i % 4))) as u8)
+                .ok_or(Stop::BadAccess { addr, write: true })?;
+        }
+        Ok(())
+    }
+
+    /// `tw`, `twi`: whether `a` and `b` are in one of the relations `TO` asks
+    /// for.
+    #[inline]
+    fn trap_condition(insn: Insn, a: u32, b: u32) -> bool {
+        let relations = [
+            (a as i32) < (b as i32),
+            (a as i32) > (b as i32),
+            a == b,
+            a < b,
+            a > b,
+        ];
+        relations
+            .iter()
+            .enumerate()
+            .any(|(bit, &holds)| holds && insn.d() & (0b10000 >> bit) != 0)
+    }
+
+    /// Executes `insn`, which is an `op`, and moves `pc` on. On `Err` no
+    /// register has changed.
+    #[inline]
+    pub(crate) fn execute<B: Bus>(&mut self, bus: &mut B, op: Op, insn: Insn) -> Result<(), Stop> {
         let (d, a, b) = (insn.d(), insn.a(), insn.b());
         let (ra, rb) = (self.gpr[a], self.gpr[b]);
         // The logical, rotate and shift instructions go from rS to rA.
         let rs = self.gpr[d];
         let ca = self.xer & XER_CA != 0;
+        // What a load or store addresses, by its form: rA and a displacement,
+        // or rA and rB.
+        let ea_d = self.a_or_zero(insn).wrapping_add(insn.simm());
+        let ea_x = self.a_or_zero(insn).wrapping_add(rb);
         let next = self.pc.wrapping_add(4);
         let mut target = next;
 
@@ -283,6 +398,9 @@ impl PpcState {
                     SPR_XER => self.xer,
                     SPR_LR => self.lr,
                     SPR_CTR => self.ctr,
+                    SPR_TBL => bus.time_base() as u32,
+                    SPR_TBU => (bus.time_base() >> 32) as u32,
+                    SPR_PVR => self.pvr,
                     _ => return Err(Stop::Unsupported(op, insn)),
                 }
             }
@@ -292,6 +410,139 @@ impl PpcState {
                 SPR_CTR => self.ctr = rs,
                 _ => return Err(Stop::Unsupported(op, insn)),
             },
+
+            Op::Mftb => {
+                self.gpr[d] = match insn.spr() {
+                    SPR_TBL => bus.time_base() as u32,
+                    SPR_TBU => (bus.time_base() >> 32) as u32,
+                    _ => return Err(Stop::Illegal(insn)),
+                }
+            }
+
+            Op::Lwz => self.load::<false>(insn, ea_d, |ea| bus.read32(ea))?,
+            Op::Lwzu => self.load::<true>(insn, ea_d, |ea| bus.read32(ea))?,
+            Op::Lwzx => self.load::<false>(insn, ea_x, |ea| bus.read32(ea))?,
+            Op::Lwzux => self.load::<true>(insn, ea_x, |ea| bus.read32(ea))?,
+            Op::Lbz => self.load::<false>(insn, ea_d, |ea| bus.read8(ea).map(u32::from))?,
+            Op::Lbzu => self.load::<true>(insn, ea_d, |ea| bus.read8(ea).map(u32::from))?,
+            Op::Lbzx => self.load::<false>(insn, ea_x, |ea| bus.read8(ea).map(u32::from))?,
+            Op::Lbzux => self.load::<true>(insn, ea_x, |ea| bus.read8(ea).map(u32::from))?,
+            Op::Lhz => self.load::<false>(insn, ea_d, |ea| bus.read16(ea).map(u32::from))?,
+            Op::Lhzu => self.load::<true>(insn, ea_d, |ea| bus.read16(ea).map(u32::from))?,
+            Op::Lhzx => self.load::<false>(insn, ea_x, |ea| bus.read16(ea).map(u32::from))?,
+            Op::Lhzux => self.load::<true>(insn, ea_x, |ea| bus.read16(ea).map(u32::from))?,
+            Op::Lha => self.load::<false>(insn, ea_d, |ea| {
+                bus.read16(ea).map(|half| half as i16 as u32)
+            })?,
+            Op::Lhau => self.load::<true>(insn, ea_d, |ea| {
+                bus.read16(ea).map(|half| half as i16 as u32)
+            })?,
+            Op::Lhax => self.load::<false>(insn, ea_x, |ea| {
+                bus.read16(ea).map(|half| half as i16 as u32)
+            })?,
+            Op::Lhaux => self.load::<true>(insn, ea_x, |ea| {
+                bus.read16(ea).map(|half| half as i16 as u32)
+            })?,
+
+            Op::Stw => self.store::<false>(insn, ea_d, |ea, value| bus.write32(ea, value))?,
+            Op::Stwu => self.store::<true>(insn, ea_d, |ea, value| bus.write32(ea, value))?,
+            Op::Stwx => self.store::<false>(insn, ea_x, |ea, value| bus.write32(ea, value))?,
+            Op::Stwux => self.store::<true>(insn, ea_x, |ea, value| bus.write32(ea, value))?,
+            Op::Stb => self.store::<false>(insn, ea_d, |ea, value| bus.write8(ea, value as u8))?,
+            Op::Stbu => self.store::<true>(insn, ea_d, |ea, value| bus.write8(ea, value as u8))?,
+            Op::Stbx => self.store::<false>(insn, ea_x, |ea, value| bus.write8(ea, value as u8))?,
+            Op::Stbux => self.store::<true>(insn, ea_x, |ea, value| bus.write8(ea, value as u8))?,
+            Op::Sth => {
+                self.store::<false>(insn, ea_d, |ea, value| bus.write16(ea, value as u16))?
+            }
+            Op::Sthu => {
+                self.store::<true>(insn, ea_d, |ea, value| bus.write16(ea, value as u16))?
+            }
+            Op::Sthx => {
+                self.store::<false>(insn, ea_x, |ea, value| bus.write16(ea, value as u16))?
+            }
+            Op::Sthux => {
+                self.store::<true>(insn, ea_x, |ea, value| bus.write16(ea, value as u16))?
+            }
+
+            Op::Lwbrx => {
+                self.load::<false>(insn, ea_x, |ea| bus.read32(ea).map(u32::swap_bytes))?;
+            }
+            Op::Lhbrx => self.load::<false>(insn, ea_x, |ea| {
+                bus.read16(ea).map(|half| u32::from(half.swap_bytes()))
+            })?,
+            Op::Stwbrx => {
+                self.store::<false>(insn, ea_x, |ea, value| bus.write32(ea, value.swap_bytes()))?;
+            }
+            Op::Sthbrx => self.store::<false>(insn, ea_x, |ea, value| {
+                bus.write16(ea, (value as u16).swap_bytes())
+            })?,
+
+            // rA among the registers loaded is an invalid form, but has one
+            // sensible meaning: the address is that from before.
+            Op::Lmw => {
+                let mut gpr = self.gpr;
+                for (i, register) in gpr[d..].iter_mut().enumerate() {
+                    let addr = ea_d.wrapping_add(4 * i as u32);
+                    *register = bus
+                        .read32(addr)
+                        .ok_or(Stop::BadAccess { addr, write: false })?;
+                }
+                self.gpr = gpr;
+            }
+            Op::Stmw => {
+                for (i, &register) in self.gpr[d..].iter().enumerate() {
+                    let addr = ea_d.wrapping_add(4 * i as u32);
+                    bus.write32(addr, register)
+                        .ok_or(Stop::BadAccess { addr, write: true })?;
+                }
+            }
+            Op::Lswi | Op::Stswi => {
+                let count = if b == 0 { 32 } else { b as u32 };
+                match op {
+                    Op::Lswi => self.load_string(bus, insn, self.a_or_zero(insn), count)?,
+                    _ => self.store_string(bus, insn, self.a_or_zero(insn), count)?,
+                }
+            }
+            Op::Lswx => self.load_string(bus, insn, ea_x, self.xer & 0x7F)?,
+            Op::Stswx => self.store_string(bus, insn, ea_x, self.xer & 0x7F)?,
+
+            Op::Lwarx | Op::Stwcx if ea_x & 3 != 0 => {
+                return Err(Stop::Alignment { addr: ea_x });
+            }
+            Op::Lwarx => {
+                self.load::<false>(insn, ea_x, |ea| bus.read32(ea))?;
+                self.reservation = Some(ea_x);
+            }
+            // With a reservation for another address, whether it stores is
+            // undefined; here it does not.
+            Op::Stwcx => {
+                let reserved = self.reservation == Some(ea_x);
+                if reserved {
+                    self.store::<false>(insn, ea_x, |ea, value| bus.write32(ea, value))?;
+                }
+                self.reservation = None;
+                let so = u32::from(self.xer & XER_SO != 0);
+                self.set_cr_field(0, u32::from(reserved) << 1 | so);
+            }
+            // The other cache instructions change no memory, and there is
+            // nothing to put in order.
+            Op::Dcbz => {
+                let block = ea_x & !(CACHE_BLOCK - 1);
+                for addr in (block..=block | (CACHE_BLOCK - 1)).step_by(4) {
+                    bus.write32(addr, 0)
+                        .ok_or(Stop::BadAccess { addr, write: true })?;
+                }
+            }
+            Op::Dcbst | Op::Dcbf | Op::Dcbt | Op::Dcbtst | Op::Dcba | Op::Icbi => {}
+            Op::Sync | Op::Isync | Op::Eieio => {}
+
+            Op::Sc => return Err(Stop::SystemCall),
+            Op::Tw if Self::trap_condition(insn, ra, rb) => return Err(Stop::Trap(insn)),
+            Op::Twi if Self::trap_condition(insn, ra, insn.simm()) => {
+                return Err(Stop::Trap(insn));
+            }
+            Op::Tw | Op::Twi => {}
 
             Op::B => {
                 let base = if insn.aa() { 0 } else { self.pc };

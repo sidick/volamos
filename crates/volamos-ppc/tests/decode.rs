@@ -1,9 +1,8 @@
-//! What the vectors, which execute every instruction in them, don't cover of
-//! the decoder.
+//! The decoder, by name: also for the instructions that no vector executes.
 
 use volamos_ppc::{Insn, decode};
 
-/// One or two of each instruction the interpreter does not execute yet, as
+/// One or two of each instruction outside `vectors/integer.txt`, as
 /// LLVM assembles them for a 750, and at the end by the manual (PEM A.2) what
 /// it has no or another word for. The floating-point ones are the ones to get
 /// wrong: some have an operand where others have opcode bits.
@@ -133,7 +132,7 @@ const WORDS: &[(u32, &str)] = &[
 ];
 
 #[test]
-fn names_the_instructions_it_does_not_execute() {
+fn names_the_instructions() {
     for &(word, name) in WORDS {
         assert_eq!(
             decode(Insn(word)).map(|op| op.name()),
