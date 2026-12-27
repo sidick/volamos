@@ -1002,6 +1002,12 @@ not interrupt the program. `fsqrt` works, as in Emu68, though a G3 or 604e has
 none, and the estimates (`fres`, `frsqrte`) are more exact than a real
 processor's.
 
+`--ppc` also gives the guest a `warp.library`, version 5.1, as PiStorm's library
+does: some programs, such as the WarpDT datatypes, open it to see that WarpOS is
+there. That is all it is for: a call to one of its functions stops the program
+with an error. It is used even if there is a `warp.library` in `LIBS:`, which
+would look for a PowerPC card.
+
 From 68k code:
 
 - `RunPPC`: with registers and stack arguments, `PPF_LINEAR`, and a library

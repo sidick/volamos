@@ -27,6 +27,18 @@
 //! it. The functions for PowerPC code start at -300. A 68k `jsr` to one, or to
 //! a call not implemented, traps as an unknown call and is named.
 
+//!
+//! # `warp.library`
+//!
+//! WarpOS's own hardware layer, which "is not documented because applications
+//! should always use the powerpc.library" (`WarpOS_english.guide`). Some look
+//! for it all the same, to see that WarpOS is there: the WarpDT datatypes open
+//! it, and give up without it. So PiStorm's library
+//! (`github.com/michalsc/powerpc.library`, commit `8785afb`) and the ones for
+//! Sonnet cards each add one that can only be opened and closed, and so does
+//! `--ppc`. A call to one of its functions stops the program with an error;
+//! PiStorm's return 0.
+
 use crate::cpu::{AddressRegister, Cpu, DataRegister};
 use crate::dispatch::{
     DOS_LIBRARY_BASE, DispatchError, EXEC_LIBRARY_BASE, HandlerContext, LibraryTable,
@@ -40,6 +52,14 @@ use crate::ppcrun::functions::messages;
 
 /// The library's name, for `OpenLibrary` and diagnostics.
 pub const POWERPC_LIBRARY: &str = "powerpc.library";
+
+/// See the module doc.
+pub const WARP_LIBRARY: &str = "warp.library";
+/// `lib_Version` and `lib_Revision` of it: WarpUP 5.1's (its id string is
+/// `WARP 5.1 (7.2.2001)`) and PiStorm's.
+pub(crate) const WARP_VERSION: (u16, u16) = (5, 1);
+/// Its deepest vector's distance from its base.
+pub(crate) const WARP_JUMP_TABLE_SIZE: u16 = 414;
 
 /// `CPUF_604E` (`powerpc/powerpc.h`).
 const CPUF_604E: u32 = 1 << 16;
@@ -492,5 +512,44 @@ mod tests {
             RuntimeError::Dispatch(DispatchError::UnknownCall { .. })
         ));
         assert!(err.to_string().contains("powerpc.library/Run68K"), "{err}");
+    }
+
+    /// Opens `warp.library` with `version` and runs `words` with it in `a6`.
+    fn with_warp_library(version: u16, words: &[u16]) -> Runtime<M68kCpu> {
+        let name = 0x1_8000;
+        let mut full = vec![0x2C78, 4]; // movea.l 4.w,a6
+        full.extend(set_a(1, name));
+        full.push(0x7000 | version); // moveq #version,d0
+        full.extend(call(-552)); // OpenLibrary
+        full.push(0x2C40); // movea.l d0,a6
+        full.extend(words);
+        let mut rt = program(Personality::EMU68, 15, &full);
+        crate::guestmem::write_c_string(rt.memory_mut(), name, WARP_LIBRARY.as_bytes());
+        rt
+    }
+
+    #[test]
+    fn warp_library_opens_as_version_5_1() {
+        let mut rt = with_warp_library(5, &[0x200E, RTS]); // move.l a6,d0
+        let base = run(&mut rt);
+        assert_ne!(base, 0);
+        assert_eq!(rt.memory().read_u32(base + 20), 5 << 16 | 1);
+        let id = read_c_string(rt.memory(), rt.memory().read_u32(base + 24));
+        assert_eq!(id, b"warp.library 5.1 (volamos)\r\n");
+        assert!(crate::execlib::sum_library_impl(rt.memory_mut(), base));
+
+        assert_eq!(run(&mut with_warp_library(6, &[0x200E, RTS])), 0);
+    }
+
+    #[test]
+    fn a_call_of_warp_library_is_an_error_that_names_it() {
+        for lvo in [-30, -414] {
+            let words = [&call(lvo)[..], &[RTS]].concat();
+            let err = with_warp_library(5, &words)
+                .run(&mut Vec::new(), None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&format!("warp.library({lvo})")), "{err}");
+        }
     }
 }

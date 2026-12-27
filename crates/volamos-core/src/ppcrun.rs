@@ -2159,6 +2159,32 @@ mod tests {
         assert!(!rt_runs(&rt));
     }
 
+    /// WarpOS programs count loops in CTR around `Run68K`, though the ABI has
+    /// it as volatile (PiStorm's library, commit `8e7c69f`, on WarpRace).
+    #[test]
+    fn run_68k_keeps_ctr() {
+        let mut rt = runtime(&[&run_ppc(ARGS)[..], &[RTS]].concat(), |mem| {
+            let code = [
+                &PROLOGUE()[..],
+                &[addi(9, 0, 3), mtctr(9)],
+                // next: Run68K, through LR
+                &load(4, SECOND_ARGS),
+                &[mr(3, 31), lwz(0, -300 + 2, 31), mtlr(0), 0x4E80_0021], // blrl
+                &[0x4200_0000 | (-24i32 as u32 & 0xFFFC)],                // bdnz next
+                &EPILOGUE(),
+            ]
+            .concat();
+            longs(mem, CODE_PPC, &code);
+            longs(mem, ARGS, &[CODE_PPC]);
+            // addq.l #1,DATA
+            let count = [0x52B9, (DATA >> 16) as u16, DATA as u16, RTS];
+            words_68k(mem, SECOND_68K, &count);
+            longs(mem, SECOND_ARGS, &[SECOND_68K]);
+        });
+        run(&mut rt);
+        assert_eq!(rt.memory().read_u32(DATA), 3);
+    }
+
     fn rt_runs(rt: &Runtime<M68kCpu>) -> bool {
         rt.powerpc().tasks.values().any(PpcTask::runs)
     }
