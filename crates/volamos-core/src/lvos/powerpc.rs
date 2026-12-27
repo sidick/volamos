@@ -687,7 +687,8 @@ pub static POWERPC_LVOS: &[LvoEntry] = &[
 ///
 /// The numbers are those of `powerpc_lib.fd`, but for `CreateMsgPortPPC` and
 /// `LockTaskList`, which have none in the autodoc; the results are those of
-/// `clib/powerpc_protos.h` and, for what isn't in there, of the autodoc.
+/// `clib/powerpc_protos.h` and, for what isn't in there, of the autodoc, which
+/// is also right about the status of `AddSemaphorePPC`.
 pub fn ppc_signature(name: &str) -> Option<(usize, bool)> {
     Some(match name {
         "UnLockTaskList" | "SetExcMMU" | "ClearExcMMU" | "FreeAllMem" | "CauseInterrupt"
@@ -695,7 +696,6 @@ pub fn ppc_signature(name: &str) -> Option<(usize, bool)> {
         "Super" | "CreateMsgPortPPC" | "LockTaskList" | "IsExceptionMode" => (0, true),
         "DeleteTaskPPC"
         | "FreeSemaphorePPC"
-        | "AddSemaphorePPC"
         | "RemSemaphorePPC"
         | "ObtainSemaphorePPC"
         | "ReleaseSemaphorePPC"
@@ -719,7 +719,8 @@ pub fn ppc_signature(name: &str) -> Option<(usize, bool)> {
         | "NewListPPC"
         | "ObtainSemaphoreSharedPPC"
         | "DeletePoolPPC" => (1, false),
-        "ChangeStack"
+        "AddSemaphorePPC"
+        | "ChangeStack"
         | "Run68K"
         | "WaitFor68K"
         | "Run68KLowLevel"
@@ -792,6 +793,14 @@ mod tests {
                 "{}",
                 entry.name
             );
+        }
+        for (name, signature) in [
+            ("AddSemaphorePPC", (1, true)),
+            ("ChangeStack", (1, true)),
+            ("ObtainSemaphorePPC", (1, false)),
+            ("AllocPooledPPC", (2, true)),
+        ] {
+            assert_eq!(ppc_signature(name), Some(signature), "{name}");
         }
     }
 }
