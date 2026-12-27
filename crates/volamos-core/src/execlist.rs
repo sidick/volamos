@@ -457,41 +457,49 @@ pub(crate) fn find_name_impl<M: AddressSpace>(mem: &M, list: u32, name: &[u8]) -
     0
 }
 
-fn add_head_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn add_head_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let list = ctx.cpu.address_register(AddressRegister(0));
     let node = ctx.cpu.address_register(AddressRegister(1));
     add_head_impl(ctx.mem, list, node);
     Ok(())
 }
 
-fn add_tail_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn add_tail_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let list = ctx.cpu.address_register(AddressRegister(0));
     let node = ctx.cpu.address_register(AddressRegister(1));
     add_tail_impl(ctx.mem, list, node);
     Ok(())
 }
 
-fn remove_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn remove_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let node = ctx.cpu.address_register(AddressRegister(1));
     remove_impl(ctx.mem, node);
     Ok(())
 }
 
-fn rem_head_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn rem_head_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let list = ctx.cpu.address_register(AddressRegister(0));
     let node = rem_head_impl(ctx.mem, list);
     ctx.cpu.set_data_register(DataRegister(0), node);
     Ok(())
 }
 
-fn rem_tail_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn rem_tail_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let list = ctx.cpu.address_register(AddressRegister(0));
     let node = rem_tail_impl(ctx.mem, list);
     ctx.cpu.set_data_register(DataRegister(0), node);
     Ok(())
 }
 
-fn insert_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn insert_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let list = ctx.cpu.address_register(AddressRegister(0));
     let node = ctx.cpu.address_register(AddressRegister(1));
     let pred = ctx.cpu.address_register(AddressRegister(2));
@@ -499,14 +507,18 @@ fn insert_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
     Ok(())
 }
 
-fn enqueue_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn enqueue_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let list = ctx.cpu.address_register(AddressRegister(0));
     let node = ctx.cpu.address_register(AddressRegister(1));
     enqueue_impl(ctx.mem, list, node);
     Ok(())
 }
 
-fn find_name_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn find_name_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let list = ctx.cpu.address_register(AddressRegister(0));
     let name_ptr = ctx.cpu.address_register(AddressRegister(1));
     let name = read_c_string(ctx.mem, name_ptr);

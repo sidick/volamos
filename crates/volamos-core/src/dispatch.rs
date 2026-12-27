@@ -4600,9 +4600,9 @@ impl<C: Cpu + 'static> Runtime<C> {
             "{POWERPC_LIBRARY} {}.{} (volamos)\r\n",
             personality.version, personality.revision
         );
-        // The addresses PowerPC code calls, 4 bytes each, then the id string.
+        // `PpcRuntime`'s own memory, then the id string.
         let stubs = PPCBASE_SIZE;
-        let id_string = stubs + crate::ppcrun::stub_bytes();
+        let id_string = stubs + crate::ppcrun::guest_bytes();
         let size = NEGATIVE_SIZE + id_string + id.len() as u32 + 1;
         let block = self
             .heap
@@ -4629,7 +4629,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             .write_u16(base + LIB_REVISION_OFFSET, personality.revision);
         crate::powerpc::write_ppcbase_fields(&mut self.mem, base);
         self.ppc
-            .enable(&mut self.mem, base, base + stubs, personality.pvr);
+            .enable(&mut self.mem, base, base + stubs, personality);
         self.ppc_calls = crate::ppcrun::ppc_calls();
         let id_string = base + id_string;
         crate::guestmem::write_c_string(&mut self.mem, id_string, id.as_bytes());
@@ -6806,6 +6806,9 @@ impl<C: Cpu + 'static> Runtime<C> {
                 return Err(RuntimeError::UnexpectedStop { reason, pc });
             }
         };
+        if self.host_break_folding {
+            exectask::fold_pending_host_break(&mut self.mem, &mut self.tasks);
+        }
         let call = self.ppc_calls[index];
         let (stub, _) = self.ppc.location(self.task);
         self.ppc.return_to_caller(self.task);

@@ -1024,6 +1024,30 @@ From PowerPC code:
   ([`--fpu`](CLI-Reference.md#-fpu-no-fpu)). Not `PPF_ASYNC`.
 - `FindTaskPPC`: the caller's own task or one by name. `tp_Msgport` and the
   times in the structure are 0.
+- `SetSignalPPC`: sees a Ctrl-C too.
+- `ChangeStack`: moves the frames in use to a larger stack. The old one stays
+  until the task ends.
+- `LockTaskList`/`UnLockTaskList`: a list of the PowerPC tasks, but nothing is
+  locked.
+- `AllocVecPPC`, `FreeVecPPC`, `FreeAllMem`, `CreatePoolPPC`, `DeletePoolPPC`,
+  `AllocPooledPPC`, `FreePooledPPC`: what a task leaves is freed when it ends.
+  The cache, protection and `MEMF_BAT` flags change nothing. Freeing what isn't
+  a block of that kind stops the program, and so does a wrong size for
+  `FreePooledPPC`, though 0 stands for the right one.
+- Lists (`InsertPPC`, `AddHeadPPC`, `AddTailPPC`, `RemovePPC`, `RemHeadPPC`,
+  `RemTailPPC`, `EnqueuePPC`, `FindNamePPC`, `NewListPPC`), tags
+  (`FindTagItemPPC`, `GetTagDataPPC`, `NextTagItemPPC`), time (`GetSysTimePPC`,
+  `AddTimePPC`, `SubTimePPC`, `CmpTimePPC`) and `CopyMemPPC`: as the 68k
+  functions they mirror.
+- `GetInfo`: the CPU of `GetCPU`, a bus of 100 MHz, 0 for the CPU's clock, both
+  caches on, no page table. `GetHALInfo`: no alignment exceptions.
+- `RawDoFmtPPC`, with a PowerPC procedure, a buffer or neither, and `SPrintF`,
+  to stderr.
+- `SetCache`, `ChangeMMU`, `SetExcMMU`, `ClearExcMMU`: accepted, and change
+  nothing.
+
+Tasks of their own, waiting for signals, semaphores, messages and exceptions
+are still missing.
 
 ## timer.device
 

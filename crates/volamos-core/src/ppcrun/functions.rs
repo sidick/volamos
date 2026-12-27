@@ -1,0 +1,1383 @@
+//! The functions of `powerpc.library` that PowerPC code calls, but for
+//! `Run68K` (issue #709): memory, lists, tags, time, information about the
+//! processor and the task's own state.
+//!
+//! # Mirrors
+//!
+//! The autodoc says of many that they are "the mirror function of" one in a
+//! 68k library. Those are that library's own handler
+//! ([`Function::Mirror`]), which finds its arguments in the 68k registers and
+//! leaves them as they were: the 68k side waits in a `RunPPC` meanwhile.
+//!
+//! # Memory
+//!
+//! What a task allocates here is its own: `FreeAllMem` frees it, and so does
+//! the task's end. So these blocks are not exec's, whose pools don't know what
+//! is in them; [`PpcRuntime`] has a list of its own.
+//!
+//! Which mode the caches use for a block, which other tasks may use it and
+//! where the MMU has it (`MEMF_CACHEOFF` and the others in
+//! `powerpc/memoryPPC.h`) make no difference here, nor does the MMU setup.
+//!
+//! # Ground truth
+//!
+//! `powerpc.doc`, `powerpc/*.h` and `powerpc/*.i`, as for [`super`].
+//! `ChangeStack` is not in the autodoc: its results are in
+//! `powerpc/tasksPPC.h`, and what it moves is as PiStorm's library has it.
+
+use std::io::Write as _;
+
+use super::{
+    CALL_FRAME, FRAME_ALIGN, Frame, PpcHandler, PpcRuntime, create_stack, failed, move_signals,
+};
+use crate::cpu::{AddressRegister, Cpu, DataRegister};
+use crate::dispatch::{DispatchError, HandlerContext};
+use crate::execfmt::render_format;
+use crate::execlist::{self, LN_NAME, init_list_header};
+use crate::execmem::{alloc_aligned_block, copy_mem_handler, copy_unread, free_aligned_block};
+use crate::exectask::{self, TC_SIGRECVD};
+use crate::guestmem::read_c_string;
+use crate::lvos::ArgReg;
+use crate::memory::AddressSpace;
+use crate::powerpc::serial_text;
+use crate::sanitize::PoisonReason;
+use crate::utility::{self, next_tag_item_impl};
+
+/// How a function is done.
+pub(super) enum Function<C: Cpu> {
+    /// By a handler that knows it is called from PowerPC code.
+    Own(PpcHandler<C>),
+    /// By a 68k handler, with `r4` and up in these registers and `D0` for the
+    /// result.
+    Mirror(PpcHandler<C>, &'static [ArgReg]),
+}
+
+impl<C: Cpu> Clone for Function<C> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<C: Cpu> Copy for Function<C> {}
+
+impl<C: Cpu> Function<C> {
+    pub(super) fn call(
+        self,
+        ctx: &mut HandlerContext<'_, C>,
+        name: &str,
+        lvo: i32,
+    ) -> Result<(), DispatchError> {
+        let (handler, registers) = match self {
+            Self::Own(handler) => return handler(ctx),
+            Self::Mirror(handler, registers) => (handler, registers),
+        };
+        let d: [u32; 8] = std::array::from_fn(|n| ctx.cpu.data_register(DataRegister(n as u8)));
+        let a: [u32; 7] =
+            std::array::from_fn(|n| ctx.cpu.address_register(AddressRegister(n as u8)));
+        for (n, register) in registers.iter().enumerate() {
+            let value = argument(ctx, n);
+            match *register {
+                ArgReg::D(d) => ctx.cpu.set_data_register(d, value),
+                ArgReg::A(a) => ctx.cpu.set_address_register(a, value),
+            }
+        }
+        let done = handler(ctx);
+        let result = ctx.cpu.data_register(DataRegister(0));
+        for (n, value) in (0..).zip(d) {
+            ctx.cpu.set_data_register(DataRegister(n), value);
+        }
+        for (n, value) in (0..).zip(a) {
+            ctx.cpu.set_address_register(AddressRegister(n), value);
+        }
+        answer(ctx, result);
+        done.map_err(|error| match error {
+            DispatchError::HandlerFailed { message, .. } => failed(name, lvo, message),
+            other => other,
+        })
+    }
+}
+
+/// Argument `n` of the function called: the library is before the first.
+fn argument<C: Cpu>(ctx: &mut HandlerContext<'_, C>, n: usize) -> u32 {
+    let task = ctx.current_task;
+    ctx.ppc.state(task).gpr[4 + n]
+}
+
+/// Sets the result of the function called.
+fn answer<C: Cpu>(ctx: &mut HandlerContext<'_, C>, value: u32) {
+    let task = ctx.current_task;
+    ctx.ppc.state(task).gpr[3] = value;
+}
+
+/// What does the function called `name`, if this library has it.
+pub(super) fn function<C: Cpu + 'static>(name: &str) -> Option<Function<C>> {
+    const D0: ArgReg = ArgReg::D(DataRegister(0));
+    const D1: ArgReg = ArgReg::D(DataRegister(1));
+    const A0: ArgReg = ArgReg::A(AddressRegister(0));
+    const A1: ArgReg = ArgReg::A(AddressRegister(1));
+    const A2: ArgReg = ArgReg::A(AddressRegister(2));
+    use Function::{Mirror, Own};
+    Some(match name {
+        "Run68K" => Own(super::run_68k_handler),
+        "FindTaskPPC" => Own(find_task_ppc),
+        "SetSignalPPC" => Own(set_signal_ppc),
+        "ChangeStack" => Own(change_stack),
+        "LockTaskList" => Own(lock_task_list),
+
+        "AllocVecPPC" => Own(alloc_vec_ppc),
+        "FreeVecPPC" => Own(free_vec_ppc),
+        "FreeAllMem" => Own(free_all_mem),
+        "CreatePoolPPC" => Own(create_pool_ppc),
+        "DeletePoolPPC" => Own(delete_pool_ppc),
+        "AllocPooledPPC" => Own(alloc_pooled_ppc),
+        "FreePooledPPC" => Own(free_pooled_ppc),
+        "CopyMemPPC" => Mirror(copy_mem_handler, &[A0, A1, D0]),
+
+        "InsertPPC" => Mirror(execlist::insert_handler, &[A0, A1, A2]),
+        "AddHeadPPC" => Mirror(execlist::add_head_handler, &[A0, A1]),
+        "AddTailPPC" => Mirror(execlist::add_tail_handler, &[A0, A1]),
+        "RemovePPC" => Mirror(execlist::remove_handler, &[A1]),
+        "RemHeadPPC" => Mirror(execlist::rem_head_handler, &[A0]),
+        "RemTailPPC" => Mirror(execlist::rem_tail_handler, &[A0]),
+        "EnqueuePPC" => Mirror(execlist::enqueue_handler, &[A0, A1]),
+        "FindNamePPC" => Mirror(execlist::find_name_handler, &[A0, A1]),
+        "NewListPPC" => Own(new_list_ppc),
+
+        "FindTagItemPPC" => Mirror(utility::find_tag_item_handler, &[D0, A0]),
+        "GetTagDataPPC" => Mirror(utility::get_tag_data_handler, &[D0, D1, A0]),
+        "NextTagItemPPC" => Mirror(utility::next_tag_item_handler, &[A0]),
+
+        // "This time is NOT absolute": here it is timer.device's, all the same.
+        "GetSysTimePPC" => Mirror(exectask::get_sys_time_handler, &[A0]),
+        "AddTimePPC" => Mirror(exectask::add_time_handler, &[A0, A1]),
+        "SubTimePPC" => Mirror(exectask::sub_time_handler, &[A0, A1]),
+        "CmpTimePPC" => Mirror(exectask::cmp_time_handler, &[A0, A1]),
+
+        "GetInfo" => Own(get_info),
+        "GetHALInfo" => Own(get_hal_info),
+        "SPrintF" => Own(sprintf),
+        "RawDoFmtPPC" => Own(raw_do_fmt_ppc),
+
+        // PowerPC code sees memory as it is, without caches or an MMU.
+        // `LockTaskList` takes no lock to give back.
+        "SetCache" | "ChangeMMU" | "SetExcMMU" | "ClearExcMMU" | "UnLockTaskList" => {
+            Own(|_| Ok(()))
+        }
+        _ => return None,
+    })
+}
+
+// --- The task ---
+
+/// `FindTaskPPC` (LVO -348: `r4` = name). `r3` = the `struct TaskPPC` with
+/// that name, or 0; for `NULL` the caller's own. Case matters, as in exec's
+/// `FindTask`, which it "is the mirror function of".
+///
+/// `tp_Msgport` and the times in the structure are 0: nothing sets them yet.
+fn find_task_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let task = ctx.current_task;
+    let name = argument(ctx, 0);
+    let found = if name == 0 {
+        ctx.ppc.pair(task).task_ppc
+    } else {
+        let name = read_c_string(ctx.mem, name);
+        ctx.ppc
+            .tasks
+            .values()
+            .map(|pair| pair.task_ppc)
+            .find(|&t| read_c_string(ctx.mem, ctx.mem.read_u32(t + LN_NAME)) == name)
+            .unwrap_or(0)
+    };
+    answer(ctx, found);
+    Ok(())
+}
+
+/// `SetSignalPPC` (LVO -480: `r4` = new signals, `r5` = mask). `r3` = the
+/// signals before. "It's possible to check for the system signals (i.e.
+/// CTRL_C)": one that came for the 68k side since it waits is passed on first.
+fn set_signal_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let task = ctx.current_task;
+    let (signals, mask) = (argument(ctx, 0), argument(ctx, 1));
+    let task_ppc = ctx.ppc.pair(task).task_ppc;
+    move_signals(ctx.mem, task, task_ppc);
+    let old = ctx.mem.read_u32(task_ppc + TC_SIGRECVD);
+    ctx.mem
+        .write_u32(task_ppc + TC_SIGRECVD, old & !mask | signals & mask);
+    answer(ctx, old);
+    Ok(())
+}
+
+/// `CHSTACK_SUCCESS` (`powerpc/tasksPPC.h`).
+const CHSTACK_SUCCESS: u32 = -1i32 as u32;
+/// `CHSTACK_NOMEM`.
+const CHSTACK_NOMEM: u32 = 0;
+
+/// `ChangeStack` (LVO -558: `r4` = size). `r3` = [`CHSTACK_SUCCESS`], with the
+/// task on a stack of at least that size, or [`CHSTACK_NOMEM`].
+///
+/// The part in use is copied and its frames' links are set to the copy. A
+/// pointer to something on the stack still points to the old one, which stays
+/// until the task ends, or the `RunPPC` if it is a nested one. Code that has made a stack of its own can't be moved.
+fn change_stack<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let task = ctx.current_task;
+    let size = argument(ctx, 0);
+    let pair = ctx.ppc.pair(task);
+    let sp = pair.cpu.state.gpr[1];
+    let Some(stack) = pair.stack_at(sp) else {
+        answer(ctx, CHSTACK_NOMEM);
+        return Ok(());
+    };
+    if size <= stack.size {
+        answer(ctx, CHSTACK_SUCCESS);
+        return Ok(());
+    }
+    let old_end = stack.block.end;
+    let task_ppc = pair.task_ppc;
+    let Some(new) = create_stack(ctx, task_ppc, size) else {
+        answer(ctx, CHSTACK_NOMEM);
+        return Ok(());
+    };
+    let new_end = new.block.end;
+    let in_use = old_end - sp;
+    let new_sp = new_end - in_use;
+    copy_unread(ctx.mem, sp, new_sp, in_use);
+    // Each frame's first long is where the one before it starts, further up.
+    let mut frame = sp;
+    loop {
+        let at = new_end - (old_end - frame);
+        let caller = u32::from_be_bytes(std::array::from_fn(|i| ctx.mem.peek_u8(at + i as u32)));
+        if caller <= frame || caller > old_end - 4 {
+            break;
+        }
+        ctx.mem.write_u32(at, new_end - (old_end - caller));
+        frame = caller;
+    }
+    let pair = ctx.ppc.pair(task);
+    pair.stacks.push(new);
+    // The procedures it is called in go back to where their frames are now.
+    let moved = |at: u32| match (sp..=old_end).contains(&at) {
+        true => new_end - (old_end - at),
+        false => at,
+    };
+    for frame in pair.frames.iter_mut().rev() {
+        let Frame::PutCh(call) = frame else {
+            break;
+        };
+        call.frame = moved(call.frame);
+        call.sp = moved(call.sp);
+    }
+    pair.cpu.state.gpr[1] = new_sp;
+    answer(ctx, CHSTACK_SUCCESS);
+    Ok(())
+}
+
+/// `LockTaskList` (LVO -564). `r3` = the first `struct TaskPtr` of the list of
+/// PowerPC tasks, whose last has a node after it with no successor, as in any
+/// exec list.
+///
+/// Nothing is locked: another process can start or end its PowerPC side
+/// before `UnLockTaskList`, when this one is preempted.
+fn lock_task_list<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let first = ctx.mem.read_u32(ctx.ppc.task_list);
+    answer(ctx, first);
+    Ok(())
+}
+
+// --- Memory ---
+
+/// A block that PowerPC code has allocated.
+pub(super) struct Block {
+    /// The 68k task of its owner: for one from a pool, the pool's.
+    task: u32,
+    kind: Kind,
+}
+
+enum Kind {
+    /// From `AllocVecPPC`.
+    Vec,
+    /// The header of a pool, for blocks with these `MEMF_` attributes.
+    Pool(u32),
+    /// From `AllocPooledPPC`, in this pool and of this size, after a
+    /// [`POOLED_HEADER`].
+    Pooled(u32, u32),
+}
+
+impl PpcRuntime {
+    /// `block` is about to be freed by other means.
+    pub(crate) fn forget_block(&mut self, block: u32) {
+        self.blocks.remove(&block);
+    }
+}
+
+/// Alignment of a block: a cache line. Of `AllocVecPPC`'s, "The system may
+/// round this value up to a minimal alignment", as PiStorm's does.
+const BLOCK_ALIGN: u32 = 32;
+/// Bytes before a block of a pool, the last long of which is its size.
+///
+/// That is the real library's own business, but vbcc's `realloc` reads it
+/// there to know how much to copy, and with nothing there copies from what it
+/// finds instead. PiStorm's library also has 32 bytes, and in that long 32 more
+/// than the size.
+const POOLED_HEADER: u32 = 32;
+/// The `MEMF_` flags that are exec's. Those from bit 20 on are WarpOS's.
+const EXEC_MEMF: u32 = (1 << 20) - 1;
+
+fn allocate<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    size: u32,
+    attributes: u32,
+    align: u32,
+    kind: Kind,
+) -> u32 {
+    let Some(block) = alloc_aligned_block(ctx, size, attributes & EXEC_MEMF, align) else {
+        return 0;
+    };
+    let task = ctx.current_task;
+    ctx.ppc.blocks.insert(block, Block { task, kind });
+    block
+}
+
+/// Frees the blocks that `which` chooses.
+fn free_blocks<C: Cpu>(ctx: &mut HandlerContext<'_, C>, which: impl Fn(u32, &Block) -> bool) {
+    let blocks: Vec<u32> = ctx
+        .ppc
+        .blocks
+        .iter()
+        .filter(|&(&at, block)| which(at, block))
+        .map(|(&at, _)| at)
+        .collect();
+    for block in blocks {
+        free_block(ctx, block);
+    }
+}
+
+/// Frees `block`, if it is one.
+fn free_block<C: Cpu>(ctx: &mut HandlerContext<'_, C>, block: u32) {
+    match ctx.ppc.blocks.remove(&block).map(|block| block.kind) {
+        Some(Kind::Pooled(..)) => free_aligned_block(ctx, block - POOLED_HEADER),
+        Some(Kind::Vec | Kind::Pool(_)) => free_aligned_block(ctx, block),
+        None => false,
+    };
+}
+
+/// Frees all that `task` has allocated.
+pub(super) fn free_all<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32) {
+    free_blocks(ctx, |_, block| block.task == task);
+}
+
+/// `AllocVecPPC` (LVO -324: `r4` = size, `r5` = `MEMF_` attributes, `r6` =
+/// alignment, or 0). `r3` = the block, or 0.
+fn alloc_vec_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let (size, attributes, align) = (argument(ctx, 0), argument(ctx, 1), argument(ctx, 2));
+    let block = match align.max(BLOCK_ALIGN).checked_next_power_of_two() {
+        Some(align) => allocate(ctx, size, attributes, align, Kind::Vec),
+        None => 0,
+    };
+    answer(ctx, block);
+    Ok(())
+}
+
+/// `FreeVecPPC` (LVO -330: `r4` = a block from `AllocVecPPC`, or `NULL`).
+/// `r3` = `MEMERR_SUCCESS`, the only result there is: what is no such block
+/// stops the program.
+fn free_vec_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    const MEMERR_SUCCESS: u32 = 0;
+    let block = argument(ctx, 0);
+    if block != 0 {
+        match ctx.ppc.blocks.get(&block) {
+            Some(Block {
+                kind: Kind::Vec, ..
+            }) => free_block(ctx, block),
+            _ => {
+                let message = format!(
+                    "{block:#010x} is not a live AllocVecPPC block (never allocated, or already \
+                     freed)"
+                );
+                return Err(failed("FreeVecPPC", -330, message));
+            }
+        }
+    }
+    answer(ctx, MEMERR_SUCCESS);
+    Ok(())
+}
+
+/// `FreeAllMem` (LVO -654). "Frees all memory which was allocated by the
+/// calling task", pools too, with all that is in them.
+fn free_all_mem<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let task = ctx.current_task;
+    free_all(ctx, task);
+    Ok(())
+}
+
+/// `CreatePoolPPC` (LVO -816: `r4` = `MEMF_` attributes, `r5` = puddle size,
+/// `r6` = threshold). `r3` = the pool, or 0. The sizes only say how the real
+/// one gets its memory: here each block comes from the heap by itself, as in
+/// exec's pools.
+fn create_pool_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let attributes = argument(ctx, 0);
+    let pool = allocate(ctx, BLOCK_ALIGN, 0, BLOCK_ALIGN, Kind::Pool(attributes));
+    answer(ctx, pool);
+    Ok(())
+}
+
+/// `DeletePoolPPC` (LVO -822: `r4` = pool). Frees it and all that is in it.
+/// What is no pool is ignored, as by this runtime's `DeletePool`: it may have
+/// gone with `FreeAllMem`.
+fn delete_pool_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let pool = argument(ctx, 0);
+    free_blocks(ctx, |at, block| match block.kind {
+        Kind::Vec => false,
+        Kind::Pool(_) => at == pool,
+        Kind::Pooled(owner, _) => owner == pool,
+    });
+    Ok(())
+}
+
+/// `AllocPooledPPC` (LVO -828: `r4` = pool, `r5` = size). `r3` = the block, or
+/// 0. Nothing for a size of 0, as in exec's `AllocPooled`, which "work exactly
+/// like" it (the WarpOS guide), and nothing from pool 0, as PiStorm's has it.
+fn alloc_pooled_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let (pool, size) = (argument(ctx, 0), argument(ctx, 1));
+    if pool == 0 || size == 0 {
+        answer(ctx, 0);
+        return Ok(());
+    }
+    let Some(&Block {
+        task,
+        kind: Kind::Pool(attributes),
+    }) = ctx.ppc.blocks.get(&pool)
+    else {
+        let message = format!("{pool:#010x} is not a pool (never made, or already deleted)");
+        return Err(failed("AllocPooledPPC", -828, message));
+    };
+    let kind = Kind::Pooled(pool, size);
+    let start = match size.checked_add(POOLED_HEADER) {
+        Some(all) => alloc_aligned_block(ctx, all, attributes & EXEC_MEMF, BLOCK_ALIGN),
+        None => None,
+    };
+    let Some(start) = start else {
+        answer(ctx, 0);
+        return Ok(());
+    };
+    let block = start + POOLED_HEADER;
+    ctx.mem.write_u32(block - 4, size);
+    if let Some(shadow) = ctx.mem.shadow_mut() {
+        shadow.mark_unaddressable(start, POOLED_HEADER - 4, PoisonReason::Redzone);
+    }
+    ctx.ppc.blocks.insert(block, Block { task, kind });
+    answer(ctx, block);
+    Ok(())
+}
+
+/// `FreePooledPPC` (LVO -834: `r4` = pool, `r5` = block, `r6` = its size, which
+/// "*MUST* match the size given to AllocPooledPPC").
+///
+/// A size of 0 stands for the block's own, which the autodoc doesn't say:
+/// vbcc's `free` passes 0, and PiStorm's library takes it so. `NULL` for either
+/// address is ignored, as there.
+fn free_pooled_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let (pool, block, size) = (argument(ctx, 0), argument(ctx, 1), argument(ctx, 2));
+    if block == 0 || pool == 0 {
+        return Ok(());
+    }
+    let fail = |message| Err(failed("FreePooledPPC", -834, message));
+    let actual = match ctx.ppc.blocks.get(&block) {
+        Some(&Block {
+            kind: Kind::Pooled(owner, size),
+            ..
+        }) if owner == pool => size,
+        _ => {
+            return fail(format!(
+                "{block:#010x} is not a live block of the pool {pool:#010x} (never allocated, or \
+                 already freed)"
+            ));
+        }
+    };
+    if size != 0 && size != actual {
+        return fail(format!(
+            "{block:#010x} has {actual} bytes, not the {size} it is freed with"
+        ));
+    }
+    free_block(ctx, block);
+    Ok(())
+}
+
+/// `NewListPPC` (LVO -774: `r4` = list), "the mirror function of
+/// amiga.lib/NewList".
+fn new_list_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let list = argument(ctx, 0);
+    init_list_header(ctx.mem, list);
+    Ok(())
+}
+
+// --- Information ---
+
+/// `PPCINFO_TAGS` (`powerpc/powerpc.i`), `TAG_USER + 0x102000`.
+const PPCINFO_TAGS: u32 = 0x8010_2000;
+/// `HINFO_TAGS`, `TAG_USER + 0x103000`.
+const HINFO_TAGS: u32 = 0x8010_3000;
+
+/// The bus clock that the time base goes with: see [`super::NANOS_PER_TICK`].
+const BUS_CLOCK: u32 = (4_000_000_000 / super::NANOS_PER_TICK) as u32;
+
+/// Sets `ti_Data` of each item in the list at `r4` for whose tag `value` has
+/// one.
+fn answer_tags<C: Cpu>(ctx: &mut HandlerContext<'_, C>, value: impl Fn(u32) -> Option<u32>) {
+    let mut next = argument(ctx, 0);
+    loop {
+        let (item, after) = next_tag_item_impl(ctx.mem, next);
+        if item == 0 {
+            return;
+        }
+        if let Some(value) = value(ctx.mem.read_u32(item)) {
+            ctx.mem.write_u32(item + 4, value);
+        }
+        next = after;
+    }
+}
+
+/// `GetInfo` (LVO -594: `r4` = tag list, whose items get the answers).
+fn get_info<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    /// `CACHEF_ON_UNLOCKED`.
+    const ON_UNLOCKED: u32 = 1 << 0;
+    let personality = ctx.ppc.personality;
+    answer_tags(ctx, |tag| {
+        Some(match tag.wrapping_sub(PPCINFO_TAGS) {
+            // PPCINFO_CPU, PPCINFO_PVR
+            0 => personality.cpu,
+            1 => personality.pvr,
+            // PPCINFO_ICACHE, PPCINFO_DCACHE: `SetCache` changes nothing.
+            2 | 3 => ON_UNLOCKED,
+            // PPCINFO_PAGETABLE, PPCINFO_TABLESIZE: none, as PiStorm's says it.
+            4 => u32::MAX,
+            5 => 0,
+            // PPCINFO_BUSCLOCK
+            6 => BUS_CLOCK,
+            // PPCINFO_CPUCLOCK: "0 is returned" when it "cannot be evaluated".
+            7 => 0,
+            // PPCINFO_CPULOAD, PPCINFO_SYSTEMLOAD, in hundredths of a percent:
+            // the caller runs.
+            8 | 9 => 10_000,
+            _ => return None,
+        })
+    });
+    Ok(())
+}
+
+/// `GetHALInfo` (LVO -726: `r4` = tag list). The
+/// number of alignment exceptions emulated: none, the interpreter has no need
+/// to.
+fn get_hal_info<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    // HINFO_ALEXC_HIGH, HINFO_ALEXC_LOW
+    answer_tags(ctx, |tag| {
+        matches!(tag.wrapping_sub(HINFO_TAGS), 0 | 1).then_some(0)
+    });
+    Ok(())
+}
+
+// --- Text ---
+
+/// `SPrintF` (LVO -312: `r4` = format, `r5` = its values): `SPrintF68K` for
+/// PowerPC code, so to stderr.
+fn sprintf<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let (format, values) = (argument(ctx, 0), argument(ctx, 1));
+    let _ = std::io::stderr().write_all(&serial_text(ctx.mem, format, values));
+    Ok(())
+}
+
+/// A `RawDoFmtPPC` that is calling its procedure.
+pub(super) struct PutCh {
+    text: Vec<u8>,
+    /// How many of its characters are done.
+    done: usize,
+    procedure: u32,
+    /// Its result: where the values end.
+    end: u32,
+    /// The caller's `r1`, and where it goes on.
+    sp: u32,
+    return_to: u32,
+    /// `r1` for the procedure.
+    frame: u32,
+    /// As in the other kinds of [`Frame`].
+    pub(super) number: u64,
+}
+
+/// `RawDoFmtPPC` (LVO -840: `r4` = format, `r5` = its values, `r6` =
+/// procedure, `r7` = its data). `r3` = where the values end. Formats as exec's
+/// `RawDoFmt`, and calls the PowerPC procedure for each character, the final
+/// NUL too: `r3` = data, `r4` = character, and the data for the next in `r3`.
+///
+/// "if PutChProc is set to 0, then all characters are printed to the buffer
+/// pointed to by the 'PutChData' parameter", "if PutChProc is set to 1, then
+/// this function does nothing".
+fn raw_do_fmt_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let [format, values, procedure, data] = std::array::from_fn(|n| argument(ctx, n));
+    if procedure == 1 {
+        return Ok(());
+    }
+    if procedure == 0 && data == 0 {
+        // As exec's `RawDoFmt` here: the text would go over the vectors.
+        let message = "PutChProc and PutChData are both 0: nowhere to put the text";
+        return Err(failed("RawDoFmtPPC", -840, message.to_string()));
+    }
+    let format = read_c_string(ctx.mem, format);
+    let (mut text, end) = render_format(ctx.mem, &format, values);
+    text.push(0);
+    if procedure == 0 {
+        for (at, byte) in (0..).map(|i| data.wrapping_add(i)).zip(text) {
+            ctx.mem.write_u8(at, byte);
+        }
+        answer(ctx, end);
+        return Ok(());
+    }
+    let task = ctx.current_task;
+    let number = ctx.continuations.last_number() + 1;
+    let pair = ctx.ppc.pair(task);
+    let sp = pair.cpu.state.gpr[1];
+    let frame = sp.wrapping_sub(CALL_FRAME) & !(FRAME_ALIGN - 1);
+    // The program may have a stack of its own, of unknown size.
+    let bottom = pair.stack_at(sp).map_or(0, |stack| stack.block.start);
+    if frame < bottom || frame > sp || !ctx.mem.is_mapped(frame, CALL_FRAME) {
+        let message = format!("no room on the stack ({sp:#010x}) to call PutChProc");
+        return Err(failed("RawDoFmtPPC", -840, message));
+    }
+    ctx.mem.write_u32(frame, sp);
+    pair.frames.push(Frame::PutCh(PutCh {
+        text,
+        done: 0,
+        procedure,
+        end,
+        sp,
+        return_to: pair.cpu.state.pc,
+        frame,
+        number,
+    }));
+    pair.cpu.state.gpr[3] = data;
+    next_character(ctx);
+    Ok(())
+}
+
+/// Calls the newest [`PutCh`]'s procedure for the next character, with the
+/// data in `r3`, or ends the `RawDoFmtPPC`.
+fn next_character<C: Cpu>(ctx: &mut HandlerContext<'_, C>) {
+    let task = ctx.current_task;
+    let end_put_ch = ctx.ppc.stubs.start + 4;
+    let pair = ctx.ppc.pair(task);
+    let Some(Frame::PutCh(call)) = pair.frames.last_mut() else {
+        unreachable!("its callers have seen one");
+    };
+    let state = &mut pair.cpu.state;
+    if let Some(&character) = call.text.get(call.done) {
+        call.done += 1;
+        state.gpr[4] = character.into();
+        state.gpr[1] = call.frame;
+        state.pc = call.procedure;
+        state.lr = end_put_ch;
+    } else {
+        state.gpr[3] = call.end;
+        state.gpr[1] = call.sp;
+        state.pc = call.return_to;
+        state.lr = call.return_to;
+        pair.frames.pop();
+    }
+}
+
+/// The procedure of a `RawDoFmtPPC` has returned.
+pub(super) fn end_put_ch<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let task = ctx.current_task;
+    let pair = ctx.ppc.pair(task);
+    let sp = pair.cpu.state.gpr[1];
+    // One started inside it may have been left without returning.
+    while let Some(Frame::PutCh(call)) = pair.frames.last() {
+        if call.frame == sp {
+            next_character(ctx);
+            return Ok(());
+        }
+        pair.frames.pop();
+    }
+    let message = format!("PutChProc returned with r1 changed, to {sp:#010x}");
+    Err(failed("RawDoFmtPPC", -840, message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::*;
+    use super::*;
+    use crate::backend::M68kCpu;
+    use crate::dispatch::{EXEC_BASE_THISTASK_OFFSET, EXEC_LIBRARY_BASE, Runtime};
+    use crate::execlist::{LN_PRED, LN_SUCC};
+    use crate::guestmem::write_c_string;
+    use crate::lvos::powerpc::POWERPC_LVOS;
+    use crate::memory::FlatMemory;
+
+    const MEMF_CLEAR: u32 = 1 << 16;
+    /// Where [`calls`] leaves the results.
+    const RESULTS: u32 = DATA;
+    /// Free for a test's data.
+    const SCRATCH: u32 = DATA + 0x100;
+
+    /// An argument: a value, or the result of the call with this index.
+    #[derive(Clone, Copy)]
+    enum Arg {
+        Is(u32),
+        Of(u32),
+    }
+    use Arg::{Is, Of};
+    /// A function's name and arguments.
+    type Call<'a> = (&'a str, &'a [Arg]);
+
+    fn lvo(name: &str) -> i32 {
+        let entry = POWERPC_LVOS.iter().find(|entry| entry.name == name);
+        entry.unwrap_or_else(|| panic!("no {name}")).lvo
+    }
+
+    /// PowerPC code for these calls, that leaves each `r3` in [`RESULTS`].
+    fn calls(list: &[Call<'_>]) -> Vec<u32> {
+        let mut code = Vec::new();
+        for (index, (name, args)) in list.iter().enumerate() {
+            for (register, arg) in (4..).zip(*args) {
+                match *arg {
+                    Is(value) => code.extend(load(register, value)),
+                    Of(result) => {
+                        code.extend(load(register, RESULTS + 4 * result));
+                        code.push(lwz(register, 0, register));
+                    }
+                }
+            }
+            code.extend(call_ppc(lvo(name)));
+            code.extend(load(4, RESULTS + 4 * index as u32));
+            code.push(stw(3, 0, 4));
+        }
+        code
+    }
+
+    /// A program whose PowerPC function is `body`.
+    fn program(body: &[u32], setup: impl FnOnce(&mut FlatMemory)) -> Runtime<M68kCpu> {
+        let words = [run_ppc(ARGS), vec![RTS]].concat();
+        runtime(&words, |mem| {
+            let code = [&PROLOGUE()[..], body, &EPILOGUE()].concat();
+            assert!(code.len() < 256);
+            longs(mem, CODE_PPC, &code);
+            longs(mem, ARGS, &[CODE_PPC]);
+            setup(mem);
+        })
+    }
+
+    fn results<const N: usize>(rt: &Runtime<M68kCpu>) -> [u32; N] {
+        std::array::from_fn(|i| rt.memory().read_u32(RESULTS + 4 * i as u32))
+    }
+
+    /// As many as `function` names: none is misspelt, which would leave the
+    /// real one missing.
+    #[test]
+    fn the_functions_the_vbcc_startup_needs_are_there() {
+        let there = POWERPC_LVOS
+            .iter()
+            .filter(|entry| function::<M68kCpu>(entry.name).is_some());
+        assert_eq!(there.count(), 38);
+    }
+
+    #[test]
+    fn memory_is_aligned_cleared_and_freed_with_the_rest() {
+        let body = calls(&[
+            ("AllocVecPPC", &[Is(100), Is(MEMF_CLEAR), Is(0)]),
+            ("AllocVecPPC", &[Is(10), Is(1 << 23), Is(3000)]), // MEMF_CACHEOFF
+            ("AllocVecPPC", &[Is(10), Is(0), Is(0x9000_0000)]),
+            ("AllocVecPPC", &[Is(u32::MAX - 8), Is(0), Is(0)]),
+            ("FreeVecPPC", &[Of(1)]),
+            ("FreeVecPPC", &[Is(0)]),
+        ]);
+        let mut rt = program(&body, |_| {});
+        rt.enable_dirty_heap();
+        run(&mut rt);
+        let [cleared, aligned, too_aligned, too_large, freed, null] = results(&rt);
+        assert!(cleared != 0 && cleared % 32 == 0);
+        assert!((0..100).all(|i| rt.memory().read_u8(cleared + i) == 0));
+        assert!(aligned != 0 && aligned % 4096 == 0);
+        assert_eq!([too_aligned, too_large, freed, null], [0; 4]);
+        let left: Vec<u32> = rt.powerpc().blocks.keys().copied().collect();
+        assert_eq!(left, [cleared]);
+    }
+
+    #[test]
+    fn free_all_mem_frees_pools_too() {
+        let mut empty = program(&[], |_| {});
+        run(&mut empty);
+        let mut rt = program(
+            &calls(&[
+                ("CreatePoolPPC", &[Is(0), Is(4096), Is(4096)]),
+                ("AllocPooledPPC", &[Of(0), Is(50)]),
+                ("AllocVecPPC", &[Is(50), Is(0), Is(0)]),
+                ("FreeAllMem", &[]),
+                ("DeletePoolPPC", &[Of(0)]),
+            ]),
+            |_| {},
+        );
+        run(&mut rt);
+        assert!(results::<3>(&rt).iter().all(|&block| block != 0));
+        assert!(rt.powerpc().blocks.is_empty());
+        assert_eq!(
+            rt.heap_mut().live_alloc_count(),
+            empty.heap_mut().live_alloc_count()
+        );
+    }
+
+    #[test]
+    fn a_pool_goes_with_its_blocks_whose_size_is_before_them() {
+        let body = calls(&[
+            ("CreatePoolPPC", &[Is(MEMF_CLEAR), Is(4096), Is(4096)]),
+            ("AllocPooledPPC", &[Of(0), Is(100)]),
+            ("AllocPooledPPC", &[Of(0), Is(5)]),
+            ("AllocPooledPPC", &[Of(0), Is(0)]),
+            ("AllocPooledPPC", &[Is(0), Is(5)]),
+            ("AllocPooledPPC", &[Of(0), Is(u32::MAX - 8)]),
+            // vbcc's `free` gives no size.
+            ("FreePooledPPC", &[Of(0), Of(1), Is(0)]),
+            ("FreePooledPPC", &[Of(0), Is(0), Is(4)]),
+        ]);
+        let mut rt = program(&body, |_| {});
+        rt.enable_dirty_heap();
+        run(&mut rt);
+        let [pool, first, second, empty, no_pool, too_large] = results(&rt);
+        assert_ne!(first, 0);
+        assert_eq!([empty, no_pool, too_large], [0; 3]);
+        // vbcc's `realloc` reads the size there.
+        assert_eq!(rt.memory().read_u32(second - 4), 5);
+        assert!((0..5).all(|i| rt.memory().read_u8(second + i) == 0));
+        let left: Vec<u32> = rt.powerpc().blocks.keys().copied().collect();
+        assert_eq!(left.len(), 2);
+        assert!(left.contains(&pool) && left.contains(&second));
+
+        let body = [
+            body,
+            calls(&[
+                ("CreatePoolPPC", &[Is(0), Is(4096), Is(4096)]),
+                ("AllocPooledPPC", &[Of(0), Is(9)]),
+                ("AllocVecPPC", &[Is(9), Is(0), Is(0)]),
+                ("FreePooledPPC", &[Of(0), Of(1), Is(9)]),
+                ("AllocPooledPPC", &[Of(0), Is(9)]),
+                ("DeletePoolPPC", &[Of(0)]),
+            ]),
+        ]
+        .concat();
+        let mut rt = program(&body, |_| {});
+        run(&mut rt);
+        let [second_pool, _, vec] = results(&rt);
+        let blocks = &rt.powerpc().blocks;
+        assert!(!blocks.contains_key(&second_pool));
+        assert!(blocks.contains_key(&vec));
+        assert_eq!(blocks.len(), 3, "the first pool, its block and that one");
+    }
+
+    #[test]
+    fn freeing_what_is_no_such_block_stops_the_program() {
+        const POOL: Call<'_> = ("CreatePoolPPC", &[Is(0), Is(4096), Is(4096)]);
+        const BLOCK: Call<'_> = ("AllocPooledPPC", &[Of(0), Is(9)]);
+        let cases: [(&[Call<'_>], &str); 5] = [
+            (
+                &[
+                    ("AllocVecPPC", &[Is(9), Is(0), Is(0)]),
+                    ("FreeVecPPC", &[Of(0)]),
+                    ("FreeVecPPC", &[Of(0)]),
+                ],
+                "is not a live AllocVecPPC block",
+            ),
+            (&[POOL, BLOCK, ("FreeVecPPC", &[Of(1)])], "FreeVecPPC"),
+            (
+                &[POOL, BLOCK, ("FreePooledPPC", &[Of(0), Of(1), Is(10)])],
+                "has 9 bytes, not the 10",
+            ),
+            (
+                &[POOL, BLOCK, POOL, ("FreePooledPPC", &[Of(2), Of(1), Is(9)])],
+                "is not a live block of the pool",
+            ),
+            (&[POOL, ("DeletePoolPPC", &[Of(0)]), BLOCK], "is not a pool"),
+        ];
+        for (list, expected) in cases {
+            let error = error(&mut program(&calls(list), |_| {}));
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+    }
+
+    /// Lists and tags, by the 68k's handlers, whose registers they borrow.
+    #[test]
+    fn mirrors_of_68k_functions_leave_the_68k_alone() {
+        const LIST: u32 = SCRATCH;
+        const NODES: [u32; 4] = [SCRATCH + 32, SCRATCH + 64, SCRATCH + 96, SCRATCH + 128];
+        const NAME: u32 = SCRATCH + 160;
+        const TAGS: u32 = SCRATCH + 176;
+        const POSITION: u32 = SCRATCH + 256;
+        const COPY: u32 = SCRATCH + 260;
+        let [a, b, c, d] = NODES;
+        let body = calls(&[
+            ("NewListPPC", &[Is(LIST)]),
+            ("AddHeadPPC", &[Is(LIST), Is(a)]),
+            ("AddTailPPC", &[Is(LIST), Is(b)]),
+            ("InsertPPC", &[Is(LIST), Is(c), Is(a)]),
+            ("EnqueuePPC", &[Is(LIST), Is(d)]),
+            ("FindNamePPC", &[Is(LIST), Is(NAME)]),
+            ("RemovePPC", &[Is(c)]),
+            ("RemHeadPPC", &[Is(LIST)]),
+            ("RemTailPPC", &[Is(LIST)]),
+            ("FindTagItemPPC", &[Is(0x8000_0002), Is(TAGS)]),
+            ("GetTagDataPPC", &[Is(0x8000_0002), Is(5), Is(TAGS)]),
+            ("GetTagDataPPC", &[Is(0x8000_0009), Is(5), Is(TAGS)]),
+            ("NextTagItemPPC", &[Is(POSITION)]),
+            ("CopyMemPPC", &[Is(NAME), Is(COPY), Is(6)]),
+        ]);
+        let words = [
+            &set_saved()[..],
+            &run_ppc(ARGS),
+            &store_saved(SCRATCH + 0x200),
+            &[RTS],
+        ]
+        .concat();
+        let mut rt = runtime(&words, |mem| {
+            let code = [&PROLOGUE()[..], &body, &EPILOGUE()].concat();
+            assert!(code.len() < 256);
+            longs(mem, CODE_PPC, &code);
+            longs(mem, ARGS, &[CODE_PPC]);
+            write_c_string(mem, NAME, b"third");
+            mem.write_u32(c + LN_NAME, NAME);
+            mem.write_u8(d + 9, 1); // ln_Pri: before the others
+            longs(mem, TAGS, &[1, 0, 0x8000_0002, 77, 0]); // TAG_IGNORE first
+            mem.write_u32(POSITION, TAGS);
+        });
+        run(&mut rt);
+        let r: [u32; 14] = results(&rt);
+        assert_eq!(r[5], c, "by name");
+        assert_eq!((r[7], r[8]), (d, b), "head and tail");
+        assert_eq!(r[9..13], [TAGS + 8, 77, 5, TAGS + 8]);
+        let mem = rt.memory();
+        assert_eq!(mem.read_u32(LIST), a, "the one left");
+        assert_eq!(mem.read_u32(a + LN_SUCC), LIST + 4);
+        assert_eq!(mem.read_u32(a + LN_PRED), LIST);
+        assert_eq!(mem.read_u32(POSITION), TAGS + 16);
+        assert_eq!(read_c_string(mem, COPY), b"third");
+        assert_eq!(saved(&rt, SCRATCH + 0x200), SAVED);
+    }
+
+    #[test]
+    fn times_are_added_subtracted_and_compared() {
+        const A: u32 = SCRATCH;
+        const B: u32 = SCRATCH + 8;
+        const NOW: u32 = SCRATCH + 16;
+        let body = calls(&[
+            ("CmpTimePPC", &[Is(A), Is(B)]),
+            ("CmpTimePPC", &[Is(B), Is(A)]),
+            ("CmpTimePPC", &[Is(A), Is(A)]),
+            ("AddTimePPC", &[Is(A), Is(B)]),
+            ("SubTimePPC", &[Is(B), Is(A)]),
+            ("GetSysTimePPC", &[Is(NOW)]),
+        ]);
+        let mut rt = program(&body, |mem| {
+            longs(mem, A, &[1, 600_000, 9, 500_000]);
+        });
+        run(&mut rt);
+        let less = u32::MAX; // "-1 - if Dest is greater than Source"
+        assert_eq!(results(&rt), [1, less, 0]);
+        let long = |at| rt.memory().read_u32(at);
+        assert_eq!([long(A), long(A + 4)], [11, 100_000]);
+        assert_eq!([long(B), long(B + 4)], [u32::MAX - 1, 400_000]);
+        assert_ne!(long(NOW), 0);
+        assert!(long(NOW + 4) < 1_000_000);
+    }
+
+    #[test]
+    fn the_task_list_has_the_callers_task() {
+        let body = calls(&[
+            ("LockTaskList", &[]),
+            ("FindTaskPPC", &[Is(0)]),
+            ("UnLockTaskList", &[]),
+        ]);
+        let mut rt = program(&body, |_| {});
+        run(&mut rt);
+        let [node, task] = results(&rt);
+        let mem = rt.memory();
+        assert_eq!(mem.read_u32(node + super::super::TPTR_TASK), task);
+        assert_eq!(
+            read_c_string(mem, mem.read_u32(node + LN_NAME)),
+            b"prog_PPC"
+        );
+        assert_eq!(mem.read_u32(task + super::super::task_ppc::TASKPTR), node);
+        let last = mem.read_u32(node + LN_SUCC);
+        assert_eq!(mem.read_u32(last + LN_SUCC), 0);
+    }
+
+    /// A signal that comes for the 68k side while PowerPC code runs.
+    #[test]
+    fn set_signal_sees_what_came_for_the_68k_side() {
+        const CTRL_C: u32 = 1 << 12;
+        let mut body = load(5, EXEC_LIBRARY_BASE + EXEC_BASE_THISTASK_OFFSET).to_vec();
+        body.extend([
+            lwz(5, 0, 5),
+            addi(6, 0, CTRL_C as i32),
+            stw(6, TC_SIGRECVD as i32, 5),
+        ]);
+        body.extend(calls(&[
+            ("SetSignalPPC", &[Is(0), Is(0)]),
+            ("SetSignalPPC", &[Is(0xFFF0_0000), Is(CTRL_C | 1 << 20)]),
+            ("SetSignalPPC", &[Is(0), Is(u32::MAX)]),
+        ]));
+        let mut rt = program(&body, |_| {});
+        run(&mut rt);
+        assert_eq!(results(&rt), [CTRL_C, CTRL_C, 1 << 20]);
+    }
+
+    /// The function goes on, and returns, on a stack twice the size; the next
+    /// one starts there.
+    #[test]
+    fn change_stack_moves_the_frames_in_use() {
+        let old = 0x8_0000;
+        let body = [
+            &[mr(29, 1), lwz(28, 0, 1)][..],
+            &calls(&[
+                ("ChangeStack", &[Is(1000)]),
+                ("ChangeStack", &[Is(2 * old)]),
+                ("ChangeStack", &[Is(2 * old)]),
+                ("ChangeStack", &[Is(0x7000_0000)]),
+            ]),
+            // The frame, the one before it, and where they were.
+            &[mr(5, 1), lwz(6, 0, 1), mr(22, 29), mr(23, 28)],
+        ]
+        .concat();
+        let words = [run_ppc(ARGS), run_ppc(ARGS), vec![RTS]].concat();
+        let mut rt = runtime(&words, |mem| {
+            let code = [&PROLOGUE()[..], &body, &EPILOGUE()].concat();
+            longs(mem, CODE_PPC, &code);
+            longs(mem, ARGS, &[CODE_PPC]);
+        });
+        run(&mut rt);
+        assert_eq!(results(&rt), [u32::MAX, u32::MAX, u32::MAX, 0]);
+        let pair = rt.powerpc().tasks.values().next().unwrap();
+        assert_eq!(pair.stacks.len(), 2, "the second time it is large enough");
+        let new = &pair.stacks[1];
+        assert_eq!(new.size, 2 * old);
+        let mem = rt.memory();
+        assert_eq!(
+            mem.read_u32(pair.task_ppc + super::super::task_ppc::STACKSIZE),
+            2 * old
+        );
+        // Of the second run, on the new stack from the start: r5, r6, r22, r23.
+        let [sp, caller, sp_before, caller_before] =
+            [8, 9, 2, 3].map(|index| reg(&rt, ARGS, index));
+        assert!(new.block.contains(&sp));
+        assert_eq!((sp, caller), (sp_before, caller_before));
+        assert_eq!(caller, sp + 64);
+    }
+
+    #[test]
+    fn change_stack_relinks_the_frames_and_refuses_a_stack_of_the_programs_own() {
+        let mut body = vec![mr(29, 1), lwz(28, 0, 1), lwz(27, 0, 28)];
+        body.extend(calls(&[("ChangeStack", &[Is(0x10_0000)])]));
+        body.extend([mr(22, 1), lwz(23, 0, 1), lwz(24, 0, 23)]);
+        body.extend([mr(30, 1)]);
+        body.extend(load(1, DATA + 0x800));
+        body.extend(call_ppc(lvo("ChangeStack")));
+        body.extend([mr(25, 3), mr(1, 30)]);
+        // How far each has moved.
+        for (new, old) in [(22, 29), (23, 28), (24, 27)] {
+            body.push(31 << 26 | new << 21 | old << 16 | new << 11 | 40 << 1); // subf
+        }
+        let mut rt = program(&body, |_| {});
+        run(&mut rt);
+        let [first, second, third, refused] = [2, 3, 4, 5].map(|index| reg(&rt, ARGS, index));
+        let pair = rt.powerpc().tasks.values().next().unwrap();
+        let moved = pair.stacks[1]
+            .block
+            .end
+            .wrapping_sub(pair.stacks[0].block.end);
+        assert_eq!([first, second, third], [moved; 3]);
+        assert_eq!(refused, CHSTACK_NOMEM);
+    }
+
+    #[test]
+    fn information_is_filled_into_the_tag_list() {
+        const INFO: u32 = SCRATCH;
+        const HAL: u32 = SCRATCH + 0x80;
+        let body = calls(&[("GetInfo", &[Is(INFO)]), ("GetHALInfo", &[Is(HAL)])]);
+        let mut rt = program(&body, |mem| {
+            let mut tags: Vec<u32> = (0..10).flat_map(|n| [0x8010_2000 + n, 42]).collect();
+            tags.extend([0x8012_3456, 42, 0]);
+            longs(mem, INFO, &tags);
+            longs(
+                mem,
+                HAL,
+                &[0x8010_3000, 42, 0x8010_3001, 42, 0x8010_3002, 42, 0],
+            );
+        });
+        run(&mut rt);
+        let data = |at: u32, n: u32| rt.memory().read_u32(at + 8 * n + 4);
+        let info: Vec<u32> = (0..11).map(|n| data(INFO, n)).collect();
+        let personality = crate::powerpc::Personality::EMU68;
+        assert_eq!(info[..2], [personality.cpu, personality.pvr]);
+        assert_eq!(info[2..6], [1, 1, u32::MAX, 0]);
+        assert_eq!(info[6..], [100_000_000, 0, 10_000, 10_000, 42]);
+        assert_eq!([0, 1, 2].map(|n| data(HAL, n)), [0, 0, 42]);
+    }
+
+    /// `stb rs,offset(ra)`.
+    fn stb(rs: u32, offset: i32, ra: u32) -> u32 {
+        38 << 26 | rs << 21 | ra << 16 | (offset as u32 & 0xFFFF)
+    }
+
+    #[test]
+    fn raw_do_fmt_calls_a_ppc_procedure_or_fills_a_buffer() {
+        const FORMAT: u32 = SCRATCH;
+        const VALUES: u32 = SCRATCH + 32;
+        const FIRST: u32 = SCRATCH + 64;
+        const SECOND: u32 = SCRATCH + 96;
+        let args = |procedure, data| [Is(FORMAT), Is(VALUES), Is(procedure), Is(data)];
+        let body = [
+            &[mr(29, 1)][..],
+            &calls(&[
+                ("RawDoFmtPPC", &args(SECOND_PPC, FIRST)),
+                ("RawDoFmtPPC", &args(0, SECOND)),
+                ("RawDoFmtPPC", &args(1, SECOND)),
+            ]),
+            &[mr(22, 29), mr(23, 1)],
+        ]
+        .concat();
+        let mut rt = program(&body, |mem| {
+            write_c_string(mem, FORMAT, b"%s: %ld");
+            write_c_string(mem, VALUES + 8, b"abc");
+            longs(mem, VALUES, &[VALUES + 8, 42]);
+            for at in [FIRST, SECOND] {
+                longs(mem, at, &[0x5555_5555; 4]);
+            }
+            // With a frame of its own, and the volatile registers changed.
+            let code = [
+                &PROLOGUE()[..],
+                &[stb(4, 0, 3), addi(3, 3, 1)],
+                &[addi(5, 0, 1), addi(6, 0, 1), addi(7, 0, 1)],
+                &EPILOGUE(),
+            ]
+            .concat();
+            longs(mem, SECOND_PPC, &code);
+        });
+        run(&mut rt);
+        for at in [FIRST, SECOND] {
+            let text: Vec<u8> = (0..9).map(|i| rt.memory().read_u8(at + i)).collect();
+            assert_eq!(text, b"abc: 42\0U");
+        }
+        assert_eq!(results(&rt), [VALUES + 8, VALUES + 8]);
+        assert_eq!(reg(&rt, ARGS, 2), reg(&rt, ARGS, 3), "r1");
+    }
+
+    /// A procedure that goes back past the `RawDoFmtPPC`, as with `longjmp`,
+    /// once in the procedure of another.
+    #[test]
+    fn a_procedure_may_leave_raw_do_fmt_without_returning() {
+        const FORMAT: u32 = SCRATCH;
+        const OUT: u32 = SCRATCH + 32;
+        const LEAVE: u32 = SECOND_PPC + 0x100;
+        let args = |procedure| [Is(FORMAT), Is(0), Is(procedure), Is(OUT)];
+        let body = calls(&[("RawDoFmtPPC", &args(SECOND_PPC))]);
+        let mut rt = program(&body, |mem| {
+            write_c_string(mem, FORMAT, b"xy");
+            // Keeps r3 and r4 in r28 and r27 over a RawDoFmtPPC that ends in
+            // a jump to the lines after it.
+            let before = [
+                &PROLOGUE()[..],
+                &[mr(28, 3), mr(27, 4), mr(26, 1)],
+                &load(4, FORMAT),
+                &load(5, 0),
+                &load(6, LEAVE),
+                &call_ppc(lvo("RawDoFmtPPC")),
+            ]
+            .concat();
+            let after = SECOND_PPC + 4 * before.len() as u32;
+            let code = [&before[..], &[stb(27, 0, 28), addi(3, 28, 1)], &EPILOGUE()].concat();
+            longs(mem, SECOND_PPC, &code);
+            // r1 = r26; mtctr after; bctr
+            let code = [
+                &[mr(1, 26)][..],
+                &load(5, after),
+                &[0x7CA9_03A6, 0x4E80_0420],
+            ]
+            .concat();
+            longs(mem, LEAVE, &code);
+        });
+        run(&mut rt);
+        assert_eq!(read_c_string(rt.memory(), OUT), b"xy");
+        let pair = rt.powerpc().tasks.values().next().unwrap();
+        assert!(pair.frames.is_empty());
+
+        // And out of the RawDoFmtPPC of the function itself.
+        let body = [&[mr(26, 1)][..], &calls(&[("RawDoFmtPPC", &args(LEAVE))])].concat();
+        let after = CODE_PPC + 4 * (PROLOGUE().len() + body.len()) as u32;
+        let mut rt = program(&body, |mem| {
+            write_c_string(mem, FORMAT, b"xy");
+            let code = [
+                &[mr(1, 26)][..],
+                &load(5, after),
+                &[0x7CA9_03A6, 0x4E80_0420],
+            ]
+            .concat();
+            longs(mem, LEAVE, &code);
+        });
+        run(&mut rt);
+        let pair = rt.powerpc().tasks.values().next().unwrap();
+        assert!(pair.frames.is_empty());
+    }
+
+    /// `ChangeStack` in the procedure of a `RawDoFmtPPC`: that and its caller
+    /// go on on the new stack.
+    #[test]
+    fn change_stack_in_a_procedure_of_raw_do_fmt() {
+        const FORMAT: u32 = SCRATCH;
+        const OUT: u32 = SCRATCH + 32;
+        let list = [(
+            "RawDoFmtPPC",
+            &[Is(FORMAT), Is(0), Is(SECOND_PPC), Is(OUT)][..],
+        )];
+        let body = [&calls(&list)[..], &[mr(22, 1)]].concat();
+        let mut rt = program(&body, |mem| {
+            write_c_string(mem, FORMAT, b"xy");
+            let code = [
+                &PROLOGUE()[..],
+                &[stb(4, 0, 3), addi(28, 3, 1)],
+                &load(4, 0x10_0000),
+                &call_ppc(lvo("ChangeStack")),
+                &[mr(3, 28)],
+                &EPILOGUE(),
+            ]
+            .concat();
+            longs(mem, SECOND_PPC, &code);
+        });
+        run(&mut rt);
+        assert_eq!(read_c_string(rt.memory(), OUT), b"xy");
+        let pair = rt.powerpc().tasks.values().next().unwrap();
+        assert_eq!(pair.stacks.len(), 2);
+        assert!(pair.stacks[1].block.contains(&reg(&rt, ARGS, 2)));
+    }
+
+    /// The stack a nested call has made for itself is freed when it returns.
+    #[test]
+    fn a_nested_run_ppc_takes_its_stacks_along() {
+        let body = [
+            &load(4, SECOND_ARGS)[..],
+            &call_ppc(-300),
+            &load(4, SECOND_ARGS),
+            &call_ppc(-300),
+            &calls(&[("FindTaskPPC", &[Is(0)])]),
+        ]
+        .concat();
+        let mut rt = program(&body, |mem| {
+            words_68k(mem, SECOND_68K, &[run_ppc(THIRD_ARGS), vec![RTS]].concat());
+            longs(mem, SECOND_ARGS, &[SECOND_68K]);
+            let code = [
+                &PROLOGUE()[..],
+                &load(4, 0x10_0000),
+                &call_ppc(lvo("ChangeStack")),
+                &[mr(22, 3)],
+                &EPILOGUE(),
+            ]
+            .concat();
+            longs(mem, SECOND_PPC, &code);
+            longs(mem, THIRD_ARGS, &[SECOND_PPC]);
+        });
+        run(&mut rt);
+        assert_eq!(reg(&rt, THIRD_ARGS, 2), CHSTACK_SUCCESS);
+        let pair = rt.powerpc().tasks.values().next().unwrap();
+        assert_eq!((pair.stacks.len(), pair.unused.len()), (1, 0));
+        let [task] = results(&rt);
+        assert_eq!(
+            rt.memory()
+                .read_u32(task + super::super::task_ppc::STACKMEM),
+            pair.stacks[0].block.start
+        );
+    }
+
+    #[test]
+    fn raw_do_fmt_needs_somewhere_to_write_and_room_on_the_stack() {
+        let args = |procedure| [Is(SCRATCH), Is(0), Is(procedure), Is(0)];
+        let body = calls(&[("RawDoFmtPPC", &args(0))]);
+        assert!(error(&mut program(&body, |_| {})).contains("nowhere to put the text"));
+        // r1 = tc_SPLower + 32
+        let body = [
+            &calls(&[("FindTaskPPC", &[Is(0)])])[..],
+            &[
+                lwz(1, crate::exectask::TC_SPLOWER as i32, 3),
+                addi(1, 1, 32),
+            ],
+            &calls(&[("RawDoFmtPPC", &args(SECOND_PPC))]),
+        ]
+        .concat();
+        assert!(error(&mut program(&body, |_| {})).contains("no room on the stack"));
+    }
+
+    /// A process that has allocated from another's pool ends: the block stays,
+    /// for the owner to free.
+    #[test]
+    fn a_block_of_another_tasks_pool_goes_with_the_pool() {
+        const POOL: Arg = Of(64);
+        const BLOCK: Arg = Of(65);
+        const FREE: u32 = SECOND_PPC + 0x200;
+        let tags = SCRATCH + 0x80;
+        let words = [
+            &run_ppc(ARGS)[..],
+            &[0x2F0E], // move.l a6,-(sp)
+            &set_a(6, crate::dispatch::DOS_LIBRARY_BASE),
+            &set_d(1, tags),
+            &call(-498), // CreateNewProc
+            &set_d(1, 2),
+            &call(-198), // Delay, for the other to end
+            &[0x2C5F],
+            &run_ppc(THIRD_ARGS),
+            &[RTS],
+        ]
+        .concat();
+        let mut rt = runtime(&words, |mem| {
+            // Each leaves its result in SCRATCH or after it, for the next.
+            let mut function = |at, args, list, result: u32| {
+                let code = [
+                    &PROLOGUE()[..],
+                    &calls(&[list]),
+                    &load(5, result),
+                    &[stw(3, 0, 5)],
+                    &EPILOGUE(),
+                ]
+                .concat();
+                longs(mem, at, &code);
+                longs(mem, args, &[at]);
+            };
+            let create = ("CreatePoolPPC", &[Is(0), Is(4096), Is(4096)][..]);
+            function(CODE_PPC, ARGS, create, SCRATCH);
+            let alloc = ("AllocPooledPPC", &[POOL, Is(9)][..]);
+            function(SECOND_PPC, SECOND_ARGS, alloc, SCRATCH + 4);
+            let free = ("FreePooledPPC", &[POOL, BLOCK, Is(9)][..]);
+            function(FREE, THIRD_ARGS, free, SCRATCH + 8);
+            // movea.l the base,a6
+            let base = SECOND_ARGS + 20 + 4 * 14;
+            let mut second = vec![0x2C79, (base >> 16) as u16, base as u16];
+            second.extend(run_ppc(SECOND_ARGS));
+            second.push(RTS);
+            words_68k(mem, SECOND_68K, &second);
+            longs(mem, tags, &[0x8000_03EB, SECOND_68K, 0, 0]); // NP_Entry
+        });
+        run(&mut rt);
+        assert_ne!(rt.memory().read_u32(SCRATCH + 4), 0);
+        assert_eq!(rt.powerpc().tasks.len(), 1);
+        assert_eq!(rt.powerpc().blocks.len(), 1, "the pool");
+    }
+
+    /// What vbcc's `realloc` reads is no error; before it, and after the
+    /// block, is.
+    #[test]
+    fn the_sanitizer_knows_the_edges_of_pooled_blocks() {
+        for (offset, wrong) in [(-4, false), (0, false), (-8, true), (16, true)] {
+            let mut body = calls(&[
+                ("CreatePoolPPC", &[Is(MEMF_CLEAR), Is(4096), Is(4096)]),
+                ("AllocPooledPPC", &[Of(0), Is(12)]),
+            ]);
+            body.push(lwz(3, offset, 3));
+            let mut rt = program(&body, |_| {});
+            rt.memory_mut().enable_sanitizer();
+            rt.enable_heap_sanitizer();
+            run(&mut rt);
+            let violations = rt.memory().shadow().unwrap().violations();
+            assert_eq!(!violations.is_empty(), wrong, "{offset}: {violations:?}");
+        }
+    }
+}
