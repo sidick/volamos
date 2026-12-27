@@ -176,6 +176,9 @@ pub enum TaskState {
     BlockedOnSemaphore {
         /// The semaphore's guest address.
         sem: u32,
+        /// It has a time limit, a timer entry like a `Delay`'s, whose end
+        /// makes it [`TaskState::Ready`] too ([`TaskScheduler::wake_task`]).
+        timed: bool,
     },
     /// Blocked in `Read`/`Write` on a `PIPE:` channel (issue #264) that
     /// has nothing to read or no room to write. Becomes
@@ -944,8 +947,10 @@ impl TaskScheduler {
         mem: &M,
         retry: Retry,
         sem: u32,
+        timed: bool,
     ) -> Result<(), Deadlock> {
-        self.block_current(cpu, mem, retry, TaskState::BlockedOnSemaphore { sem })
+        let state = TaskState::BlockedOnSemaphore { sem, timed };
+        self.block_current(cpu, mem, retry, state)
     }
 
     /// As [`Self::block_current_on_signal`], but for `Delay` finding
@@ -974,13 +979,15 @@ impl TaskScheduler {
     /// already be `Ready`, or blocked on something else entirely, or
     /// not a known task at all) -- callers don't need to check first.
     pub fn wake_task(&mut self, target: u32) {
-        if let Some(TaskState::BlockedOnSelect { wait_mask }) =
-            self.others.get(&target).map(|record| record.state)
+        let state = self.others.get(&target).map(|record| record.state);
+        if let Some(
+            state @ (TaskState::BlockedOnDelay
+            | TaskState::BlockedOnSelect { .. }
+            | TaskState::BlockedOnSemaphore { timed: true, .. }),
+        ) = state
         {
-            self.mark_ready_if(target, TaskState::BlockedOnSelect { wait_mask });
-            return;
+            self.mark_ready_if(target, state);
         }
-        self.mark_ready_if(target, TaskState::BlockedOnDelay);
     }
 
     /// As [`Self::block_current_on_signal`], for a `WaitSelect` with
@@ -1251,7 +1258,9 @@ impl TaskScheduler {
     /// task's resume, for [`Self::take_semaphore_grant`].
     pub fn grant_semaphore(&mut self, task: u32, sem: u32) {
         self.semaphore_grants.insert((task, sem));
-        self.mark_ready_if(task, TaskState::BlockedOnSemaphore { sem });
+        for timed in [false, true] {
+            self.mark_ready_if(task, TaskState::BlockedOnSemaphore { sem, timed });
+        }
     }
 
     /// Whether `task` was handed `sem` while it slept in `Obtain*`
@@ -1330,7 +1339,7 @@ impl TaskScheduler {
     /// is its state -- for `RemTask(other)` to unlink its request.
     pub fn blocked_on_semaphore(&self, task: u32) -> Option<u32> {
         match self.others.get(&task)?.state {
-            TaskState::BlockedOnSemaphore { sem } => Some(sem),
+            TaskState::BlockedOnSemaphore { sem, .. } => Some(sem),
             _ => None,
         }
     }

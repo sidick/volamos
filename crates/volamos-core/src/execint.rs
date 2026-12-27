@@ -372,13 +372,17 @@ pub(crate) fn run_pending_softints<C: Cpu + 'static>(
 /// goes on to block; on `Ok(true)` it must return at once, without
 /// touching any register.
 ///
-/// `Ok(false)` too for a call from PowerPC code: a handler is 68k code, which
-/// the task doesn't run until its `RunPPC` returns, so there it stays queued.
+/// For a call from PowerPC code the run loop does it, before that code goes on
+/// with the call again ([`crate::ppcrun::run_softints`]).
 pub(crate) fn retry_after_softints<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<bool, DispatchError> {
-    if !softints_pending(&ctx.tasks.softints) || ctx.retry() == Retry::InPowerPc {
+    if !softints_pending(&ctx.tasks.softints) {
         return Ok(false);
+    }
+    if ctx.retry() == Retry::InPowerPc {
+        ctx.ppc.call_again(ctx.current_task, ctx.trap_pc);
+        return Ok(true);
     }
     let sp = ctx.cpu.address_register(AddressRegister(7)).wrapping_sub(4);
     ctx.mem.write_u32(sp, ctx.trap_pc);
@@ -417,6 +421,7 @@ fn drain_step<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
                 }
             }
         }
+        ctx.ppc.softints_done(ctx.current_task);
         return Ok(());
     };
 

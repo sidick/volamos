@@ -1024,11 +1024,21 @@ From PowerPC code:
   ([`--fpu`](CLI-Reference.md#-fpu-no-fpu)). Not `PPF_ASYNC`.
 - `FindTaskPPC`: the caller's own task or one by name. `tp_Msgport` and the
   times in the structure are 0.
-- `SetSignalPPC`: sees a Ctrl-C too.
+- `AllocSignalPPC`, `FreeSignalPPC`, `SetSignalPPC`, `SignalPPC`, `Signal68K`,
+  `WaitPPC`, `WaitTime`: a process and its PowerPC task share their signals,
+  Ctrl-C too, but for the first twelve. A signal can go to either of the two
+  structures, also with exec's `Signal`. A wait that nothing can end stops the
+  program.
+- Semaphores (`InitSemaphorePPC`, `FreeSemaphorePPC`, `AddSemaphorePPC`,
+  `AddUniqueSemaphorePPC`, `RemSemaphorePPC`, `FindSemaphorePPC`,
+  `ObtainSemaphorePPC`, `ObtainSemaphoreSharedPPC`, `AttemptSemaphorePPC`,
+  `AttemptSemaphoreSharedPPC`, `TrySemaphorePPC`, `ReleaseSemaphorePPC`):
+  `ss_Owner` is the process, not its PowerPC task. Releasing one the caller
+  doesn't have stops the program.
 - `ChangeStack`: moves the frames in use to a larger stack. The old one stays
   until the task ends.
-- `LockTaskList`/`UnLockTaskList`: a list of the PowerPC tasks, but nothing is
-  locked.
+- `LockTaskList`/`UnLockTaskList`: a list of the PowerPC tasks. While it is
+  locked, a process that needs a new one waits, and one that ends stays on it.
 - `AllocVecPPC`, `FreeVecPPC`, `FreeAllMem`, `CreatePoolPPC`, `DeletePoolPPC`,
   `AllocPooledPPC`, `FreePooledPPC`: what a task leaves is freed when it ends.
   The cache, protection and `MEMF_BAT` flags change nothing. Freeing what isn't
@@ -1046,8 +1056,8 @@ From PowerPC code:
 - `SetCache`, `ChangeMMU`, `SetExcMMU`, `ClearExcMMU`: accepted, and change
   nothing.
 
-Tasks of their own, waiting for signals, semaphores, messages and exceptions
-are still missing.
+Tasks of their own, messages and exceptions (`SetExceptPPC` too) are still
+missing.
 
 ## timer.device
 

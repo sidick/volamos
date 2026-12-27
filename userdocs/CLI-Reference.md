@@ -2876,7 +2876,7 @@ Off by default, and CLI-only: a config file can't turn it on.
 Gives the guest `powerpc.library`, the WarpOS API for programs with PowerPC
 code, and runs that code. **Unfinished:** command-line programs that do one
 thing at a time run, such as vbcc's compiler, assembler and linker for WarpOS;
-those that use PowerPC tasks, signals or messages do not yet (see
+those that start PowerPC tasks or send messages do not yet (see
 [Supported Libraries](Supported-Libraries.md#powerpclibrary)). Whatever is
 missing stops the program with an error that names it:
 

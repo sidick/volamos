@@ -1,6 +1,6 @@
 //! The functions of `powerpc.library` that PowerPC code calls, but for
-//! `Run68K` (issue #709): memory, lists, tags, time, information about the
-//! processor and the task's own state.
+//! `Run68K` (issue #709): signals, semaphores, memory, lists, tags, time,
+//! information about the processor and the task's own state.
 //!
 //! # Mirrors
 //!
@@ -26,15 +26,18 @@
 //! `powerpc/tasksPPC.h`, and what it moves is as PiStorm's library has it.
 
 use std::io::Write as _;
+use std::time::Duration;
 
 use super::{
-    CALL_FRAME, FRAME_ALIGN, Frame, PpcHandler, PpcRuntime, create_stack, failed, move_signals,
+    CALL_FRAME, FRAME_ALIGN, Frame, PpcHandler, PpcRuntime, create_stack, failed, pass_to_ppc,
+    renamed,
 };
 use crate::cpu::{AddressRegister, Cpu, DataRegister};
 use crate::dispatch::{DispatchError, HandlerContext};
 use crate::execfmt::render_format;
 use crate::execlist::{self, LN_NAME, init_list_header};
 use crate::execmem::{alloc_aligned_block, copy_mem_handler, copy_unread, free_aligned_block};
+use crate::execsem::{self, Obtained};
 use crate::exectask::{self, TC_SIGRECVD};
 use crate::guestmem::read_c_string;
 use crate::lvos::ArgReg;
@@ -99,10 +102,7 @@ impl<C: Cpu> Function<C> {
         } else {
             answer(ctx, result);
         }
-        done.map_err(|error| match error {
-            DispatchError::HandlerFailed { message, .. } => failed(name, lvo, message),
-            other => other,
-        })
+        done.map_err(|error| renamed(error, name, lvo))
     }
 }
 
@@ -129,9 +129,30 @@ pub(super) fn function<C: Cpu + 'static>(name: &str) -> Option<Function<C>> {
     Some(match name {
         "Run68K" => Own(super::run_68k_handler),
         "FindTaskPPC" => Own(find_task_ppc),
+        "AllocSignalPPC" => Own(alloc_signal_ppc),
+        "FreeSignalPPC" => Own(free_signal_ppc),
         "SetSignalPPC" => Own(set_signal_ppc),
+        // A `struct TaskPPC` or a 68k task, "since V11", for either.
+        "SignalPPC" | "Signal68K" => Mirror(exectask::signal_handler, &[A1, D0]),
+        "WaitPPC" => Own(wait_ppc),
+        "WaitTime" => Own(wait_time),
         "ChangeStack" => Own(change_stack),
         "LockTaskList" => Own(lock_task_list),
+        "UnLockTaskList" => Own(unlock_task_list),
+
+        "InitSemaphorePPC" => Own(init_semaphore_ppc),
+        "AddSemaphorePPC" => Own(add_semaphore_ppc),
+        "AddUniqueSemaphorePPC" => Own(add_unique_semaphore_ppc),
+        "RemSemaphorePPC" => Own(rem_semaphore_ppc),
+        "FindSemaphorePPC" => Own(find_semaphore_ppc),
+        "ObtainSemaphorePPC" => Own(|ctx| obtain(ctx, "ObtainSemaphorePPC", -378, false)),
+        "ObtainSemaphoreSharedPPC" => {
+            Own(|ctx| obtain(ctx, "ObtainSemaphoreSharedPPC", -786, true))
+        }
+        "AttemptSemaphorePPC" => Own(|ctx| attempt(ctx, false)),
+        "AttemptSemaphoreSharedPPC" => Own(|ctx| attempt(ctx, true)),
+        "TrySemaphorePPC" => Own(try_semaphore_ppc),
+        "ReleaseSemaphorePPC" => Own(release_semaphore_ppc),
 
         "AllocVecPPC" => Own(alloc_vec_ppc),
         "FreeVecPPC" => Own(free_vec_ppc),
@@ -168,10 +189,9 @@ pub(super) fn function<C: Cpu + 'static>(name: &str) -> Option<Function<C>> {
         "RawDoFmtPPC" => Own(raw_do_fmt_ppc),
 
         // PowerPC code sees memory as it is, without caches or an MMU.
-        // `LockTaskList` takes no lock to give back.
-        "SetCache" | "ChangeMMU" | "SetExcMMU" | "ClearExcMMU" | "UnLockTaskList" => {
-            Own(|_| Ok(()))
-        }
+        "SetCache" | "ChangeMMU" | "SetExcMMU" | "ClearExcMMU" => Own(|_| Ok(())),
+        // `InitSemaphorePPC` has allocated nothing here.
+        "FreeSemaphorePPC" => Own(|_| Ok(())),
         _ => return None,
     })
 }
@@ -208,11 +228,70 @@ fn set_signal_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
     let task = ctx.current_task;
     let (signals, mask) = (argument(ctx, 0), argument(ctx, 1));
     let task_ppc = ctx.ppc.pair(task).task_ppc;
-    move_signals(ctx.mem, task, task_ppc);
+    pass_to_ppc(ctx.mem, task, task_ppc);
     let old = ctx.mem.read_u32(task_ppc + TC_SIGRECVD);
     ctx.mem
         .write_u32(task_ppc + TC_SIGRECVD, old & !mask | signals & mask);
     answer(ctx, old);
+    Ok(())
+}
+
+/// `AllocSignalPPC` (LVO -468: `r4` = number, or -1 for any). `r3` = the
+/// number, or -1. For both sides: "a signal allocated on the 68K side is not
+/// free anymore for the mirror PPC task and vice versa".
+fn alloc_signal_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let mirror = Function::Mirror(
+        exectask::alloc_signal_handler,
+        &[ArgReg::D(DataRegister(0))],
+    );
+    mirror.call(ctx, "AllocSignalPPC", -468)?;
+    let task = ctx.current_task;
+    let task_ppc = ctx.ppc.pair(task).task_ppc;
+    pass_to_ppc(ctx.mem, task, task_ppc);
+    let number = ctx.ppc.state(task).gpr[3];
+    if number < 32 {
+        // As exec's: it must not have come already.
+        let received = ctx.mem.read_u32(task_ppc + TC_SIGRECVD);
+        ctx.mem
+            .write_u32(task_ppc + TC_SIGRECVD, received & !(1 << number));
+    }
+    Ok(())
+}
+
+/// `FreeSignalPPC` (LVO -474: `r4` = number, or -1 for none).
+fn free_signal_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let mirror = Function::Mirror(exectask::free_signal_handler, &[ArgReg::D(DataRegister(0))]);
+    mirror.call(ctx, "FreeSignalPPC", -474)?;
+    let task = ctx.current_task;
+    let task_ppc = ctx.ppc.pair(task).task_ppc;
+    pass_to_ppc(ctx.mem, task, task_ppc);
+    Ok(())
+}
+
+/// `WaitPPC` (LVO -492: `r4` = signals). `r3` = those that came. It "is the
+/// mirror function of exec/Wait", and gets the signals sent to either side of
+/// the task.
+fn wait_ppc<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    wait(ctx, None).map_err(|error| renamed(error, "WaitPPC", -492))
+}
+
+/// `WaitTime` (LVO -552: `r4` = signals, or 0, `r5` = microseconds). As
+/// [`wait_ppc`], but `r3` = 0 when the time is over.
+fn wait_time<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let time = Duration::from_micros(argument(ctx, 1).into());
+    wait(ctx, Some(time)).map_err(|error| renamed(error, "WaitTime", -552))
+}
+
+fn wait<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+    timeout: Option<Duration>,
+) -> Result<(), DispatchError> {
+    let task = ctx.current_task;
+    let mask = argument(ctx, 0);
+    let task_ppc = ctx.ppc.pair(task).task_ppc;
+    if let Some(signals) = exectask::wait_for_signals(ctx, task_ppc, mask, timeout)? {
+        answer(ctx, signals);
+    }
     Ok(())
 }
 
@@ -284,12 +363,152 @@ fn change_stack<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
 /// PowerPC tasks, whose last has a node after it with no successor, as in any
 /// exec list.
 ///
-/// Nothing is locked: another process can start or end its PowerPC side
-/// before `UnLockTaskList`, when this one is preempted.
+/// Until `UnLockTaskList` a `RunPPC` that would make another waits, and one
+/// that ends stays on the list with its `struct TaskPPC`.
 fn lock_task_list<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let first = ctx.mem.read_u32(ctx.ppc.task_list);
-    answer(ctx, first);
+    let lock = ctx.ppc.task_list_lock;
+    let obtained = execsem::obtain_or_block(ctx, lock, false, None)
+        .map_err(|error| renamed(error, "LockTaskList", -564))?;
+    if obtained != Obtained::Blocked {
+        let first = ctx.mem.read_u32(ctx.ppc.task_list);
+        answer(ctx, first);
+    }
     Ok(())
+}
+
+/// `UnLockTaskList` (LVO -570).
+fn unlock_task_list<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let task = ctx.current_task;
+    super::unlock_task_list(ctx, task).map_err(|_| {
+        let message = "the caller doesn't have the list locked".to_string();
+        failed("UnLockTaskList", -570, message)
+    })
+}
+
+// --- Semaphores ---
+//
+// `struct SignalSemaphorePPC` starts with exec's `struct SignalSemaphore`, and
+// these are "the mirror function" of exec's, "with some changes": what follows
+// is `crate::execsem`'s, but for the results and the list of public ones,
+// which is the PowerPC's own. They leave `r3` alone where the
+// autodoc has "guaranteed to preserve all GPR (except r0)".
+
+/// `SSPPC_SUCCESS` and `UNISEM_SUCCESS` (`powerpc/semaphoresPPC.h`).
+const SSPPC_SUCCESS: u32 = -1i32 as u32;
+/// `UNISEM_NOTUNIQUE`.
+const UNISEM_NOTUNIQUE: u32 = 0;
+/// `ATTEMPT_SUCCESS`.
+const ATTEMPT_SUCCESS: u32 = -1i32 as u32;
+/// `ATTEMPT_FAILURE`.
+const ATTEMPT_FAILURE: u32 = 0;
+
+/// `InitSemaphorePPC` (LVO -354: `r4` = semaphore). `r3` = [`SSPPC_SUCCESS`]:
+/// there is no memory to run out of, so `ssppc_reserved` stays as it is.
+fn init_semaphore_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let sem = argument(ctx, 0);
+    execsem::init_semaphore_impl(ctx.mem, sem);
+    answer(ctx, SSPPC_SUCCESS);
+    Ok(())
+}
+
+/// `AddSemaphorePPC` (LVO -366: `r4` = semaphore). `r3` = [`SSPPC_SUCCESS`].
+fn add_semaphore_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let sem = argument(ctx, 0);
+    init_semaphore_ppc(ctx)?;
+    execlist::enqueue_impl(ctx.mem, ctx.ppc.semaphore_list, sem);
+    Ok(())
+}
+
+/// The public semaphore called `name`, or 0.
+fn public_semaphore<C: Cpu>(ctx: &HandlerContext<'_, C>, name: u32) -> u32 {
+    let name = read_c_string(ctx.mem, name);
+    execlist::find_name_impl(ctx.mem, ctx.ppc.semaphore_list, &name)
+}
+
+/// `AddUniqueSemaphorePPC` (LVO -858: `r4` = semaphore). `r3` =
+/// [`UNISEM_NOTUNIQUE`] if there is one with that name already. It is not in
+/// the autodoc: the results are in `powerpc/semaphoresPPC.h`.
+fn add_unique_semaphore_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let sem = argument(ctx, 0);
+    let name = ctx.mem.read_u32(sem.wrapping_add(LN_NAME));
+    if public_semaphore(ctx, name) != 0 {
+        answer(ctx, UNISEM_NOTUNIQUE);
+        return Ok(());
+    }
+    add_semaphore_ppc(ctx)
+}
+
+/// `RemSemaphorePPC` (LVO -372: `r4` = semaphore).
+fn rem_semaphore_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let sem = argument(ctx, 0);
+    if sem != 0 {
+        execlist::remove_impl(ctx.mem, sem);
+    }
+    Ok(())
+}
+
+/// `FindSemaphorePPC` (LVO -396: `r4` = name). `r3` = the semaphore, or 0.
+fn find_semaphore_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let name = argument(ctx, 0);
+    let found = public_semaphore(ctx, name);
+    answer(ctx, found);
+    Ok(())
+}
+
+/// `ObtainSemaphorePPC` and `ObtainSemaphoreSharedPPC` (`r4` = semaphore).
+fn obtain<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    name: &str,
+    lvo: i32,
+    shared: bool,
+) -> Result<(), DispatchError> {
+    let sem = argument(ctx, 0);
+    execsem::obtain_or_block(ctx, sem, shared, None)
+        .map(drop)
+        .map_err(|error| renamed(error, name, lvo))
+}
+
+/// `AttemptSemaphorePPC` (LVO -384) and `AttemptSemaphoreSharedPPC` (LVO
+/// -792): `r4` = semaphore. `r3` = whether the caller has it now.
+fn attempt<C: Cpu>(ctx: &mut HandlerContext<'_, C>, shared: bool) -> Result<(), DispatchError> {
+    let sem = argument(ctx, 0);
+    let task = ctx.current_task;
+    let owner = if shared { 0 } else { task };
+    let status = match execsem::obtain_semaphore_impl(ctx.mem, sem, task, owner) {
+        Ok(()) => ATTEMPT_SUCCESS,
+        Err(_) => ATTEMPT_FAILURE,
+    };
+    answer(ctx, status);
+    Ok(())
+}
+
+/// `TrySemaphorePPC` (LVO -750: `r4` = semaphore, `r5` = microseconds). `r3` =
+/// whether the caller has got it in that time.
+fn try_semaphore_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let sem = argument(ctx, 0);
+    let timeout = Duration::from_micros(argument(ctx, 1).into());
+    let obtained = execsem::obtain_or_block(ctx, sem, false, Some(timeout))
+        .map_err(|error| renamed(error, "TrySemaphorePPC", -750))?;
+    match obtained {
+        Obtained::Yes => answer(ctx, ATTEMPT_SUCCESS),
+        Obtained::TimedOut => answer(ctx, ATTEMPT_FAILURE),
+        Obtained::Blocked => {}
+    }
+    Ok(())
+}
+
+/// `ReleaseSemaphorePPC` (LVO -390: `r4` = semaphore). For one the caller
+/// doesn't have, "a system message will appear and the task is put into
+/// waiting state": here the program stops.
+fn release_semaphore_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let sem = argument(ctx, 0);
+    let task = ctx.current_task;
+    execsem::release_and_hand_over(ctx.mem, ctx.heap, ctx.tasks, sem, task).map_err(|owner| {
+        let message = format!(
+            "the caller doesn't have the semaphore {sem:#010x}: its ss_Owner is {owner:#010x}"
+        );
+        failed("ReleaseSemaphorePPC", -390, message)
+    })
 }
 
 // --- Memory ---
@@ -740,6 +959,9 @@ mod tests {
         entry.unwrap_or_else(|| panic!("no {name}")).lvo
     }
 
+    /// In place of a function: spins until the long at the argument is not 0.
+    const UNTIL: &str = "(until)";
+
     /// PowerPC code for these calls, that leaves each `r3` in [`RESULTS`].
     fn calls(list: &[Call<'_>]) -> Vec<u32> {
         let mut code = Vec::new();
@@ -753,7 +975,12 @@ mod tests {
                     }
                 }
             }
-            code.extend(call_ppc(lvo(name)));
+            if *name == UNTIL {
+                // lwz r3,0(r4); cmplwi r3,0; beq to the first
+                code.extend([lwz(3, 0, 4), 0x2803_0000, 0x4182_FFF8]);
+            } else {
+                code.extend(call_ppc(lvo(name)));
+            }
             code.extend(load(4, RESULTS + 4 * index as u32));
             code.push(stw(3, 0, 4));
         }
@@ -783,7 +1010,7 @@ mod tests {
         let there = POWERPC_LVOS
             .iter()
             .filter(|entry| function::<M68kCpu>(entry.name).is_some());
-        assert_eq!(there.count(), 38);
+        assert_eq!(there.count(), 56);
     }
 
     #[test]
@@ -1387,6 +1614,468 @@ mod tests {
             run(&mut rt);
             let violations = rt.memory().shadow().unwrap().violations();
             assert_eq!(!violations.is_empty(), wrong, "{offset}: {violations:?}");
+        }
+    }
+
+    // --- Beside another process ---
+
+    const MASK: u32 = 1 << 20;
+    /// The first process's 68k task and its `struct TaskPPC`.
+    const FIRST: u32 = SCRATCH + 0x100;
+    const FIRST_PPC: u32 = SCRATCH + 0x104;
+    /// For the second process's results.
+    const OTHERS: u32 = SCRATCH + 0x110;
+    const SEM: u32 = SCRATCH + 0x140;
+
+    fn high(value: u32) -> [u16; 2] {
+        [(value >> 16) as u16, value as u16]
+    }
+
+    /// 68k code for the second process: `RunPPC(SECOND_ARGS)`.
+    fn second_runs_ppc() -> Vec<u16> {
+        // movea.l the base,a6
+        let base = high(SECOND_ARGS + super::super::pp::REGS + 4 * 14);
+        [&[0x2C79][..], &base, &run_ppc(SECOND_ARGS), &[RTS]].concat()
+    }
+
+    /// A function that leaves its results from `at` on.
+    fn function_at(list: &[Call<'_>], at: u32) -> Vec<u32> {
+        // `calls` puts each address into r4 with two instructions.
+        let mut code = Vec::new();
+        for (index, call) in list.iter().enumerate() {
+            let one = calls(std::slice::from_ref(call));
+            code.extend(&one[..one.len() - 3]);
+            code.extend(load(4, at + 4 * index as u32));
+            code.push(stw(3, 0, 4));
+        }
+        [&PROLOGUE()[..], &code, &EPILOGUE()].concat()
+    }
+
+    /// Starts `second` as a process and runs `first` as PowerPC code. The
+    /// second one gets the CPU when the first waits.
+    fn beside(
+        first: &[Call<'_>],
+        second: &[u16],
+        second_ppc: &[Call<'_>],
+        setup: impl FnOnce(&mut FlatMemory),
+    ) -> Runtime<M68kCpu> {
+        const TAGS: u32 = SCRATCH + 0x1C0;
+        let words = [
+            &[0x23F9][..], // move.l ThisTask,FIRST
+            &high(EXEC_LIBRARY_BASE + EXEC_BASE_THISTASK_OFFSET),
+            &high(FIRST),
+            &[0x2F0E], // move.l a6,-(sp)
+            &set_a(6, crate::dispatch::DOS_LIBRARY_BASE),
+            &set_d(1, TAGS),
+            &call(-498), // CreateNewProc
+            &[0x2C5F],   // movea.l (sp)+,a6
+            &set_saved(),
+            &run_ppc(ARGS),
+            &store_saved(OTHERS + 0x80),
+            &set_a(6, crate::dispatch::DOS_LIBRARY_BASE),
+            &set_d(1, 3),
+            &call(-198), // Delay, for the other to end
+            &[RTS],
+        ]
+        .concat();
+        runtime(&words, |mem| {
+            let mut find = calls(&[("FindTaskPPC", &[Is(0)])]);
+            find.truncate(find.len() - 3);
+            find.extend(load(4, FIRST_PPC));
+            find.push(stw(3, 0, 4));
+            let code = [&PROLOGUE()[..], &find, &calls(first), &EPILOGUE()].concat();
+            assert!(code.len() < 256);
+            longs(mem, CODE_PPC, &code);
+            longs(mem, ARGS, &[CODE_PPC]);
+            words_68k(mem, SECOND_68K, second);
+            longs(mem, SECOND_PPC, &function_at(second_ppc, OTHERS));
+            longs(mem, SECOND_ARGS, &[SECOND_PPC]);
+            longs(mem, TAGS, &[0x8000_03EB, SECOND_68K, 0, 0]); // NP_Entry
+            setup(mem);
+        })
+    }
+
+    fn others<const N: usize>(rt: &Runtime<M68kCpu>) -> [u32; N] {
+        std::array::from_fn(|i| rt.memory().read_u32(OTHERS + 4 * i as u32))
+    }
+
+    /// The runtime afterwards: the 68k's registers as they were, and only the
+    /// first process left.
+    fn finish(mut rt: Runtime<M68kCpu>) -> Runtime<M68kCpu> {
+        run(&mut rt);
+        assert_eq!(saved(&rt, OTHERS + 0x80), SAVED);
+        assert_eq!(rt.powerpc().tasks.len(), 1);
+        rt
+    }
+
+    /// `task` points to where the address of the task is. `Of` is an offset
+    /// from the results in longs.
+    fn at(address: u32) -> Arg {
+        Of((address - RESULTS) / 4)
+    }
+
+    #[test]
+    fn a_signal_to_either_side_of_a_task_wakes_its_ppc_code() {
+        let wait: &[Call<'_>] = &[
+            ("WaitPPC", &[Is(MASK | 1 << 21)]),
+            ("SetSignalPPC", &[Is(0), Is(0)]),
+        ];
+        // exec's Signal, for the 68k task and for the `struct TaskPPC`.
+        for task in [FIRST, FIRST_PPC] {
+            let second = [
+                &[0x2279][..], // movea.l task,a1
+                &high(task),
+                &set_d(0, MASK | 1 << 22),
+                &[0x2C78, 4], // movea.l 4.w,a6
+                &call(-324),
+                &[RTS],
+            ]
+            .concat();
+            let rt = finish(beside(wait, &second, &[], |_| {}));
+            assert_eq!(results(&rt), [MASK, 1 << 22]);
+        }
+        // From PowerPC code.
+        for (name, task) in [
+            ("SignalPPC", FIRST_PPC),
+            ("SignalPPC", FIRST),
+            ("Signal68K", FIRST),
+        ] {
+            let signal: &[Call<'_>] = &[(name, &[at(task), Is(MASK | 1 << 22)])];
+            let rt = finish(beside(wait, &second_runs_ppc(), signal, |_| {}));
+            assert_eq!(results(&rt), [MASK, 1 << 22], "{name} {task:#x}");
+        }
+    }
+
+    /// The side that runs gets it: here the 68k's, in a `Run68K`.
+    #[test]
+    fn a_signal_to_the_struct_task_ppc_wakes_68k_code_the_ppc_waits_for() {
+        const RUN: u32 = THIRD_ARGS;
+        const WAITS: u32 = SECOND_68K + 0x200;
+        let first: &[Call<'_>] = &[("Run68K", &[Is(RUN)]), ("SetSignalPPC", &[Is(0), Is(0)])];
+        let signal: &[Call<'_>] = &[("SignalPPC", &[at(FIRST_PPC), Is(MASK | 1 << 22)])];
+        let rt = finish(beside(first, &second_runs_ppc(), signal, |mem| {
+            longs(mem, RUN, &[WAITS]);
+            let code = [&set_d(0, MASK)[..], &[0x2C78, 4], &call(-318), &[RTS]].concat();
+            words_68k(mem, WAITS, &code);
+        }));
+        assert_eq!(reg(&rt, RUN, 0), MASK, "d0 of exec's Wait");
+        let [_, left] = results(&rt);
+        assert_eq!(left, 1 << 22);
+    }
+
+    /// One of the first twelve belongs to one side alone.
+    #[test]
+    fn a_reserved_signal_stays_on_the_side_it_was_sent_to() {
+        let list: &[Call<'_>] = &[
+            ("SignalPPC", &[at(FIRST), Is(1 << 5)]),
+            ("SignalPPC", &[at(FIRST_PPC), Is(1 << 6)]),
+            ("SetSignalPPC", &[Is(0), Is(0)]),
+            ("WaitPPC", &[Is(1 << 6)]),
+        ];
+        let rt = finish(beside(list, &[RTS], &[], |_| {}));
+        let [_, _, pending, waited] = results(&rt);
+        assert_eq!([pending, waited], [1 << 6; 2]);
+    }
+
+    #[test]
+    fn a_wait_that_nobody_can_end_is_a_deadlock() {
+        for name in ["WaitPPC", "ObtainSemaphorePPC"] {
+            let list: &[Call<'_>] = &[
+                ("InitSemaphorePPC", &[Is(SEM)]),
+                ("ObtainSemaphoreSharedPPC", &[Is(SEM)]),
+                (name, &[Is(SEM)]),
+            ];
+            let error = error(&mut program(&calls(list), |_| {}));
+            assert!(error.contains("would deadlock"), "{error}");
+            assert!(error.contains(name), "{error}");
+        }
+    }
+
+    #[test]
+    fn wait_time_ends_with_the_time_or_a_signal() {
+        let started = std::time::Instant::now();
+        // Alone, and with another process there.
+        let list: &[Call<'_>] = &[
+            ("WaitTime", &[Is(0), Is(20_000)]),
+            ("WaitTime", &[Is(MASK), Is(60_000)]),
+            ("WaitTime", &[Is(MASK), Is(0)]),
+        ];
+        let mut rt = program(&calls(list), |_| {});
+        run(&mut rt);
+        assert_eq!(results(&rt), [0; 3]);
+        assert!(started.elapsed() >= Duration::from_millis(80));
+
+        // The other one waits too, longer, then signals.
+        let list: &[Call<'_>] = &[
+            ("WaitTime", &[Is(MASK), Is(20_000)]),
+            ("WaitTime", &[Is(MASK), Is(600_000_000)]),
+            // Not what is left of that.
+            ("WaitTime", &[Is(MASK), Is(1000)]),
+        ];
+        let other: &[Call<'_>] = &[
+            ("WaitTime", &[Is(0), Is(60_000)]),
+            ("SignalPPC", &[at(FIRST_PPC), Is(MASK)]),
+        ];
+        let started = std::time::Instant::now();
+        let rt = finish(beside(list, &second_runs_ppc(), other, |_| {}));
+        assert_eq!(results(&rt), [0, MASK, 0]);
+        assert!(started.elapsed() < Duration::from_secs(60));
+    }
+
+    #[test]
+    fn signals_are_allocated_for_both_sides() {
+        let list: &[Call<'_>] = &[
+            ("AllocSignalPPC", &[Is(u32::MAX)]),
+            ("AllocSignalPPC", &[Is(20)]),
+            ("AllocSignalPPC", &[Is(20)]),
+            ("SignalPPC", &[at(FIRST_PPC), Is(MASK)]),
+            ("FreeSignalPPC", &[Is(20)]),
+            ("FreeSignalPPC", &[Is(u32::MAX)]),
+            ("AllocSignalPPC", &[Is(20)]),
+            ("SetSignalPPC", &[Is(0), Is(0)]),
+        ];
+        let rt = finish(beside(list, &[RTS], &[], |_| {}));
+        let [any, chosen, again, _, _, _, freed, pending] = results(&rt);
+        assert!((16..32).contains(&any));
+        assert_eq!([chosen, again, freed], [20, u32::MAX, 20]);
+        assert_eq!(pending, 0, "what came before it was allocated");
+        let mem = rt.memory();
+        let tasks = [FIRST, FIRST_PPC].map(|at| mem.read_u32(at));
+        for task in tasks {
+            let allocated = mem.read_u32(task + exectask::TC_SIGALLOC);
+            assert_eq!(allocated & (1 << any | MASK), 1 << any | MASK);
+        }
+    }
+
+    #[test]
+    fn semaphores_nest_and_say_whether_they_were_obtained() {
+        const NAME: u32 = SEM + 0x40;
+        const SECOND: u32 = SEM + 0x60;
+        let list: &[Call<'_>] = &[
+            ("AddSemaphorePPC", &[Is(SEM)]),
+            ("AddUniqueSemaphorePPC", &[Is(SECOND)]),
+            ("FindSemaphorePPC", &[Is(NAME)]),
+            ("ObtainSemaphorePPC", &[Is(SEM)]),
+            ("AttemptSemaphorePPC", &[Is(SEM)]),
+            ("TrySemaphorePPC", &[Is(SEM), Is(1000)]),
+            ("ReleaseSemaphorePPC", &[Is(SEM)]),
+            ("ReleaseSemaphorePPC", &[Is(SEM)]),
+            ("ReleaseSemaphorePPC", &[Is(SEM)]),
+        ];
+        let rest: &[Call<'_>] = &[
+            ("AttemptSemaphoreSharedPPC", &[Is(SEM)]),
+            // Nobody will release it.
+            ("AttemptSemaphorePPC", &[Is(SEM)]),
+            ("TrySemaphorePPC", &[Is(SEM), Is(1000)]),
+            ("ReleaseSemaphorePPC", &[Is(SEM)]),
+            ("RemSemaphorePPC", &[Is(SEM)]),
+            ("FreeSemaphorePPC", &[Is(SEM)]),
+            ("FindSemaphorePPC", &[Is(NAME)]),
+            ("AddUniqueSemaphorePPC", &[Is(SECOND)]),
+        ];
+        const YES: u32 = u32::MAX;
+        for (list, expected) in [
+            (list, vec![YES, 0, SEM, 0, YES, YES, 0, 0, 0]),
+            (rest, vec![YES, 0, 0, 0, 0, 0, 0, YES]),
+        ] {
+            let mut rt = program(&calls(list), |mem| {
+                write_c_string(mem, NAME, b"public");
+                mem.write_u32(SEM + LN_NAME, NAME);
+                mem.write_u32(SECOND + LN_NAME, NAME);
+                execsem::init_semaphore_impl(mem, SEM);
+                // On no list: `RemSemaphorePPC` needs neighbours.
+                longs(mem, SEM, &[SEM + 0x80, SEM + 0x80]);
+            });
+            run(&mut rt);
+            let base = rt.memory().read_u32(ARGS + super::super::pp::REGS + 4 * 14);
+            for (index, (call, expected)) in list.iter().zip(expected).enumerate() {
+                let result = rt.memory().read_u32(RESULTS + 4 * index as u32);
+                // Without a result, and with every register preserved.
+                let kept = ["ObtainSemaphorePPC", "ReleaseSemaphorePPC"].contains(&call.0);
+                let void = ["RemSemaphorePPC", "FreeSemaphorePPC"].contains(&call.0);
+                if kept {
+                    assert_eq!(result, base, "{}", call.0);
+                } else if !void {
+                    assert_eq!(result, expected, "{index} {}", call.0);
+                }
+            }
+            assert!(execsem::is_free(rt.memory(), SEM));
+        }
+
+        let list: &[Call<'_>] = &[
+            ("InitSemaphorePPC", &[Is(SEM)]),
+            ("ReleaseSemaphorePPC", &[Is(SEM)]),
+        ];
+        let error = error(&mut program(&calls(list), |_| {}));
+        assert!(error.contains("doesn't have the semaphore"), "{error}");
+    }
+
+    /// Gate D: two tasks and one semaphore, which is handed from one to the
+    /// other, or not in time.
+    #[test]
+    fn a_contended_semaphore_passes_from_task_to_task() {
+        let first: &[Call<'_>] = &[
+            ("InitSemaphorePPC", &[Is(SEM)]),
+            ("ObtainSemaphorePPC", &[Is(SEM)]),
+            ("WaitTime", &[Is(0), Is(60_000)]),
+            // The other waits for it by now.
+            ("CopyMemPPC", &[Is(OTHERS), Is(SCRATCH), Is(16)]),
+            ("ReleaseSemaphorePPC", &[Is(SEM)]),
+            ("ObtainSemaphorePPC", &[Is(SEM)]),
+            ("CopyMemPPC", &[Is(OTHERS), Is(SCRATCH + 16), Is(16)]),
+            ("ReleaseSemaphorePPC", &[Is(SEM)]),
+        ];
+        const NONE: u32 = 0x5555_5555;
+        for (last, status) in [
+            (("ObtainSemaphorePPC", &[Is(SEM)][..]), None),
+            (("ObtainSemaphoreSharedPPC", &[Is(SEM)]), None),
+            (
+                ("TrySemaphorePPC", &[Is(SEM), Is(600_000_000)]),
+                Some(ATTEMPT_SUCCESS),
+            ),
+        ] {
+            let second: &[Call<'_>] = &[
+                ("AttemptSemaphorePPC", &[Is(SEM)]),
+                ("TrySemaphorePPC", &[Is(SEM), Is(5000)]),
+                last,
+                ("ReleaseSemaphorePPC", &[Is(SEM)]),
+            ];
+            let rt = finish(beside(first, &second_runs_ppc(), second, |mem| {
+                longs(mem, OTHERS, &[NONE; 4]);
+            }));
+            let mem = rt.memory();
+            let seen = |at: u32| [0, 4, 8, 12].map(|i| mem.read_u32(at + i));
+            assert_eq!(seen(SCRATCH), [0, 0, NONE, NONE], "{}", last.0);
+            // The second had it before the first got it back.
+            let after = seen(SCRATCH + 16);
+            assert!(after[2] != NONE && after[3] != NONE, "{}", last.0);
+            if let Some(status) = status {
+                assert_eq!(after[2], status);
+            }
+            assert!(execsem::is_free(mem, SEM));
+            let queue = mem.read_u32(SEM + 16);
+            assert_eq!(queue, SEM + 20, "nobody left in the queue");
+        }
+    }
+
+    /// The time runs out while the owner is busy, not asleep.
+    #[test]
+    fn try_semaphore_gives_up_while_another_task_runs() {
+        let first: &[Call<'_>] = &[
+            ("InitSemaphorePPC", &[Is(SEM)]),
+            ("ObtainSemaphorePPC", &[Is(SEM)]),
+            (UNTIL, &[Is(OTHERS + 4)]),
+            ("ReleaseSemaphorePPC", &[Is(SEM)]),
+        ];
+        let second: &[Call<'_>] = &[
+            ("TrySemaphorePPC", &[Is(SEM), Is(5000)]),
+            ("FindTaskPPC", &[Is(0)]),
+            ("TrySemaphorePPC", &[Is(SEM), Is(600_000_000)]),
+            ("ReleaseSemaphorePPC", &[Is(SEM)]),
+        ];
+        let rt = finish(beside(first, &second_runs_ppc(), second, |_| {}));
+        let [late, _, in_time] = others(&rt);
+        assert_eq!([late, in_time], [ATTEMPT_FAILURE, ATTEMPT_SUCCESS]);
+        let mem = rt.memory();
+        assert!(execsem::is_free(mem, SEM));
+        assert_eq!(mem.read_u32(SEM + 16), SEM + 20, "nobody left in the queue");
+    }
+
+    /// While the list is locked no task joins it, and none leaves.
+    #[test]
+    fn a_locked_task_list_stays_as_it_is() {
+        let length = |rt: &Runtime<M68kCpu>| {
+            let mem = rt.memory();
+            let mut node = mem.read_u32(rt.powerpc().task_list);
+            let mut length = 0;
+            while mem.read_u32(node) != 0 {
+                node = mem.read_u32(node);
+                length += 1;
+            }
+            length
+        };
+        let first: &[Call<'_>] = &[
+            ("LockTaskList", &[]),
+            ("WaitTime", &[Is(0), Is(30_000)]),
+            // Its RunPPC has not started.
+            ("CopyMemPPC", &[Is(OTHERS), Is(SCRATCH), Is(4)]),
+            ("UnLockTaskList", &[]),
+            ("WaitTime", &[Is(0), Is(30_000)]),
+            // It waits in PowerPC code: this time it ends while we have it.
+            ("LockTaskList", &[]),
+            ("SignalPPC", &[at(OTHERS), Is(MASK)]),
+            ("WaitTime", &[Is(0), Is(30_000)]),
+        ];
+        let second: &[Call<'_>] = &[("FindTaskPPC", &[Is(0)]), ("WaitPPC", &[Is(MASK)])];
+        let unlock = ("UnLockTaskList", &[][..]);
+        for unlocked in [false, true] {
+            let mut list = first.to_vec();
+            if unlocked {
+                list.push(unlock);
+            }
+            let rt = finish(beside(&list, &second_runs_ppc(), second, |_| {}));
+            assert_eq!(rt.memory().read_u32(SCRATCH), 0);
+            let [_, waited] = others(&rt);
+            assert_eq!(waited, MASK);
+            assert_eq!(length(&rt), if unlocked { 1 } else { 2 });
+            assert_eq!(rt.powerpc().ended.len(), usize::from(!unlocked));
+        }
+
+        let error = error(&mut program(&calls(&[unlock]), |_| {}));
+        assert!(error.contains("doesn't have the list locked"), "{error}");
+    }
+
+    /// A software interrupt, 68k code, is all that can wake the task: one
+    /// that is there before it waits, or comes while it starts to.
+    #[test]
+    fn software_interrupts_run_while_ppc_code_waits() {
+        const NODE: u32 = SCRATCH + 0x20;
+        fn queue(ctx: &mut HandlerContext<'_, M68kCpu>) {
+            if ctx.mem.read_u32(OTHERS) == 0 {
+                ctx.mem.write_u32(OTHERS, 1);
+                ctx.tasks.softints.queue(ctx.mem, NODE).unwrap();
+            }
+        }
+        fn queues(ctx: &mut HandlerContext<'_, M68kCpu>) -> Result<(), DispatchError> {
+            queue(ctx);
+            Ok(())
+        }
+        fn queues_and_waits(ctx: &mut HandlerContext<'_, M68kCpu>) -> Result<(), DispatchError> {
+            queue(ctx);
+            wait_ppc(ctx)
+        }
+        for (name, handler) in [
+            ("SetCache", queues as PpcHandler<M68kCpu>),
+            ("WaitPPC", queues_and_waits),
+        ] {
+            let list: &[Call<'_>] = &[
+                ("SetCache", &[]),
+                ("WaitPPC", &[Is(MASK)]),
+                ("WaitTime", &[Is(MASK), Is(0)]),
+            ];
+            let mut rt = beside(list, &[RTS], &[], |mem| {
+                let code = [
+                    &[0x2279][..], // movea.l FIRST,a1
+                    &high(FIRST),
+                    &set_d(0, MASK),
+                    &call(-324), // Signal: a6 is exec's base
+                    &set_d(0, 0xBAD0_BAD0),
+                    &set_a(0, 0xBAD0_BAD0),
+                    &[RTS],
+                ]
+                .concat();
+                words_68k(mem, SECOND_68K + 0x200, &code);
+                mem.write_u8(NODE + 8, 2); // NT_INTERRUPT
+                longs(mem, NODE + 14, &[0, SECOND_68K + 0x200]);
+            });
+            let calls = rt.ppc_calls_mut();
+            let call = calls.iter_mut().find(|call| call.name == name).unwrap();
+            call.handler = Some(Function::Own(handler));
+            let rt = finish(rt);
+            let [_, waited, again] = results(&rt);
+            assert_eq!([waited, again], [MASK, 0], "{name}");
+            let pair = rt.powerpc().tasks.values().next().unwrap();
+            assert!(pair.frames.is_empty());
         }
     }
 }

@@ -126,7 +126,7 @@ fn init_semaphore_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
 /// Shared init logic behind [`init_semaphore_handler`] and
 /// [`add_semaphore_handler`] (real `AddSemaphore` calls `InitSemaphore`
 /// on its argument first, per AROS's `rom/exec/addsemaphore.c`).
-fn init_semaphore_impl<M: AddressSpace>(mem: &mut M, sem: u32) {
+pub(crate) fn init_semaphore_impl(mem: &mut dyn AddressSpace, sem: u32) {
     // Empty MinList: head points at the tail-sentinel slot, tail is
     // NULL, tailpred points back at the head slot -- same head/tail-
     // overlap convention crate::execlist's init_list_header uses for a
@@ -156,7 +156,7 @@ fn init_semaphore_impl<M: AddressSpace>(mem: &mut M, sem: u32) {
 /// `owner` is what a free semaphore's `ss_Owner` becomes, as in AROS's
 /// `InternalObtainSemaphore`: `task` for an exclusive lock, `0` for a
 /// shared one. A held semaphore nests if its owner is `task` or `owner`.
-fn obtain_semaphore_impl<M: AddressSpace>(
+pub(crate) fn obtain_semaphore_impl<M: AddressSpace>(
     mem: &mut M,
     sem: u32,
     task: u32,
@@ -185,6 +185,11 @@ fn obtain_semaphore_impl<M: AddressSpace>(
 
     mem.write_u16(sem + SS_QUEUE_COUNT, queue_count as u16);
     Err(current_owner)
+}
+
+/// Whether nobody holds `sem`.
+pub(crate) fn is_free(mem: &dyn AddressSpace, sem: u32) -> bool {
+    mem.read_u16(sem + SS_QUEUE_COUNT) == 0xFFFF
 }
 
 /// Shared release algorithm behind [`release_semaphore_handler`] and
@@ -216,6 +221,17 @@ fn release_semaphore_impl<M: AddressSpace>(mem: &mut M, sem: u32, task: u32) -> 
     Ok(())
 }
 
+/// What came of [`obtain_or_block`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Obtained {
+    Yes,
+    /// The task waits for it. The caller must return at once: the call is made
+    /// again once the task has it or its time is up.
+    Blocked,
+    /// Not within the `timeout`.
+    TimedOut,
+}
+
 /// Obtains `sem` for the current task, queuing and blocking on
 /// contention -- the shared body of [`obtain_semaphore_handler`] and
 /// [`obtain_semaphore_shared_handler`] (`shared` says which).
@@ -228,11 +244,15 @@ fn release_semaphore_impl<M: AddressSpace>(mem: &mut M, sem: u32, task: u32) -> 
 /// undid is reinstated, only once the block has actually succeeded -- a
 /// failed block (nothing else runnable) leaves the semaphore exactly as
 /// it found it.
-fn obtain_or_block<C: Cpu>(
+///
+/// With a `timeout` (`powerpc.library`'s `TrySemaphorePPC`, [`crate::ppcrun`])
+/// the task gives up when that has passed.
+pub(crate) fn obtain_or_block<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
+    sem: u32,
     shared: bool,
-) -> Result<(), DispatchError> {
-    let sem = ctx.cpu.address_register(AddressRegister(0));
+    timeout: Option<std::time::Duration>,
+) -> Result<Obtained, DispatchError> {
     let task = ctx.current_task;
     let (lvo, handler_name) = if shared {
         (-678, "ObtainSemaphoreShared")
@@ -241,14 +261,28 @@ fn obtain_or_block<C: Cpu>(
     };
 
     if ctx.tasks.take_semaphore_grant(task, sem) {
-        return Ok(());
+        if timeout.is_some() {
+            ctx.timers.remove_delay(task);
+        }
+        return Ok(Obtained::Yes);
     }
+    if timeout.is_some() && ctx.timers.has_delay(task) {
+        // It waited, and what woke it was no grant: the time is up.
+        ctx.timers.remove_delay(task);
+        remove_waiter(ctx.mem, ctx.heap, sem, task);
+        return Ok(Obtained::TimedOut);
+    }
+    let deadline = timeout.map(|timeout| ctx.timers.now() + timeout);
 
     loop {
         let Err(owner) = obtain_semaphore_impl(ctx.mem, sem, task, if shared { 0 } else { task })
         else {
-            return Ok(());
+            return Ok(Obtained::Yes);
         };
+        let left = deadline.map(|d| d.saturating_duration_since(ctx.timers.now()));
+        if left.is_some_and(|left| left.is_zero()) {
+            return Ok(Obtained::TimedOut);
+        }
 
         let request =
             ctx.heap
@@ -265,9 +299,12 @@ fn obtain_or_block<C: Cpu>(
 
         if ctx
             .tasks
-            .block_current_on_semaphore(ctx.cpu, ctx.mem, ctx.retry(), sem)
+            .block_current_on_semaphore(ctx.cpu, ctx.mem, ctx.retry(), sem, left.is_some())
             .is_ok()
         {
+            if let Some(left) = left {
+                ctx.timers.delay_deadline(task, left);
+            }
             ctx.mem.write_u32(
                 request + SR_WAITER,
                 task | if shared { SM_SHARED } else { 0 },
@@ -276,12 +313,22 @@ fn obtain_or_block<C: Cpu>(
             let queue_count = ctx.mem.read_u16(sem + SS_QUEUE_COUNT);
             ctx.mem
                 .write_u16(sem + SS_QUEUE_COUNT, queue_count.wrapping_add(1));
-            return Ok(());
+            return Ok(Obtained::Blocked);
         }
         ctx.heap
             .free(request)
             .expect("the SemaphoreRequest was just allocated");
 
+        if let Some(deadline) = deadline {
+            // Nobody else can run: another's timer, or the time runs out.
+            if !ctx
+                .timers
+                .fire_earliest_bounded(ctx.mem, ctx.tasks, deadline)
+            {
+                ctx.timers.sleep_until(deadline);
+            }
+            continue;
+        }
         if !ctx.timers.fire_earliest(ctx.mem, ctx.tasks) {
             return Err(DispatchError::HandlerFailed {
                 library: "exec.library".to_string(),
@@ -322,7 +369,8 @@ fn obtain_or_block<C: Cpu>(
 /// other task is runnable and no pending timer could ever change that
 /// either, exactly `wait_handler`'s own deadlock posture.
 fn obtain_semaphore_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    obtain_or_block(ctx, false)
+    let sem = ctx.cpu.address_register(AddressRegister(0));
+    obtain_or_block(ctx, sem, false, None).map(drop)
 }
 
 /// `ObtainSemaphoreShared` (LVO -678): `A0` = `struct SignalSemaphore*`.
@@ -333,7 +381,8 @@ fn obtain_semaphore_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(
 fn obtain_semaphore_shared_handler<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
-    obtain_or_block(ctx, true)
+    let sem = ctx.cpu.address_register(AddressRegister(0));
+    obtain_or_block(ctx, sem, true, None).map(drop)
 }
 
 /// Releases `sem` for `task` and, if that fully frees it with waiters
@@ -501,7 +550,7 @@ pub(crate) const SETPATCH_SEMAPHORE_NAME: &[u8] = b"\xab SetPatch \xbb";
 /// `sizeof(struct SignalSemaphore)` (`<exec/semaphores.h>`): `ss_Link`, a
 /// 14-byte `Node`, then `ss_NestCount` (2), `ss_WaitQueue` (12),
 /// `ss_MultipleLink` (12), `ss_Owner` (4) and `ss_QueueCount` (2).
-const SIGNAL_SEMAPHORE_SIZE: u32 = 46;
+pub(crate) const SIGNAL_SEMAPHORE_SIZE: u32 = 46;
 
 /// Guest address of the `" SetPatch "` semaphore ([`install_setpatch_semaphore`]),
 /// in the `0x00C8..0x02CC` headroom of the low-memory map in
