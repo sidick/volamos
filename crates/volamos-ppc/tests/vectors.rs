@@ -8,20 +8,90 @@ use volamos_ppc::{Bus, Ppc, PpcState, Stop};
 
 /// Where the instruction is: `BLOCK` in `tools/compare_ppc_qemu.py`, 8 words in.
 const PC: u32 = 0x4020;
+/// And where there is memory to load and store: 256 bytes, each its own offset.
+const DATA: u32 = 0x5000;
 
-struct OneInsn(u32);
+struct Memory {
+    insn: u32,
+    data: Vec<u8>,
+}
 
-impl Bus for OneInsn {
-    fn fetch(&mut self, addr: u32) -> Option<u32> {
-        (addr == PC).then_some(self.0)
+impl Memory {
+    fn read<const N: usize>(&self, addr: u32) -> Option<[u8; N]> {
+        let at = addr.checked_sub(DATA)? as usize;
+        self.data.get(at..at + N)?.try_into().ok()
+    }
+
+    fn write<const N: usize>(&mut self, addr: u32, bytes: [u8; N]) -> Option<()> {
+        let at = addr.checked_sub(DATA)? as usize;
+        self.data.get_mut(at..at + N)?.copy_from_slice(&bytes);
+        Some(())
     }
 }
 
-/// Applies `r3=ff cr=1 ...`, in hex.
-fn assign(state: &mut PpcState, assignments: &str) {
+impl Bus for Memory {
+    fn fetch(&mut self, addr: u32) -> Option<u32> {
+        (addr == PC).then_some(self.insn)
+    }
+
+    fn read8(&mut self, addr: u32) -> Option<u8> {
+        self.read(addr).map(u8::from_be_bytes)
+    }
+    fn read16(&mut self, addr: u32) -> Option<u16> {
+        self.read(addr).map(u16::from_be_bytes)
+    }
+    fn read32(&mut self, addr: u32) -> Option<u32> {
+        self.read(addr).map(u32::from_be_bytes)
+    }
+    fn write8(&mut self, addr: u32, value: u8) -> Option<()> {
+        self.write(addr, value.to_be_bytes())
+    }
+    fn write16(&mut self, addr: u32, value: u16) -> Option<()> {
+        self.write(addr, value.to_be_bytes())
+    }
+    fn write32(&mut self, addr: u32, value: u32) -> Option<()> {
+        self.write(addr, value.to_be_bytes())
+    }
+    fn time_base(&mut self) -> u64 {
+        0
+    }
+}
+
+/// How `stop=...` says the instruction stopped.
+fn stop_name(stop: Stop) -> &'static str {
+    match stop {
+        Stop::Limit => "",
+        Stop::Alignment { .. } => "align",
+        Stop::Trap(_) | Stop::Illegal(_) => "program",
+        Stop::SystemCall => "sc",
+        _ => "other",
+    }
+}
+
+/// Applies `r3=ff cr=1 m5004=1234 ...`, in hex: registers, and as many bytes
+/// of memory as there are digits for. Returns what it says of a stop.
+fn assign<'a>(state: &mut PpcState, memory: &mut Memory, assignments: &'a str) -> &'a str {
+    let mut stop = "";
     for assignment in assignments.split_whitespace() {
         let (name, value) = assignment.split_once('=').expect(assignment);
+        if name == "stop" {
+            stop = value;
+            state.pc = PC;
+            continue;
+        }
+        if let Some(addr) = name.strip_prefix('m') {
+            let addr = u32::from_str_radix(addr, 16).expect(assignment);
+            for (i, at) in (0..value.len()).step_by(2).enumerate() {
+                let byte = u8::from_str_radix(&value[at..at + 2], 16).expect(assignment);
+                memory.write(addr + i as u32, [byte]).expect(assignment);
+            }
+            continue;
+        }
         let value = u32::from_str_radix(value, 16).expect(assignment);
+        if name == "reserved" {
+            state.reservation = (value != 0).then_some(value);
+            continue;
+        }
         let register = match name {
             "cr" => &mut state.cr,
             "xer" => &mut state.xer,
@@ -32,6 +102,7 @@ fn assign(state: &mut PpcState, assignments: &str) {
         };
         *register = value;
     }
+    stop
 }
 
 /// Runs a file, and returns how many cases it had and what was wrong.
@@ -53,14 +124,25 @@ fn run_file(text: &str) -> (usize, String) {
         for (n, gpr) in ppc.state.gpr.iter_mut().enumerate() {
             *gpr = 0x0101_0101 * n as u32;
         }
-        assign(&mut ppc.state, before);
+        let mut memory = Memory {
+            insn: word,
+            data: (0..=255).collect(),
+        };
+        assign(&mut ppc.state, &mut memory, before);
         let mut expected = ppc.state.clone();
+        let mut expected_memory = Memory {
+            insn: word,
+            data: memory.data.clone(),
+        };
         expected.pc = PC + 4;
-        assign(&mut expected, after);
+        let expected_stop = assign(&mut expected, &mut expected_memory, after);
 
         ppc.state.pc = PC;
-        let stop = ppc.run(&mut OneInsn(word), 1);
-        if stop != (Stop::Limit, 1) || ppc.state != expected {
+        let (stop, _) = ppc.run(&mut memory, 1);
+        if memory.data != expected_memory.data {
+            let _ = writeln!(wrong, "{insn}({before}): memory\n  {:x?}", memory.data);
+        }
+        if stop_name(stop) != expected_stop || ppc.state != expected {
             let _ = writeln!(
                 wrong,
                 "{insn}({before}): {stop:x?}\n  {:x?}\nnot\n  {expected:x?}",

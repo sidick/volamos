@@ -7,10 +7,20 @@
 //! of volamos-core's `Cpu` trait, which is the 68k's shape throughout, and
 //! the 68k has to stay alive beside it anyway, since the two call each other.
 //!
-//! **So far** it executes the integer, condition register and branch
-//! instructions, and moves to and from LR, CTR and XER. Loads and stores,
-//! floating point and the rest decode, and stop as [`Stop::Unsupported`].
-//! Nothing in volamos uses the crate yet.
+//! **So far** it executes everything a user-mode program can but floating
+//! point, which decodes, and stops as [`Stop::Unsupported`], as supervisor
+//! instructions do. Nothing in volamos uses the crate yet.
+//!
+//! # Caches and alignment
+//!
+//! There are no caches: what the instructions for them do to memory is all
+//! they do, which is something only for `dcbz`. Code that was just written
+//! runs without `icbi`.
+//!
+//! An address need not be aligned. A real processor may take an exception for
+//! some of these, but WarpOS then does the access itself (`GetHALInfo` counts
+//! them), so a program sees none. Only `lwarx` and `stwcx.` stop, as
+//! [`Stop::Alignment`].
 //!
 //! # Library calls
 //!
@@ -42,15 +52,39 @@ pub const XER_SO: u32 = 0x8000_0000;
 pub const XER_OV: u32 = 0x4000_0000;
 /// `XER[CA]`, carry.
 pub const XER_CA: u32 = 0x2000_0000;
+/// How much `dcbz` clears: a cache block of the 603, 604 and 750.
+pub const CACHE_BLOCK: u32 = 32;
 /// The bits XER has: those three, and the byte count of `lswx` and `stswx`.
 /// The others are reserved and read as 0.
 pub const XER_MASK: u32 = XER_SO | XER_OV | XER_CA | 0x7F;
 
-/// Guest memory, as the interpreter sees it.
+/// What is outside the processor: guest memory, big-endian, and the time.
+///
+/// Memory is read and written in the size the instruction has, at any
+/// address, and `None` is for where there is none. (Not a `Result`: there is
+/// nothing to say about it that the interpreter doesn't know.)
 pub trait Bus {
     /// The instruction word at `addr`, a multiple of 4, or `None` if there is
     /// no memory there.
     fn fetch(&mut self, addr: u32) -> Option<u32>;
+
+    /// Reads a byte.
+    fn read8(&mut self, addr: u32) -> Option<u8>;
+    /// Reads a halfword.
+    fn read16(&mut self, addr: u32) -> Option<u16>;
+    /// Reads a word.
+    fn read32(&mut self, addr: u32) -> Option<u32>;
+
+    /// Writes a byte.
+    fn write8(&mut self, addr: u32, value: u8) -> Option<()>;
+    /// Writes a halfword.
+    fn write16(&mut self, addr: u32, value: u16) -> Option<()>;
+    /// Writes a word.
+    fn write32(&mut self, addr: u32, value: u32) -> Option<()>;
+
+    /// The time base, which `mftb` reads the halves of. How fast it counts is
+    /// the system's affair (PEM 2.2).
+    fn time_base(&mut self) -> u64;
 }
 
 /// The registers a user-mode program has, so far without the floating-point
@@ -71,10 +105,19 @@ pub struct PpcState {
     /// The address of the next instruction. The processor has no such
     /// register a program can read; its last two bits are taken as 0.
     pub pc: u32,
+    /// The address `lwarx` has reserved, for `stwcx.` to store at. To be made
+    /// `None` when another task has run, as an operating system does: it may
+    /// have written there.
+    pub reservation: Option<u32>,
+    /// The processor version register, which a program can only read. Strictly
+    /// a supervisor's, but programs do ask.
+    pub pvr: u32,
 }
 
 /// Why [`Ppc::run`] returned. In each case [`PpcState::pc`] is the instruction
-/// (or stub) it stopped at, which has not been executed.
+/// (or stub) it stopped at, which has not been executed: no register has
+/// changed. Memory has only if the instruction stores more than one word and
+/// part of it was in memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
     /// The instruction limit was reached. Running again goes on.
@@ -83,9 +126,30 @@ pub enum Stop {
     Stub,
     /// There is no memory to fetch an instruction from.
     NoMemory,
-    /// Not an instruction: a processor's illegal instruction exception.
+    /// The instruction loads from or, if `write`, stores to `addr`, and there
+    /// is no memory there.
+    BadAccess {
+        /// Of the word or part of one that failed, for an instruction with
+        /// several.
+        addr: u32,
+        /// Whether it was a store.
+        write: bool,
+    },
+    /// An `lwarx` or `stwcx.` of an address that isn't a multiple of 4.
+    Alignment {
+        /// The address.
+        addr: u32,
+    },
+    /// A `tw` or `twi` whose condition holds: a program's own check, such as
+    /// for a division by 0, or a breakpoint.
+    Trap(Insn),
+    /// `sc`, a system call.
+    SystemCall,
+    /// Not an instruction, or a form of one that means nothing: a processor's
+    /// illegal instruction exception.
     Illegal(Insn),
-    /// An instruction this interpreter doesn't execute (yet).
+    /// An instruction this interpreter doesn't execute: a supervisor's, or
+    /// floating point (so far).
     Unsupported(Op, Insn),
 }
 
@@ -125,7 +189,7 @@ impl Ppc {
             let Some(op) = decode(insn) else {
                 return (Stop::Illegal(insn), executed);
             };
-            if let Err(stop) = self.state.execute(op, insn) {
+            if let Err(stop) = self.state.execute(bus, op, insn) {
                 return (stop, executed);
             }
             executed += 1;

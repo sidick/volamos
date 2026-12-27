@@ -14,12 +14,15 @@ decoder must also have the assembler's name for each.
 
 How: a small PowerPC program, `PAYLOAD`, runs on a bare QEMU machine with no
 firmware. For each case it writes the instruction into a block of branches out
-of it, loads all registers, runs it, and stores all registers and which
-branch it came to. Cases and results pass through guest memory.
+of it, fills 256 bytes for loads and stores, loads all registers, runs it, and
+stores all registers, those bytes and which branch it came to. Cases and
+results pass through guest memory.
 
-A case is 40 big-endian words: the instruction, r0-r31, CR, XER, LR, CTR, and
-three unused. A result is r0-r31, CR, XER, LR, CTR, the index of the word in
-the block it went to (255: an illegal instruction exception), three unused.
+A case is 40 big-endian words and those bytes. The words are the instruction,
+r0-r31, CR, XER, LR, CTR, the address an `lwarx` has reserved or 0, and two
+unused. A result is r0-r31, CR, XER, LR, CTR, the index of the word in the
+block it went to or the number of an exception (`EXCEPTIONS`), three unused,
+and the bytes. The time base and the processor version are not compared.
 
 ## Usage
 
@@ -46,19 +49,33 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 VECTORS = ROOT / "crates" / "volamos-ppc" / "tests" / "vectors"
-RECORD = 160
+WORDS = 40
+DATA_SIZE = 256
+RECORD = 4 * WORDS + DATA_SIZE
 BLOCK = 0x4000  # within reach of a conditional branch to an address
 TESTED = BLOCK + 32
+DATA = 0x5000  # so within reach of a displacement alone
 CASES = 0x100000
+# As `stop=` in the vectors has them.
+EXCEPTIONS = {"program": 255, "other": 254, "align": 253, "sc": 252}
 
 PAYLOAD = """
         b       start
         .org    0x300
+        mtsprg  1, 31
         li      31, 254
+        b       save
+        .org    0x600
+        mtsprg  1, 31
+        li      31, 253
         b       save
         .org    0x700
         mtsprg  1, 31
         li      31, 255
+        b       save
+        .org    0xc00
+        mtsprg  1, 31
+        li      31, 252
         b       save
         .org    0x4000
         .irp    k, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
@@ -91,7 +108,21 @@ next:   mfsprg  31, 0
         icbi    0, 2
         sync
         isync
-        lwz     0, 132(31)
+        li      0, 64
+        mtctr   0
+        addi    1, 31, 156
+        li      2, 0x4ffc       # DATA - 4
+1:      lwzu    0, 4(1)
+        stwu    0, 4(2)
+        bdnz    1b
+        lwz     1, 148(31)      # make the reservation, or see that there is none
+        cmpwi   1, 0
+        beq     2f
+        lwarx   0, 0, 1
+        b       3f
+2:      lis     1, 0xe
+        stwcx.  0, 0, 1
+3:      lwz     0, 132(31)
         mtcrf   0xff, 0
         lwz     0, 136(31)
         mtxer   0
@@ -121,10 +152,17 @@ save:   mtsprg  2, 31
         stw     0, 140(31)
         mfsprg  0, 2
         stw     0, 144(31)
-        addi    31, 31, 160
+        li      0, 64
+        mtctr   0
+        li      1, 0x4ffc
+        addi    2, 31, 156
+1:      lwzu    0, 4(1)
+        stwu    0, 4(2)
+        bdnz    1b
+        addi    31, 31, 416     # RECORD
         mtsprg  3, 31
         mfsprg  31, 0
-        addi    31, 31, 160
+        addi    31, 31, 416
         mtsprg  0, 31
         b       next
 done:   lis     1, 0xf
@@ -156,6 +194,13 @@ RANDOM_FORMS = {
     "f": ["mcrxr"],
     "x,d": ["mtcrf"],
     "d": "mfcr mfxer mflr mfctr mtxer mtlr mtctr".split(),
+    "f nothing": ["sync", "isync", "eieio"],
+    "s,d,b": ["tw"],
+    "s,d,i": ["twi"],
+    "sc": ["sc"],
+    "memory": [n + form for n in ("lwz", "lbz", "lhz", "lha", "stw", "stb", "sth") for form in ("", "u", "x", "ux")]
+    + "lwbrx lhbrx stwbrx sthbrx lmw stmw lswi stswi lswx stswx lwarx stwcx.".split()
+    + "dcbz dcbst dcbf dcbt dcbtst icbi".split(),
     "branch": "b bl ba bla bc bcl bca bcla bclr bclrl bcctr bcctrl".split(),
 }
 
@@ -168,7 +213,7 @@ NAMES = {"cmpwi": "cmpi", "cmplwi": "cmpli", "cmpw": "cmp", "cmplw": "cmpl",
 
 def op_name(asm: str) -> str:
     name = asm.split()[0]
-    if name in ("andi.", "andis.", "addic."):
+    if name in ("andi.", "andis.", "addic.", "stwcx.", "eieio"):
         return name
     if name.startswith(("bl", "ba", "bc")) or name == "b":
         return NAMES.get(name) or re.sub(r"^(bclr|bcctr|bc|b)(l|a|la)?$", r"\1", name)
@@ -198,29 +243,38 @@ class Llvm:
             return out.read_bytes()
 
     def words(self, lines: list[str]) -> list[int]:
-        # LLVM has no mcrxr for 32-bit processors.
-        source = "\n".join(
-            f".long {0x7C000400 | int(line.split()[1]) << 23}" if line.startswith("mcrxr") else line
-            for line in lines)
+        # LLVM has no mcrxr, lswx and stswx for 32-bit processors.
+        def missing(line: str) -> str:
+            name, _, operands = line.partition(" ")
+            if name == "mcrxr":
+                return f".long {0x7C000400 | int(operands) << 23}"
+            if name in ("lswx", "stswx"):
+                d, a, b = map(int, operands.split(","))
+                return f".long {0x7C00042A | (name == 'stswx') << 8 | d << 21 | a << 16 | b << 11}"
+            return line
+
+        source = "\n".join(map(missing, lines))
         data = self.assemble(source + "\n")
         assert len(data) == 4 * len(lines), "not one word a line"
         return list(struct.unpack(f">{len(lines)}I", data))
 
 
-def pack(cases: list[tuple[int, dict[str, int]]]) -> bytes:
+def pack(cases: list[tuple[int, dict]]) -> bytes:
     out = bytearray()
     for word, state in cases:
         out += struct.pack(">40I", word, *(state[f"r{n}"] for n in range(32)),
-                           state["cr"], state["xer"], state["lr"], state["ctr"], 0, 0, 0)
+                           state["cr"], state["xer"], state["lr"], state["ctr"], state["reserved"], 0, 0)
+        out += state["memory"]
     return bytes(out)
 
 
-def unpack(data: bytes) -> list[dict[str, int]]:
+def unpack(data: bytes) -> list[dict]:
     results = []
     for at in range(0, len(data), RECORD):
         words = struct.unpack_from(">37I", data, at)
         state = {f"r{n}": words[n] for n in range(32)}
         state.update(zip(("cr", "xer", "lr", "ctr", "to"), words[32:]))
+        state["memory"] = data[at + 4 * WORDS:at + RECORD]
         results.append(state)
     return results
 
@@ -279,8 +333,18 @@ ORACLE = ["cargo", "run", "-q", "--release", "--manifest-path", str(ROOT / "Carg
           "-p", "volamos-ppc", "--example", "oracle", "--"]
 
 
-def assignments(text: str) -> dict[str, int]:
-    return {name: int(value, 16) for name, value in (a.split("=") for a in text.split())}
+def assign(state: dict, text: str) -> None:
+    """Applies a vector's `r3=ff m5004=1234 stop=sc ...`."""
+    for name, value in (a.split("=") for a in text.split()):
+        if name == "stop":
+            state["to"] = EXCEPTIONS[value]
+        elif name == "pc":
+            state["to"] = (int(value, 16) - BLOCK) // 4
+        elif name[0] == "m":
+            at, data = int(name[1:], 16) - DATA, bytes.fromhex(value)
+            state["memory"] = state["memory"][:at] + data + state["memory"][at + len(data):]
+        else:
+            state[name] = int(value, 16)
 
 
 def read_vectors(path: Path):
@@ -288,19 +352,74 @@ def read_vectors(path: Path):
         if line and not line.startswith("#"):
             asm, word, before, after = (part.strip() for part in line.split(";"))
             state = {f"r{n}": 0x01010101 * n for n in range(32)}
-            state.update(cr=0, xer=0, lr=0, ctr=0)
-            state.update(assignments(before))
-            expected = {**state, "pc": TESTED + 4, **assignments(after)}
-            expected["to"] = (expected.pop("pc") - BLOCK) // 4
+            state.update(cr=0, xer=0, lr=0, ctr=0, reserved=0, memory=bytes(range(256)))
+            assign(state, before)
+            expected = {**state, "to": 9}
+            assign(expected, after)
+            del expected["reserved"]  # can't be seen
             yield f"{path.name}:{number}: {line}", asm, int(word, 16), state, expected
 
 
-def random_asm(rng: random.Random, only: str | None) -> str:
+def random_memory(rng: random.Random, op: str, state: dict) -> str:
+    """A load, store or cache instruction, and `state` such that it addresses
+    `DATA`. Not the forms the manual calls invalid."""
+    def at_address(size: int) -> int:
+        address = DATA + rng.randrange(DATA_SIZE - size + 1)
+        return address & ~3 if aligned or rng.random() < 0.5 else address
+
+    aligned = op in ("lwarx", "stwcx.") and rng.random() < 0.9
+    d, a, b = (rng.randrange(32) for _ in range(3))
+    if op in ("lmw", "stmw"):
+        d = rng.randrange(1, 32)
+        a = rng.randrange(d)
+        address = at_address(4 * (32 - d))
+    elif op in ("lswi", "stswi", "lswx", "stswx"):
+        count = rng.randrange(1, 33) if op.endswith("i") else state["xer"] & 0x7F
+        loaded = {(d + n) % 32 for n in range((count + 3) // 4)} | {d}
+        free = [n for n in range(32) if n not in loaded] or [None]
+        if op.startswith("l") and free == [None]:
+            count = 4 if op == "lswi" else 0
+            state["xer"] &= ~0x7F
+            free = [n for n in range(32) if n != d]
+        if op.startswith("l"):
+            a, b = rng.choice(free), rng.choice(free)
+        address = at_address(count)
+        if op.endswith("i"):
+            if a:
+                state[f"r{a}"] = address
+            else:  # address 0 on: there is the start of PAYLOAD
+                a = rng.choice([n for n in free if n]) if op == "lswi" else 1
+                state[f"r{a}"] = address
+            return f"{op} {d},{a},{count % 32}"
+    else:
+        address = at_address(4)
+        if op.endswith("u") or op.endswith("ux"):
+            a = rng.choice([n for n in range(1, 32) if n != d])
+    if op == "stwcx.":
+        state["reserved"] = rng.choice([address & ~3, address & ~3, 0, DATA + 4 * rng.randrange(64)])
+    if op.endswith("x") or op == "stwcx." or op[:3] in ("dcb", "icb"):
+        if a == b and a:
+            address &= ~1
+            state[f"r{a}"] = address // 2 | rng.choice([0, 0x80000000])
+        else:
+            state[f"r{b}"] = (address - (state[f"r{a}"] if a else 0)) & 0xFFFFFFFF
+        return f"{op} {a},{b}" if op[:3] in ("dcb", "icb") else f"{op} {d},{a},{b}"
+    displacement = rng.choice([0, 4, -4, 0x7FFF, -0x8000, rng.randrange(-0x8000, 0x8000)]) if a else address
+    if a:
+        state[f"r{a}"] = (address - displacement) & 0xFFFFFFFF
+    return f"{op} {d},{displacement}({a})"
+
+
+def random_asm(rng: random.Random, only: str | None, state: dict) -> str:
     forms = [(form, op) for form, ops in RANDOM_FORMS.items() for op in ops
              if only is None or op == only]
     if not forms:
         sys.exit(f"no random cases for {only}")
     form, op = rng.choice(forms)
+    if form == "memory":
+        return random_memory(rng, op, state)
+    if form in ("f nothing", "sc"):
+        return op
     if form == "branch":
         # Within the block, but not to itself.
         to = rng.choice([n for n in range(16) if n != 8])
@@ -325,7 +444,7 @@ def random_asm(rng: random.Random, only: str | None) -> str:
     return f"{op} {','.join(str(operand[c]()) for c in form.split(','))}"
 
 
-def random_state(rng: random.Random) -> dict[str, int]:
+def random_state(rng: random.Random) -> dict:
     def value() -> int:
         return rng.choice(EDGES) if rng.random() < 0.7 else rng.getrandbits(32)
 
@@ -334,12 +453,17 @@ def random_state(rng: random.Random) -> dict[str, int]:
 
     state = {f"r{n}": value() for n in range(32)}
     state.update(cr=rng.getrandbits(32), xer=rng.getrandbits(3) << 29 | rng.getrandbits(7),
-                 lr=in_block(), ctr=in_block())
+                 lr=in_block(), ctr=in_block(), reserved=0, memory=rng.randbytes(DATA_SIZE))
     return state
 
 
-def undefined(asm: str, state: dict[str, int]) -> set[str]:
+def undefined(asm: str, state: dict) -> set[str]:
     """What the manual leaves undefined of a case's result."""
+    match = re.match(r"stwcx\. \d+,(\d+),(\d+)", asm)
+    if match:
+        a, b = match.groups()
+        if (state[f"r{a}"] * (a != "0") + state[f"r{b}"]) & 3:
+            return {"all"}  # an alignment exception, or anything
     match = re.match(r"(divwu?)o?(\.?) (\d+),(\d+),(\d+)", asm)
     if match:
         op, dot, d, a, b = match.groups()
@@ -351,10 +475,17 @@ def undefined(asm: str, state: dict[str, int]) -> set[str]:
 
 def differences(asm, state, expected, got) -> list[str]:
     skip = undefined(asm, state)
+    if "all" in skip:
+        return []
     out = []
     for name in expected:
         want, have = expected[name], got[name]
         if name in skip:
+            continue
+        if name == "memory":
+            if want != have:
+                at = next(n for n in range(DATA_SIZE) if want[n] != have[n])
+                out.append(f"memory at {DATA + at:x}={have[at:at + 8].hex()} not {want[at:at + 8].hex()}")
             continue
         if name == "cr" and "cr0" in skip:  # its SO is defined
             want, have = want & 0x1FFFFFFF, have & 0x1FFFFFFF
@@ -394,8 +525,9 @@ def main() -> int:
         if word != assembled:
             failures.append(f"{label}\n    LLVM: {assembled:08x}")
     rng = random.Random(args.seed)
-    asms = [random_asm(rng, args.only) for _ in range(args.random)]
-    randoms = [(word, random_state(rng)) for word in llvm.words(asms)] if asms else []
+    states = [random_state(rng) for _ in range(args.random)]
+    asms = [random_asm(rng, args.only, state) for state in states]
+    randoms = list(zip(llvm.words(asms), states)) if asms else []
 
     cases = [(word, state) for _, _, word, state, _ in vectors] + randoms
     packed = pack(cases)
@@ -405,7 +537,7 @@ def main() -> int:
             failures.append(f"{label}\n    QEMU: {', '.join(wrong)}")
     for asm, (word, state), theirs, got in zip(asms, randoms, qemu[len(vectors):], ours[len(vectors):]):
         if wrong := differences(asm, state, theirs, got):
-            before = " ".join(f"{k}={v:x}" for k, v in state.items())
+            before = " ".join(f"{k}={v.hex() if k == 'memory' else format(v, 'x')}" for k, v in state.items())
             failures.append(f"{asm} ({word:08x}): {', '.join(wrong)}\n    from {before}")
 
     names = subprocess.run(ORACLE + ["names"], stdout=subprocess.PIPE, check=True,
