@@ -1237,6 +1237,10 @@ pub(super) mod tests {
         for (list, expected) in cases {
             let error = error(&mut program(&calls(list), |_| {}));
             assert!(error.contains(expected), "{expected}: {error}");
+            assert!(
+                error.contains("failed: called from PowerPC code at 0x"),
+                "{error}"
+            );
         }
     }
 

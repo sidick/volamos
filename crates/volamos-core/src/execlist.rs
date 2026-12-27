@@ -306,10 +306,10 @@ fn alloc_port_signal<M: AddressSpace + ?Sized>(mem: &mut M, task: u32) -> Option
 
 /// Initializes a `struct List`/`struct MinList` header at `list` as an
 /// empty list, exactly matching the real `NewList()` macro's sentinel
-/// trick (see the module docs). `lh_Type`/`lh_pad` are zeroed; callers
-/// that care about a specific `lh_Type` (real `CreateMsgPort` sets its
-/// `mp_MsgList.lh_Type`, for instance) write it themselves afterward --
-/// `NewList()` itself doesn't touch `lh_Type` either.
+/// trick (see the module docs): the three pointers and nothing else (NDK
+/// `exec/lists.i`, `NEWLIST`). The next two bytes, `lh_Type` and `lh_pad`,
+/// are not part of a `struct MinList`: writing them there changes whatever
+/// the program keeps after it (issue #739, through `NewListPPC`).
 ///
 /// Exposed as `pub` (per this module's design) so any future module
 /// needing a fresh guest list header doesn't have to duplicate the
@@ -320,8 +320,6 @@ pub fn init_list_header<M: AddressSpace + ?Sized>(mem: &mut M, list: u32) {
     mem.write_u32(list + LH_HEAD, list + LH_TAIL);
     mem.write_u32(list + LH_TAIL, 0);
     mem.write_u32(list + LH_TAILPRED, list + LH_HEAD);
-    mem.write_u8(list + LH_TYPE, 0);
-    mem.write_u8(list + LH_PAD, 0);
 }
 
 /// `AddHead` (LVO -240): links `node` in as the new first node of `list`.
@@ -754,6 +752,10 @@ pub(crate) fn init_msg_port_fields<M: AddressSpace + ?Sized>(mem: &mut M, port: 
     mem.write_u32(port + MP_SIGTASK, owner);
 
     init_list_header(mem, port + MP_MSGLIST);
+    // The port's memory may have been in use before; CreateMsgPort's is
+    // clear.
+    mem.write_u8(port + MP_MSGLIST + LH_TYPE, 0);
+    mem.write_u8(port + MP_MSGLIST + LH_PAD, 0);
 }
 
 /// `DeleteMsgPort` (LVO -672): frees a port allocated by
@@ -1100,6 +1102,19 @@ mod tests {
 
     // --- host-side list-op tests (direct memory manipulation, no CPU
     // program needed -- mirrors utility.rs's tag-list traversal tests) ---
+
+    /// Issue #739: a program had a pointer right after a `struct MinList`.
+    #[test]
+    fn a_new_list_is_three_pointers_and_no_more() {
+        let mut mem = FlatMemory::new(0x1000);
+        let list = 0x100u32;
+        for offset in (0..20).step_by(4) {
+            mem.write_u32(list - 4 + offset, 0x1234_5678);
+        }
+        init_list_header(&mut mem, list);
+        let words: Vec<u32> = (0..5).map(|n| mem.read_u32(list - 4 + 4 * n)).collect();
+        assert_eq!(words, [0x1234_5678, list + 4, 0, list, 0x1234_5678]);
+    }
 
     #[test]
     fn add_head_and_add_tail_build_expected_order() {
