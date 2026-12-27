@@ -78,9 +78,41 @@ fn run_ppc_stops_the_program_and_says_why() {
 }
 
 #[test]
-fn a_cpu_with_24_bit_addresses_is_refused() {
+fn a_cpu_older_than_a_68020_is_refused() {
     let out = run("cpu", &["--ppc"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
-    assert!(stderr.contains("--cpu 68020"), "{stderr}");
+    assert!(stderr.contains("--cpu 68040"), "{stderr}");
+}
+
+/// The vectors are in the guest heap, not in the region the profiler knows:
+/// a call to one is still volamos's work, not a guest function.
+#[test]
+fn a_profile_counts_the_calls_as_native() {
+    // The program above with `GetCPU` twice in place of `RunPPC` and its
+    // argument: jsr -42(a6); jsr -42(a6); nop.
+    let mut program = program_bytes();
+    let at = 32 + 20; // after the hunk headers and `movea.l d0,a6`
+    for (i, word) in [0x4EAEu16, 0xFFD6, 0x4EAE, 0xFFD6].iter().enumerate() {
+        program[at + 2 * i..at + 2 * i + 2].copy_from_slice(&word.to_be_bytes());
+    }
+    let stem = std::env::temp_dir().join(format!("volamos-ppc-profile-{}", std::process::id()));
+    let report = stem.with_extension("callgrind");
+    fs::write(&stem, program).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_volamos"))
+        .args(["--no-config", "--cpu", "68040", "--ppc", "--profile"])
+        .arg(&report)
+        .arg(&stem)
+        .output()
+        .expect("failed to run the volamos binary");
+    let profile = fs::read_to_string(&report).unwrap_or_default();
+    let _ = fs::remove_file(&stem);
+    let _ = fs::remove_file(&report);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    // Its 11 instructions, all in one function, which calls no other.
+    assert_eq!(profile.matches("\nfn=").count(), 1, "{profile}");
+    assert!(profile.contains("summary: 11\n"), "{profile}");
+    assert!(!profile.contains("calls="), "{profile}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("powerpc.library/GetCPU x2"), "{stderr}");
 }

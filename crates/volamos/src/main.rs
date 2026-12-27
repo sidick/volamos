@@ -1765,7 +1765,7 @@ struct Cli {
                       Off by default, so that a program with 68k code too uses that.\n\n\
                       --ppc and --ppc=emu68 look like PiStorm's library (Emu68), --ppc=warpos \
                       like WarpOS on a 604e card. --ppc=off turns off PPC=true in a config \
-                      file. Needs a CPU with 32-bit addresses: --cpu 68020 or later."
+                      file. Needs --cpu 68020 or later."
     )]
     ppc: Option<Ppc>,
 
@@ -4337,17 +4337,18 @@ fn resolve_cpu_and_fpu(cpu_type: Option<CpuType>, fpu: Option<bool>) -> (CpuType
     }
 }
 
-/// Refuses `--ppc` on a CPU with a 24-bit address bus: a PowerPC program
-/// shares its pointers with 68k code, and there they would lose their top
-/// byte. (A real card needs a 68040 or 68060 beside it; WarpOS programs'
-/// own 68k startup code is content with a 68020.)
+/// Refuses `--ppc` below a 68020: WarpOS programs start in 68020 code, and
+/// PowerPC code shares its pointers with the 68k, which on a 24-bit address
+/// bus would lose their top byte. (A real card has a 68040 or 68060 beside
+/// it.) The 68070 is named because the emulated one has 32-bit addresses.
 fn check_ppc_cpu(ppc: Ppc, cpu_type: CpuType) -> Result<(), String> {
-    if ppc == Ppc::Off || address_mask(cpu_type) == u32::MAX {
+    let too_old = cpu_type == CpuType::SCC68070 || address_mask(cpu_type) != u32::MAX;
+    if ppc == Ppc::Off || !too_old {
         return Ok(());
     }
     Err(format!(
-        "--ppc/PPC needs a CPU with 32-bit addresses, and a {} has 24-bit ones -- use --cpu \
-         68020 or later (68040 is the usual one beside a PowerPC)",
+        "--ppc/PPC needs a 68020 or later, and this run has a {} -- add --cpu 68040 (the usual \
+         one beside a PowerPC)",
         cpu_model_name(cpu_type)
     ))
 }
@@ -8209,8 +8210,8 @@ mod tests {
     }
 
     #[test]
-    fn ppc_needs_a_cpu_with_32_bit_addresses() {
-        for cpu in [CpuType::M68000, CpuType::M68010] {
+    fn ppc_needs_a_68020_or_later() {
+        for cpu in [CpuType::M68000, CpuType::M68010, CpuType::SCC68070] {
             assert!(check_ppc_cpu(Ppc::Emu68, cpu).is_err(), "{cpu:?}");
             assert!(check_ppc_cpu(Ppc::Off, cpu).is_ok(), "{cpu:?}");
         }

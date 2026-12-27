@@ -2891,8 +2891,7 @@ volamos: prog: powerpc.library(-30) [RunPPC] failed: volamos can't run PowerPC c
   PowerPC, so a program that also has 68k code uses that. On the command line
   it overrides `PPC` in a config file.
 
-Needs a CPU with 32-bit addresses: [`--cpu`](#-cpu-model) 68020 or later. The
-value goes after `=`: in `--ppc warpos`, `warpos` is the program.
+Needs [`--cpu`](#-cpu-model) 68020 or later. The value goes after `=`: in `--ppc warpos`, `warpos` is the program.
 
 ## `--workbench`
 

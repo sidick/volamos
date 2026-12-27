@@ -4551,6 +4551,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         let id_string = base + PPCBASE_SIZE;
         crate::guestmem::write_c_string(&mut self.mem, id_string, id.as_bytes());
         self.mem.write_u32(base + LIB_IDSTRING_OFFSET, id_string);
+        crate::execlib::init_lib_sum(&mut self.mem, base);
         self.registry.register_real(POWERPC_LIBRARY, base);
         Ok(())
     }

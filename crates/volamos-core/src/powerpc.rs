@@ -454,6 +454,16 @@ mod tests {
     }
 
     #[test]
+    fn the_library_has_a_checksum_sum_library_accepts() {
+        let mut rt = program(Personality::EMU68, 15, &[0x200E, RTS]); // move.l a6,d0
+        let base = run(&mut rt);
+        assert!(crate::execlib::sum_library_impl(rt.memory_mut(), base));
+        // Not because it was only now computed (LIBF_CHANGED).
+        rt.memory_mut().write_u16(base - 28, 0x1234);
+        assert!(!crate::execlib::sum_library_impl(rt.memory_mut(), base));
+    }
+
+    #[test]
     fn a_ppc_side_function_called_from_68k_code_is_named() {
         let mut words = call(-300).to_vec();
         words.push(RTS);
