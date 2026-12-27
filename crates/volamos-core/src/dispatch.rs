@@ -2226,16 +2226,22 @@ impl LibraryRegistry {
 /// consumes it; there's no scenario where it needs to run again.
 type Continuation<C> = Box<dyn FnOnce(&mut HandlerContext<'_, C>) -> Result<(), DispatchError>>;
 
-/// One pending entry: the continuation itself, plus whether
-/// [`Runtime::run`]'s generic post-dispatch epilogue must be skipped once
-/// it finishes. `true` for anything pushed via [`ContinuationStack::
-/// trampoline_now`] (the caller already set `pc`/`sp` to the exact
-/// correct resume state itself, with nothing meaningful left on the
-/// guest stack for a "pop into `pc`" to find); `false` for
-/// [`ContinuationStack::trampoline`] (the whole point there *is* the
-/// generic epilogue's pop, to unwind back to whatever pushed
-/// `subroutine_entry`, or to a further chained trampoline).
-type PendingEntry<C> = (bool, u32, Continuation<C>);
+/// One trampolined call waiting to return, in [`ContinuationStack`].
+struct PendingEntry<C: Cpu> {
+    /// Whether [`Runtime::run`]'s post-dispatch epilogue is skipped after the
+    /// continuation: `true` for [`ContinuationStack::trampoline_now`], whose
+    /// caller has set `pc` and `sp` itself, with nothing on the guest stack to
+    /// return to. [`ContinuationStack::trampoline`] is there for that return.
+    skip_epilogue: bool,
+    /// See [`ContinuationStack::owner`].
+    owner: u32,
+    /// [`ContinuationStack::pushes`] after this one: later calls have a
+    /// higher number.
+    number: u64,
+    /// `A7` before the call, and so again when it returns.
+    sp: u32,
+    continuation: Continuation<C>,
+}
 
 /// The trampoline primitive (library/device-loading plan §2.1, phase
 /// "L2"): lets a [`LibraryHandler`] run an arbitrary guest subroutine --
@@ -2405,15 +2411,31 @@ impl<C: Cpu> ContinuationStack<C> {
         }
     }
 
-    /// Removes and returns the newest pending continuation `task` pushed
-    /// (and its epilogue-skip flag), leaving other tasks' entries alone.
-    fn pop_for(&mut self, task: u32) -> Option<(bool, Continuation<C>)> {
+    /// Removes and returns the pending continuation of `task` for the call
+    /// that returns with its stack pointer at `sp`, leaving other tasks'
+    /// entries alone.
+    ///
+    /// That is the newest, unless the code in the newer ones was left without
+    /// returning: a command that `RunCommand` started exits from inside a
+    /// hook by going back to `pr_ReturnAddr`, or a `longjmp` does the like.
+    /// Those are over then, and are dropped. If none was made at `sp`, it is
+    /// the newest: some code returns with its stack pointer elsewhere.
+    fn pop_for(&mut self, task: u32, sp: u32) -> Option<PendingEntry<C>> {
+        let of_task = |entry: &PendingEntry<C>| entry.owner == task;
         let index = self
             .pending
             .iter()
-            .rposition(|(_, owner, _)| *owner == task)?;
-        let (skip_epilogue, _, continuation) = self.pending.remove(index);
-        Some((skip_epilogue, continuation))
+            .rposition(|entry| of_task(entry) && entry.sp == sp)
+            .or_else(|| self.pending.iter().rposition(of_task))?;
+        let entry = self.pending.remove(index);
+        self.pending
+            .retain(|other| other.owner != task || other.number < entry.number);
+        Some(entry)
+    }
+
+    /// The number of the last trampoline pushed: see [`PendingEntry::number`].
+    pub(crate) fn last_number(&self) -> u64 {
+        self.pushes
     }
 
     /// Drops every pending continuation `task` pushed: the task has ended
@@ -2423,7 +2445,7 @@ impl<C: Cpu> ContinuationStack<C> {
     /// `CreateTask` very likely reuses the freed TCB -- and its closure
     /// would run against that task (issue #461).
     pub(crate) fn drop_owned_by(&mut self, task: u32) {
-        self.pending.retain(|(_, owner, _)| *owner != task);
+        self.pending.retain(|entry| entry.owner != task);
     }
 
     /// Sets the task that continuations pushed from now on belong to --
@@ -2441,7 +2463,7 @@ impl<C: Cpu> ContinuationStack<C> {
     /// Whether `task` has a trampolined call in progress: a `tc_Switch`
     /// hook, a software interrupt, a callback into guest code.
     pub(crate) fn has_pending_for(&self, task: u32) -> bool {
-        self.pending.iter().any(|entry| entry.1 == task)
+        self.pending.iter().any(|entry| entry.owner == task)
     }
 
     /// Asks the post-dispatch epilogue to leave `pc` and `sp` alone this
@@ -2470,7 +2492,8 @@ impl<C: Cpu> ContinuationStack<C> {
         F: FnOnce(&mut HandlerContext<'_, C>) -> Result<(), DispatchError> + 'static,
     {
         self.pushes += 1;
-        let sp = cpu.address_register(AddressRegister(7));
+        let entry_sp = cpu.address_register(AddressRegister(7));
+        let sp = entry_sp;
         // Push CONTINUATION_STUB_ADDR first (deeper on the stack) so it's
         // what the subroutine's own `rts` pops once it has consumed its
         // own local pushes -- see this type's "Mechanism" doc.
@@ -2482,8 +2505,13 @@ impl<C: Cpu> ContinuationStack<C> {
         mem.write_u32(sp, subroutine_entry);
         cpu.set_address_register(AddressRegister(7), sp);
 
-        self.pending
-            .push((false, self.owner, Box::new(continuation)));
+        self.pending.push(PendingEntry {
+            skip_epilogue: false,
+            owner: self.owner,
+            number: self.pushes,
+            sp: entry_sp,
+            continuation: Box::new(continuation),
+        });
     }
 
     /// Like [`Self::trampoline`], but for a caller that is *not* a
@@ -2507,14 +2535,20 @@ impl<C: Cpu> ContinuationStack<C> {
         F: FnOnce(&mut HandlerContext<'_, C>) -> Result<(), DispatchError> + 'static,
     {
         self.pushes += 1;
-        let sp = cpu.address_register(AddressRegister(7));
+        let entry_sp = cpu.address_register(AddressRegister(7));
+        let sp = entry_sp;
         let sp = sp.wrapping_sub(4);
         mem.write_u32(sp, CONTINUATION_STUB_ADDR);
         cpu.set_address_register(AddressRegister(7), sp);
         cpu.set_pc(subroutine_entry);
 
-        self.pending
-            .push((true, self.owner, Box::new(continuation)));
+        self.pending.push(PendingEntry {
+            skip_epilogue: true,
+            owner: self.owner,
+            number: self.pushes,
+            sp: entry_sp,
+            continuation: Box::new(continuation),
+        });
     }
 }
 
@@ -2529,11 +2563,13 @@ fn continuation_stub_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<
     // The newest entry the *task that hit the stub* pushed -- not simply
     // the newest, which may belong to a task that switched away
     // mid-trampoline (see `ContinuationStack::owner`).
-    let Some((skip_epilogue, continuation)) = ctx.continuations.pop_for(ctx.current_task) else {
+    let sp = ctx.cpu.address_register(AddressRegister(7));
+    let Some(entry) = ctx.continuations.pop_for(ctx.current_task, sp) else {
         return Err(DispatchError::EmptyContinuationStack { pc: ctx.pc });
     };
-    let result = continuation(ctx);
-    ctx.continuations.skip_epilogue = skip_epilogue;
+    ctx.ppc.drop_calls_after(ctx.current_task, entry.number);
+    let result = (entry.continuation)(ctx);
+    ctx.continuations.skip_epilogue = entry.skip_epilogue;
     result
 }
 
@@ -3579,6 +3615,7 @@ fn commit_task_switch<C: Cpu + 'static>(
     tasks: &mut TaskScheduler,
     continuations: &mut ContinuationStack<C>,
     dos: &mut DosState,
+    ppc: &crate::ppcrun::PpcRuntime,
     // `(next task, its snapshot, its stack bounds)` -- exactly what
     // `TaskScheduler::take_pending_restore` returns, bundled into one
     // parameter (rather than four) so callers pass it straight through.
@@ -3601,7 +3638,10 @@ fn commit_task_switch<C: Cpu + 'static>(
     }
 
     let incoming_flags = mem.read_u8(next + exectask::TC_FLAGS);
-    if incoming_flags & exectask::TF_LAUNCH != 0 {
+    // Not for a task in PowerPC code, whose 68k side isn't dispatched: a hook
+    // that sends it to a signal handler (`ixemul`'s) would have that wait for
+    // the PowerPC. It is called when it next can be, after `RunPPC`.
+    if incoming_flags & exectask::TF_LAUNCH != 0 && !ppc.runs(next) {
         let tc_launch = mem.read_u32(next + exectask::TC_LAUNCH_OFFSET);
         if tc_launch != 0 {
             // Called the way exec's dispatcher calls it, not as a
@@ -6211,7 +6251,10 @@ impl<C: Cpu + 'static> Runtime<C> {
         let outgoing = self.task;
         // An exited task's struct is already freed and its `tc_Switch`
         // already ran (exectask's exit path): nothing to read or call.
-        let outgoing_flags = if self.tasks.is_exiting() {
+        // Nor for a task in PowerPC code: its 68k side waits in `RunPPC`, so
+        // on a real machine exec switched it out long ago, and it isn't
+        // dispatched again before that returns (`commit_task_switch`).
+        let outgoing_flags = if self.tasks.is_exiting() || self.in_powerpc_code() {
             0
         } else {
             self.mem.read_u8(outgoing + exectask::TC_FLAGS)
@@ -6239,6 +6282,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                             ctx.tasks,
                             ctx.continuations,
                             ctx.dos,
+                            ctx.ppc,
                             pending,
                         );
                         Ok(())
@@ -6253,6 +6297,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             &mut self.tasks,
             &mut self.continuations,
             &mut self.dos,
+            &self.ppc,
             pending,
         );
         Ok(())
@@ -6719,12 +6764,9 @@ impl<C: Cpu + 'static> Runtime<C> {
         }
     }
 
-    /// Whether the running task is in PowerPC code ([`crate::ppcrun`]). Not
-    /// while its `tc_Switch` or `tc_Launch` is called, on the 68k.
+    /// Whether the running task is in PowerPC code ([`crate::ppcrun`]).
     fn in_powerpc_code(&self) -> bool {
         self.ppc.runs(self.task)
-            && self.tasks.launch_in_flight().is_none()
-            && !self.tasks.switch_hook_in_flight()
     }
 
     /// One turn of the run loop for PowerPC code: runs it until it calls a
@@ -7353,11 +7395,18 @@ mod tests {
     #[test]
     fn a_continuation_stack_is_overfull_past_the_cap() {
         let mut stack = ContinuationStack::<crate::backend::M68kCpu>::new();
+        let entry = || PendingEntry {
+            skip_epilogue: false,
+            owner: 0,
+            number: 0,
+            sp: 0,
+            continuation: Box::new(|_| Ok(())),
+        };
         for _ in 0..MAX_PENDING_CONTINUATIONS {
-            stack.pending.push((false, 0, Box::new(|_| Ok(()))));
+            stack.pending.push(entry());
         }
         assert!(!stack.is_overfull(), "at the cap is allowed");
-        stack.pending.push((false, 0, Box::new(|_| Ok(()))));
+        stack.pending.push(entry());
         assert!(stack.is_overfull());
     }
 
@@ -11823,15 +11872,15 @@ mod tests {
         stack.set_owner(b);
         stack.trampoline_now(&mut cpu, &mut mem, 0x200, |_| Ok(()));
 
-        let (skip, _) = stack.pop_for(a).expect("A's entry");
+        let skip = stack.pop_for(a, 0x8000).expect("A's entry").skip_epilogue;
         assert!(
             !skip,
             "A's was pushed by trampoline(), not trampoline_now()"
         );
-        let (skip, _) = stack.pop_for(b).expect("B's entry");
+        let skip = stack.pop_for(b, 0x7FF8).expect("B's entry").skip_epilogue;
         assert!(skip, "B's was pushed by trampoline_now()");
-        assert!(stack.pop_for(a).is_none());
-        assert!(stack.pop_for(b).is_none());
+        assert!(stack.pop_for(a, 0x8000).is_none());
+        assert!(stack.pop_for(b, 0x8000).is_none());
     }
 
     /// Test: dropping a removed task's continuations leaves nothing for a
@@ -11854,8 +11903,8 @@ mod tests {
 
         stack.drop_owned_by(removed);
 
-        assert!(stack.pop_for(removed).is_none());
-        assert!(stack.pop_for(other).is_some());
+        assert!(stack.pop_for(removed, 0x8000).is_none());
+        assert!(stack.pop_for(other, 0x7FF8).is_some());
     }
 
     // --- Disk images and their partition tables (issue #461) ---

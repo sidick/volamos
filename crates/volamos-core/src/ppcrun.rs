@@ -40,7 +40,8 @@
 //! # Limits
 //!
 //! - No floating point yet, so `PP_FREGS` are not passed on either way.
-//! - `PPF_ASYNC` and `PPF_THROW` stop the program and say so.
+//! - `PPF_ASYNC`, and `RunPPC`'s `PPF_THROW` (`Run68K` has none), stop the
+//!   program and say so.
 //! - PowerPC time is not modelled: `RunPPC` refuses under `--clock-mhz`.
 //! - The sanitizer sees PowerPC accesses, but tracks only the 68k stack.
 
@@ -151,6 +152,9 @@ enum Frame {
         /// The PowerPC's registers before: those of the code that waits in a
         /// `Run68K`, if any.
         outer: PpcState,
+        /// The number the next trampoline had then
+        /// (`ContinuationStack::last_number`).
+        number: u64,
     },
     /// The 68k runs, for a `Run68K`. The PowerPC's registers are in its [`Ppc`].
     Run68k {
@@ -158,6 +162,8 @@ enum Frame {
         args: u32,
         /// The registers the 68k side has waiting in its `RunPPC`.
         parked: RegisterSnapshot,
+        /// The number of its trampoline.
+        number: u64,
     },
 }
 
@@ -244,6 +250,23 @@ impl PpcRuntime {
         self.tasks
             .get_mut(&task)
             .expect("only a task with a PowerPC side calls from there")
+    }
+
+    /// The call the runtime made into `task`'s 68k code with this number has
+    /// returned. Any between the processors since then that hasn't was left
+    /// without returning, and is over.
+    pub(crate) fn drop_calls_after(&mut self, task: u32, returned: u64) {
+        let Some(pair) = self.tasks.get_mut(&task) else {
+            return;
+        };
+        let after = |frame: &Frame| match frame {
+            Frame::RunPpc { number, .. } | Frame::Run68k { number, .. } => *number > returned,
+        };
+        while pair.frames.last().is_some_and(after) {
+            if let Some(Frame::RunPpc { outer, .. }) = pair.frames.pop() {
+                pair.cpu.state = outer;
+            }
+        }
     }
 
     /// Where `task`'s PowerPC code is, as `(pc, lr)`.
@@ -665,15 +688,25 @@ pub(crate) fn run_ppc_handler<C: Cpu>(
     if from == 0 {
         size = 0;
     }
-    let room = caller_frame.saturating_sub(pair.stack);
-    if size >= room || room - size < 1024 {
-        return fail(&format!(
-            "no room on the PowerPC stack, with {room} bytes left, for {size} bytes of arguments"
-        ));
-    }
     if size != 0 && !ctx.mem.is_mapped(from, size) {
         return fail(&format!(
             "PP_STACKPTR ({from:#010x}, {size} bytes) is not all in memory"
+        ));
+    }
+    // The waiting code may have a stack of its own, of unknown size.
+    let bottom = if (pair.stack..=pair.stack_top).contains(&caller_frame) {
+        pair.stack
+    } else {
+        0
+    };
+    let needed = u64::from(size.max(REGISTER_ARGUMENTS)) + u64::from(LINKAGE_AREA + FRAME_ALIGN);
+    if u64::from(caller_frame - bottom) < needed
+        || !ctx
+            .mem
+            .is_mapped(caller_frame - needed as u32, needed as u32)
+    {
+        return fail(&format!(
+            "no room on the PowerPC stack (r1 {caller_frame:#010x}) for {size} bytes of arguments"
         ));
     }
     let frame = (caller_frame - LINKAGE_AREA - size.max(REGISTER_ARGUMENTS)) & !(FRAME_ALIGN - 1);
@@ -711,6 +744,7 @@ pub(crate) fn run_ppc_handler<C: Cpu>(
         args,
         linear,
         outer,
+        number: ctx.continuations.last_number() + 1,
     });
     move_signals(ctx.mem, task, task_ppc);
     // The 68k side stays as it is, in this call, until the end.
@@ -727,6 +761,7 @@ fn end_run_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchEr
         args,
         linear,
         outer,
+        ..
     }) = pair.frames.pop()
     else {
         unreachable!("PowerPC code runs only in a RunPPC");
@@ -803,7 +838,11 @@ fn run_68k_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<
     }
     let entry = field(ctx.mem, pp::CODE).wrapping_add(field(ctx.mem, pp::OFFSET));
     let pair = ctx.ppc.pair(task);
-    pair.frames.push(Frame::Run68k { args, parked });
+    pair.frames.push(Frame::Run68k {
+        args,
+        parked,
+        number: ctx.continuations.last_number() + 1,
+    });
     let task_ppc = pair.task_ppc;
     move_signals(ctx.mem, task_ppc, task);
     ctx.continuations
@@ -816,8 +855,8 @@ fn run_68k_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<
 fn end_run_68k<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let task = ctx.current_task;
     let pair = ctx.ppc.pair(task);
-    // Continuations and frames are pushed and popped together.
-    let Some(Frame::Run68k { args, parked }) = pair.frames.pop() else {
+    // `drop_calls_after` has dropped any newer ones.
+    let Some(Frame::Run68k { args, parked, .. }) = pair.frames.pop() else {
         unreachable!("a Run68K returns only while it is the newest call");
     };
     pair.cpu.state.gpr[3] = PPERR_SUCCESS;
@@ -1502,5 +1541,135 @@ mod tests {
         for violation in violations.iter() {
             assert_eq!(violation.pc, CODE_PPC + 8, "{violation:?}");
         }
+    }
+
+    /// A nested `RunPPC` works on the stack the waiting code has made its own,
+    /// below or above the first.
+    #[test]
+    fn a_nested_run_ppc_uses_the_stack_its_caller_switched_to() {
+        for stack in [DATA + 0x800, 0x3F_0000] {
+            let words = [run_ppc(ARGS), vec![RTS]].concat();
+            let mut rt = runtime(&words, |mem| {
+                let code = [
+                    &PROLOGUE()[..],
+                    &[mr(30, 1)],
+                    &load(1, stack),
+                    &run_68k(SECOND_ARGS),
+                    &[mr(1, 30)],
+                    &EPILOGUE(),
+                ]
+                .concat();
+                longs(mem, CODE_PPC, &code);
+                longs(mem, ARGS, &[CODE_PPC]);
+                words_68k(mem, SECOND_68K, &[run_ppc(THIRD_ARGS), vec![RTS]].concat());
+                longs(mem, SECOND_ARGS, &[SECOND_68K]);
+                longs(mem, SECOND_PPC, &[mr(3, 1), BLR]);
+                longs(mem, THIRD_ARGS, &[SECOND_PPC]);
+            });
+            assert_eq!(run(&mut rt), PPERR_SUCCESS);
+            let inner = reg(&rt, THIRD_ARGS, 0);
+            assert!(inner < stack && inner > stack - 0x100, "{inner:#x}");
+        }
+    }
+
+    /// 68k code in a `Run68K` goes back to where an outer call of the
+    /// runtime's returns, as a command does that exits by `pr_ReturnAddr`: the
+    /// calls in between are over, and the next `RunPPC` starts afresh.
+    #[test]
+    fn a_68k_function_that_leaves_by_an_outer_return_ends_the_calls_between() {
+        const FORMAT: u32 = DATA;
+        const SAVED_SP: u32 = DATA + 0x40;
+        const LEFT: u32 = DATA + 0x44;
+        let words = [
+            &[0x2F0E][..], // move.l a6,-(sp)
+            &set_a(0, FORMAT),
+            &set_a(2, SECOND_68K),
+            &set_a(6, EXEC_LIBRARY_BASE),
+            &call(-522), // RawDoFmt, which calls a2 for each character
+            &[0x2C5F],   // movea.l (sp)+,a6
+            &run_ppc(THIRD_ARGS),
+            &[RTS],
+        ]
+        .concat();
+        let mut rt = runtime(&words, |mem| {
+            write_c_string(mem, FORMAT, b"ab");
+            let base = ARGS + pp::REGS + 4 * 14;
+            let hook = [
+                &[0x23CF, (SAVED_SP >> 16) as u16, SAVED_SP as u16][..], // move.l sp,
+                &[0x2C79, (base >> 16) as u16, base as u16],             // movea.l the base,a6
+                &run_ppc(ARGS),
+                &[0x7001, RTS], // moveq #1,d0: not reached
+            ]
+            .concat();
+            words_68k(mem, SECOND_68K, &hook);
+            let leave = SECOND_68K + 0x100;
+            // addq.l #1,LEFT; movea.l SAVED_SP,sp; rts
+            let code = [
+                0x52B9,
+                (LEFT >> 16) as u16,
+                LEFT as u16,
+                0x2E79,
+                (SAVED_SP >> 16) as u16,
+                SAVED_SP as u16,
+                RTS,
+            ];
+            words_68k(mem, leave, &code);
+            longs(
+                mem,
+                CODE_PPC,
+                &[&PROLOGUE()[..], &run_68k(SECOND_ARGS), &[0]].concat(),
+            );
+            longs(mem, ARGS, &[CODE_PPC]);
+            longs(mem, SECOND_ARGS, &[leave]);
+            longs(mem, SECOND_PPC, &[mr(3, 1), BLR]);
+            longs(mem, THIRD_ARGS, &[SECOND_PPC]);
+        });
+        assert_eq!(run(&mut rt), PPERR_SUCCESS);
+        assert_eq!(rt.memory().read_u32(LEFT), 3, "once for each, and the NUL");
+        let pair = rt.powerpc().tasks.values().next().unwrap();
+        assert!(pair.frames.is_empty());
+        let sp = reg(&rt, THIRD_ARGS, 0);
+        assert!(pair.stack_top - sp <= 128, "at the top of the stack again");
+    }
+
+    /// A process's `tc_Launch` is for its 68k side, which PowerPC code keeps
+    /// waiting: it is not called for a switch in or out of that.
+    #[test]
+    fn the_switch_hooks_are_not_called_in_ppc_code() {
+        use crate::exectask::{TC_FLAGS, TC_LAUNCH_OFFSET, TC_SWITCH_OFFSET, TF_LAUNCH, TF_SWITCH};
+        let code = take_turns_ppc(0x1000, DATA, DATA + 4);
+        let words = [
+            &[0x2F0E][..],
+            &set_a(6, DOS_LIBRARY_BASE),
+            &set_d(1, DATA + 0x200),
+            &call(-498), // CreateNewProc
+            &[0x2C5F],
+            &run_ppc(ARGS),
+            // clr.b tc_Flags(a2), so that no hook runs after it
+            &[0x422A, TC_FLAGS as u16],
+            &[RTS],
+        ]
+        .concat();
+        // movea.l 4.w,a2; movea.l ThisTask(a2),a2 first: `a2` is kept.
+        let words = [&[0x2478, 4, 0x246A, 276][..], &words].concat();
+        let mut rt = runtime(&words, |mem| {
+            longs(mem, CODE_PPC, &code);
+            longs(mem, ARGS, &[CODE_PPC]);
+            words_68k(
+                mem,
+                SECOND_68K,
+                &[take_turns_68k(DATA + 4, DATA), vec![RTS]].concat(),
+            );
+            longs(mem, DATA + 0x200, &[0x8000_03EB, SECOND_68K, 0, 0]);
+        });
+        // The hooks point at an ILLEGAL. Nothing switches before `RunPPC`.
+        let task = rt.current_task();
+        let mem = rt.memory_mut();
+        mem.write_u16(DATA + 0x300, 0x4AFC);
+        mem.write_u32(task + TC_SWITCH_OFFSET, DATA + 0x300);
+        mem.write_u32(task + TC_LAUNCH_OFFSET, DATA + 0x300);
+        mem.write_u8(task + TC_FLAGS, TF_SWITCH | TF_LAUNCH);
+        run(&mut rt);
+        assert_eq!(reg(&rt, ARGS, 0), filled_sum(0x1000));
     }
 }
