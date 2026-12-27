@@ -661,6 +661,57 @@ fn free_vec_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
         })
 }
 
+/// Allocates `size` bytes on an `align` boundary with exec's `MEMF_*`
+/// `requirements`, for a library that hands out blocks of its own kind
+/// (`powerpc.library`'s `AllocVec32`). The size is rounded up as `AllocMem`
+/// rounds it, and a size of 0 gets the smallest block. `None` when there is no
+/// room. The block carries no header: [`free_aligned_block`] frees it.
+pub(crate) fn alloc_aligned_block<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    size: u32,
+    requirements: u32,
+    align: u32,
+) -> Option<u32> {
+    let size = size.max(1);
+    let rounded = round_up_8(size);
+    // Rounding saturates below the size asked for: nothing is that large.
+    if rounded < size {
+        return None;
+    }
+    let block = ctx
+        .heap
+        .alloc_aligned_for(
+            &mut *ctx.mem,
+            rounded,
+            rounded,
+            placement(requirements),
+            align,
+        )
+        .ok()?;
+    let cleared = requirements & MEMF_CLEAR != 0;
+    if cleared {
+        for i in 0..rounded {
+            ctx.mem.write_u8(block.wrapping_add(i), 0);
+        }
+    } else {
+        apply_dirty_fill(ctx, block, rounded);
+    }
+    poison_allocation_edges(ctx, block, !cleared);
+    Some(block)
+}
+
+/// Frees a block of [`alloc_aligned_block`]. `false`, with nothing done, when
+/// `block` is not the start of a live one.
+pub(crate) fn free_aligned_block<C: Cpu>(ctx: &mut HandlerContext<'_, C>, block: u32) -> bool {
+    let Some(size) = ctx.heap.size_of_live_alloc(block) else {
+        return false;
+    };
+    // As `free_vec_handler`: a timer request in it must not fire later.
+    ctx.timers.remove_within(block, size);
+    poison_freed_block(ctx, block);
+    ctx.heap.free(block).is_ok()
+}
+
 // --- AllocEntry/FreeEntry: `struct MemList` layout (`<exec/memory.h>`) ---
 //
 //     struct MemList {
@@ -1215,16 +1266,26 @@ fn copy_mem_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
 fn cache_control_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let cache_bits = ctx.cpu.data_register(DataRegister(0));
     let cache_mask = ctx.cpu.data_register(DataRegister(1));
+    let old = set_cache_control(ctx, cache_bits, cache_mask);
+    ctx.cpu.set_data_register(DataRegister(0), old);
+    Ok(())
+}
 
+/// Changes the `CACRF_*` bits in `cache_mask` to those of `cache_bits`, and
+/// returns what they all were: [`cache_control_handler`]'s work, which
+/// `powerpc.library`'s `SetCache68K` does too.
+pub(crate) fn set_cache_control<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    cache_bits: u32,
+    cache_mask: u32,
+) -> u32 {
     let old = ctx.mem.read_u32(CACHE_BITS_ADDR);
     let new = (old & !cache_mask) | (cache_bits & cache_mask);
     ctx.mem.write_u32(CACHE_BITS_ADDR, new);
     // Keep the CPU's own cache-control register in step (the 060's CACR),
     // as the real 68060.library's CacheControl() patch does.
     ctx.cpu.note_cache_control(new);
-
-    ctx.cpu.set_data_register(DataRegister(0), old);
-    Ok(())
+    old
 }
 
 /// `exec.library`'s `CacheClearU` (LVO -636, no args, `void`): "Flush

@@ -1715,7 +1715,7 @@ fn lib_checksum(mem: &dyn AddressSpace, base: u32) -> u32 {
 /// `true`) if a sum is already in progress. A stale sum on a
 /// `LIBF_CHANGED` library is expected: it is recomputed and stored, and
 /// `LIBF_CHANGED` cleared.
-fn sum_library_impl(mem: &mut dyn AddressSpace, base: u32) -> bool {
+pub(crate) fn sum_library_impl(mem: &mut dyn AddressSpace, base: u32) -> bool {
     let flags_addr = base.wrapping_add(LIB_FLAGS_OFFSET);
     let flags = mem.read_u8(flags_addr);
     if flags & LIBF_SUMMING != 0 {
@@ -1746,11 +1746,19 @@ pub(crate) fn refresh_lib_sum(mem: &mut dyn AddressSpace, base: u32) {
     }
 }
 
+/// Gives the library at `base` its checksum and asks for it to be kept
+/// (`LIBF_SUMUSED`), once its jump table is complete: for a built-in library
+/// outside the reserved region, which [`sum_library_handler`] checks.
+pub(crate) fn init_lib_sum(mem: &mut dyn AddressSpace, base: u32) {
+    mem.write_u8(base.wrapping_add(LIB_FLAGS_OFFSET), LIBF_SUMUSED);
+    refresh_lib_sum(mem, base);
+}
+
 /// `SumLibrary` (LVO -426): `A1` = library. Recomputes `lib_Sum` and
 /// compares it with the stored value. A mismatch on a library not marked
 /// `LIBF_CHANGED` raises `Alert(AN_LibChkSum)` -- a recovery alert, so,
 /// like [`crate::exectask`]'s `Alert`, it is reported on `stderr` and the
-/// call returns. A built-in library passes: its vectors are this
+/// call returns. A built-in library in the reserved region passes: its vectors are this
 /// runtime's trap words, whose jump tables interleave in the reserved
 /// region, so a checksum of one would cover parts of others.
 fn sum_library_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {

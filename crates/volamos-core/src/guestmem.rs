@@ -846,7 +846,7 @@ impl GuestHeap {
     }
 
     /// [`GuestHeap::alloc_for`] with the returned address aligned to
-    /// `align` bytes (4 or 8) instead of the heap's default 4.
+    /// `align` bytes (a power of two, at least 4) instead of the heap's default 4.
     ///
     /// exec's `AllocMem` hands out blocks that sit on a `MEM_BLOCKSIZE`
     /// (8-byte) boundary -- `Allocate`'s autodoc: "All blocks, whether
@@ -1019,7 +1019,10 @@ impl GuestHeap {
         required: u32,
         align: u32,
     ) -> Result<(u32, u32, u32), GuestHeapError> {
-        assert!(align == 4 || align == 8, "unsupported alignment {align}");
+        assert!(
+            align.is_power_of_two() && align >= 4,
+            "unsupported alignment {align}"
+        );
         // A zero-size block is the smallest one: it would otherwise be given
         // no room at all, and its address would be the next block's, so the
         // two would share a record (the exec handlers refuse a size of 0

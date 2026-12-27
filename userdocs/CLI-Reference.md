@@ -14,6 +14,7 @@ volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target
         [--emu68-debug] [--stack-report] [--report-json FILE]
         [--profile FILE] [--coverage FILE] [--geiger-profile FILE [--geiger-rate HZ]]
         [--gdbserver [ADDR:]PORT [--gdbserver-nowait]] [--net[=host|loopback]]
+        [--ppc[=emu68|warpos|off]]
         [--workbench] [--shell] [--config FILE|--no-config]
         <program> [args...]
 volamos --completions bash|elvish|fish|powershell|zsh
@@ -2869,6 +2870,28 @@ TCP/IP stack running.
 
 The value goes after `=`: in `--net loopback`, `loopback` is the program.
 Off by default, and CLI-only: a config file can't turn it on.
+
+## `--ppc[=emu68|warpos|off]`
+
+Gives the guest `powerpc.library`, the WarpOS API for programs with PowerPC
+code. **Unfinished: PowerPC code does not run yet.** The library opens and its
+simple 68k-side calls work (see
+[Supported Libraries](Supported-Libraries.md#powerpclibrary)), but a program
+that starts PowerPC code is stopped with an error:
+
+```
+$ volamos --ppc --cpu 68040 prog
+volamos: prog: powerpc.library(-30) [RunPPC] failed: volamos can't run PowerPC code yet ...
+```
+
+- `--ppc`, `--ppc=emu68`: looks like PiStorm's library (Emu68): version
+  17.15, a G3.
+- `--ppc=warpos`: looks like WarpOS on a PowerPC card: version 16.1, a 604e.
+- `--ppc=off`: the default. Opening the library fails, as on an Amiga with no
+  PowerPC, so a program that also has 68k code uses that. On the command line
+  it overrides `PPC` in a config file.
+
+Needs [`--cpu`](#-cpu-model) 68020 or later. The value goes after `=`: in `--ppc warpos`, `warpos` is the program.
 
 ## `--workbench`
 

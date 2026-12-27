@@ -665,12 +665,16 @@ pub(crate) const LIB_NODE_TYPE_OFFSET: u32 = 8;
 /// `lib_NegSize`'s byte offset within `struct Library`: `struct Node`
 /// (14 bytes) + `lib_Flags`/`lib_pad` (1 each) = 16.
 const LIB_NEGSIZE_OFFSET: u32 = 16;
+/// Byte offset of `struct Library.lib_PosSize`.
+const LIB_POSSIZE_OFFSET: u32 = 18;
 /// `lib_Version`'s byte offset within `struct Library`: `struct Node`
 /// (14 bytes) + `lib_Flags`/`lib_pad` (1 each) + `lib_NegSize`/
 /// `lib_PosSize` (2 each) = 20.
 const LIB_VERSION_OFFSET: u32 = 20;
 /// `lib_Revision` immediately follows `lib_Version`.
 const LIB_REVISION_OFFSET: u32 = 22;
+/// Byte offset of `struct Library.lib_IdString`.
+const LIB_IDSTRING_OFFSET: u32 = 24;
 /// `sizeof(struct Library)` (NDK `exec/libraries.h`): 14 (`Node`) + 2
 /// (`lib_Flags`/`lib_pad`) + 2 + 2 (`lib_NegSize`/`lib_PosSize`) + 2 + 2
 /// (`lib_Version`/`lib_Revision`) + 4 (`lib_IdString`) + 4 (`lib_Sum`) +
@@ -4503,6 +4507,53 @@ impl<C: Cpu + 'static> Runtime<C> {
             .write_jump_table_size(&mut self.mem, BSDSOCKET_LIBRARY_BASE);
         self.registry
             .register_real("bsdsocket.library", BSDSOCKET_LIBRARY_BASE);
+    }
+
+    /// Makes `powerpc.library` openable, as `personality` presents it
+    /// (`--ppc`, issue #709): see [`crate::powerpc`] for why it is opt-in and
+    /// what it can do. Fails when the guest heap has no room for it.
+    pub fn enable_powerpc(
+        &mut self,
+        personality: crate::powerpc::Personality,
+    ) -> Result<(), String> {
+        use crate::powerpc::{
+            BASE_ALIGN, JUMP_TABLE_SIZE, NEGATIVE_SIZE, POWERPC_LIBRARY, PPCBASE_SIZE,
+        };
+        let id = format!(
+            "{POWERPC_LIBRARY} {}.{} (volamos)\r\n",
+            personality.version, personality.revision
+        );
+        let size = NEGATIVE_SIZE + PPCBASE_SIZE + id.len() as u32 + 1;
+        let block = self
+            .heap
+            .alloc_aligned_for(&mut self.mem, size, size, 0, BASE_ALIGN)
+            .map_err(|e| format!("no room for {POWERPC_LIBRARY}: {e}"))?;
+        let base = block + NEGATIVE_SIZE;
+        for addr in (block..base).step_by(2) {
+            self.mem.write_u16(addr, 0xA000 | UNKNOWN_SLOT);
+        }
+        crate::powerpc::register_powerpc_handlers(
+            &mut self.table,
+            &mut self.mem,
+            base,
+            personality,
+        );
+        write_library_node(&mut self.mem, base);
+        self.mem
+            .write_u16(base + LIB_NEGSIZE_OFFSET, JUMP_TABLE_SIZE);
+        self.mem
+            .write_u16(base + LIB_POSSIZE_OFFSET, PPCBASE_SIZE as u16);
+        self.mem
+            .write_u16(base + LIB_VERSION_OFFSET, personality.version);
+        self.mem
+            .write_u16(base + LIB_REVISION_OFFSET, personality.revision);
+        crate::powerpc::write_ppcbase_fields(&mut self.mem, base);
+        let id_string = base + PPCBASE_SIZE;
+        crate::guestmem::write_c_string(&mut self.mem, id_string, id.as_bytes());
+        self.mem.write_u32(base + LIB_IDSTRING_OFFSET, id_string);
+        crate::execlib::init_lib_sum(&mut self.mem, base);
+        self.registry.register_real(POWERPC_LIBRARY, base);
+        Ok(())
     }
 
     /// Opts this runtime into folding a pending host `SIGINT`/`SIGTERM`
