@@ -819,6 +819,8 @@ pub(crate) const CHIP_MEMHEADER_ADDR: u32 = EXEC_LIBRARY_BASE + 0x2C0;
 /// real, walkable public semaphore list here, same reasoning as
 /// `LibList` above.
 pub(crate) const EXEC_BASE_SEMAPHORELIST_OFFSET: u32 = 532;
+/// The size of a `struct List`, the type and pad bytes included.
+const EXEC_LIST_SIZE: u32 = 14;
 
 /// Byte offset of `ExecBase.VBlankFrequency` (`UBYTE`) from
 /// [`EXEC_LIBRARY_BASE`]; `PowerSupplyFrequency` follows at +1. See
@@ -4133,9 +4135,10 @@ impl<C: Cpu + 'static> Runtime<C> {
         // trap opcode pattern -- EXEC_BASE_SOFTVER_OFFSET below,
         // write_library_list_nodes' LibList, and SemaphoreList's own
         // init_list_header call all then overwrite their own portion
-        // of this same span with real data.
+        // of this same span with real data. SemaphoreList is in it for its
+        // lh_Type and lh_pad, which init_list_header leaves alone.
         for addr in (EXEC_LIBRARY_BASE + LIB_STRUCT_SIZE)
-            ..(EXEC_LIBRARY_BASE + EXEC_BASE_SEMAPHORELIST_OFFSET)
+            ..(EXEC_LIBRARY_BASE + EXEC_BASE_SEMAPHORELIST_OFFSET + EXEC_LIST_SIZE)
         {
             mem.write_u8(addr, 0);
         }
@@ -8230,6 +8233,29 @@ mod tests {
     /// this helper loads (see `guestmem::STACK_SIZE`).
     fn runtime_with_program(words: &[u16]) -> Runtime<M68kCpu> {
         runtime_with_program_and_args(words, Vec::new())
+    }
+
+    /// `init_list_header` doesn't write these two bytes (issue #739).
+    #[test]
+    fn the_lists_of_execbase_have_no_garbage_in_their_type_bytes() {
+        let rt = runtime_with_program(&[0x4E75]);
+        for offset in [
+            EXEC_BASE_MEMLIST_OFFSET,
+            EXEC_BASE_RESOURCELIST_OFFSET,
+            EXEC_BASE_DEVICELIST_OFFSET,
+            EXEC_BASE_LIBLIST_OFFSET,
+            EXEC_BASE_PORTLIST_OFFSET,
+            EXEC_BASE_TASKREADY_OFFSET,
+            EXEC_BASE_TASKWAIT_OFFSET,
+            EXEC_BASE_SEMAPHORELIST_OFFSET,
+        ] {
+            let list = EXEC_LIBRARY_BASE + offset;
+            assert_eq!(
+                rt.mem.read_u16(list + crate::execlist::LH_TYPE),
+                0,
+                "{offset}"
+            );
+        }
     }
 
     /// As [`runtime_with_program`], but with explicit guest command-line
