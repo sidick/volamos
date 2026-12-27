@@ -2875,14 +2875,14 @@ Off by default, and CLI-only: a config file can't turn it on.
 
 Gives the guest `powerpc.library`, the WarpOS API for programs with PowerPC
 code, and runs that code. **Unfinished:** many command-line programs run, such
-as vbcc's compiler, assembler and linker for WarpOS; those that start PowerPC
-tasks with `CreateTaskPPC` do not yet (see
+as vbcc's compiler, assembler and linker for WarpOS, and so do programs that
+create PowerPC tasks; those that handle PowerPC exceptions do not yet (see
 [Supported Libraries](Supported-Libraries.md#powerpclibrary)). Whatever is
 missing stops the program with an error that names it:
 
 ```
 $ volamos --ppc --cpu 68040 prog
-volamos: prog: powerpc.library(-336) [CreateTaskPPC] failed: called from PowerPC code at 0x08002ba4: volamos doesn't have this function yet
+volamos: prog: powerpc.library(-780) [SetExceptPPC] failed: called from PowerPC code at 0x08002ba4: volamos doesn't have this function yet
 ```
 
 - `--ppc`, `--ppc=emu68`: looks like PiStorm's library (Emu68): version
@@ -2902,7 +2902,8 @@ The other options and PowerPC code:
 - Under `--gdbserver` it runs as part of the 68k's call of `RunPPC`: there are
   no breakpoints in it, and the registers shown are the 68k's. Code started
   with `PPF_ASYNC` runs only while the 68k waits, for it or for something else:
-  stopped then, the debugger shows no useful registers.
+  stopped then, the debugger shows no useful registers. Nor does it in a task of
+  `CreateTaskPPC`'s.
 
 Needs [`--cpu`](#-cpu-model) 68020 or later. The value goes after `=`: in `--ppc warpos`, `warpos` is the program.
 

@@ -1016,8 +1016,9 @@ From 68k code:
 - `GetCPU`: the PowerPC it looks like, a G3 with Emu68's own bit, or with
   `--ppc=warpos` a 604e.
 - `AllocVec32`/`FreeVec32`: memory on a 32-byte boundary.
-- `GetPPCState`: whether a process has a PowerPC side (it keeps it after its
-  first `RunPPC`), and whether one is running.
+- `CreatePPCTask`: as `CreateTaskPPC` below.
+- `GetPPCState`: whether there are PowerPC tasks (a process keeps its own after
+  its first `RunPPC`), and whether one is running or ready to.
 - `SetCache68K`: the 68k's cache state, as exec's `CacheControl` and
   `CacheClearE` keep it. The address range is ignored.
 - `SPrintF68K`: to stderr, like exec's `RawPutChar`.
@@ -1029,8 +1030,18 @@ From PowerPC code:
   itself. `PP_FREGS` go to and from the FPU if there is one
   ([`--fpu`](CLI-Reference.md#-fpu-no-fpu)). With `PPF_ASYNC`, and `WaitFor68K`,
   the 68k function runs beside the PowerPC code, by the same rules as `RunPPC`.
-- `FindTaskPPC`: the caller's own task or one by name. `tp_Msgport` and the
-  times in the structure are 0.
+- `FindTaskPPC`, `FindTaskByID`: the caller's own task or one by name, or by
+  number. `tp_Msgport` and the times in the structure are 0.
+- `CreateTaskPPC`: a task of its own, with a stack of at least 64 KiB. All
+  PowerPC tasks take turns: priorities, NICE values and `TASKATTR_ATOMIC` are
+  only noted (`SetTaskPriPPC`, `SetNiceValue`), and `SetScheduling` changes
+  nothing. Its 68k calls are made by a process, `NAME_68K`, which is there from
+  the start, with the creator's directories and with `NIL:` as its input and
+  output: pass file handles on to it. The end of the program ends its tasks.
+- `DeleteTaskPPC`: for the caller itself or another, if `CreateTaskPPC` made it.
+  `TASKATTR_NOTIFYMSG`'s message is replied to when a task is gone.
+- `SnoopTask`, `EndSnoopTask`: callbacks for tasks that start and end. None for
+  the end of a process that has used `RunPPC`.
 - `AllocSignalPPC`, `FreeSignalPPC`, `SetSignalPPC`, `SignalPPC`, `Signal68K`,
   `WaitPPC`, `WaitTime`: a process and its PowerPC task share their signals,
   Ctrl-C too, but for the first twelve. A signal can go to either of the two
@@ -1069,8 +1080,7 @@ From PowerPC code:
 - `SetCache`, `ChangeMMU`, `SetExcMMU`, `ClearExcMMU`: accepted, and change
   nothing.
 
-Tasks of their own (`CreateTaskPPC`) and exceptions (`SetExceptPPC` too) are
-still missing.
+Exceptions (`SetExceptPPC`, `CausePPCInterrupt` and others) are still missing.
 
 ## timer.device
 

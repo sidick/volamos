@@ -200,7 +200,7 @@ fn get_ppc_state_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
     if ctx.ppc.any_task() {
         state |= PPCSTATEF_APPACTIVE;
     }
-    state |= if ctx.ppc.any_running() {
+    state |= if ctx.ppc.any_running(ctx.tasks) {
         PPCSTATEF_APPRUNNING
     } else {
         PPCSTATEF_POWERSAVE
@@ -279,6 +279,10 @@ pub(crate) fn register_powerpc_handlers<C: Cpu + 'static>(
     reg!("AllocXMsg", messages::alloc_xmsg_68k::<C>);
     reg!("FreeXMsg", messages::free_xmsg_68k::<C>);
     reg!("PutXMsg", messages::put_xmsg_68k::<C>);
+    reg!(
+        "CreatePPCTask",
+        crate::ppcrun::tasks::create_ppc_task_handler::<C>
+    );
     reg!("GetPPCState", get_ppc_state_handler::<C>);
     reg!("SetCache68K", set_cache_68k_handler::<C>);
 }

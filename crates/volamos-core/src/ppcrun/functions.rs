@@ -31,8 +31,8 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use super::{
-    CALL_FRAME, FRAME_ALIGN, Frame, PpcHandler, PpcRuntime, create_stack, failed, pass_to_ppc,
-    renamed,
+    CALL_FRAME, FRAME_ALIGN, Frame, PpcHandler, PpcRuntime, RETURN_FROM_PUT_CH, create_stack,
+    failed, pass_to_ppc, renamed, tasks,
 };
 use crate::cpu::{AddressRegister, Cpu, DataRegister};
 use crate::dispatch::{DispatchError, HandlerContext};
@@ -109,13 +109,13 @@ impl<C: Cpu> Function<C> {
 }
 
 /// Argument `n` of the function called: the library is before the first.
-fn argument<C: Cpu>(ctx: &mut HandlerContext<'_, C>, n: usize) -> u32 {
+pub(super) fn argument<C: Cpu>(ctx: &mut HandlerContext<'_, C>, n: usize) -> u32 {
     let task = ctx.current_task;
     ctx.ppc.state(task).gpr[4 + n]
 }
 
 /// Sets the result of the function called.
-fn answer<C: Cpu>(ctx: &mut HandlerContext<'_, C>, value: u32) {
+pub(super) fn answer<C: Cpu>(ctx: &mut HandlerContext<'_, C>, value: u32) {
     let task = ctx.current_task;
     ctx.ppc.state(task).gpr[3] = value;
 }
@@ -140,6 +140,13 @@ pub(super) fn function<C: Cpu + 'static>(name: &str) -> Option<Function<C>> {
         "WaitPPC" => Own(wait_ppc),
         "WaitTime" => Own(wait_time),
         "ChangeStack" => Own(change_stack),
+        "CreateTaskPPC" => Own(tasks::create_task_ppc),
+        "DeleteTaskPPC" => Own(tasks::delete_task_ppc),
+        "FindTaskByID" => Own(tasks::find_task_by_id),
+        "SetTaskPriPPC" => Own(tasks::set_task_pri_ppc),
+        "SetNiceValue" => Own(tasks::set_nice_value),
+        "SnoopTask" => Own(tasks::snoop_task),
+        "EndSnoopTask" => Own(tasks::end_snoop_task),
         "LockTaskList" => Own(lock_task_list),
         "UnLockTaskList" => Own(unlock_task_list),
 
@@ -207,6 +214,8 @@ pub(super) fn function<C: Cpu + 'static>(name: &str) -> Option<Function<C>> {
         "SPrintF" => Own(sprintf),
         "RawDoFmtPPC" => Own(raw_do_fmt_ppc),
 
+        // How fast tasks react, which here is as fast for all.
+        "SetScheduling" => Own(|_| Ok(())),
         // PowerPC code sees memory as it is, without caches or an MMU.
         "SetCache" | "ChangeMMU" | "SetExcMMU" | "ClearExcMMU" => Own(|_| Ok(())),
         // `InitSemaphorePPC` has allocated nothing here.
@@ -378,17 +387,24 @@ fn change_stack<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
     }
     let pair = ctx.ppc.pair(task);
     pair.stacks.push(new);
-    // The procedures it is called in go back to where their frames are now.
+    // The procedures it is called in go back to where their frames are now, and
+    // so do callbacks.
     let moved = |at: u32| match (sp..=old_end).contains(&at) {
         true => new_end - (old_end - at),
         false => at,
     };
     for frame in pair.frames.iter_mut().rev() {
-        let Frame::PutCh(call) = frame else {
-            break;
-        };
-        call.frame = moved(call.frame);
-        call.sp = moved(call.sp);
+        match frame {
+            Frame::PutCh(call) => {
+                call.frame = moved(call.frame);
+                call.sp = moved(call.sp);
+            }
+            Frame::Snoop(calls) => {
+                calls.frame = moved(calls.frame);
+                calls.resume.gpr[1] = moved(calls.resume.gpr[1]);
+            }
+            _ => break,
+        }
     }
     pair.cpu.state.gpr[1] = new_sp;
     answer(ctx, CHSTACK_SUCCESS);
@@ -399,8 +415,9 @@ fn change_stack<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
 /// PowerPC tasks, whose last has a node after it with no successor, as in any
 /// exec list.
 ///
-/// Until `UnLockTaskList` a `RunPPC` that would make another waits, and one
-/// that ends stays on the list with its `struct TaskPPC`.
+/// Until `UnLockTaskList` a `RunPPC` or `CreateTaskPPC` of another task's that
+/// would make one waits, and one that ends stays on the list with its `struct
+/// TaskPPC`.
 fn lock_task_list<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let lock = ctx.ppc.task_list_lock;
     let obtained = execsem::obtain_or_block(ctx, lock, false, None)
@@ -928,7 +945,7 @@ fn raw_do_fmt_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
 /// data in `r3`, or ends the `RawDoFmtPPC`.
 fn next_character<C: Cpu>(ctx: &mut HandlerContext<'_, C>) {
     let task = ctx.current_task;
-    let end_put_ch = ctx.ppc.stubs.start + 4;
+    let end_put_ch = ctx.ppc.return_stub(RETURN_FROM_PUT_CH);
     let pair = ctx.ppc.pair(task);
     let Some(Frame::PutCh(call)) = pair.frames.last_mut() else {
         unreachable!("its callers have seen one");
@@ -1059,7 +1076,7 @@ pub(super) mod tests {
         let there = POWERPC_LVOS
             .iter()
             .filter(|entry| function::<M68kCpu>(entry.name).is_some());
-        assert_eq!(there.count(), 72);
+        assert_eq!(there.count(), 80);
     }
 
     #[test]

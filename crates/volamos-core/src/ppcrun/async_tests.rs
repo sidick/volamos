@@ -23,12 +23,12 @@ const SIGNAL: i32 = -324;
 const WAIT: i32 = -318;
 
 /// `move.l #value,address`.
-fn put(address: u32, value: u32) -> Vec<u16> {
+pub(super) fn put(address: u32, value: u32) -> Vec<u16> {
     [&[0x23FC][..], &high(value), &high(address)].concat()
 }
 
 /// `WaitForPPC(args)`.
-fn wait_for_ppc(args: u32) -> Vec<u16> {
+pub(super) fn wait_for_ppc(args: u32) -> Vec<u16> {
     [&set_a(0, args)[..], &call(-36)].concat()
 }
 
@@ -38,12 +38,12 @@ fn status(n: u32) -> Vec<u16> {
 }
 
 /// A call of exec's, with `powerpc.library`'s base back in `a6` after it.
-fn exec(lvo: i32) -> Vec<u16> {
+pub(super) fn exec(lvo: i32) -> Vec<u16> {
     [&[0x2F0E, 0x2C78, 4][..], &call(lvo), &[0x2C5F]].concat()
 }
 
 /// `Delay(ticks)`, likewise.
-fn delay(ticks: u32) -> Vec<u16> {
+pub(super) fn delay(ticks: u32) -> Vec<u16> {
     [
         &[0x2F0E][..],
         &set_a(6, DOS_LIBRARY_BASE),
@@ -61,12 +61,12 @@ fn until_idle() -> Vec<u16> {
 }
 
 /// PowerPC code that sets the long at `address`.
-fn put_ppc(address: u32, value: i32) -> Vec<u32> {
+pub(super) fn put_ppc(address: u32, value: i32) -> Vec<u32> {
     [&load(5, address)[..], &[addi(6, 0, value), stw(6, 0, 5)]].concat()
 }
 
 /// PowerPC code that spins until the long at `address` is not 0.
-fn until_ppc(address: u32) -> Vec<u32> {
+pub(super) fn until_ppc(address: u32) -> Vec<u32> {
     // lwz r6,0(r5); cmpwi r6,0; beq to the lwz
     [
         &load(5, address)[..],
@@ -76,7 +76,7 @@ fn until_ppc(address: u32) -> Vec<u32> {
 }
 
 /// A call from PowerPC code with one argument, its result left at `result`.
-fn call_with(lvo: i32, argument: u32, result: u32) -> Vec<u32> {
+pub(super) fn call_with(lvo: i32, argument: u32, result: u32) -> Vec<u32> {
     [
         &load(4, argument)[..],
         &call_ppc(lvo),
@@ -87,7 +87,7 @@ fn call_with(lvo: i32, argument: u32, result: u32) -> Vec<u32> {
 }
 
 /// `WaitTime(0, microseconds)`.
-fn wait_time(microseconds: u32, result: u32) -> Vec<u32> {
+pub(super) fn wait_time(microseconds: u32, result: u32) -> Vec<u32> {
     [
         &load(4, 0)[..],
         &load(5, microseconds),
@@ -98,7 +98,7 @@ fn wait_time(microseconds: u32, result: u32) -> Vec<u32> {
     .concat()
 }
 
-fn function(code: &[Vec<u32>]) -> Vec<u32> {
+pub(super) fn function(code: &[Vec<u32>]) -> Vec<u32> {
     [&PROLOGUE()[..], &code.concat(), &EPILOGUE()].concat()
 }
 
@@ -118,12 +118,12 @@ fn program(
 }
 
 /// `movea.l` of `powerpc.library`'s base to `a6`, for another process.
-fn library() -> Vec<u16> {
+pub(super) fn library() -> Vec<u16> {
     let base = high(SECOND_ARGS + pp::REGS + 4 * 14);
     [&[0x2C79][..], &base].concat()
 }
 
-fn long(rt: &Runtime<M68kCpu>, at: u32) -> u32 {
+pub(super) fn long(rt: &Runtime<M68kCpu>, at: u32) -> u32 {
     rt.memory().read_u32(at)
 }
 
@@ -132,7 +132,7 @@ fn statuses<const N: usize>(rt: &Runtime<M68kCpu>) -> [u32; N] {
 }
 
 /// Under the sanitizer, which has nothing to say.
-fn run_clean(rt: &mut Runtime<M68kCpu>) {
+pub(super) fn run_clean(rt: &mut Runtime<M68kCpu>) {
     rt.memory_mut().enable_sanitizer();
     rt.enable_heap_sanitizer();
     run(rt);
@@ -577,7 +577,7 @@ fn a_process_that_ends_during_the_call_ends_its_powerpc_side() {
     );
     run(&mut rt);
     assert_eq!(rt.powerpc().tasks.len(), 1);
-    assert!(!rt.powerpc().any_running());
+    assert!(!rt.powerpc().tasks.values().any(PpcTask::runs));
 }
 
 /// Software interrupts are the 68k's, but run while only the PowerPC side can:
@@ -686,22 +686,15 @@ fn a_semaphore_handed_to_a_powerpc_side_that_ends_is_released() {
     assert!(is_free(rt.memory(), SEM));
 }
 
-/// A debugger doesn't have tasks preempted, but the 68k still gets its turn
-/// beside PowerPC code that waits for it in a loop.
-#[test]
-fn under_a_debugger_powerpc_code_that_spins_lets_the_68k_go_on() {
+/// To the end, as a debugger has it run that sets no breakpoints.
+pub(super) fn run_debugged(rt: &mut Runtime<M68kCpu>) {
     use crate::dispatch::{DebugLimits, DebugStop};
-    let words = [
-        run_ppc(ARGS),
-        delay(1),
-        put(FLAG_68K, 1),
-        wait_for_ppc(RESULT),
-    ];
-    let code = [until_ppc(FLAG_68K), vec![addi(3, 0, 4)]];
-    let mut rt = program(&words, &code, |_| {});
     let started = Instant::now();
     loop {
-        assert!(started.elapsed().as_secs() < 60, "the 68k never ran again");
+        assert!(
+            started.elapsed().as_secs() < 60,
+            "something never ran again"
+        );
         let mut limits = DebugLimits {
             breakpoints: &[],
             budget: u64::MAX,
@@ -715,6 +708,21 @@ fn under_a_debugger_powerpc_code_that_spins_lets_the_68k_go_on() {
             }
         }
     }
+}
+
+/// A debugger doesn't have tasks preempted, but the 68k still gets its turn
+/// beside PowerPC code that waits for it in a loop.
+#[test]
+fn under_a_debugger_powerpc_code_that_spins_lets_the_68k_go_on() {
+    let words = [
+        run_ppc(ARGS),
+        delay(1),
+        put(FLAG_68K, 1),
+        wait_for_ppc(RESULT),
+    ];
+    let code = [until_ppc(FLAG_68K), vec![addi(3, 0, 4)]];
+    let mut rt = program(&words, &code, |_| {});
+    run_debugged(&mut rt);
     assert_eq!(reg(&rt, RESULT, 0), 4);
 }
 

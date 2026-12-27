@@ -274,6 +274,9 @@ struct TaskRecord {
     /// Whether it was stopped, rather than waiting for something, or not yet
     /// run.
     stopped: bool,
+    /// Whether it doesn't run for now, `Ready` or not: see
+    /// [`TaskScheduler::set_held`].
+    held: bool,
 }
 
 impl TaskRecord {
@@ -282,7 +285,10 @@ impl TaskRecord {
     /// turn. One that waits itself is not, nor once it is woken: `Wait` breaks
     /// both until the task runs again.
     fn holds_others_off(&self) -> bool {
-        self.stopped && !self.powerpc && (self.forbid_nest > 0 || self.disable_nest > 0)
+        self.stopped
+            && !self.held
+            && !self.powerpc
+            && (self.forbid_nest > 0 || self.disable_nest > 0)
     }
 }
 
@@ -632,6 +638,7 @@ impl TaskScheduler {
             .map(|(&addr, record)| (addr, record))
             .filter(move |(_, record)| {
                 record.state == TaskState::Ready
+                    && !record.held
                     && (record.powerpc || !held || record.holds_others_off())
             })
     }
@@ -998,6 +1005,7 @@ impl TaskScheduler {
                 disable_nest: 0,
                 powerpc: false,
                 stopped: false,
+                held: false,
             },
         );
     }
@@ -1021,6 +1029,41 @@ impl TaskScheduler {
         record.powerpc = true;
         self.powerpc_only.insert(task, (stack.start, stack.end));
         self.runs_as.remove(&task);
+    }
+
+    /// The process `task`, which [`Self::spawn_ready`] has just started, is in
+    /// PowerPC code from the first.
+    pub(crate) fn start_in_powerpc(&mut self, task: u32) {
+        let record = self.others.get_mut(&task).expect("just started");
+        record.powerpc = true;
+    }
+
+    /// Keeps a task other than the running one from running, or no longer. It
+    /// can still be woken meanwhile. No-op for one there is not.
+    pub(crate) fn set_held(&mut self, task: u32, held: bool) {
+        if let Some(record) = self.others.get_mut(&task) {
+            record.held = held;
+        }
+    }
+
+    /// Whether `task` is running, or waits only for its turn.
+    pub(crate) fn can_run(&self, task: u32) -> bool {
+        let record = self.others.get(&task);
+        task == self.current || record.is_some_and(|r| r.state == TaskState::Ready && !r.held)
+    }
+
+    /// Has another task than the running one, whatever it is doing or waiting
+    /// for, go on in 68k code at `pc`. As with [`Self::remove`], what it was in
+    /// a queue for is the caller's to see to.
+    pub(crate) fn redirect(&mut self, task: u32, pc: u32) {
+        let Some(mut record) = self.others.get(&task).cloned() else {
+            return;
+        };
+        self.remove(task);
+        record.snapshot.pc = pc;
+        record.snapshot.sr = crate::exectask::USER_SR;
+        let (sp_lower, sp_upper) = (record.sp_lower, record.sp_upper);
+        self.spawn_ready(task, record.snapshot, sp_lower, sp_upper);
     }
 
     /// The PowerPC side `task_ppc` is part of `task` (again): a semaphore
@@ -1281,6 +1324,7 @@ impl TaskScheduler {
                 disable_nest: self.softints.disabled,
                 powerpc: retry == Retry::InPowerPc,
                 stopped: false,
+                held: false,
             },
         );
         let next_record = self
@@ -1661,6 +1705,7 @@ impl TaskScheduler {
                 disable_nest: self.softints.disabled,
                 powerpc: self.in_powerpc,
                 stopped: true,
+                held: false,
             },
         );
         let next_record = self

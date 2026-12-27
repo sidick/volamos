@@ -2789,28 +2789,17 @@ fn rem_task_handler<C: Cpu + 'static>(
     }
 
     let mem_lists = mem_entry_lists(ctx.mem, task).map_err(fail)?;
-    // What it is to the semaphores, which PowerPC code may have asked for.
-    let waiter = ctx.ppc.caller(task);
-    if let Some(sem) = ctx.tasks.blocked_on_semaphore(task) {
-        crate::execsem::remove_waiter(ctx.mem, ctx.heap, sem, waiter);
-    }
-    // A semaphore `ReleaseSemaphore` handed to this task while it slept,
-    // which it never woke to collect, goes to the next waiter (or free)
-    // -- otherwise it would stay owned by a task that no longer exists.
-    for sem in ctx.tasks.take_semaphore_grants_of(waiter) {
-        crate::execsem::release_and_hand_over(ctx.mem, ctx.heap, ctx.tasks, sem, waiter).map_err(
-            |_| {
-                fail(format!(
-                    "RemTask({task:#010x}): the semaphore {sem:#010x} handed to this task while \
-                     it slept is not owned by it"
-                ))
-            },
-        )?;
-    }
+    leave_semaphores(ctx, task).map_err(|sem| {
+        fail(format!(
+            "RemTask({task:#010x}): the semaphore {sem:#010x} handed to this task while it slept \
+             is not owned by it"
+        ))
+    })?;
     // A task removed from outside never reached its exit: whoever waited for it
     // (a `SystemTagList` caller) or whatever it had in flight with a guest
     // handler would wait for ever. It ended abnormally, so `RETURN_FAIL`.
     end_dos_waits_on(ctx.dos, ctx.tasks, task, 20);
+    ctx.tasks.softints.forget_task(task);
     ctx.tasks.remove(task);
     ctx.timers.remove_owned_by(task);
     ctx.bsdsocket.forget_task(task);
@@ -2823,8 +2812,42 @@ fn rem_task_handler<C: Cpu + 'static>(
     Ok(())
 }
 
+/// Takes `task`, which is to end and isn't running, from the semaphore it
+/// waits for, and gives one it hasn't woken to take to the next. The error is
+/// one that it no longer has.
+fn leave_semaphores<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32) -> Result<(), u32> {
+    // What it is to the semaphores, which PowerPC code may have asked for.
+    let waiter = ctx.ppc.caller(task);
+    if let Some(sem) = ctx.tasks.blocked_on_semaphore(task) {
+        crate::execsem::remove_waiter(ctx.mem, ctx.heap, sem, waiter);
+    }
+    // A semaphore `ReleaseSemaphore` handed to this task while it slept,
+    // which it never woke to collect, goes to the next waiter (or free)
+    // -- otherwise it would stay owned by a task that no longer exists.
+    for sem in ctx.tasks.take_semaphore_grants_of(waiter) {
+        crate::execsem::release_and_hand_over(ctx.mem, ctx.heap, ctx.tasks, sem, waiter)
+            .map_err(|_| sem)?;
+    }
+    Ok(())
+}
+
+/// Has the process `task`, which isn't running, end when it next would run, as
+/// if its code had returned (issue #709): its PowerPC side is gone at once.
+pub(crate) fn end_from_outside<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32) {
+    // One that is no longer its own is no matter for a task that ends.
+    let _ = leave_semaphores(ctx, task);
+    ctx.dos.guest_io.abandon(ctx.tasks, task);
+    ctx.tasks.softints.forget_task(task);
+    ctx.timers.remove_owned_by(task);
+    ctx.continuations.drop_owned_by(task);
+    crate::ppcrun::end_task(ctx, task);
+    ctx.tasks
+        .redirect(task, crate::dispatch::TASK_EXIT_STUB_ADDR);
+}
+
 /// What the rest of `dos.library` has to forget when `task` is gone (it ended,
-/// or `RemTask` removed it): its request to a guest handler still in flight, and
+/// or `RemTask` removed it): its request to a guest handler still in flight, a
+/// synchronous `SystemTagList` it was removed in the middle of, and
 /// a caller of a synchronous `SystemTagList` parked until it ends, which gets
 /// `code` as its return code and is woken.
 fn end_dos_waits_on(
@@ -2834,6 +2857,7 @@ fn end_dos_waits_on(
     code: i32,
 ) {
     dos.guest_io.abandon(tasks, task);
+    dos.system_waits.remove(&task);
     let mut woken = Vec::new();
     for wait in dos.system_waits.values_mut() {
         if wait.child == task {
@@ -8167,6 +8191,9 @@ mod tests {
             dos.system_waits[&8].code, None,
             "another child's wait is left"
         );
+        // The one that waits is gone itself.
+        end_dos_waits_on(&mut dos, &mut tasks, 8, 20);
+        assert!(!dos.system_waits.contains_key(&8));
     }
 
     /// Memory freed with a request in it, the request being a field of a larger

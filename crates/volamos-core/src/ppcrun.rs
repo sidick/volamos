@@ -26,7 +26,8 @@
 //! is one of a block of addresses, 4 bytes each, where the interpreter stops
 //! ([`volamos_ppc::Stop::Stub`]) and [`PpcCall`] says what to do. The first is
 //! the return address of code that `RunPPC` started, the second that of a
-//! procedure `RawDoFmtPPC` calls.
+//! procedure `RawDoFmtPPC` calls; for the others, and for PowerPC tasks that
+//! belong to no 68k process, see [`tasks`].
 //!
 //! # Asynchronous calls
 //!
@@ -100,6 +101,7 @@ use crate::powerpc::{POWERPC_LIBRARY, Personality};
 use crate::taskswitch::TaskScheduler;
 
 pub(crate) mod functions;
+pub(crate) mod tasks;
 
 /// `struct PowerPC` (`powerpc/powerpc.i`), what both calls take and return.
 mod pp {
@@ -112,6 +114,7 @@ mod pp {
     pub const REGS: u32 = 20;
     /// `fp0`-`fp7`, as doubles.
     pub const FREGS: u32 = 80;
+    pub const SIZE: u32 = 144;
 
     /// `PPF_ASYNC`: don't wait for the other side.
     pub const ASYNC: u32 = 1 << 0;
@@ -157,8 +160,12 @@ mod task_ppc {
     pub const STACKSIZE: u32 = 92;
     pub const STACKMEM: u32 = 96;
     pub const TASKPTR: u32 = 104;
+    pub const FLAGS: u32 = 108;
     pub const POWERPCBASE: u32 = 188;
     pub const ID: u32 = 208;
+    pub const NICE: u32 = 212;
+    /// A message to reply to when the task is gone.
+    pub const MESSAGE_RIP: u32 = 238;
     pub const SIZE: u32 = 242;
 }
 
@@ -226,6 +233,16 @@ enum Frame {
         /// The number of its trampoline.
         number: u64,
     },
+    /// The PowerPC runs the code of a task that `CreateTaskPPC` made: always
+    /// the first, and there until the task ends.
+    Task {
+        /// Where to go on when it returns.
+        exit_code: Option<u32>,
+        /// `r2` for that.
+        r2: u32,
+    },
+    /// The PowerPC runs a callback of `SnoopTask`'s.
+    Snoop(tasks::SnoopCalls),
     /// The PowerPC runs the procedure of a `RawDoFmtPPC`.
     PutCh(functions::PutCh),
     /// The 68k runs software interrupts, on the stack of its side of the task:
@@ -278,6 +295,12 @@ const SOFTINT_STACK_SIZE: u32 = 4096;
 struct PpcTask {
     /// The process.
     task_68k: u32,
+    /// Its `tp_Id`: no two have the same, ever.
+    id: u32,
+    /// Whether it is a task that `CreateTaskPPC` made.
+    created: bool,
+    /// Whether it is about to end, or to be removed.
+    ending: bool,
     /// While either is `Running`, the two sides are [`split`]. No more than
     /// one is: the side called can't make a call before the other waits for it.
     run_ppc: Option<AsyncRunPpc>,
@@ -301,7 +324,7 @@ impl PpcTask {
     fn runs(&self) -> bool {
         matches!(
             self.frames.last(),
-            Some(Frame::RunPpc { .. } | Frame::PutCh(_))
+            Some(Frame::RunPpc { .. } | Frame::Task { .. } | Frame::Snoop(_) | Frame::PutCh(_))
         )
     }
 
@@ -357,6 +380,9 @@ pub struct PpcRuntime {
     /// are [`split`], its own `struct TaskPPC`.
     tasks: BTreeMap<u32, PpcTask>,
     last_id: u32,
+    /// The callbacks of `SnoopTask`, the oldest first.
+    snoops: Vec<tasks::Snoop>,
+    last_snoop: u32,
 }
 
 impl Default for PpcRuntime {
@@ -374,6 +400,8 @@ impl Default for PpcRuntime {
             started: Instant::now(),
             tasks: BTreeMap::new(),
             last_id: 0,
+            snoops: Vec::new(),
+            last_snoop: 0,
         }
     }
 }
@@ -416,9 +444,20 @@ impl PpcRuntime {
         !self.tasks.is_empty()
     }
 
-    /// Whether any process is in PowerPC code.
-    pub(crate) fn any_running(&self) -> bool {
-        self.tasks.values().any(PpcTask::runs)
+    /// Whether any PowerPC code can run: it is in that, and waits for nothing.
+    pub(crate) fn any_running(&self, scheduler: &TaskScheduler) -> bool {
+        let mut tasks = self.tasks.iter();
+        tasks.any(|(&task, pair)| pair.runs() && scheduler.can_run(task))
+    }
+
+    /// Whether there is a task that `CreateTaskPPC` made.
+    pub(crate) fn any_created(&self) -> bool {
+        self.tasks.values().any(|pair| pair.created)
+    }
+
+    /// The return address with this index: see [`RETURN_STUBS`].
+    fn return_stub(&self, index: u32) -> u32 {
+        self.stubs.start + 4 * index
     }
 
     /// The registers of `task`, whose PowerPC code made the call being
@@ -456,7 +495,12 @@ impl PpcRuntime {
     /// The call the runtime made into `task`'s 68k code with this number has
     /// returned. Any between the processors since then that hasn't was left
     /// without returning, and is over.
-    pub(crate) fn drop_calls_after(&mut self, task: u32, returned: u64) {
+    pub(crate) fn drop_calls_after(
+        &mut self,
+        scheduler: &mut TaskScheduler,
+        task: u32,
+        returned: u64,
+    ) {
         let Some(pair) = self.tasks.get_mut(&task) else {
             return;
         };
@@ -464,13 +508,31 @@ impl PpcRuntime {
             Frame::RunPpc { number, .. }
             | Frame::Run68k { number, .. }
             | Frame::PutCh(functions::PutCh { number, .. })
+            | Frame::Snoop(tasks::SnoopCalls { number, .. })
             | Frame::SoftInts { number } => *number > returned,
+            Frame::Task { .. } => false,
         };
+        let mut left = Vec::new();
         while pair.frames.last().is_some_and(after) {
-            if let Some(Frame::RunPpc { outer, stacks, .. }) = pair.frames.pop() {
-                pair.leave_run_ppc(*outer, stacks);
+            match pair.frames.pop() {
+                Some(Frame::RunPpc { outer, stacks, .. }) => {
+                    pair.leave_run_ppc(*outer, stacks);
+                }
+                frame => left.extend(frame),
             }
         }
+        self.left_without_returning(scheduler, left);
+    }
+
+    /// The procedures and callbacks that `task`'s PowerPC code has been called
+    /// in since the last call between the processors are over: that has
+    /// returned, so they were left without returning.
+    fn drop_callbacks(&mut self, scheduler: &mut TaskScheduler, task: u32) {
+        let frames = &mut self.pair(task).frames;
+        let callback = |frame: &Frame| matches!(frame, Frame::PutCh(_) | Frame::Snoop(_));
+        let kept = frames.iter().rposition(|frame| !callback(frame));
+        let left = frames.split_off(kept.map_or(0, |last| last + 1));
+        self.left_without_returning(scheduler, left);
     }
 
     /// `Signal` for `target`, if that is a `struct TaskPPC`. "All signals,
@@ -540,8 +602,15 @@ fn ppc_functions() -> impl Iterator<Item = &'static crate::lvos::LvoEntry> {
     POWERPC_LVOS.iter().filter(|e| e.lvo <= FIRST_PPC_LVO)
 }
 
-/// How many of the addresses are return addresses: see the module doc.
-const RETURN_STUBS: u32 = 2;
+/// How many of the addresses are return addresses: see the module doc. These
+/// are their indexes.
+const RETURN_STUBS: u32 = 5;
+const RETURN_FROM_RUN_PPC: u32 = 0;
+const RETURN_FROM_PUT_CH: u32 = 1;
+const RETURN_FROM_TASK: u32 = 2;
+/// No code returns there: a task that is to end goes there.
+const END_OF_TASK: u32 = 3;
+const RETURN_FROM_SNOOP: u32 = 4;
 
 /// The size of the block of addresses that stand for functions.
 fn stub_bytes() -> u32 {
@@ -600,6 +669,9 @@ pub(crate) fn ppc_calls<C: Cpu + 'static>() -> Vec<PpcCall<C>> {
     let return_stubs: [(_, PpcHandler<C>); RETURN_STUBS as usize] = [
         ("<end of RunPPC>", end_run_ppc::<C>),
         ("<end of PutChProc>", functions::end_put_ch::<C>),
+        ("<end of CreateTaskPPC>", tasks::end_task_code::<C>),
+        ("<DeleteTaskPPC>", tasks::finish_task::<C>),
+        ("<end of SnoopTask>", tasks::end_snoop::<C>),
     ];
     return_stubs
         .into_iter()
@@ -878,24 +950,43 @@ fn create_pair<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Option<PpcTask> {
         .wrapping_sub(ctx.mem.read_u32(task + TC_SPLOWER));
     let mut name = program_name(ctx.mem, task);
     name.extend(b"_PPC");
+    let (task_ppc, stack) = allocate_side(ctx, &name, size_68k | 0x8_0000)?;
+    Some(make_side(ctx, task, task_ppc, stack))
+}
 
+/// Allocates a `struct TaskPPC`, with this name, and its stack.
+fn allocate_side<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    name: &[u8],
+    stack_size: u32,
+) -> Option<(u32, Stack)> {
     let task_ppc = alloc_aligned_block(
         ctx,
         TASK_NAME_OFFSET + name.len() as u32 + 1,
         MEMF_PUBLIC | MEMF_CLEAR,
         32,
     )?;
-    let Some(stack) = create_stack(ctx, task_ppc, size_68k | 0x8_0000) else {
+    let Some(stack) = create_stack(ctx, task_ppc, stack_size) else {
         free_aligned_block(ctx, task_ppc);
         return None;
     };
+    write_c_string(ctx.mem, task_ppc + TASK_NAME_OFFSET, name);
+    Some((task_ppc, stack))
+}
 
+/// Makes what [`allocate_side`] has allocated the PowerPC side of the process
+/// `task`.
+fn make_side<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    task: u32,
+    task_ppc: u32,
+    stack: Stack,
+) -> PpcTask {
     let id = ctx.ppc.last_id + 1;
     ctx.ppc.last_id = id;
     let base = ctx.ppc.base;
     let mem = &mut *ctx.mem;
     let name_addr = task_ppc + TASK_NAME_OFFSET;
-    write_c_string(mem, name_addr, &name);
     mem.write_u8(task_ppc + LN_TYPE, NT_PPCTASK);
     mem.write_u32(task_ppc + LN_NAME, name_addr);
     mem.write_u8(task_ppc + TC_STATE, TS_RUN);
@@ -913,8 +1004,11 @@ fn create_pair<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Option<PpcTask> {
     let mut cpu = Ppc::default();
     cpu.set_stubs(ctx.ppc.stubs.clone());
     cpu.state.pvr = ctx.ppc.personality.pvr;
-    Some(PpcTask {
+    PpcTask {
         task_68k: task,
+        id,
+        created: false,
+        ending: false,
         run_ppc: None,
         run_68k: None,
         softint_stack: None,
@@ -923,7 +1017,7 @@ fn create_pair<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Option<PpcTask> {
         task_ppc,
         stacks: vec![stack],
         unused: Vec::new(),
-    })
+    }
 }
 
 /// Allocates a PowerPC stack of `size` bytes and makes it `task_ppc`'s.
@@ -982,6 +1076,7 @@ pub(crate) fn end_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32) {
     }
     let pair = ctx.ppc.tasks.remove(&side).expect("just found");
     let task_ppc = pair.task_ppc;
+    ctx.ppc.left_without_returning(ctx.tasks, pair.frames);
     // One handed to it that it hasn't woken to take: to the next.
     for sem in ctx.tasks.take_semaphore_grants_of(task_ppc) {
         let _ = release_and_hand_over(ctx.mem, ctx.heap, ctx.tasks, sem, task_ppc);
@@ -1101,7 +1196,14 @@ fn forget_ended<C: Cpu>(ctx: &mut HandlerContext<'_, C>) {
     }
     for task_ppc in std::mem::take(&mut ctx.ppc.ended) {
         remove_impl(ctx.mem, task_ppc + TASK_PTR_OFFSET);
+        let message = ctx.mem.read_u32(task_ppc + task_ppc::MESSAGE_RIP);
         free_aligned_block(ctx, task_ppc);
+        if message != 0 {
+            // `TASKATTR_NOTIFYMSG`: "sent to the reply port, as soon as the
+            // child task has been removed from the system". Only a packet for
+            // a file system of the host's could fail, which it is not.
+            let _ = functions::messages::reply_to(ctx, message);
+        }
     }
 }
 
@@ -1172,7 +1274,9 @@ pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
         if side != task {
             return wait_for_the_other_side(ctx, "RunPPC", LVO);
         }
-    } else {
+    }
+    let new = ctx.ppc.powerpc_side(task).is_none();
+    if new {
         // "No new tasks are created" while the list is locked.
         let lock = ctx.ppc.task_list_lock;
         let obtained =
@@ -1195,7 +1299,7 @@ pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
         return Ok(());
     }
     free_unused_stacks(ctx, task);
-    let return_stub = ctx.ppc.stubs.start;
+    let return_stub = ctx.ppc.return_stub(RETURN_FROM_RUN_PPC);
     let pair = ctx.ppc.pair(task);
 
     // Below the frame of the code that waits in a `Run68K`, if any.
@@ -1261,6 +1365,7 @@ pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
         state.fpr[register] = peek_fp_register(ctx.mem, args, index);
     }
     let task_ppc = pair.task_ppc;
+    let entry = state.pc;
     pair.cpu.state = state;
     pair.frames.push(Frame::RunPpc {
         args,
@@ -1270,6 +1375,9 @@ pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
         number: ctx.continuations.last_number() + 1,
     });
     pass_to_ppc(ctx.mem, task, task_ppc);
+    if new {
+        tasks::snoop_run_ppc(ctx, entry)?;
+    }
     if asynchronous {
         ctx.ppc.pair(task).run_ppc = Some(AsyncRunPpc::Running);
         split(ctx, task);
@@ -1286,15 +1394,13 @@ pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
 /// it was asynchronous its `WaitForPPC` finds them.
 fn end_run_ppc<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let side = ctx.current_task;
+    ctx.ppc.drop_callbacks(ctx.tasks, side);
     let pair = ctx.ppc.pair(side);
-    // Unless it left one without returning.
-    while let Some(Frame::PutCh(_)) = pair.frames.last() {
-        pair.frames.pop();
-    }
     if let Some(AsyncRun68k::Running { parked, number }) = pair.run_68k.take() {
         // The stack its 68k code runs on is the one this returns on: first a
         // `WaitFor68K`, then here again.
-        ctx.ppc.pair(side).cpu.state.pc = ctx.ppc.stubs.start;
+        let again = ctx.ppc.return_stub(RETURN_FROM_RUN_PPC);
+        ctx.ppc.pair(side).cpu.state.pc = again;
         return become_run_68k(ctx, None, parked, number);
     }
     let Some(Frame::RunPpc {
@@ -1305,7 +1411,7 @@ fn end_run_ppc<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
         ..
     }) = pair.frames.pop()
     else {
-        unreachable!("PowerPC code runs only in a RunPPC");
+        unreachable!("only a RunPPC's code returns there");
     };
     let state = pair.leave_run_ppc(*outer, stacks);
     let (task, task_ppc) = (pair.task_68k, pair.task_ppc);
@@ -1589,6 +1695,8 @@ fn become_run_68k<C: Cpu>(
 
 #[cfg(test)]
 mod async_tests;
+#[cfg(test)]
+mod task_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2001,7 +2109,7 @@ mod tests {
     }
 
     fn rt_runs(rt: &Runtime<M68kCpu>) -> bool {
-        rt.powerpc().any_running()
+        rt.powerpc().tasks.values().any(PpcTask::runs)
     }
 
     /// Two processes that take turns only if each is stopped while it spins:
