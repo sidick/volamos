@@ -70,13 +70,14 @@
 //!   for the asynchronous `RunPPC` it has made. PowerPC code that returns
 //!   without a `WaitFor68K` waits for the 68k code instead.
 //! - PowerPC time is not modelled: `RunPPC` refuses under `--clock-mhz`.
-//! - The sanitizer sees PowerPC accesses, but tracks only the 68k stack.
+//! - The sanitizer doesn't check stacks that PowerPC code has made itself.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use checks::Checks;
 use volamos_ppc::{Bus, Ppc, PpcState, Stop};
 
 use crate::cpu::{
@@ -100,6 +101,7 @@ use crate::memory::AddressSpace;
 use crate::powerpc::{POWERPC_LIBRARY, Personality};
 use crate::taskswitch::TaskScheduler;
 
+mod checks;
 pub(crate) mod functions;
 pub(crate) mod tasks;
 
@@ -259,6 +261,9 @@ struct Stack {
     block: Range<u32>,
     /// The size asked for, a little less.
     size: u32,
+    /// Under the sanitizer, where `r1` was last: see [`checks`]. `None` before
+    /// it has been here.
+    tracked: Option<u32>,
 }
 
 /// An asynchronous `RunPPC` that no `WaitForPPC` has been made for.
@@ -318,6 +323,8 @@ struct PpcTask {
     stacks: Vec<Stack>,
     /// To be freed: see [`free_unused_stacks`].
     unused: Vec<Stack>,
+    /// For the sanitizer.
+    calls: checks::Calls,
 }
 
 impl PpcTask {
@@ -333,6 +340,24 @@ impl PpcTask {
         self.stacks
             .iter()
             .find(|stack| (stack.block.start..=stack.block.end).contains(&sp))
+    }
+
+    /// `r1` and the stack it is on. Or, if it is on none, the one that it is
+    /// not far below, which it may have overflowed.
+    fn stack_in_use(&self) -> Option<(u32, Range<u32>)> {
+        const FAR: u32 = 0x1_0000;
+        let sp = self.cpu.state.gpr[1];
+        let below = |stack: &&Stack| {
+            let start = stack.block.start;
+            (start.saturating_sub(FAR)..start).contains(&sp)
+        };
+        let stack = self.stack_at(sp).or_else(|| {
+            self.stacks
+                .iter()
+                .filter(below)
+                .min_by_key(|s| s.block.start)
+        })?;
+        Some((sp, stack.block.clone()))
     }
 
     /// The end of the stack for the outermost `RunPPC`.
@@ -448,6 +473,15 @@ impl PpcRuntime {
     pub(crate) fn any_running(&self, scheduler: &TaskScheduler) -> bool {
         let mut tasks = self.tasks.iter();
         tasks.any(|(&task, pair)| pair.runs() && scheduler.can_run(task))
+    }
+
+    /// For `--stack-report`: `task`'s `struct TaskPPC`, `r1`, and the PowerPC
+    /// stack that is on, or a little below. `None` for one the program has made
+    /// itself.
+    pub(crate) fn stack_in_use(&self, task: u32) -> Option<(u32, u32, Range<u32>)> {
+        let pair = self.tasks.get(&task)?;
+        let (sp, block) = pair.stack_in_use()?;
+        Some((pair.task_ppc, sp, block))
     }
 
     /// Whether there is a task that `CreateTaskPPC` made.
@@ -729,7 +763,7 @@ pub(crate) fn run_slice<M: AddressSpace>(
 ) -> SliceEnd {
     let started = ppc.started;
     let first_stub = ppc.stubs.start;
-    let cpu = &mut ppc.pair(task).cpu;
+    let (cpu, mut checks) = Checks::of(ppc.pair(task));
     // Something else may have run since, and written there. `lwarx` promises
     // nothing about how long a reservation lasts.
     cpu.state.reservation = None;
@@ -753,7 +787,7 @@ pub(crate) fn run_slice<M: AddressSpace>(
                 break SliceEnd::Limit(LimitKind::Instructions);
             }
         }
-        let (stop, executed) = run_instructions(cpu, mem, timers, started, count);
+        let (stop, executed) = run_instructions(cpu, &mut checks, mem, timers, started, count);
         limits.used.fetch_add(executed, Ordering::Relaxed);
         let pc = cpu.state.pc;
         let reason = match stop {
@@ -787,9 +821,11 @@ pub(crate) fn run_slice<M: AddressSpace>(
 }
 
 /// [`Ppc::run`] on guest memory. Under the sanitizer, one instruction at a
-/// time, so that what it finds is reported at the right one.
+/// time, so that what it finds is reported at the right one, with the
+/// [`checks`].
 fn run_instructions<M: AddressSpace>(
     cpu: &mut Ppc,
+    checks: &mut Checks<'_>,
     mem: &mut M,
     timers: &PendingTimers,
     started: Instant,
@@ -809,10 +845,16 @@ fn run_instructions<M: AddressSpace>(
         if let Some(shadow) = bus.mem.shadow_mut() {
             shadow.set_current_pc(cpu.state.pc);
         }
+        let seen = checks.before(bus.mem, &cpu.state);
         match cpu.run(&mut bus, 1) {
-            (Stop::Limit, _) => {}
+            (Stop::Limit, _) => checks.after(bus.mem, &seen, cpu.state.pc),
             // `n`: a call the instruction made is reported with it.
-            (stop, n) => return (stop, executed + n),
+            (stop, n) => {
+                if n != 0 && matches!(stop, Stop::Stub) {
+                    checks.after_to_stub(bus.mem, &seen, &cpu.state);
+                }
+                return (stop, executed + n);
+            }
         }
     }
     (Stop::Limit, count)
@@ -1017,6 +1059,7 @@ fn make_side<C: Cpu>(
         task_ppc,
         stacks: vec![stack],
         unused: Vec::new(),
+        calls: checks::Calls::default(),
     }
 }
 
@@ -1035,6 +1078,7 @@ fn create_stack<C: Cpu>(
     let stack = Stack {
         block: start..end,
         size,
+        tracked: None,
     };
     show_stack(ctx.mem, task_ppc, &stack);
     Some(stack)
@@ -1331,6 +1375,7 @@ pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
         ));
     }
     let frame = (caller_frame - LINKAGE_AREA - size.max(REGISTER_ARGUMENTS)) & !(FRAME_ALIGN - 1);
+    pair.make_frame(ctx.mem, frame);
     ctx.mem.write_u32(frame, caller_frame);
     for i in 0..size {
         let byte = ctx.mem.read_u8(from + i);
@@ -1367,6 +1412,10 @@ pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
     let task_ppc = pair.task_ppc;
     let entry = state.pc;
     pair.cpu.state = state;
+    if pair.frames.is_empty() {
+        pair.calls = checks::Calls::default();
+    }
+    pair.calls.starts();
     pair.frames.push(Frame::RunPpc {
         args,
         linear,
@@ -1696,6 +1745,8 @@ fn become_run_68k<C: Cpu>(
 #[cfg(test)]
 mod async_tests;
 #[cfg(test)]
+mod checks_tests;
+#[cfg(test)]
 mod task_tests;
 
 #[cfg(test)]
@@ -1735,7 +1786,7 @@ mod tests {
     pub(super) fn stw(rs: u32, offset: i32, ra: u32) -> u32 {
         d_form(36, rs, ra, offset)
     }
-    fn stwu(rs: u32, offset: i32, ra: u32) -> u32 {
+    pub(super) fn stwu(rs: u32, offset: i32, ra: u32) -> u32 {
         d_form(37, rs, ra, offset)
     }
     pub(super) fn mr(rd: u32, rs: u32) -> u32 {
@@ -1747,13 +1798,13 @@ mod tests {
     fn cmplw(ra: u32, rb: u32) -> u32 {
         31 << 26 | ra << 16 | rb << 11 | 32 << 1
     }
-    fn mflr(rd: u32) -> u32 {
+    pub(super) fn mflr(rd: u32) -> u32 {
         0x7C08_02A6 | rd << 21
     }
-    fn mtlr(rs: u32) -> u32 {
+    pub(super) fn mtlr(rs: u32) -> u32 {
         0x7C08_03A6 | rs << 21
     }
-    fn mtctr(rs: u32) -> u32 {
+    pub(super) fn mtctr(rs: u32) -> u32 {
         0x7C09_03A6 | rs << 21
     }
     /// `lis`, `ori`.

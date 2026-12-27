@@ -3464,7 +3464,10 @@ pub struct Runtime<C: Cpu> {
     /// so this sees the same real-time picture that check does (including
     /// after a `StackSwap`). Empty unless [`Self::enable_stack_report`]
     /// was called. See [`Self::stack_usage_report`].
-    stack_usage: BTreeMap<u32, StackUsageEntry>,
+    ///
+    /// The other half of the key, the upper bound and whether it is a PowerPC
+    /// stack, is for a block that is freed and then used for another stack.
+    stack_usage: BTreeMap<(u32, u32, bool), StackUsageEntry>,
     /// The `BPTR` seglist [`Self::load_top_level_program`] loaded, `0`
     /// before it ran: [`Self::start_as_workbench`] hands it to the
     /// program as `sm_Segment`.
@@ -3513,8 +3516,11 @@ pub struct StackUsageEntry {
     /// The most recent task address observed running on this stack
     /// region -- display-only (e.g. to tell a `CreateNewProc` child's
     /// stack apart from the main task's in a multi-task report), not
-    /// part of this entry's identity.
+    /// part of this entry's identity. For a PowerPC stack, the
+    /// `struct TaskPPC`.
     pub task: u32,
+    /// Whether it is a PowerPC stack, for which `A7` above is `r1`.
+    pub powerpc: bool,
 }
 
 impl StackUsageEntry {
@@ -4773,14 +4779,24 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// `sp_upper` (the caller already read these for
     /// `Runtime::check_stack`, so this takes them rather than
     /// re-reading guest memory itself).
-    fn record_stack_usage(&mut self, task: u32, a7: u32, sp_lower: u32, sp_upper: u32) {
-        let entry = self.stack_usage.entry(sp_lower).or_insert(StackUsageEntry {
-            sp_lower,
-            sp_upper,
-            min_a7_seen: a7,
-            task,
-        });
-        entry.sp_upper = sp_upper;
+    fn record_stack_usage(
+        &mut self,
+        task: u32,
+        a7: u32,
+        sp_lower: u32,
+        sp_upper: u32,
+        powerpc: bool,
+    ) {
+        let entry = self
+            .stack_usage
+            .entry((sp_lower, sp_upper, powerpc))
+            .or_insert(StackUsageEntry {
+                sp_lower,
+                sp_upper,
+                min_a7_seen: a7,
+                task,
+                powerpc,
+            });
         entry.task = task;
         entry.min_a7_seen = entry.min_a7_seen.min(a7);
     }
@@ -6929,6 +6945,24 @@ impl<C: Cpu + 'static> Runtime<C> {
         if self.host_break_folding {
             exectask::fold_pending_host_break(&mut self.mem, &mut self.tasks);
         }
+        if self.stack_report_enabled
+            && let Some((task_ppc, sp, block)) = self.ppc.stack_in_use(self.task)
+        {
+            // What may be between two stacks: a `struct TaskPPC`, redzones.
+            const NEIGHBOUR: u32 = 1024;
+            // As in `check_stack`: below it, but in a block of the program's
+            // that isn't its neighbour, it is on a stack of its own.
+            let private = sp < block.start
+                && self
+                    .heap
+                    .live_alloc_containing(sp)
+                    .is_some_and(|(start, size)| {
+                        size >= PRIVATE_STACK_MIN && start + size + NEIGHBOUR < block.start
+                    });
+            if !private {
+                self.record_stack_usage(task_ppc, sp, block.start, block.end, true);
+            }
+        }
         let call = self.ppc_calls[index];
         let (stub, _) = self.ppc.location(self.task);
         self.ppc.return_to_caller(self.task);
@@ -7320,7 +7354,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                             Some(&block) => block,
                             None => self.tasks.read_stack_bounds(&self.mem, self.task),
                         };
-                        self.record_stack_usage(self.task, a7, sp_lower, sp_upper);
+                        self.record_stack_usage(self.task, a7, sp_lower, sp_upper, false);
                     }
 
                     let mut call_detail = None;
@@ -9951,6 +9985,18 @@ mod tests {
             private.min_a7_seen
         );
         assert!(report.len() >= 2, "and the task's own stack's");
+    }
+
+    #[test]
+    fn stacks_that_have_the_same_block_in_turn_are_reported_apart() {
+        let mut rt = runtime_that_moves_a7_through(&[]);
+        rt.enable_stack_report();
+        rt.record_stack_usage(1, 0x1_F000, 0x1_0000, 0x2_0000, true);
+        rt.record_stack_usage(2, 0x7_F000, 0x1_0000, 0x8_0000, true);
+        rt.record_stack_usage(3, 0x1_E000, 0x1_0000, 0x2_0000, false);
+        let report = rt.stack_usage_report().unwrap();
+        let used: Vec<_> = report.iter().map(|e| (e.task, e.bytes_used())).collect();
+        assert_eq!(used, [(3, 0x2000), (1, 0x1000), (2, 0x1000)]);
     }
 
     #[test]

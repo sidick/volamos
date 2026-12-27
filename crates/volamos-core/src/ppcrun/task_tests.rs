@@ -11,8 +11,8 @@ use crate::memory::FlatMemory;
 
 /// Where the parts of these programs are, beside those of [`super::tests`]:
 /// the code of a second task or a callback, tag lists, names, and results.
-const THIRD_PPC: u32 = SECOND_PPC + 0x200;
-const TAGS: u32 = DATA + 0x600;
+pub(super) const THIRD_PPC: u32 = SECOND_PPC + 0x200;
+pub(super) const TAGS: u32 = DATA + 0x600;
 const SECOND_TAGS: u32 = DATA + 0x680;
 const NAME: u32 = DATA + 0x700;
 const SECOND_NAME: u32 = DATA + 0x710;
@@ -47,7 +47,7 @@ fn lvo(name: &str) -> i32 {
 /// A program whose main task's PowerPC code is `main`, which can create one
 /// with [`TAGS`]: "worker", whose code is `task`. When `main` has returned, the
 /// 68k waits a little for the ends of processes.
-fn program(
+pub(super) fn program(
     main: &[Vec<u32>],
     task: &[Vec<u32>],
     setup: impl FnOnce(&mut FlatMemory),
@@ -66,7 +66,7 @@ fn program(
 }
 
 /// A function of its own, which has the library's base in `r31`.
-fn put_code(mem: &mut FlatMemory, at: u32, code: &[Vec<u32>]) {
+pub(super) fn put_code(mem: &mut FlatMemory, at: u32, code: &[Vec<u32>]) {
     let base = load(31, SECOND_ARGS + pp::REGS + 4 * 14);
     let base = [&base[..], &[lwz(31, 0, 31)]].concat();
     let code = function(&[&[base], code].concat());
@@ -75,7 +75,7 @@ fn put_code(mem: &mut FlatMemory, at: u32, code: &[Vec<u32>]) {
     longs(mem, at, &code);
 }
 
-fn create(tags: u32) -> Vec<u32> {
+pub(super) fn create(tags: u32) -> Vec<u32> {
     call_with(CREATE_TASK_PPC, tags, MADE)
 }
 
@@ -93,7 +93,7 @@ fn call_on(lvo: i32, at: u32, second: u32, result: u32) -> Vec<u32> {
 }
 
 /// Spins until there is no task with this number. The main task's is 1.
-fn until_gone(id: u32) -> Vec<u32> {
+pub(super) fn until_gone(id: u32) -> Vec<u32> {
     // cmpwi r3,0; bne to the first
     [
         &load(4, id)[..],

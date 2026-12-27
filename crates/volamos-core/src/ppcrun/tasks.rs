@@ -294,6 +294,7 @@ fn create_from_tags<C: Cpu>(ctx: &mut HandlerContext<'_, C>, tags: u32) -> Optio
     let frame = (outermost - LINKAGE_AREA - REGISTER_ARGUMENTS) & !(FRAME_ALIGN - 1);
     mem.write_u32(frame, outermost);
     pair.cpu.state.gpr[1] = frame;
+    pair.calls.starts();
     pair.created = true;
     pair.frames.push(Frame::Task {
         exit_code: tag(mem, taskattr::EXITCODE),
@@ -360,6 +361,7 @@ pub(super) fn end_task_code<C: Cpu + 'static>(
         state.gpr[2] = *r2;
         state.pc = exit_code;
         state.lr = end;
+        pair.calls.starts();
         return Ok(());
     }
     delete_self(ctx)
@@ -536,6 +538,7 @@ fn call_snoops<C: Cpu>(
         let message = format!("no room on the stack ({sp:#010x}) to call a SnoopTask callback");
         return Err(failed("SnoopTask", -714, message));
     }
+    pair.make_frame(ctx.mem, frame);
     ctx.mem.write_u32(frame, sp);
     pair.frames.push(Frame::Snoop(SnoopCalls {
         rest,
@@ -573,6 +576,7 @@ fn next_snoop<C: Cpu>(ctx: &mut HandlerContext<'_, C>) {
     state.gpr[2] = data;
     state.gpr[3..7].copy_from_slice(&calls.arguments);
     pair.cpu.state = state;
+    pair.calls.starts();
     pair.frames.push(Frame::Snoop(calls));
 }
 
