@@ -369,7 +369,7 @@ pub(crate) fn block_current_for<C: Cpu + 'static>(
         }
         if ctx
             .tasks
-            .block_current_on_delay(ctx.cpu, ctx.mem, ctx.trap_pc)
+            .block_current_on_delay(ctx.cpu, ctx.mem, ctx.retry())
             .is_ok()
         {
             return true;

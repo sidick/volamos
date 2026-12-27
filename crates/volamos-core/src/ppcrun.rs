@@ -31,6 +31,11 @@
 //! The word before each address stays an unknown call's, so that 68k code
 //! calling one of these functions is told which.
 //!
+//! A call that blocks is made again when the task is woken, as in 68k code
+//! ([`crate::taskswitch`]): `pc` goes back to the function's address, and the
+//! 68k's registers stay those that wait in `RunPPC`
+//! ([`Retry::InPowerPc`](crate::taskswitch::Retry::InPowerPc)).
+//!
 //! # Ground truth
 //!
 //! `RunPPC` and `Run68K` in `powerpc.doc`, and `struct TaskPPC` in
@@ -361,6 +366,14 @@ impl PpcRuntime {
     pub(crate) fn return_to_caller(&mut self, task: u32) {
         let state = self.state(task);
         state.pc = state.lr;
+    }
+
+    /// Has it call the function whose address is `stub` once more instead:
+    /// the call has blocked. A handler that blocks has changed none of the
+    /// task's registers, so the arguments and `lr` are still those of the
+    /// caller.
+    pub(crate) fn call_again(&mut self, task: u32, stub: u32) {
+        self.state(task).pc = stub;
     }
 }
 
@@ -1578,6 +1591,154 @@ mod tests {
         let node = mem.read_u32(ppc.task_list);
         assert_eq!(mem.read_u32(node + TPTR_TASK), left[0]);
         assert_eq!(mem.read_u32(mem.read_u32(node)), 0, "the only one listed");
+    }
+
+    /// A function that waits for the 68k task's signals in `r4`: the
+    /// library's own is still missing.
+    fn wait_ppc<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+        let task = ctx.current_task;
+        let mask = ctx.ppc.state(task).gpr[4];
+        let received = loop {
+            let received = ctx.mem.read_u32(task + TC_SIGRECVD);
+            if received & mask != 0 {
+                break received;
+            }
+            let retry = ctx.retry();
+            assert_eq!(retry, crate::taskswitch::Retry::InPowerPc);
+            let blocked = ctx
+                .tasks
+                .block_current_on_signal(ctx.cpu, ctx.mem, retry, mask);
+            if blocked.is_ok() {
+                return Ok(());
+            }
+            // The other may be in a `Delay`.
+            if !ctx.timers.fire_earliest(ctx.mem, ctx.tasks) {
+                return Err(failed("WaitPPC", 0, "nobody else can run".to_string()));
+            }
+        };
+        ctx.mem.write_u32(task + TC_SIGRECVD, received & !mask);
+        ctx.ppc.state(task).gpr[3] = received & mask;
+        Ok(())
+    }
+
+    /// Gate D of issue #709: PowerPC code that waits lets a 68k task run, which
+    /// wakes it, and goes on from the call with the registers of both sides.
+    /// By a function of its own and by the mirror of exec's `Wait`.
+    #[test]
+    fn ppc_code_that_blocks_goes_on_when_a_68k_task_wakes_it() {
+        const MASK: u32 = 1 << 20;
+        const SELF: u32 = DATA + 0x100;
+        const ORDER: u32 = DATA + 0x110;
+        let tags = DATA + 0x200;
+        let this_task = EXEC_LIBRARY_BASE + crate::dispatch::EXEC_BASE_THISTASK_OFFSET;
+        let wait = crate::exectask::wait_handler::<M68kCpu>;
+        for function in [
+            functions::Function::Own(wait_ppc::<M68kCpu>),
+            // `Wait` has one argument; the others are for registers that `RunPPC`'s
+            // caller must get back.
+            functions::Function::Mirror(
+                wait,
+                &[
+                    crate::lvos::ArgReg::D(DataRegister(0)),
+                    crate::lvos::ArgReg::D(DataRegister(2)),
+                    crate::lvos::ArgReg::A(AddressRegister(2)),
+                ],
+            ),
+        ] {
+            let words = [
+                // move.l ThisTask,SELF
+                &[0x23F9, (this_task >> 16) as u16, this_task as u16][..],
+                &[(SELF >> 16) as u16, SELF as u16],
+                &[0x2F0E], // move.l a6,-(sp)
+                &set_a(6, DOS_LIBRARY_BASE),
+                &set_d(1, tags),
+                &call(-498), // CreateNewProc
+                &[0x2C5F],   // movea.l (sp)+,a6
+                &set_saved(),
+                &run_ppc(ARGS),
+                &store_saved(DATA),
+                &store_d0(DATA + 0x40),
+                &set_a(6, DOS_LIBRARY_BASE),
+                &set_d(1, 2),
+                &call(-198), // Delay, for the other to end
+                &[RTS],
+            ]
+            .concat();
+            let mut rt = runtime(&words, |mem| {
+                let twice: Vec<u32> = (0..2)
+                    .flat_map(|round| {
+                        [
+                            &load(4, MASK)[..],
+                            &load(10, 0x1234_5678),
+                            &call_ppc(-492), // WaitPPC
+                            // What it says, and its arguments afterwards.
+                            &load(9, DATA + 0x80 + 16 * round),
+                            &[stw(3, 0, 9), stw(4, 4, 9), stw(10, 8, 9)],
+                            // What the other has written by then.
+                            &load(8, ORDER),
+                            &[lwz(8, 0, 8), stw(8, 12, 9)],
+                        ]
+                        .concat()
+                    })
+                    .collect();
+                let code = [&PROLOGUE()[..], &fill(0x1000), &twice, &sum(), &EPILOGUE()].concat();
+                longs(mem, CODE_PPC, &code);
+                longs(mem, ARGS, &[CODE_PPC]);
+
+                // Other registers, then Signal(SELF, MASK) twice, with a
+                // Delay in between, which is when the first one runs.
+                let mut second = Vec::new();
+                for n in 2..8 {
+                    second.extend(set_d(n, 0xBAD0_BAD0));
+                }
+                for n in 2..6 {
+                    second.extend(set_a(n, 0xBAD0_BAD0));
+                }
+                for round in 1..3 {
+                    second.extend(set_d(0, round));
+                    second.extend(store_d0(ORDER));
+                    second.extend([0x2279, (SELF >> 16) as u16, SELF as u16]); // movea.l SELF,a1
+                    second.extend(set_d(0, MASK));
+                    second.extend(set_a(6, EXEC_LIBRARY_BASE));
+                    second.extend(call(-324));
+                    second.extend(set_a(6, DOS_LIBRARY_BASE));
+                    second.extend(set_d(1, 1));
+                    second.extend(call(-198));
+                }
+                second.push(RTS);
+                words_68k(mem, SECOND_68K, &second);
+                longs(mem, tags, &[0x8000_03EB, SECOND_68K, 0, 0]); // NP_Entry
+            });
+            let calls = rt.ppc_calls_mut();
+            let call = calls.iter_mut().find(|call| call.lvo == -492).unwrap();
+            assert_eq!(call.name, "WaitPPC");
+            call.handler = Some(function);
+
+            run(&mut rt);
+            assert_eq!(reg(&rt, ARGS, 0), filled_sum(0x1000));
+            assert_eq!(saved(&rt, DATA), SAVED);
+            let mem = rt.memory();
+            assert_eq!(mem.read_u32(DATA + 0x40), PPERR_SUCCESS);
+            for round in 0..2 {
+                let results = [0, 4, 8, 12].map(|i| mem.read_u32(DATA + 0x80 + 16 * round + i));
+                assert_eq!(results, [MASK, MASK, 0x1234_5678, round + 1]);
+            }
+        }
+    }
+
+    /// With nobody to wake it, it says so.
+    #[test]
+    fn ppc_code_that_waits_for_nobody_is_a_deadlock() {
+        let words = [run_ppc(ARGS), vec![RTS]].concat();
+        let mut rt = runtime(&words, |mem| {
+            let code = [&PROLOGUE()[..], &load(4, 1 << 20), &call_ppc(-492)].concat();
+            longs(mem, CODE_PPC, &code);
+            longs(mem, ARGS, &[CODE_PPC]);
+        });
+        let calls = rt.ppc_calls_mut();
+        let call = calls.iter_mut().find(|call| call.lvo == -492).unwrap();
+        call.handler = Some(functions::Function::Own(wait_ppc::<M68kCpu>));
+        assert!(error(&mut rt).contains("nobody else can run"));
     }
 
     #[test]

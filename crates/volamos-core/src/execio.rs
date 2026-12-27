@@ -810,7 +810,7 @@ pub(crate) fn wait_for_reply<C: Cpu + 'static>(
         ctx.mem.write_u32(task + TC_SIGWAIT, mask);
         if ctx
             .tasks
-            .block_current_on_signal(ctx.cpu, ctx.mem, ctx.trap_pc, mask)
+            .block_current_on_signal(ctx.cpu, ctx.mem, ctx.retry(), mask)
             .is_ok()
         {
             return Ok(WaitStep::Blocked);
