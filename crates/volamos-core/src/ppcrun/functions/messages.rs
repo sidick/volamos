@@ -234,6 +234,14 @@ pub(super) fn get_msg_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
 /// its exec port.
 pub(super) fn reply_msg_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let message = argument(ctx, 0);
+    reply_to(ctx, message)
+}
+
+/// Sends `message` back to its reply port, if it has one.
+pub(in crate::ppcrun) fn reply_to<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    message: u32,
+) -> Result<(), DispatchError> {
     match ctx.mem.read_u32(message.wrapping_add(MN_REPLYPORT)) {
         0 => {
             ctx.mem.write_u8(message + LN_TYPE, NT_FREEMSG);

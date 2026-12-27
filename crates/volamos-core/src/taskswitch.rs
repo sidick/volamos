@@ -1023,6 +1023,33 @@ impl TaskScheduler {
         self.runs_as.remove(&task);
     }
 
+    /// The process `task`, which [`Self::spawn_ready`] has just started, is in
+    /// PowerPC code from the first.
+    pub(crate) fn start_in_powerpc(&mut self, task: u32) {
+        let record = self.others.get_mut(&task).expect("just started");
+        record.powerpc = true;
+    }
+
+    /// Whether `task` is running, or waits only for its turn.
+    pub(crate) fn can_run(&self, task: u32) -> bool {
+        let record = self.others.get(&task);
+        task == self.current || record.is_some_and(|r| r.state == TaskState::Ready)
+    }
+
+    /// Has another task than the running one, whatever it is doing or waiting
+    /// for, go on in 68k code at `pc`. As with [`Self::remove`], what it was in
+    /// a queue for is the caller's to see to.
+    pub(crate) fn redirect(&mut self, task: u32, pc: u32) {
+        let Some(mut record) = self.others.get(&task).cloned() else {
+            return;
+        };
+        self.remove(task);
+        record.snapshot.pc = pc;
+        record.snapshot.sr = crate::exectask::USER_SR;
+        let (sp_lower, sp_upper) = (record.sp_lower, record.sp_upper);
+        self.spawn_ready(task, record.snapshot, sp_lower, sp_upper);
+    }
+
     /// The PowerPC side `task_ppc` is part of `task` (again): a semaphore
     /// handed to it wakes that.
     pub(crate) fn set_runs_as(&mut self, task_ppc: u32, task: u32) {
