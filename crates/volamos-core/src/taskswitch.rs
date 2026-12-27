@@ -90,6 +90,11 @@
 //!   method, which captures the now-correct post-epilogue registers and
 //!   switches if anyone else is `Ready`.
 //!
+//! A task that blocks in PowerPC code (issue #709) is the first case with
+//! one difference: the call to make again is the PowerPC's, whose registers
+//! are not here but in [`crate::ppcrun`]. So nothing of the 68k's is forced:
+//! see [`Retry`].
+//!
 //! Either way, a task switch also has to retarget the sanitizer's
 //! tracked stack region ([`crate::sanitize::ShadowMap::
 //! reset_stack_tracking`]) -- the same mechanism `crate::exectask`'s
@@ -131,6 +136,19 @@ use crate::cpu::{Cpu, FpuState, RegisterSnapshot};
 use crate::exectask::{TS_READY, TS_RUN, TS_WAIT};
 use crate::memory::AddressSpace;
 use std::collections::BTreeMap;
+
+/// How a task that blocks in a library call gets back to that call, to make
+/// it again once it is woken: see "The switch mechanism" in the module doc.
+/// [`crate::dispatch::HandlerContext::retry`] has the right one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retry {
+    /// The 68k made the call: it goes on at this address, the call's trap.
+    At(u32),
+    /// PowerPC code made it (issue #709), and the run loop has that make it
+    /// again ([`crate::ppcrun`]). The 68k side waits in a `RunPPC`: its
+    /// registers, with the `pc` it goes on at after that, stay as they are.
+    InPowerPc,
+}
 
 /// Why a known, non-running task isn't running right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -895,9 +913,9 @@ impl TaskScheduler {
     /// that tried to block) is left exactly as it was, free to retry or
     /// report the failure.
     ///
-    /// `pc` must be the trap address itself (`crate::dispatch::
-    /// HandlerContext::trap_pc`), not `cpu.pc()` -- see this module's
-    /// doc for why. On success, the caller must skip its own generic
+    /// `retry` must be `crate::dispatch::HandlerContext::retry`'s: the
+    /// trap address itself, not `cpu.pc()` -- see this module's
+    /// doc for why -- unless PowerPC code made the call. On success, the caller must skip its own generic
     /// post-dispatch epilogue entirely for this trap: this method's
     /// snapshot of the blocking task already *is* its correct resume
     /// state.
@@ -905,10 +923,10 @@ impl TaskScheduler {
         &mut self,
         cpu: &C,
         mem: &M,
-        pc: u32,
+        retry: Retry,
         wait_mask: u32,
     ) -> Result<(), Deadlock> {
-        self.block_current(cpu, mem, pc, TaskState::BlockedOnSignal { wait_mask })
+        self.block_current(cpu, mem, retry, TaskState::BlockedOnSignal { wait_mask })
     }
 
     /// As [`Self::block_current_on_signal`], but for `ObtainSemaphore`/
@@ -916,7 +934,7 @@ impl TaskScheduler {
     /// semaphore-contention follow-up): blocks the currently-running
     /// task on `sem` and switches to the next `Ready` task, or fails
     /// with [`Deadlock`] if there isn't one. Same resume contract as
-    /// `block_current_on_signal` -- `pc` must be `ctx.trap_pc`, and the
+    /// `block_current_on_signal` -- `retry` must be `ctx.retry()`, and the
     /// caller skips its own generic post-dispatch epilogue on success,
     /// since resuming re-enters the original `Obtain*` call from
     /// scratch rather than returning a remembered result.
@@ -924,17 +942,17 @@ impl TaskScheduler {
         &mut self,
         cpu: &C,
         mem: &M,
-        pc: u32,
+        retry: Retry,
         sem: u32,
     ) -> Result<(), Deadlock> {
-        self.block_current(cpu, mem, pc, TaskState::BlockedOnSemaphore { sem })
+        self.block_current(cpu, mem, retry, TaskState::BlockedOnSemaphore { sem })
     }
 
     /// As [`Self::block_current_on_signal`], but for `Delay` finding
     /// its own deadline not yet reached (issue #254): blocks the
     /// currently-running task and switches to the next `Ready` task,
     /// or fails with [`Deadlock`] if there isn't one. Same resume
-    /// contract -- `pc` must be `ctx.trap_pc`, and the caller skips
+    /// contract -- `retry` must be `ctx.retry()`, and the caller skips
     /// its own generic post-dispatch epilogue on success, since
     /// resuming re-enters `delay_handler` from scratch rather than
     /// returning a remembered result.
@@ -942,9 +960,9 @@ impl TaskScheduler {
         &mut self,
         cpu: &C,
         mem: &M,
-        pc: u32,
+        retry: Retry,
     ) -> Result<(), Deadlock> {
-        self.block_current(cpu, mem, pc, TaskState::BlockedOnDelay)
+        self.block_current(cpu, mem, retry, TaskState::BlockedOnDelay)
     }
 
     /// Marks `target` [`TaskState::Ready`] if it's currently blocked on
@@ -969,16 +987,16 @@ impl TaskScheduler {
     /// nothing ready (issue #651): the task also has a timer entry (its
     /// slice, [`crate::exectask::PendingTimers::delay_deadline`]), and is
     /// woken by that or by a signal in `wait_mask`, whichever is first.
-    /// Same resume contract: `pc` must be `ctx.trap_pc`, and the caller
+    /// Same resume contract: `retry` must be `ctx.retry()`, and the caller
     /// returns at once on success.
     pub fn block_current_on_select<C: Cpu, M: AddressSpace>(
         &mut self,
         cpu: &C,
         mem: &M,
-        pc: u32,
+        retry: Retry,
         wait_mask: u32,
     ) -> Result<(), Deadlock> {
-        self.block_current(cpu, mem, pc, TaskState::BlockedOnSelect { wait_mask })
+        self.block_current(cpu, mem, retry, TaskState::BlockedOnSelect { wait_mask })
     }
 
     /// Shared implementation behind [`Self::block_current_on_signal`]/
@@ -989,7 +1007,7 @@ impl TaskScheduler {
         &mut self,
         cpu: &C,
         mem: &M,
-        pc: u32,
+        retry: Retry,
         state: TaskState,
     ) -> Result<(), Deadlock> {
         // See `switch_hook_active`'s doc: a `tc_Switch`/`tc_Launch`
@@ -1004,8 +1022,10 @@ impl TaskScheduler {
             return Err(Deadlock);
         };
         let mut snapshot = crate::cpu::capture(cpu);
-        snapshot.pc = pc;
-        self.note_retry(pc);
+        if let Retry::At(pc) = retry {
+            snapshot.pc = pc;
+            self.note_retry(pc);
+        }
         let blocking = self.current;
         let (blocking_sp_lower, blocking_sp_upper) = Self::read_stack_bounds(mem, blocking);
         self.others.insert(
@@ -1037,6 +1057,14 @@ impl TaskScheduler {
         // *blocking* task's `tc_Switch` runs, if it asked for one).
         self.pending_restore = Some((next, next_record));
         Ok(())
+    }
+
+    /// The saved registers of the running task, once it has blocked: for a
+    /// caller that had changed some for the call only.
+    pub(crate) fn blocked_registers(&mut self) -> Option<&mut RegisterSnapshot> {
+        self.others
+            .get_mut(&self.current)
+            .map(|record| &mut record.snapshot)
     }
 
     /// Takes the next task's address, register snapshot, and stack
@@ -1088,16 +1116,16 @@ impl TaskScheduler {
 
     /// As [`Self::block_current_on_signal`], but for a `PIPE:`
     /// `Read`/`Write` that can't proceed yet (issue #264). Same resume
-    /// contract: `pc` must be `ctx.trap_pc`, and the caller skips its own
+    /// contract: `retry` must be `ctx.retry()`, and the caller skips its own
     /// post-dispatch epilogue on success.
     pub fn block_current_on_pipe<C: Cpu, M: AddressSpace>(
         &mut self,
         cpu: &C,
         mem: &M,
-        pc: u32,
+        retry: Retry,
         pipe: u32,
     ) -> Result<(), Deadlock> {
-        self.block_current(cpu, mem, pc, TaskState::BlockedOnPipe { pipe })
+        self.block_current(cpu, mem, retry, TaskState::BlockedOnPipe { pipe })
     }
 
     /// Makes `ExecBase.TaskReady` and `TaskWait` say what the scheduler
@@ -1179,9 +1207,9 @@ impl TaskScheduler {
         &mut self,
         cpu: &C,
         mem: &M,
-        pc: u32,
+        retry: Retry,
     ) -> Result<(), Deadlock> {
-        self.block_current(cpu, mem, pc, TaskState::BlockedOnLoad)
+        self.block_current(cpu, mem, retry, TaskState::BlockedOnLoad)
     }
 
     /// Makes every task blocked on a library load [`TaskState::Ready`]: a
@@ -1527,7 +1555,7 @@ mod tests {
 
         tasks.begin_switch_hook();
         assert_eq!(
-            tasks.block_current_on_signal(&cpu, &mem, 0, 1),
+            tasks.block_current_on_signal(&cpu, &mem, Retry::At(0), 1),
             Err(Deadlock),
             "must refuse while a switch hook is in flight, even though `other` is Ready"
         );
@@ -1542,9 +1570,31 @@ mod tests {
 
         tasks.end_switch_hook();
         assert!(
-            tasks.block_current_on_signal(&cpu, &mem, 0, 1).is_ok(),
+            tasks
+                .block_current_on_signal(&cpu, &mem, Retry::At(0), 1)
+                .is_ok(),
             "must work normally again once the hook finishes"
         );
+    }
+
+    /// The 68k side of a task that blocks in PowerPC code waits in `RunPPC`
+    /// and goes on after it, wherever the call that blocks was made.
+    #[test]
+    fn blocking_in_powerpc_code_leaves_the_68k_program_counter_alone_709() {
+        for (retry, resumed_at) in [(Retry::At(0x500), 0x500), (Retry::InPowerPc, 0x700)] {
+            let mut tasks = TaskScheduler::new(0x1000);
+            let mem = FlatMemory::new(0x4000);
+            let mut cpu = M68kCpu::new();
+            cpu.set_pc(0x700);
+            tasks.spawn_ready(0x2000, zero_snapshot(), 0, 0x1000);
+            tasks.set_debugged(true);
+            tasks
+                .block_current_on_signal(&cpu, &mem, retry, 1)
+                .expect("the other task is ready");
+            assert_eq!(tasks.blocked_registers().unwrap().pc, resumed_at);
+            let noted = tasks.take_retry(0x1000, resumed_at);
+            assert_eq!(noted, retry != Retry::InPowerPc, "for the debugger");
+        }
     }
 
     #[test]
@@ -1732,7 +1782,7 @@ mod tests {
         tasks.enter_forbid();
         tasks.enter_forbid();
         tasks
-            .block_current_on_signal(&cpu, &mem, 0, 1)
+            .block_current_on_signal(&cpu, &mem, Retry::At(0), 1)
             .expect("`other` is ready");
         switch_now(&mut tasks);
         assert_eq!(tasks.current(), other);
@@ -1772,7 +1822,7 @@ mod tests {
 
         tasks.softints.disable();
         tasks
-            .block_current_on_signal(&cpu, &mem, 0, 1)
+            .block_current_on_signal(&cpu, &mem, Retry::At(0), 1)
             .expect("`other` is ready");
         switch_now(&mut tasks);
         assert_eq!(tasks.softints.disabled, 0, "`other` is not disabled");
@@ -1784,7 +1834,7 @@ mod tests {
         switch_now(&mut tasks);
         assert_eq!(tasks.softints.disabled, 1, "`main`'s own count is back");
         tasks
-            .block_current_on_signal(&cpu, &mem, 0, 1)
+            .block_current_on_signal(&cpu, &mem, Retry::At(0), 1)
             .expect("`other` is ready");
         switch_now(&mut tasks);
         assert_eq!(tasks.softints.disabled, 2, "and `other`'s");
@@ -1829,7 +1879,7 @@ mod tests {
         tasks.enter_forbid();
         tasks.request_reschedule_if_outranked(-1);
         tasks
-            .block_current_on_signal(&cpu, &mem, 0, 1)
+            .block_current_on_signal(&cpu, &mem, Retry::At(0), 1)
             .expect("`other` is ready");
         switch_now(&mut tasks);
 

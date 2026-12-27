@@ -2279,7 +2279,9 @@ fn free_trap_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
 /// docs' "`Wait`: trapping unrunnable blocking waits" section, and
 /// [`crate::taskswitch`]'s module doc for the issue #121 blocking path
 /// below, which replaces what used to be an unconditional failure.
-fn wait_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+pub(crate) fn wait_handler<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let signal_set = ctx.cpu.data_register(DataRegister(0));
     let task = ctx.current_task;
     fold_pending_host_break(ctx.mem, ctx.tasks);
@@ -2315,7 +2317,7 @@ fn wait_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
         ctx.mem.write_u32(task + TC_SIGWAIT, signal_set);
         if ctx
             .tasks
-            .block_current_on_signal(ctx.cpu, ctx.mem, ctx.trap_pc, signal_set)
+            .block_current_on_signal(ctx.cpu, ctx.mem, ctx.retry(), signal_set)
             .is_ok()
         {
             return Ok(());

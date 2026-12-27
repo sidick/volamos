@@ -2116,7 +2116,7 @@ fn wait_select_poll<C: Cpu + 'static>(
         }
         if ctx
             .tasks
-            .block_current_on_select(ctx.cpu, ctx.mem, ctx.trap_pc, signals_requested)
+            .block_current_on_select(ctx.cpu, ctx.mem, ctx.retry(), signals_requested)
             .is_ok()
         {
             return Ok(true);

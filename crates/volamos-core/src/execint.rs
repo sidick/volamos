@@ -119,6 +119,7 @@ use crate::cpu::{AddressRegister, Cpu, DataRegister};
 use crate::dispatch::{DispatchError, EXEC_LIBRARY_BASE, HandlerContext, LibraryTable};
 use crate::lvos::exec::EXEC_LVOS;
 use crate::memory::AddressSpace;
+use crate::taskswitch::Retry;
 
 /// `ln_Type` offset within `struct Node`.
 const LN_TYPE: u32 = 8;
@@ -370,10 +371,13 @@ pub(crate) fn run_pending_softints<C: Cpu + 'static>(
 /// drain returns to. `Ok(false)` when nothing is waiting, and the call
 /// goes on to block; on `Ok(true)` it must return at once, without
 /// touching any register.
+///
+/// `Ok(false)` too for a call from PowerPC code: a handler is 68k code, which
+/// the task doesn't run until its `RunPPC` returns, so there it stays queued.
 pub(crate) fn retry_after_softints<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<bool, DispatchError> {
-    if !softints_pending(&ctx.tasks.softints) {
+    if !softints_pending(&ctx.tasks.softints) || ctx.retry() == Retry::InPowerPc {
         return Ok(false);
     }
     let sp = ctx.cpu.address_register(AddressRegister(7)).wrapping_sub(4);

@@ -89,7 +89,16 @@ impl<C: Cpu> Function<C> {
         for (n, value) in (0..).zip(a) {
             ctx.cpu.set_address_register(AddressRegister(n), value);
         }
-        answer(ctx, result);
+        if ctx.tasks.has_pending_switch() {
+            // It blocked, and is called again with the same arguments. The
+            // 68k registers were saved with those in them.
+            if let Some(saved) = ctx.tasks.blocked_registers() {
+                saved.d = d;
+                saved.a[..7].copy_from_slice(&a);
+            }
+        } else {
+            answer(ctx, result);
+        }
         done.map_err(|error| match error {
             DispatchError::HandlerFailed { message, .. } => failed(name, lvo, message),
             other => other,

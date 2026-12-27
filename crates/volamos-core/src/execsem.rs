@@ -265,7 +265,7 @@ fn obtain_or_block<C: Cpu>(
 
         if ctx
             .tasks
-            .block_current_on_semaphore(ctx.cpu, ctx.mem, ctx.trap_pc, sem)
+            .block_current_on_semaphore(ctx.cpu, ctx.mem, ctx.retry(), sem)
             .is_ok()
         {
             ctx.mem.write_u32(

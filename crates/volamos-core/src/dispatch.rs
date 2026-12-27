@@ -1359,6 +1359,18 @@ macro_rules! handler_context {
     };
 }
 
+impl<C: Cpu> HandlerContext<'_, C> {
+    /// How the running task, if it blocks in this call, gets back to it: for
+    /// the scheduler's `block_current_on_*`.
+    pub(crate) fn retry(&self) -> crate::taskswitch::Retry {
+        if self.ppc.runs(self.current_task) {
+            crate::taskswitch::Retry::InPowerPc
+        } else {
+            crate::taskswitch::Retry::At(self.trap_pc)
+        }
+    }
+}
+
 /// A host-side implementation of one AmigaOS library call.
 ///
 /// Implementations read arguments from `ctx.cpu`/`ctx.mem` (per the real
@@ -2765,7 +2777,7 @@ fn open_library_common<C: Cpu>(
         }
         if ctx
             .tasks
-            .block_current_on_load(ctx.cpu, ctx.mem, ctx.trap_pc)
+            .block_current_on_load(ctx.cpu, ctx.mem, ctx.retry())
             .is_ok()
         {
             return Ok(());
@@ -6753,6 +6765,12 @@ impl<C: Cpu + 'static> Runtime<C> {
         &self.ppc
     }
 
+    /// Test hook: what is behind the functions PowerPC code calls.
+    #[cfg(test)]
+    pub(crate) fn ppc_calls_mut(&mut self) -> &mut [crate::ppcrun::PpcCall<C>] {
+        &mut self.ppc_calls
+    }
+
     fn limit_reached(&self, kind: crate::cpu::LimitKind, pc: u32) -> RuntimeError {
         RuntimeError::LimitReached {
             kind,
@@ -6762,6 +6780,54 @@ impl<C: Cpu + 'static> Runtime<C> {
                 .used
                 .load(std::sync::atomic::Ordering::Relaxed),
         }
+    }
+
+    /// Makes the switches a library call asked for once it has returned to its
+    /// caller, 68k or PowerPC code.
+    fn switch_if_requested(&mut self) -> Result<(), RuntimeError> {
+        // Issue #121: a voluntary yield (`Permit` after
+        // `Forbid`+`SysFlags|=SFB_SAR`, or `SetTaskPri` to
+        // the task's own current priority) requested during
+        // dispatch, now that the library call it came from
+        // has genuinely completed (its epilogue has run,
+        // which is this task's real resume state, unlike
+        // when it blocks). See `TaskScheduler::
+        // yield_requested`'s doc for why this has to happen
+        // here rather than inside the handler itself.
+        if self.tasks.take_yield_request() {
+            self.tasks.yield_to_ready(&self.cpu, &self.mem);
+            if self.tasks.has_pending_switch() {
+                self.apply_pending_task_switch()?;
+            }
+        }
+
+        // Issue #254: `SetTaskPri` requested a reschedule
+        // check (now that its own call has genuinely
+        // completed, for the same reason the yield check
+        // just above has to happen here) -- switch away
+        // only if the task's new priority no longer
+        // dominates the best ready task's. See
+        // `TaskScheduler::reschedule_if_outranked`'s doc.
+        if let Some(new_pri) = self.tasks.take_reschedule_request() {
+            self.tasks
+                .reschedule_if_outranked(&self.cpu, &self.mem, new_pri);
+            if self.tasks.has_pending_switch() {
+                self.apply_pending_task_switch()?;
+            }
+        }
+
+        // Issue #461: a timer-deadline preemption that found
+        // the task inside `Forbid()`/`Disable()` happens at
+        // the outermost `Permit()`/`Enable()` instead, as
+        // real exec's deferred `Schedule()` does.
+        if let Some(allow_tie) = self.tasks.take_deferred_preempt() {
+            self.tasks
+                .preempt_if_ready_outranks_or_ties(&self.cpu, &self.mem, allow_tie);
+            if self.tasks.has_pending_switch() {
+                self.apply_pending_task_switch()?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether the running task is in PowerPC code ([`crate::ppcrun`]).
@@ -6823,6 +6889,14 @@ impl<C: Cpu + 'static> Runtime<C> {
                 handler_name: call.name.to_string(),
                 detail: call_detail,
             });
+        }
+        if self.tasks.has_pending_switch() {
+            // It blocked: the task makes the same call again when it next
+            // runs, as in 68k code (see `crate::taskswitch::Retry`).
+            self.ppc.call_again(self.task, stub);
+            self.apply_pending_task_switch()?;
+        } else {
+            self.switch_if_requested()?;
         }
         Ok(true)
     }
@@ -7295,48 +7369,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                         .set_address_register(AddressRegister(7), sp.wrapping_add(4));
                     self.cpu.set_pc(return_addr);
 
-                    // Issue #121: a voluntary yield (`Permit` after
-                    // `Forbid`+`SysFlags|=SFB_SAR`, or `SetTaskPri` to
-                    // the task's own current priority) requested during
-                    // dispatch, now that the library call it came from
-                    // has genuinely completed (the epilogue just above
-                    // is this task's real resume state, unlike the
-                    // blocking case above). See `TaskScheduler::
-                    // yield_requested`'s doc for why this has to happen
-                    // here rather than inside the handler itself.
-                    if self.tasks.take_yield_request() {
-                        self.tasks.yield_to_ready(&self.cpu, &self.mem);
-                        if self.tasks.has_pending_switch() {
-                            self.apply_pending_task_switch()?;
-                        }
-                    }
-
-                    // Issue #254: `SetTaskPri` requested a reschedule
-                    // check (now that its own call has genuinely
-                    // completed, for the same reason the yield check
-                    // just above has to happen here) -- switch away
-                    // only if the task's new priority no longer
-                    // dominates the best ready task's. See
-                    // `TaskScheduler::reschedule_if_outranked`'s doc.
-                    if let Some(new_pri) = self.tasks.take_reschedule_request() {
-                        self.tasks
-                            .reschedule_if_outranked(&self.cpu, &self.mem, new_pri);
-                        if self.tasks.has_pending_switch() {
-                            self.apply_pending_task_switch()?;
-                        }
-                    }
-
-                    // Issue #461: a timer-deadline preemption that found
-                    // the task inside `Forbid()`/`Disable()` happens at
-                    // the outermost `Permit()`/`Enable()` instead, as
-                    // real exec's deferred `Schedule()` does.
-                    if let Some(allow_tie) = self.tasks.take_deferred_preempt() {
-                        self.tasks
-                            .preempt_if_ready_outranks_or_ties(&self.cpu, &self.mem, allow_tie);
-                        if self.tasks.has_pending_switch() {
-                            self.apply_pending_task_switch()?;
-                        }
-                    }
+                    self.switch_if_requested()?;
                 }
             }
         }
