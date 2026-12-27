@@ -86,6 +86,7 @@ pub mod memmap;
 pub mod memory;
 pub mod netdb;
 pub mod netif;
+pub mod powerpc;
 pub mod profile;
 pub mod rdbdisk;
 pub mod runclock;

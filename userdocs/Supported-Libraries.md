@@ -987,6 +987,23 @@ the interface-changing, route and Roadshow data calls, and the packet-level
 `bpf_*` and `mbuf_*` ones; [#604](https://github.com/sidick/volamos/issues/604)
 lists what is missing.
 
+## powerpc.library
+
+Off unless asked for: [`--ppc`](CLI-Reference.md#-ppcemu68warposoff) gives the
+guest `powerpc.library`, the WarpOS API, and without it `OpenLibrary` fails, as
+on an Amiga with no PowerPC. **PowerPC code does not run yet**
+([#709](https://github.com/sidick/volamos/issues/709)): `RunPPC` stops the
+program with an error. These calls from 68k code work:
+
+- `GetCPU`: the PowerPC it looks like, a G3 with Emu68's own bit, or with
+  `--ppc=warpos` a 604e.
+- `AllocVec32`/`FreeVec32`: memory on a 32-byte boundary.
+- `GetPPCState`: idle, with no PowerPC program running.
+- `SetCache68K`: the 68k's cache state, as exec's `CacheControl` and
+  `CacheClearE` keep it. The address range is ignored.
+- `SPrintF68K`: to stderr, like exec's `RawPutChar`.
+- `PowerDebugMode`: accepted, and changes nothing.
+
 ## timer.device
 
 Real time-arithmetic (`AddTime`/`SubTime`/`CmpTime`/`ReadEClock`/

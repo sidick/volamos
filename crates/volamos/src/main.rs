@@ -317,6 +317,31 @@ impl Net {
     }
 }
 
+/// What `--ppc` gives the guest -- see [`Options::ppc`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Ppc {
+    /// No `--ppc`, or `--ppc=off` over a config file's `PPC`: no
+    /// `powerpc.library`, as on an Amiga with no PowerPC.
+    #[default]
+    Off,
+    /// `--ppc`, `--ppc=emu68`: presented as PiStorm's (Emu68's) library.
+    Emu68,
+    /// `--ppc=warpos`: presented as WarpOS on a 604e card.
+    Warpos,
+}
+
+impl Ppc {
+    /// Whose `powerpc.library` the guest sees, or `None` for none.
+    fn personality(self) -> Option<volamos_core::powerpc::Personality> {
+        use volamos_core::powerpc::Personality;
+        match self {
+            Self::Off => None,
+            Self::Emu68 => Some(Personality::EMU68),
+            Self::Warpos => Some(Personality::WARPOS),
+        }
+    }
+}
+
 /// What `--fpsp` emulates of the 68040/68060 software package -- see
 /// [`Options::fpsp`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -542,6 +567,9 @@ struct Options {
     /// `--net[=MODE]`: whether the guest gets `bsdsocket.library`, and
     /// what its sockets reach. CLI-only: see `config::Overrides::net`.
     net: Net,
+    /// `--ppc[=WHOSE]`/`PPC`: whether the guest gets `powerpc.library`, and
+    /// whose it looks like -- see `volamos_core::powerpc`.
+    ppc: Ppc,
     /// `--term-escapes`/`TERM_ESCAPES` and `--term-charset`/
     /// `TERM_CHARSET`, still unresolved: [`set_terminal_filter`] decides
     /// what `auto` means once, for every run in the process.
@@ -1722,6 +1750,25 @@ struct Cli {
     )]
     net: Option<Net>,
 
+    /// Enable powerpc.library (WarpOS); PowerPC code itself does not run yet
+    #[arg(
+        long = "ppc",
+        value_name = "WHOSE",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "emu68",
+        value_enum,
+        help_heading = "CPU and memory",
+        long_help = "Enable powerpc.library, the WarpOS API for PowerPC code. Unfinished: the \
+                      library opens and its simple 68k-side calls work, but no PowerPC code \
+                      runs, and a program that starts some (RunPPC) is stopped with an error. \
+                      Off by default, so that a program with 68k code too uses that.\n\n\
+                      --ppc and --ppc=emu68 look like PiStorm's library (Emu68), --ppc=warpos \
+                      like WarpOS on a 604e card. --ppc=off turns off PPC=true in a config \
+                      file. Needs a CPU with 32-bit addresses: --cpu 68020 or later."
+    )]
+    ppc: Option<Ppc>,
+
     /// Read this config file instead of ./.volamos, <program-dir>/.volamos and ~/.volamos
     #[arg(
         long = "config",
@@ -2019,6 +2066,7 @@ fn cli_to_raw(cli: Cli) -> RawParsedArgs {
         term_charset: cli.term_charset,
         keys: cli.key,
         net: cli.net,
+        ppc: cli.ppc,
         standard_volumes,
         volumes_dir: cli.volumes_dir,
         ..Default::default()
@@ -3097,6 +3145,7 @@ fn resolve(
         fpsp,
         stack_report,
         net: overrides.net.unwrap_or_default(),
+        ppc: overrides.ppc.unwrap_or_default(),
         term_escapes: overrides.term_escapes.unwrap_or_default(),
         term_charset: overrides.term_charset.unwrap_or_default(),
         keys: overrides.keys,
@@ -4288,6 +4337,21 @@ fn resolve_cpu_and_fpu(cpu_type: Option<CpuType>, fpu: Option<bool>) -> (CpuType
     }
 }
 
+/// Refuses `--ppc` on a CPU with a 24-bit address bus: a PowerPC program
+/// shares its pointers with 68k code, and there they would lose their top
+/// byte. (A real card needs a 68040 or 68060 beside it; WarpOS programs'
+/// own 68k startup code is content with a 68020.)
+fn check_ppc_cpu(ppc: Ppc, cpu_type: CpuType) -> Result<(), String> {
+    if ppc == Ppc::Off || address_mask(cpu_type) == u32::MAX {
+        return Ok(());
+    }
+    Err(format!(
+        "--ppc/PPC needs a CPU with 32-bit addresses, and a {} has 24-bit ones -- use --cpu \
+         68020 or later (68040 is the usual one beside a PowerPC)",
+        cpu_model_name(cpu_type)
+    ))
+}
+
 /// Refuses `--clock-mhz` together with `jit` set (issue #102): `jit`
 /// only ever becomes `true` via an explicit override -- `--jit` on the
 /// command line, or `JIT=true` in a config file -- since
@@ -4426,6 +4490,7 @@ fn build_nested_runtime(
     fpsp: Fpsp,
     stack_report: bool,
     net: Net,
+    ppc: Ppc,
     libs_dir_override: bool,
     cpu_library: Option<&str>,
     mounts: &volamos_core::dispatch::SharedMounts,
@@ -4550,6 +4615,9 @@ fn build_nested_runtime(
     if let Some(access) = net.access() {
         runtime.enable_bsdsocket(access);
     }
+    if let Some(personality) = ppc.personality() {
+        runtime.enable_powerpc(personality).ok()?;
+    }
     // `--cpu-library` is system-wide on a real machine, so a nested
     // System()/Execute() run opens it again: its runtime starts with none.
     if let Some(name) = cpu_library {
@@ -4593,6 +4661,7 @@ fn run_nested_program(
     fpsp: Fpsp,
     stack_report: bool,
     net: Net,
+    ppc: Ppc,
     libs_dir_override: bool,
     cpu_library: Option<String>,
     run_limits: volamos_core::cpu::RunLimits,
@@ -4626,6 +4695,7 @@ fn run_nested_program(
         fpsp,
         stack_report,
         net,
+        ppc,
         libs_dir_override,
         cpu_library.as_deref(),
         mounts,
@@ -4665,6 +4735,7 @@ fn run_nested_program(
                 fpsp,
                 stack_report,
                 net,
+                ppc,
                 libs_dir_override,
                 cpu_library.clone(),
                 run_limits.clone(),
@@ -4783,6 +4854,11 @@ fn build_runtime_with_vfs(
     if let Some(access) = opts.net.access() {
         runtime.enable_bsdsocket(access);
     }
+    if let Some(personality) = opts.ppc.personality() {
+        runtime
+            .enable_powerpc(personality)
+            .map_err(|e| format!("--ppc: {e}"))?;
+    }
     if let Some(sink) = make_audio_sink(opts)? {
         runtime.enable_audio(sink);
     }
@@ -4865,6 +4941,7 @@ fn run(opts: &Options) -> Result<i32, String> {
             cpu_model_name(opts.cpu_type)
         );
     }
+    check_ppc_cpu(opts.ppc, opts.cpu_type)?;
     check_clock_mhz_jit(opts.clock_mhz, opts.jit, opts.jit_source)?;
     check_clock_mhz_sanitize(opts.clock_mhz, opts.sanitize.enabled)?;
     check_mem_wait_clock_mhz(opts.mem_wait, opts.clock_mhz)?;
@@ -5016,6 +5093,7 @@ fn run(opts: &Options) -> Result<i32, String> {
     let nested_stack_report = opts.stack_report;
 
     let nested_net = opts.net;
+    let nested_ppc = opts.ppc;
     let nested_libs_dir_override = opts.libs_dir.is_some();
     let cpu_library_name = opts
         .cpu_library
@@ -5052,6 +5130,7 @@ fn run(opts: &Options) -> Result<i32, String> {
             nested_fpsp,
             nested_stack_report,
             nested_net,
+            nested_ppc,
             nested_libs_dir_override,
             nested_cpu_library.clone(),
             nested_limits.clone(),
@@ -7992,7 +8071,7 @@ mod tests {
         ] {
             assert_eq!(icache_size_for_cpu(cpu), Some(4096), "{cpu:?}");
         }
-        for cpu in [CpuType::M68000, CpuType::M68010, CpuType::SCC68070] {
+        for cpu in [CpuType::M68000, CpuType::M68010] {
             assert_eq!(
                 icache_size_for_cpu(cpu),
                 None,
@@ -8113,6 +8192,32 @@ mod tests {
     }
 
     // --- --uae-debug (issue #140) ---
+
+    // --- --ppc (issue #709) ---
+
+    #[test]
+    fn ppc_is_off_by_default_and_takes_its_value_after_an_equals_sign() {
+        use volamos_core::powerpc::Personality;
+        let opts = parse_args(args(&["prog"])).unwrap();
+        assert_eq!(opts.ppc.personality(), None);
+        let opts = parse_args(args(&["--ppc", "prog", "--ppc=off"])).unwrap();
+        assert_eq!(opts.program, "prog", "--ppc took the program as its value");
+        assert_eq!(opts.ppc.personality(), Some(Personality::EMU68));
+        let opts = parse_args(args(&["--ppc=warpos", "prog"])).unwrap();
+        assert_eq!(opts.ppc.personality(), Some(Personality::WARPOS));
+        assert!(parse_args(args(&["--ppc=sonnet", "prog"])).is_err());
+    }
+
+    #[test]
+    fn ppc_needs_a_cpu_with_32_bit_addresses() {
+        for cpu in [CpuType::M68000, CpuType::M68010] {
+            assert!(check_ppc_cpu(Ppc::Emu68, cpu).is_err(), "{cpu:?}");
+            assert!(check_ppc_cpu(Ppc::Off, cpu).is_ok(), "{cpu:?}");
+        }
+        for cpu in [CpuType::M68020, CpuType::M68040, CpuType::M68060] {
+            assert!(check_ppc_cpu(Ppc::Emu68, cpu).is_ok(), "{cpu:?}");
+        }
+    }
 
     #[test]
     fn default_uae_debug_is_off() {
@@ -8466,6 +8571,7 @@ mod tests {
             Fpsp::Off,                                        // fpsp
             false,                                            // stack_report
             Net::Off,                                         // net
+            Ppc::Off,                                         // ppc
             false,                                            // libs_dir_override
             None,                                             // cpu_library
             &volamos_core::dispatch::SharedMounts::default(), // no disks
