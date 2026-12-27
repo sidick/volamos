@@ -536,6 +536,7 @@ fn call_snoops<C: Cpu>(
         let message = format!("no room on the stack ({sp:#010x}) to call a SnoopTask callback");
         return Err(failed("SnoopTask", -714, message));
     }
+    pair.make_frame(ctx.mem, frame);
     ctx.mem.write_u32(frame, sp);
     pair.frames.push(Frame::Snoop(SnoopCalls {
         rest,

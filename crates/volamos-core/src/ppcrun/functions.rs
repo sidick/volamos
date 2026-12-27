@@ -406,6 +406,7 @@ fn change_stack<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
             _ => break,
         }
     }
+    pair.calls.moved(moved);
     pair.cpu.state.gpr[1] = new_sp;
     answer(ctx, CHSTACK_SUCCESS);
     Ok(())
@@ -925,6 +926,7 @@ fn raw_do_fmt_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
         let message = format!("no room on the stack ({sp:#010x}) to call PutChProc");
         return Err(failed("RawDoFmtPPC", -840, message));
     }
+    pair.make_frame(ctx.mem, frame);
     ctx.mem.write_u32(frame, sp);
     pair.frames.push(Frame::PutCh(PutCh {
         text,

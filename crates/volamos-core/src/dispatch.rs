@@ -3513,8 +3513,11 @@ pub struct StackUsageEntry {
     /// The most recent task address observed running on this stack
     /// region -- display-only (e.g. to tell a `CreateNewProc` child's
     /// stack apart from the main task's in a multi-task report), not
-    /// part of this entry's identity.
+    /// part of this entry's identity. For a PowerPC stack, the
+    /// `struct TaskPPC`.
     pub task: u32,
+    /// Whether it is a PowerPC stack, for which `A7` above is `r1`.
+    pub powerpc: bool,
 }
 
 impl StackUsageEntry {
@@ -4773,15 +4776,24 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// `sp_upper` (the caller already read these for
     /// `Runtime::check_stack`, so this takes them rather than
     /// re-reading guest memory itself).
-    fn record_stack_usage(&mut self, task: u32, a7: u32, sp_lower: u32, sp_upper: u32) {
+    fn record_stack_usage(
+        &mut self,
+        task: u32,
+        a7: u32,
+        sp_lower: u32,
+        sp_upper: u32,
+        powerpc: bool,
+    ) {
         let entry = self.stack_usage.entry(sp_lower).or_insert(StackUsageEntry {
             sp_lower,
             sp_upper,
             min_a7_seen: a7,
             task,
+            powerpc,
         });
         entry.sp_upper = sp_upper;
         entry.task = task;
+        entry.powerpc = powerpc;
         entry.min_a7_seen = entry.min_a7_seen.min(a7);
     }
 
@@ -6929,6 +6941,11 @@ impl<C: Cpu + 'static> Runtime<C> {
         if self.host_break_folding {
             exectask::fold_pending_host_break(&mut self.mem, &mut self.tasks);
         }
+        if self.stack_report_enabled
+            && let Some((task_ppc, sp, block)) = self.ppc.stack_in_use(self.task)
+        {
+            self.record_stack_usage(task_ppc, sp, block.start, block.end, true);
+        }
         let call = self.ppc_calls[index];
         let (stub, _) = self.ppc.location(self.task);
         self.ppc.return_to_caller(self.task);
@@ -7320,7 +7337,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                             Some(&block) => block,
                             None => self.tasks.read_stack_bounds(&self.mem, self.task),
                         };
-                        self.record_stack_usage(self.task, a7, sp_lower, sp_upper);
+                        self.record_stack_usage(self.task, a7, sp_lower, sp_upper, false);
                     }
 
                     let mut call_detail = None;

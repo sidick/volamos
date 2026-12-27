@@ -1556,6 +1556,15 @@ It also catches two classes of stack bug:
   through a slot a later call reused, and it survives `StackSwap` (a
   program moving to an entirely different stack).
 
+[PowerPC code](#-ppcemu68warposoff) has the same checks, by what its compilers
+do:
+
+- The 256 bytes below `r1` may be used: a function can save registers there
+  before it makes its frame, or load them after it has left that.
+- A return address is reported if the place a function has saved `lr` to was
+  overwritten and the function then returns to what is there now.
+- On a stack that PowerPC code has made for itself, only heap bugs are found.
+
 Violations are reported to stderr after the run, deduplicated by
 (PC, address, kind) with a hit count, and the guest is left to continue
 — this is a detector, not an enforcer, so one run surfaces every bug
@@ -2268,7 +2277,10 @@ over-report it.
 A `CreateNewProc`'d task gets its own line, and a task that `StackSwap`s
 onto a second stack gets a separate line for that stack too — usage on
 one stack says nothing about usage on another, so they're never summed
-together. Printed to stderr, like every other instrumentation flag's
+together. PowerPC stacks (see [`--ppc`](#-ppcemu68warposoff)) have lines of
+their own, `PowerPC stack at`, with the address of the `struct TaskPPC` as the
+task; the lowest `r1` is seen at calls of `powerpc.library`, and a stack that
+PowerPC code has made for itself is left out. Printed to stderr, like every other instrumentation flag's
 exit report, so it never mixes into the guest program's own stdout
 output.
 
@@ -2302,7 +2314,7 @@ something that was not asked for are `null`, never missing.
 | `outcome.detail` | Where and why a run stopped, else `null`; see below |
 | `config` | The effective configuration, after the command line, config files and defaults are merged: `program`, `cpu`, `fpu`, `jit`, `ram_size`, `stack_size`, `memory_map` (each region's `kind`, `base` and `size`), `clock_mhz`, `cache`, `mem_wait` (the cost of all memory in clocks, and `regions`: for each class given its own cost, `read_clocks`, `write_clocks` and `cached`, which says whether they are per line or, when false, per access), `sanitize` (`enabled`, `uninit`, `low_memory`, `wild`), `stack_report`, `timeout_seconds`, `max_instructions`, `date`, `workbench`, `shell`, `gdbserver`. `null` for a run refused before it had one |
 | `sanitizer` | `null` without [`--sanitize`](#-sanitize); see below |
-| `stack` | `null` without `--stack-report`, else a list of the regions: `lower`, `task`, `bytes_used`, `bytes_total` (an empty list when no library call was ever dispatched) |
+| `stack` | `null` without `--stack-report`, else a list of the regions: `lower`, `task`, `bytes_used`, `bytes_total`, `powerpc` (whether it is a PowerPC stack) (an empty list when no library call was ever dispatched) |
 | `clock` | `null` without [`--clock-mhz`](#-clock-mhz-n), else `cycles`, `clock_hz`, `emulated_seconds`, `instructions`, `bus_reads`, `bus_writes`, `mem_timing` (the [`--mem-wait`](#-mem-wait-spec) cache figures: `data_reads`, `line_fills`, `line_hits`, `writes`, `dirty_line_writebacks`; `null` when there was nothing to report) and `native_calls` (`total`, `copy_mem_bytes`, and `by_function`: each `function` with its `calls`) |
 | `audio` | `null` without [`--audio`](#-audio), [`--audio-wav`](#-audio-wav-file) or [`--audio-stems`](#-audio-stems-dir), else `sink` (`wav`, `host` or `wav+host`), `file` (`null` without `--audio-wav`), `stems_dir` (`null` without `--audio-stems`), `rate`, `passes`, `frames`, `skipped_passes`, `late_passes`, `format_errors`, `underruns`, `underrun_frames`, `overruns`, `overrun_frames` (all 0 for a file) and `error` (the sink's failure, else `null`) |
 
@@ -2896,9 +2908,10 @@ The other options and PowerPC code:
 
 - [`--clock-mhz`](#-clock-mhz-n) can't time it: a program that starts some is
   stopped.
-- [`--sanitize`](#-sanitize) checks its memory accesses, but not its stack.
-- `--timeout` and `--max-instructions` cover it. `--profile`, `--coverage` and
-  `--stack-report` see only the 68k code.
+- [`--sanitize`](#-sanitize) and [`--stack-report`](#-stack-report) cover it
+  and its stacks.
+- `--timeout` and `--max-instructions` cover it too. `--profile` and
+  `--coverage` see only the 68k code.
 - Under `--gdbserver` it runs as part of the 68k's call of `RunPPC`: there are
   no breakpoints in it, and the registers shown are the 68k's. Code started
   with `PPF_ASYNC` runs only while the 68k waits, for it or for something else:

@@ -3922,6 +3922,7 @@ fn stack_json<C: volamos_core::cpu::Cpu + 'static>(runtime: &Runtime<C>) -> repo
                     ("task", Json::UInt(u64::from(entry.task))),
                     ("bytes_used", Json::UInt(u64::from(entry.bytes_used()))),
                     ("bytes_total", Json::UInt(u64::from(entry.bytes_total()))),
+                    ("powerpc", Json::Bool(entry.powerpc)),
                 ])
             })
             .collect(),
@@ -5434,8 +5435,10 @@ fn report_stack_usage<C: volamos_core::cpu::Cpu + 'static>(runtime: &Runtime<C>)
             100.0 * f64::from(used) / f64::from(total)
         };
         eprintln!(
-            "volamos: stack at {:#010x} (task {:#010x}): {used}/{total} bytes used ({percent:.1}%)",
-            entry.sp_lower, entry.task
+            "volamos: {}stack at {:#010x} (task {:#010x}): {used}/{total} bytes used ({percent:.1}%)",
+            if entry.powerpc { "PowerPC " } else { "" },
+            entry.sp_lower,
+            entry.task
         );
     }
 }
