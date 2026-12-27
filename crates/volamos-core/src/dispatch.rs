@@ -2137,6 +2137,13 @@ impl LibraryRegistry {
         });
     }
 
+    /// Registers a library that has a version, as a real one, and vectors that
+    /// are all [`FAKE_LIB_SLOT`].
+    fn register_stand_in(&mut self, name: &str, base: u32, size: u32) {
+        self.register_fake(name, base, size);
+        self.register_real(name, base);
+    }
+
     /// Records a newly `LoadSeg`ed-and-`InitResident`ed library base
     /// ([`crate::execlib`]'s L3 open state machine, on a successful
     /// `initFunc`) -- both in `known` (so [`Self::lookup`] returns
@@ -2747,8 +2754,17 @@ fn open_library_common<C: Cpu>(
     // (issue #553): `LIBS:dos.library` is the built-in one, and `DOS.library`
     // is none.
     let built_in_only = is_built_in_only_library(name);
-    let name = if built_in_only {
-        crate::execlib::leaf_name(name)
+    // So are `--ppc`'s two, but for `--libs-dir`: a file of theirs is for a
+    // PowerPC card.
+    let leaf = crate::execlib::leaf_name(name);
+    let for_powerpc = [
+        crate::powerpc::POWERPC_LIBRARY,
+        crate::powerpc::WARP_LIBRARY,
+    ]
+    .contains(&leaf)
+        && ctx.registry.lookup(leaf).is_some();
+    let name = if built_in_only || for_powerpc {
+        leaf
     } else {
         name
     };
@@ -3046,13 +3062,19 @@ fn fake_lib_vector_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
         Some((name, lvo)) => (name.to_string(), lvo),
         None => ("<unresolved fake library>".to_string(), 0),
     };
+    let message = if library == crate::powerpc::WARP_LIBRARY {
+        "this library is only here to be opened, as a sign of WarpOS; none of its functions is \
+         emulated"
+    } else {
+        "call into an auto-created fake library (OpenLibrary of a library name this \
+         runtime doesn't implement); this vector isn't emulated"
+    };
+    let message = message.to_string();
     Err(DispatchError::HandlerFailed {
         library,
         lvo,
         handler_name: "<unimplemented>".to_string(),
-        message: "call into an auto-created fake library (OpenLibrary of a library name this \
-                  runtime doesn't implement); this vector isn't emulated"
-            .to_string(),
+        message,
     })
 }
 
@@ -4664,6 +4686,39 @@ impl<C: Cpu + 'static> Runtime<C> {
         self.mem.write_u32(base + LIB_IDSTRING_OFFSET, id_string);
         crate::execlib::init_lib_sum(&mut self.mem, base);
         self.registry.register_real(POWERPC_LIBRARY, base);
+        self.add_warp_library()
+    }
+
+    /// The `warp.library` that can only be opened: see [`crate::powerpc`].
+    fn add_warp_library(&mut self) -> Result<(), String> {
+        use crate::powerpc::{WARP_JUMP_TABLE_SIZE, WARP_LIBRARY, WARP_VERSION};
+        let (version, revision) = WARP_VERSION;
+        let id = format!("{WARP_LIBRARY} {version}.{revision} (volamos)\r\n");
+        let negative = u32::from(WARP_JUMP_TABLE_SIZE).next_multiple_of(4);
+        let size = negative + LIB_STRUCT_SIZE + id.len() as u32 + 1;
+        let block = self
+            .heap
+            .alloc(&mut self.mem, size)
+            .map_err(|e| format!("no room for {WARP_LIBRARY}: {e}"))?;
+        let base = block + negative;
+        for addr in (block..base).step_by(2) {
+            self.mem.write_u16(addr, 0xA000 | FAKE_LIB_SLOT);
+        }
+        write_library_node(&mut self.mem, base);
+        for (offset, value) in [
+            (LIB_NEGSIZE_OFFSET, WARP_JUMP_TABLE_SIZE),
+            (LIB_POSSIZE_OFFSET, LIB_STRUCT_SIZE as u16),
+            (LIB_VERSION_OFFSET, version),
+            (LIB_REVISION_OFFSET, revision),
+        ] {
+            self.mem.write_u16(base + offset, value);
+        }
+        let id_string = base + LIB_STRUCT_SIZE;
+        crate::guestmem::write_c_string(&mut self.mem, id_string, id.as_bytes());
+        self.mem.write_u32(base + LIB_IDSTRING_OFFSET, id_string);
+        crate::execlib::init_lib_sum(&mut self.mem, base);
+        self.registry
+            .register_stand_in(WARP_LIBRARY, base, negative);
         Ok(())
     }
 
