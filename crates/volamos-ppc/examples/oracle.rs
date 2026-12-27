@@ -9,10 +9,10 @@ use std::io::{Read, Write};
 
 use volamos_ppc::{Bus, Insn, Ppc, Stop, decode};
 
-/// As in the script: a case, and a result, is 40 words and 256 bytes of data;
+/// As in the script: a case, and a result, is 104 words and 256 bytes of data;
 /// the instruction is the ninth of a block of 16, all others being places it
 /// can branch to.
-const REGISTERS: usize = 40;
+const REGISTERS: usize = 104;
 const DATA_SIZE: usize = 256;
 const RECORD: usize = 4 * REGISTERS + DATA_SIZE;
 const BLOCK: u32 = 0x4000;
@@ -79,6 +79,11 @@ fn run_case(case: &mut [u8]) {
     state.gpr.copy_from_slice(&case[1..33]);
     [state.cr, state.xer, state.lr, state.ctr] = case[33..37].try_into().expect("four words");
     state.reservation = (case[37] != 0).then_some(case[37]);
+    state.fpscr = case[38];
+    for (fpr, words) in state.fpr.iter_mut().zip(case[40..].as_chunks().0) {
+        let [high, low] = *words;
+        *fpr = u64::from(high) << 32 | u64::from(low);
+    }
     state.pc = TESTED;
     let mut memory = Memory {
         insn: case[0],
@@ -95,7 +100,10 @@ fn run_case(case: &mut [u8]) {
         _ => 254,
     };
     let mut result = state.gpr.to_vec();
-    result.extend([state.cr, state.xer, state.lr, state.ctr, to, 0, 0, 0]);
+    result.extend([state.cr, state.xer, state.lr, state.ctr, to]);
+    result.extend([0, state.fpscr, 0]);
+    let halves = |&fpr: &u64| [(fpr >> 32) as u32, fpr as u32];
+    result.extend(state.fpr.iter().flat_map(halves));
     for (bytes, word) in registers.as_chunks_mut().0.iter_mut().zip(result) {
         *bytes = word.to_be_bytes();
     }

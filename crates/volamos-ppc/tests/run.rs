@@ -111,8 +111,8 @@ fn bad(addr: u32, write: bool) -> Stop {
 fn stops_at_what_it_cannot_execute_and_changes_nothing() {
     let cases = [
         (0, Stop::Illegal(Insn(0))),
-        // fadd f1,f2,f3
-        (0xFC22_182A, Stop::Unsupported(Op::Fadd, Insn(0xFC22_182A))),
+        // mfmsr r1
+        (0x7C20_00A6, Stop::Unsupported(Op::Mfmsr, Insn(0x7C20_00A6))),
         // mfspr r3,272 (SPRG0) and mtspr 272,r3
         (0x7C70_42A6, Stop::Unsupported(Op::Mfspr, Insn(0x7C70_42A6))),
         (0x7C70_43A6, Stop::Unsupported(Op::Mtspr, Insn(0x7C70_43A6))),
@@ -124,6 +124,10 @@ fn stops_at_what_it_cannot_execute_and_changes_nothing() {
         (0x4400_0002, Stop::SystemCall),
         // twi 31,r0,0
         (0x0FE0_0000, Stop::Trap(Insn(0x0FE0_0000))),
+        // lfdu f3,4(0), an invalid form
+        (0xCC60_0004, Stop::Illegal(Insn(0xCC60_0004))),
+        // lfd f3,0x1000(0), whose second word is after the program's end
+        (0xC860_1000, bad(0x1004, false)),
         // lwz r3,0x2000(0), stb r3,0x2000(0)
         (0x8060_2000, bad(0x2000, false)),
         (0x9860_2000, bad(0x2000, true)),
@@ -136,6 +140,8 @@ fn stops_at_what_it_cannot_execute_and_changes_nothing() {
         let mut ppc = at(0x1000);
         ppc.state = PpcState {
             gpr: std::array::from_fn(|n| n as u32),
+            fpr: std::array::from_fn(|n| n as u64),
+            fpscr: 5,
             cr: 1,
             xer: 2,
             lr: 3,

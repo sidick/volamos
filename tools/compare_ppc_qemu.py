@@ -18,11 +18,16 @@ of it, fills 256 bytes for loads and stores, loads all registers, runs it, and
 stores all registers, those bytes and which branch it came to. Cases and
 results pass through guest memory.
 
-A case is 40 big-endian words and those bytes. The words are the instruction,
-r0-r31, CR, XER, LR, CTR, the address an `lwarx` has reserved or 0, and two
-unused. A result is r0-r31, CR, XER, LR, CTR, the index of the word in the
-block it went to or the number of an exception (`EXCEPTIONS`), three unused,
-and the bytes. The time base and the processor version are not compared.
+A case is 104 big-endian words and those bytes. The words are the instruction,
+r0-r31, CR, XER, LR, CTR, the address an `lwarx` has reserved or 0, FPSCR, one
+unused, and f0-f31 in two each. A result is r0-r31, CR, XER, LR, CTR, the index
+of the word in the block it went to or the number of an exception
+(`EXCEPTIONS`), one unused, FPSCR, another unused, f0-f31 and the bytes. The
+time base and the processor version are not compared, nor what the manual leaves
+undefined (`undefined`).
+
+QEMU's 750 has no `fsqrt` and `fsqrts`, as the real one, and QEMU never sets
+FPSCR[FR]: `crates/volamos-ppc/tests/fpu.rs` checks those.
 
 ## Usage
 
@@ -49,7 +54,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 VECTORS = ROOT / "crates" / "volamos-ppc" / "tests" / "vectors"
-WORDS = 40
+WORDS = 104
 DATA_SIZE = 256
 RECORD = 4 * WORDS + DATA_SIZE
 BLOCK = 0x4000  # within reach of a conditional branch to an address
@@ -89,6 +94,7 @@ stubs:  .irp    k, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         .endr
         .org    0x10000
 start:  li      0, 0            # vectors at 0, no translation
+        ori     0, 0, 0x2000    # but floating point
         mtmsr   0
         isync
         lis     31, CASES@h
@@ -110,7 +116,7 @@ next:   mfsprg  31, 0
         isync
         li      0, 64
         mtctr   0
-        addi    1, 31, 156
+        addi    1, 31, 412
         li      2, 0x4ffc       # DATA - 4
 1:      lwzu    0, 4(1)
         stwu    0, 4(2)
@@ -122,7 +128,12 @@ next:   mfsprg  31, 0
         b       3f
 2:      lis     1, 0xe
         stwcx.  0, 0, 1
-3:      lwz     0, 132(31)
+3:      lfd     0, 148(31)      # its low word is FPSCR
+        mtfsf   0xff, 0
+        .irp    n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        lfd     \\n, 160+8*\\n(31)
+        .endr
+        lwz     0, 132(31)
         mtcrf   0xff, 0
         lwz     0, 136(31)
         mtxer   0
@@ -142,6 +153,14 @@ save:   mtsprg  2, 31
         .endr
         mfsprg  0, 1
         stw     0, 124(31)
+        li      0, 0x2000       # an exception has turned floating point off
+        mtmsr   0
+        isync
+        .irp    n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        stfd    \\n, 160+8*\\n(31)
+        .endr
+        mffs    0
+        stfd    0, 148(31)
         mfcr    0
         stw     0, 128(31)
         mfxer   0
@@ -155,14 +174,14 @@ save:   mtsprg  2, 31
         li      0, 64
         mtctr   0
         li      1, 0x4ffc
-        addi    2, 31, 156
+        addi    2, 31, 412
 1:      lwzu    0, 4(1)
         stwu    0, 4(2)
         bdnz    1b
-        addi    31, 31, 416     # RECORD
+        addi    31, 31, 672     # RECORD
         mtsprg  3, 31
         mfsprg  31, 0
-        addi    31, 31, 416
+        addi    31, 31, 672
         mtsprg  0, 31
         b       next
 done:   lis     1, 0xf
@@ -200,7 +219,18 @@ RANDOM_FORMS = {
     "sc": ["sc"],
     "memory": [n + form for n in ("lwz", "lbz", "lhz", "lha", "stw", "stb", "sth") for form in ("", "u", "x", "ux")]
     + "lwbrx lhbrx stwbrx sthbrx lmw stmw lswi stswi lswx stswx lwarx stwcx.".split()
+    + [n + form for n in ("lfs", "lfd", "stfs", "stfd") for form in ("", "u", "x", "ux")] + ["stfiwx"]
     + "dcbz dcbst dcbf dcbt dcbtst icbi".split(),
+    "fd,fa,fb": "fadd fsub fdiv fadds fsubs fdivs".split(),
+    "fd,fa,fc": ["fmul", "fmuls"],
+    "fd,fa,fc,fb": [n + s for n in ("fmadd", "fmsub", "fnmadd", "fnmsub") for s in ("", "s")] + ["fsel"],
+    "fd,fb": "frsp fctiw fctiwz fres frsqrte fmr fneg fabs fnabs".split(),
+    "f,fa,fb": ["fcmpu", "fcmpo"],
+    "x,fb": ["mtfsf"],
+    "f,k": ["mtfsfi"],
+    "f,f fpscr": ["mcrfs"],
+    "c": ["mtfsb0", "mtfsb1"],
+    "fd": ["mffs"],
     "branch": "b bl ba bla bc bcl bca bcla bclr bclrl bcctr bcctrl".split(),
 }
 
@@ -211,9 +241,52 @@ NAMES = {"cmpwi": "cmpi", "cmplwi": "cmpli", "cmpw": "cmp", "cmplw": "cmpl",
          "blr": "bclr", "blrl": "bclr", "bctr": "bcctr", "bctrl": "bcctr"}
 
 
+# Doubles and single-precision numbers near what the instructions treat apart.
+FP_EDGES = [0, 1, 2, 0xFFFFFFFFFFFFF, 0x10000000000000, 0x10000000000001, 0x7FE0000000000000,
+            0x7FEFFFFFFFFFFFFF, 0x7FF0000000000000, 0x7FF0000000000001, 0x7FF4000020000000,
+            0x7FF8000000000000, 0x7FFFFFFFFFFFFFFF, 0x3FE0000000000000, 0x3FF0000000000000,
+            0x3FF0000000000001, 0x3FEFFFFFFFFFFFFF, 0x3FF8000000000000, 0x4000000000000000,
+            0x4004000000000000, 0x4008000000000000, 0x3CA0000000000000, 0x3CB0000000000000,
+            0x3FF0000010000000, 0x3FF0000030000000, 0x41DFFFFFFFC00000, 0x41DFFFFFFFE00000,
+            0x41E0000000000000, 0x41E0000000100000, 0x47EFFFFFE0000000, 0x47EFFFFFF0000000,
+            0x47F0000000000000, 0x3810000000000000, 0x380FFFFFE0000000, 0x36A0000000000000,
+            0x3690000000000000, 0x3680000000000000, 0x36B8000000000000]
+
+FPSCR_INVALID = 0x01F80700
+FPSCR_VX = 0x20000000
+
+
+def double(value: float) -> int:
+    return struct.unpack(">Q", struct.pack(">d", value))[0]
+
+
+def fpscr_of(value: int) -> int:
+    """`value` with the summary bits it must have, and neither the reserved bit
+    nor NI, which QEMU obeys and a 750 may."""
+    value &= ~0x60000804
+    if value & FPSCR_INVALID:
+        value |= FPSCR_VX
+    return value | (0x40000000 if value & value << 22 & 0x3E000000 else 0)
+
+
+def to_single(bits: int) -> int:
+    """A single-precision number, as a register has it, out of a double."""
+    exponent, fraction = bits >> 52 & 0x7FF, bits & 0xFFFFFFFFFFFFF
+    if exponent == 0x7FF:
+        return bits & ~0x1FFFFFFF | (1 << 29 if fraction and not fraction >> 29 else 0)
+    if exponent <= 0x7FE - 1023 + 127 and exponent >= 897:
+        return bits & ~0x1FFFFFFF
+    if 874 <= exponent < 897:
+        return bits & ~((1 << 29 + 897 - exponent) - 1)
+    if exponent == 0:
+        return bits & 1 << 63
+    exponent = 897 + exponent % 254
+    return bits & 1 << 63 | exponent << 52 | fraction & ~0x1FFFFFFF
+
+
 def op_name(asm: str) -> str:
     name = asm.split()[0]
-    if name in ("andi.", "andis.", "addic.", "stwcx.", "eieio"):
+    if name in ("andi.", "andis.", "addic.", "stwcx.", "eieio", "fcmpo"):
         return name
     if name.startswith(("bl", "ba", "bc")) or name == "b":
         return NAMES.get(name) or re.sub(r"^(bclr|bcctr|bc|b)(l|a|la)?$", r"\1", name)
@@ -248,6 +321,9 @@ class Llvm:
             name, _, operands = line.partition(" ")
             if name == "mcrxr":
                 return f".long {0x7C000400 | int(operands) << 23}"
+            if name.startswith("fsqrt"):  # nor these for a 750
+                d, b = map(int, operands.split(","))
+                return f".long {(0xFC00002C if name.startswith('fsqrt.') or name == 'fsqrt' else 0xEC00002C) | name.endswith('.') | d << 21 | b << 11}"
             if name in ("lswx", "stswx"):
                 d, a, b = map(int, operands.split(","))
                 return f".long {0x7C00042A | (name == 'stswx') << 8 | d << 21 | a << 16 | b << 11}"
@@ -262,8 +338,9 @@ class Llvm:
 def pack(cases: list[tuple[int, dict]]) -> bytes:
     out = bytearray()
     for word, state in cases:
-        out += struct.pack(">40I", word, *(state[f"r{n}"] for n in range(32)),
-                           state["cr"], state["xer"], state["lr"], state["ctr"], state["reserved"], 0, 0)
+        out += struct.pack(">40I32Q", word, *(state[f"r{n}"] for n in range(32)),
+                           state["cr"], state["xer"], state["lr"], state["ctr"], state["reserved"], state["fpscr"], 0,
+                           *(state[f"f{n}"] for n in range(32)))
         out += state["memory"]
     return bytes(out)
 
@@ -274,6 +351,8 @@ def unpack(data: bytes) -> list[dict]:
         words = struct.unpack_from(">37I", data, at)
         state = {f"r{n}": words[n] for n in range(32)}
         state.update(zip(("cr", "xer", "lr", "ctr", "to"), words[32:]))
+        state["fpscr"], = struct.unpack_from(">I", data, at + 4 * 38)
+        state.update((f"f{n}", v) for n, v in enumerate(struct.unpack_from(">32Q", data, at + 160)))
         state["memory"] = data[at + 4 * WORDS:at + RECORD]
         results.append(state)
     return results
@@ -352,7 +431,8 @@ def read_vectors(path: Path):
         if line and not line.startswith("#"):
             asm, word, before, after = (part.strip() for part in line.split(";"))
             state = {f"r{n}": 0x01010101 * n for n in range(32)}
-            state.update(cr=0, xer=0, lr=0, ctr=0, reserved=0, memory=bytes(range(256)))
+            state.update((f"f{n}", double(2 + n / 128)) for n in range(32))
+            state.update(cr=0, xer=0, lr=0, ctr=0, reserved=0, fpscr=0, memory=bytes(range(256)))
             assign(state, before)
             expected = {**state, "to": 9}
             assign(expected, after)
@@ -392,7 +472,7 @@ def random_memory(rng: random.Random, op: str, state: dict) -> str:
                 state[f"r{a}"] = address
             return f"{op} {d},{a},{count % 32}"
     else:
-        address = at_address(4)
+        address = at_address(8 if op.startswith(("lfd", "stfd")) else 4)
         if op.endswith("u") or op.endswith("ux"):
             a = rng.choice([n for n in range(1, 32) if n != d])
     if op == "stwcx.":
@@ -435,7 +515,15 @@ def random_asm(rng: random.Random, only: str | None, state: dict) -> str:
         op += "o"
     if form.startswith("d,a") and form[-1] not in "iu" and rng.random() < 0.5:
         op += "."
-    operand = {"d": lambda: rng.randrange(32), "a": lambda: rng.randrange(32),
+    if form.startswith(("fd", "x,fb", "f,k")) and rng.random() < 0.5:
+        op += "."
+    if op.rstrip(".")[-1] == "s" and op[0] == "f" and op.rstrip(".") not in ("fabs", "fnabs") or op.startswith("fres"):
+        # Their operands must be single-precision numbers.
+        for n in range(32):
+            state[f"f{n}"] = to_single(state[f"f{n}"])
+    fpr = lambda: rng.randrange(32)
+    operand = {"fd": fpr, "fa": fpr, "fb": fpr, "fc": fpr, "k": lambda: rng.randrange(16),
+               "d": lambda: rng.randrange(32), "a": lambda: rng.randrange(32),
                "b": lambda: rng.randrange(32), "s": lambda: rng.randrange(32),
                "m": lambda: rng.randrange(32), "c": lambda: rng.randrange(32),
                "f": lambda: rng.randrange(8), "x": lambda: rng.randrange(256),
@@ -452,6 +540,21 @@ def random_state(rng: random.Random) -> dict:
         return BLOCK + 4 * rng.choice([n for n in range(16) if n != 8]) + rng.randrange(4)
 
     state = {f"r{n}": value() for n in range(32)}
+    def number() -> int:
+        kind = rng.random()
+        if kind < 0.4:
+            return rng.choice(FP_EDGES) | rng.getrandbits(1) << 63
+        if kind < 0.8:  # not far apart, so that a sum has something of both
+            return double(rng.choice([-1, 1]) * rng.uniform(1, 2) * 2.0 ** rng.randrange(-60, 60))
+        return rng.getrandbits(64)
+
+    state.update((f"f{n}", number()) for n in range(32))
+    fpscr = rng.getrandbits(2)
+    if rng.random() < 0.5:
+        fpscr |= rng.getrandbits(32) & 0xFFFFFF00
+    if rng.random() < 0.3:
+        fpscr |= rng.getrandbits(5) << 3
+    state["fpscr"] = fpscr_of(fpscr)
     state.update(cr=rng.getrandbits(32), xer=rng.getrandbits(3) << 29 | rng.getrandbits(7),
                  lr=in_block(), ctr=in_block(), reserved=0, memory=rng.randbytes(DATA_SIZE))
     return state
@@ -473,10 +576,81 @@ def undefined(asm: str, state: dict) -> set[str]:
     return set()
 
 
-def differences(asm, state, expected, got) -> list[str]:
+FPSCR_FX, FPSCR_FEX, FPSCR_XX, FPSCR_FR, FPSCR_FI = 1 << 31, 1 << 30, 1 << 25, 1 << 18, 1 << 17
+FPSCR_FPRF, FPSCR_C, FPSCR_NI = 0x1F000, 0x10000, 4
+FPSCR_VE_ZE = 0x90
+FPSCR_VXSNAN, FPSCR_VXVC = 1 << 24, 1 << 19
+FPSCR_EXCEPTIONS = 0x1FF80700
+
+
+def allow_for_fp(asm: str, state: dict, qemu: dict, ours: dict) -> None:
+    """Makes equal in both results of a floating-point instruction what the
+    manual leaves undefined or QEMU does differently from it (PEM 3.3.6 and the
+    instruction's page). `crates/volamos-ppc/tests/` tests the latter."""
+    match = re.match(r"(f\w+|mffs|mtfs\w+)\.? ?(\d*)", asm)
+    if not match:
+        return
+    op, d = match[1], f"f{match[2]}"
+
+    def ignore(name: str, mask: int) -> None:
+        ours[name] = ours[name] & ~mask | qemu[name] & mask
+
+    if d in ours and state["fpscr"] & FPSCR_VE_ZE and ours[d] == state[d] \
+            and (qemu[d] >> 52 & 0x7FF == 0x7FF or op.startswith("fctiw")):
+        # QEMU gives a result in spite of an enabled exception, unless MSR
+        # enables them too, which the manual says does not matter.
+        ignore(d, (1 << 64) - 1)
+        ignore("fpscr", FPSCR_FPRF)
+    # QEMU never sets it.
+    ignore("fpscr", FPSCR_FR)
+    if not (state["fpscr"] | ~ours["fpscr"]) & FPSCR_EXCEPTIONS ^ FPSCR_EXCEPTIONS:
+        # QEMU sets FX with an exception that is set already, too.
+        ignore("fpscr", FPSCR_FX)
+        if asm.split()[0].endswith("."):
+            ignore("cr", 0x08000000)
+    if ours["fpscr"] & 1 << 20:
+        # QEMU doesn't look for a signaling NaN beside infinity * 0.
+        ignore("fpscr", FPSCR_VXSNAN)
+    if op == "mtfsb1":
+        # QEMU doesn't set FX with an exception, nor NI.
+        ignore("fpscr", FPSCR_FX | FPSCR_NI)
+    elif op.startswith("fcmp"):
+        # These "are unchanged", but not in QEMU.
+        ignore("fpscr", FPSCR_FI | FPSCR_C)
+        if state["fpscr"] & 0x80 and ours["fpscr"] & FPSCR_VXSNAN:
+            # Not set beside VXSNAN if that is enabled, but in QEMU.
+            ignore("fpscr", FPSCR_VXVC)
+    elif op == "frsp" and state["fpscr"] & 0x60 and not (ours[d] ^ qemu[d]) & ~(7 << 60):
+        # With an exponent adjusted for an enabled exception, but still not a
+        # single-precision number's, QEMU loses its first bits.
+        ignore(d, 7 << 60)
+    elif op in ("fctiw", "fctiwz", "mffs"):
+        ignore(d, 0xFFFFFFFF << 32)
+        if op != "mffs":
+            ignore("fpscr", FPSCR_FPRF)
+    elif op in ("fres", "frsqrte"):
+        # An estimate, which QEMU also calls inexact. Its fres of 0 is 0.5.
+        ignore("fpscr", FPSCR_FI | FPSCR_XX | FPSCR_FX | FPSCR_FEX)
+        ignore("cr", 0x0C000000)
+        source = state[f"f{asm.split(',')[1]}"]
+        near = abs(ours[d] - qemu[d]) <= 1 << (47 if op == "frsqrte" else 44)
+        if near or op == "fres" and not source & ~(1 << 63):
+            ignore(d, (1 << 64) - 1)
+            ignore("fpscr", FPSCR_FPRF)
+    if op.endswith("s") and op not in ("mffs", "fabs", "fnabs") or op in ("frsp", "fres"):
+        # QEMU calls a denormalized single-precision number a normalized one.
+        if 0 < qemu[d] & ~(1 << 63) < 897 << 52:
+            ignore("fpscr", FPSCR_C)
+
+
+def differences(asm, state, expected, got, vector=False) -> list[str]:
+    """How `got` differs from `expected`: with `vector`, QEMU's result from a
+    vector's, or else the interpreter's from QEMU's."""
     skip = undefined(asm, state)
-    if "all" in skip:
+    if "all" in skip or asm.startswith("fsqrt"):
         return []
+    expected, got = dict(expected), dict(got)
+    allow_for_fp(asm, state, got if vector else expected, expected if vector else got)
     out = []
     for name in expected:
         want, have = expected[name], got[name]
@@ -533,7 +707,7 @@ def main() -> int:
     packed = pack(cases)
     qemu, ours = unpack(run_qemu(llvm, packed)), unpack(run_ours(packed))
     for (label, asm, _, state, expected), got in zip(vectors, qemu):
-        if wrong := differences(asm, state, expected, got):
+        if wrong := differences(asm, state, expected, got, vector=True):
             failures.append(f"{label}\n    QEMU: {', '.join(wrong)}")
     for asm, (word, state), theirs, got in zip(asms, randoms, qemu[len(vectors):], ours[len(vectors):]):
         if wrong := differences(asm, state, theirs, got):

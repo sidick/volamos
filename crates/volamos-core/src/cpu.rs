@@ -523,6 +523,84 @@ pub struct FpuState {
     pub fpiar: u32,
 }
 
+impl FpuState {
+    /// Loads `FPn` with a double's bits, as `FMOVE.D <ea>,FPn` does: exactly,
+    /// but that a signaling NaN becomes quiet.
+    pub fn set_double(&mut self, n: usize, bits: u64) {
+        let sign = (bits >> 48) as u16 & 0x8000;
+        let exponent = (bits >> 52) as u16 & 0x7FF;
+        let fraction = bits << 11 & (u64::MAX >> 1);
+        const INTEGER_BIT: u64 = 1 << 63;
+        self.fp[n] = match exponent {
+            0x7FF if fraction == 0 => (sign | 0x7FFF, 0),
+            0x7FF => (sign | 0x7FFF, INTEGER_BIT | 1 << 62 | fraction),
+            0 if fraction == 0 => (sign, 0),
+            // A denormalized double is a normalized number here.
+            0 => {
+                let shift = fraction.leading_zeros() as u16;
+                (sign | (16383 - 1022 - shift), fraction << shift)
+            }
+            _ => (sign | (exponent + 16383 - 1023), INTEGER_BIT | fraction),
+        };
+    }
+
+    /// The bits of `FPn` as a double, as `FMOVE.D FPn,<ea>` stores them:
+    /// rounded by the mode in `FPCR`.
+    pub fn double(&self, n: usize) -> u64 {
+        const INFINITY: u64 = 0x7FF << 52;
+        let (sign_exp, mantissa) = self.fp[n];
+        let negative = sign_exp & 0x8000 != 0;
+        let sign = u64::from(negative) << 63;
+        let exponent = i32::from(sign_exp & 0x7FFF);
+        if exponent == 0x7FFF {
+            // The integer bit doesn't matter.
+            return match mantissa << 1 {
+                0 => sign | INFINITY,
+                _ => sign | INFINITY | 1 << 51 | mantissa << 1 >> 12,
+            };
+        }
+        if mantissa == 0 {
+            return sign;
+        }
+        let shift = mantissa.leading_zeros();
+        let mantissa = mantissa << shift;
+        let exponent = exponent - 16383 + 1023 - shift as i32;
+        // 53 bits stay, or fewer of a number that will be denormalized.
+        let drop = 11 + (1 - exponent).max(0);
+        let (kept, rest, half) = if drop <= 64 {
+            let mantissa = u128::from(mantissa);
+            let kept = mantissa >> drop;
+            (
+                kept as u64,
+                (mantissa - (kept << drop)) as u64,
+                1u128 << (drop - 1),
+            )
+        } else {
+            (0, 1, 1u128 << 64)
+        };
+        let up = match self.fpcr >> 4 & 3 {
+            0 => u128::from(rest) > half || u128::from(rest) == half && kept & 1 != 0,
+            1 => false,
+            2 => rest != 0 && negative,
+            _ => rest != 0 && !negative,
+        };
+        let away = match self.fpcr >> 4 & 3 {
+            0 => true,
+            1 => false,
+            2 => negative,
+            _ => !negative,
+        };
+        let overflow = if away { INFINITY } else { INFINITY - 1 };
+        if exponent >= 0x7FF {
+            return sign | overflow;
+        }
+        // `kept` has its first bit where the exponent's last is, unless it is
+        // denormalized; a carry goes into the exponent, as it should.
+        let bits = ((exponent.max(1) as u64 - 1) << 52) + kept + u64::from(up);
+        sign | if bits >= INFINITY { overflow } else { bits }
+    }
+}
+
 /// A complete snapshot of one task's architectural register state --
 /// everything a cooperative task switch (issue #121) needs to suspend a
 /// task and later resume it exactly where it left off.
@@ -608,5 +686,77 @@ pub fn restore<C: Cpu>(cpu: &mut C, snapshot: &RegisterSnapshot) {
     cpu.set_pc(snapshot.pc);
     if let Some(fpu) = &snapshot.fpu {
         cpu.set_fpu_state(fpu);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FpuState;
+
+    /// `m2^e` as an extended number.
+    fn extended(mantissa: u64, exponent: i32) -> (u16, u64) {
+        ((exponent + 16383 + 63) as u16, mantissa)
+    }
+
+    #[test]
+    fn a_double_comes_out_of_an_fpu_register_as_it_went_in() {
+        for magnitude in [
+            0,
+            1,
+            0x000F_FFFF_FFFF_FFFF,
+            0x0010_0000_0000_0000,
+            1.5f64.to_bits(),
+            f64::MAX.to_bits(),
+            f64::INFINITY.to_bits(),
+            0x7FF8_0000_0000_0123,
+        ] {
+            for bits in [magnitude, magnitude | 1 << 63] {
+                let mut fpu = FpuState::default();
+                fpu.set_double(3, bits);
+                assert_eq!(fpu.double(3), bits, "{bits:#x}");
+                assert_eq!(fpu.fp[2], (0, 0));
+            }
+        }
+        let mut fpu = FpuState::default();
+        fpu.set_double(0, 0xC000_0000_0000_0000);
+        assert_eq!(fpu.fp[0], (0xC000, 1 << 63), "-2 as the manual has it");
+        fpu.set_double(0, 0x7FF0_0000_0000_0001);
+        assert_eq!(fpu.double(0), 0x7FF8_0000_0000_0001, "made quiet");
+    }
+
+    #[test]
+    fn an_extended_number_is_rounded_to_a_double_by_fpcr() {
+        const TOP: u64 = 1 << 63;
+        let max = f64::MAX.to_bits();
+        let one = 1f64.to_bits();
+        // Nearest, zero, minus infinity, plus infinity, in FPCR's order.
+        for (number, expected) in [
+            (extended(TOP | 1, -63), [one, one, one, one + 1]),
+            (extended(TOP | 0x400, -63), [one, one, one, one + 1]),
+            (
+                extended(TOP | 0xC00, -63),
+                [one + 2, one + 1, one + 1, one + 2],
+            ),
+            (extended(u64::MAX, -64), [one, one - 1, one - 1, one]),
+            (extended(u64::MAX, 960), [max + 1, max, max, max + 1]),
+            (extended(TOP, 961), [max + 1, max, max, max + 1]),
+            // Half the smallest denormalized number, and less.
+            (extended(TOP, -1075 - 63), [0, 0, 0, 1]),
+            (extended(TOP | 1, -1075 - 63), [1, 0, 0, 1]),
+            (extended(TOP, -5000), [0, 0, 0, 1]),
+        ] {
+            for (mode, bits) in expected.into_iter().enumerate() {
+                let mut fpu = FpuState {
+                    fpcr: (mode as u32) << 4,
+                    ..FpuState::default()
+                };
+                fpu.fp[0] = number;
+                assert_eq!(fpu.double(0), bits, "{number:x?}, mode {mode}");
+                // The two infinite directions change places for a negative one.
+                fpu.fpcr ^= if mode >= 2 { 1 << 4 } else { 0 };
+                fpu.fp[0].0 |= 0x8000;
+                assert_eq!(fpu.double(0), bits | TOP, "-{number:x?}, mode {mode}");
+            }
+        }
     }
 }

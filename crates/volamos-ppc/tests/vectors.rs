@@ -87,6 +87,10 @@ fn assign<'a>(state: &mut PpcState, memory: &mut Memory, assignments: &'a str) -
             }
             continue;
         }
+        if let Some(Ok(n)) = name.strip_prefix('f').map(str::parse::<usize>) {
+            state.fpr[n] = u64::from_str_radix(value, 16).expect(assignment);
+            continue;
+        }
         let value = u32::from_str_radix(value, 16).expect(assignment);
         if name == "reserved" {
             state.reservation = (value != 0).then_some(value);
@@ -94,6 +98,7 @@ fn assign<'a>(state: &mut PpcState, memory: &mut Memory, assignments: &'a str) -
         }
         let register = match name {
             "cr" => &mut state.cr,
+            "fpscr" => &mut state.fpscr,
             "xer" => &mut state.xer,
             "lr" => &mut state.lr,
             "ctr" => &mut state.ctr,
@@ -123,6 +128,9 @@ fn run_file(text: &str) -> (usize, String) {
         // Something of its own in each register, to show a wrong one.
         for (n, gpr) in ppc.state.gpr.iter_mut().enumerate() {
             *gpr = 0x0101_0101 * n as u32;
+        }
+        for (n, fpr) in ppc.state.fpr.iter_mut().enumerate() {
+            *fpr = (2.0 + n as f64 / 128.0).to_bits();
         }
         let mut memory = Memory {
             insn: word,

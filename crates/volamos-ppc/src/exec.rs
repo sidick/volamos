@@ -1,6 +1,7 @@
 //! What each instruction does: PEM chapter 8, under the mnemonic in question.
 
 use crate::decode::{Insn, Op};
+use crate::fpu::{Arithmetic, from_single, to_single};
 use crate::{Bus, CACHE_BLOCK, PpcState, Stop, XER_CA, XER_MASK, XER_OV, XER_SO};
 
 /// `BO` bits (PEM 4.2.4.2, table 4-20), as values of the 5-bit field: don't
@@ -59,7 +60,7 @@ impl PpcState {
 
     /// Sets the four bits of CR field `field`.
     #[inline]
-    fn set_cr_field(&mut self, field: u32, value: u32) {
+    pub(crate) fn set_cr_field(&mut self, field: u32, value: u32) {
         let shift = 28 - 4 * field;
         self.cr = self.cr & !(0xF << shift) | value << shift;
     }
@@ -184,6 +185,62 @@ impl PpcState {
             addr: ea,
             write: true,
         })?;
+        if UPDATE {
+            self.gpr[insn.a()] = ea;
+        }
+        Ok(())
+    }
+
+    /// [`Self::load`] into frD, of a double or, if `SINGLE`, a single-precision
+    /// number. With `UPDATE` rA must not be r0.
+    #[inline]
+    fn load_fp<B: Bus, const SINGLE: bool, const UPDATE: bool>(
+        &mut self,
+        bus: &mut B,
+        insn: Insn,
+        ea: u32,
+    ) -> Result<(), Stop> {
+        if UPDATE && insn.a() == 0 {
+            return Err(Stop::Illegal(insn));
+        }
+        let mut read = |addr| {
+            bus.read32(addr)
+                .ok_or(Stop::BadAccess { addr, write: false })
+        };
+        let first = read(ea)?;
+        self.fpr[insn.d()] = if SINGLE {
+            from_single(first)
+        } else {
+            u64::from(first) << 32 | u64::from(read(ea.wrapping_add(4))?)
+        };
+        if UPDATE {
+            self.gpr[insn.a()] = ea;
+        }
+        Ok(())
+    }
+
+    /// The reverse.
+    #[inline]
+    fn store_fp<B: Bus, const SINGLE: bool, const UPDATE: bool>(
+        &mut self,
+        bus: &mut B,
+        insn: Insn,
+        ea: u32,
+    ) -> Result<(), Stop> {
+        if UPDATE && insn.a() == 0 {
+            return Err(Stop::Illegal(insn));
+        }
+        let mut write = |addr, value| {
+            bus.write32(addr, value)
+                .ok_or(Stop::BadAccess { addr, write: true })
+        };
+        let value = self.fpr[insn.d()];
+        if SINGLE {
+            write(ea, to_single(value))?;
+        } else {
+            write(ea, (value >> 32) as u32)?;
+            write(ea.wrapping_add(4), value as u32)?;
+        }
         if UPDATE {
             self.gpr[insn.a()] = ea;
         }
@@ -567,7 +624,81 @@ impl PpcState {
                 }
             }
 
-            _ => return Err(Stop::Unsupported(op, insn)),
+            Op::Lfs => self.load_fp::<B, true, false>(bus, insn, ea_d)?,
+            Op::Lfsu => self.load_fp::<B, true, true>(bus, insn, ea_d)?,
+            Op::Lfsx => self.load_fp::<B, true, false>(bus, insn, ea_x)?,
+            Op::Lfsux => self.load_fp::<B, true, true>(bus, insn, ea_x)?,
+            Op::Lfd => self.load_fp::<B, false, false>(bus, insn, ea_d)?,
+            Op::Lfdu => self.load_fp::<B, false, true>(bus, insn, ea_d)?,
+            Op::Lfdx => self.load_fp::<B, false, false>(bus, insn, ea_x)?,
+            Op::Lfdux => self.load_fp::<B, false, true>(bus, insn, ea_x)?,
+            Op::Stfs => self.store_fp::<B, true, false>(bus, insn, ea_d)?,
+            Op::Stfsu => self.store_fp::<B, true, true>(bus, insn, ea_d)?,
+            Op::Stfsx => self.store_fp::<B, true, false>(bus, insn, ea_x)?,
+            Op::Stfsux => self.store_fp::<B, true, true>(bus, insn, ea_x)?,
+            Op::Stfd => self.store_fp::<B, false, false>(bus, insn, ea_d)?,
+            Op::Stfdu => self.store_fp::<B, false, true>(bus, insn, ea_d)?,
+            Op::Stfdx => self.store_fp::<B, false, false>(bus, insn, ea_x)?,
+            Op::Stfdux => self.store_fp::<B, false, true>(bus, insn, ea_x)?,
+            Op::Stfiwx => {
+                let word = self.fpr[d] as u32;
+                bus.write32(ea_x, word).ok_or(Stop::BadAccess {
+                    addr: ea_x,
+                    write: true,
+                })?;
+            }
+
+            Op::Fadd | Op::Fadds => self.arithmetic(insn, Arithmetic::Add, op == Op::Fadds),
+            Op::Fsub | Op::Fsubs => self.arithmetic(insn, Arithmetic::Subtract, op == Op::Fsubs),
+            Op::Fmul | Op::Fmuls => self.arithmetic(insn, Arithmetic::Multiply, op == Op::Fmuls),
+            Op::Fdiv | Op::Fdivs => self.arithmetic(insn, Arithmetic::Divide, op == Op::Fdivs),
+            Op::Fsqrt | Op::Fsqrts => {
+                self.arithmetic(insn, Arithmetic::SquareRoot, op == Op::Fsqrts);
+            }
+            Op::Frsp => self.arithmetic(insn, Arithmetic::Round, true),
+            Op::Fmadd | Op::Fmadds => self.multiply_add(insn, false, false, op == Op::Fmadds),
+            Op::Fmsub | Op::Fmsubs => self.multiply_add(insn, true, false, op == Op::Fmsubs),
+            Op::Fnmadd | Op::Fnmadds => self.multiply_add(insn, false, true, op == Op::Fnmadds),
+            Op::Fnmsub | Op::Fnmsubs => self.multiply_add(insn, true, true, op == Op::Fnmsubs),
+            Op::Fres => self.estimate(insn, false),
+            Op::Frsqrte => self.estimate(insn, true),
+            Op::Fctiw => self.convert_to_word(insn, self.fpscr & 3),
+            Op::Fctiwz => self.convert_to_word(insn, 1),
+            Op::Fcmpu => self.compare_fp(insn, false),
+            Op::Fcmpo => self.compare_fp(insn, true),
+            Op::Fsel => self.select(insn),
+            // These four are about the sign bit, whatever the rest is.
+            Op::Fmr | Op::Fneg | Op::Fabs | Op::Fnabs => {
+                const SIGN: u64 = 1 << 63;
+                let value = self.fpr[b];
+                self.fpr[d] = match op {
+                    Op::Fneg => value ^ SIGN,
+                    Op::Fabs => value & !SIGN,
+                    Op::Fnabs => value | SIGN,
+                    _ => value,
+                };
+                self.record_fp(insn);
+            }
+
+            Op::Mffs => self.move_from_fpscr(insn),
+            Op::Mcrfs => self.move_fpscr_to_cr(insn),
+            Op::Mtfsf => {
+                let mask = (0..8)
+                    .filter(|field| insn.fm() & 0x80 >> field != 0)
+                    .fold(0, |mask, field| mask | 0xF000_0000 >> (4 * field));
+                self.move_to_fpscr(insn, mask, self.fpr[b] as u32);
+            }
+            Op::Mtfsfi => {
+                let shift = 28 - 4 * insn.crf_d();
+                self.move_to_fpscr(insn, 0xF << shift, insn.imm() << shift);
+            }
+            Op::Mtfsb0 => self.move_to_fpscr(insn, 0x8000_0000 >> d, 0),
+            Op::Mtfsb1 => self.set_fpscr_bit(insn),
+
+            // A supervisor's.
+            Op::Rfi | Op::Mfmsr | Op::Mtmsr | Op::Dcbi | Op::Eciwx | Op::Ecowx => {
+                return Err(Stop::Unsupported(op, insn));
+            }
         }
 
         // Taken or not (PEM, bc); after a bclr has read the old one.

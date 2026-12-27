@@ -5,7 +5,7 @@
 //! in this crate), appendix A.2, "Instructions Sorted by Opcode". Every
 //! user-mode instruction is here, and the supervisor ones a program might try
 //! that are not about the MMU, so that a stop can name what the program ran
-//! into; [`crate::Ppc`] does not execute all of them.
+//! into; [`crate::Ppc`] does not execute those.
 //!
 //! Reserved fields are not looked at: the manual lets an implementation run
 //! such an "invalid form" or refuse it (4.1.3.2.2), and `lwsync`, a `sync`
@@ -39,6 +39,24 @@ impl Insn {
     #[inline]
     pub(crate) fn b(self) -> usize {
         self.field(16, 5) as usize
+    }
+
+    /// `frC`: bits 21-25.
+    #[inline]
+    pub(crate) fn c(self) -> usize {
+        self.field(21, 5) as usize
+    }
+
+    /// `FM`: bits 7-14.
+    #[inline]
+    pub(crate) fn fm(self) -> u32 {
+        self.field(7, 8)
+    }
+
+    /// `IMM`: bits 16-19.
+    #[inline]
+    pub(crate) fn imm(self) -> u32 {
+        self.field(16, 4)
     }
 
     /// `MB`: bits 21-25.

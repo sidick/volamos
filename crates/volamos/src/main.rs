@@ -1760,7 +1760,7 @@ struct Cli {
         value_enum,
         help_heading = "CPU and memory",
         long_help = "Enable powerpc.library, the WarpOS API for PowerPC code. Unfinished: \
-                      PowerPC code runs, but not floating point, and of the library's functions \
+                      PowerPC code runs, but of the library's functions \
                       it can call only Run68K and FindTaskPPC. Anything else stops the program \
                       with an error. \
                       Off by default, so that a program with 68k code too uses that.\n\n\

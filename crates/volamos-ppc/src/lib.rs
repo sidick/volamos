@@ -7,9 +7,9 @@
 //! of volamos-core's `Cpu` trait, which is the 68k's shape throughout, and
 //! the 68k has to stay alive beside it anyway, since the two call each other.
 //!
-//! **So far** it executes everything a user-mode program can but floating
-//! point, which decodes, and stops as [`Stop::Unsupported`], as supervisor
-//! instructions do. volamos-core's `ppcrun` module is its user.
+//! It executes the whole 32-bit user-mode instruction set, floating point
+//! (the `fpu` module) included. Supervisor instructions decode, and stop as
+//! [`Stop::Unsupported`]. volamos-core's `ppcrun` module is its user.
 //!
 //! # Caches and alignment
 //!
@@ -37,9 +37,11 @@
 //! by `cargo test`; `tools/compare_ppc_qemu.py` runs those and any number of
 //! random ones on QEMU's 750 too, and has LLVM's assembler confirm the
 //! encodings. Both are only run, as programs; nothing here is from their code.
+//! `tests/fpu.rs` compares floating point with the host's.
 
 mod decode;
 mod exec;
+mod fpu;
 
 pub use decode::{Insn, Op, decode};
 
@@ -87,12 +89,15 @@ pub trait Bus {
     fn time_base(&mut self) -> u64;
 }
 
-/// The registers a user-mode program has, so far without the floating-point
-/// ones.
+/// The registers a user-mode program has.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PpcState {
     /// r0-r31.
     pub gpr: [u32; 32],
+    /// f0-f31, as the bits of double-precision numbers.
+    pub fpr: [u64; 32],
+    /// The floating-point status and control register (PEM 2.1.4).
+    pub fpscr: u32,
     /// The condition register: CR0 is the most significant four bits, each
     /// field LT, GT, EQ, SO.
     pub cr: u32,
@@ -148,8 +153,7 @@ pub enum Stop {
     /// Not an instruction, or a form of one that means nothing: a processor's
     /// illegal instruction exception.
     Illegal(Insn),
-    /// An instruction this interpreter doesn't execute: a supervisor's, or
-    /// floating point (so far).
+    /// An instruction this interpreter doesn't execute: a supervisor's.
     Unsupported(Op, Insn),
 }
 

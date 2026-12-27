@@ -39,7 +39,6 @@
 //!
 //! # Limits
 //!
-//! - No floating point yet, so `PP_FREGS` are not passed on either way.
 //! - `PPF_ASYNC`, and `RunPPC`'s `PPF_THROW` (`Run68K` has none), stop the
 //!   program and say so.
 //! - PowerPC time is not modelled: `RunPPC` refuses under `--clock-mhz`.
@@ -76,6 +75,8 @@ mod pp {
     pub const STACKSIZE: u32 = 16;
     /// `d0`-`d7`, then `a0`-`a6`.
     pub const REGS: u32 = 20;
+    /// `fp0`-`fp7`, as doubles.
+    pub const FREGS: u32 = 80;
 
     /// `PPF_ASYNC`: don't wait for the other side.
     pub const ASYNC: u32 = 1 << 0;
@@ -105,6 +106,10 @@ fn register_for(index: usize, linear: bool) -> Option<usize> {
         _ => Some(REGISTER_MAP[index]),
     }
 }
+
+/// The PowerPC registers for `PP_FREGS`, with `PPF_LINEAR` too: "the mapping
+/// for the FP values remains the same".
+const FP_REGISTERS: Range<usize> = 1..9;
 
 /// Offsets in `struct TaskPPC` (`powerpc/tasksPPC.i`), which starts with a
 /// `struct Task`.
@@ -151,7 +156,7 @@ enum Frame {
         linear: bool,
         /// The PowerPC's registers before: those of the code that waits in a
         /// `Run68K`, if any.
-        outer: PpcState,
+        outer: Box<PpcState>,
         /// The number the next trampoline had then
         /// (`ContinuationStack::last_number`).
         number: u64,
@@ -161,7 +166,7 @@ enum Frame {
         /// The caller's `struct PowerPC`.
         args: u32,
         /// The registers the 68k side has waiting in its `RunPPC`.
-        parked: RegisterSnapshot,
+        parked: Box<RegisterSnapshot>,
         /// The number of its trampoline.
         number: u64,
     },
@@ -264,7 +269,7 @@ impl PpcRuntime {
         };
         while pair.frames.last().is_some_and(after) {
             if let Some(Frame::RunPpc { outer, .. }) = pair.frames.pop() {
-                pair.cpu.state = outer;
+                pair.cpu.state = *outer;
             }
         }
     }
@@ -540,6 +545,21 @@ fn peek_register(mem: &dyn AddressSpace, args: u32, index: usize) -> u32 {
     }))
 }
 
+/// [`peek_register`] for one of `PP_FREGS`.
+fn peek_fp_register(mem: &dyn AddressSpace, args: u32, index: usize) -> u64 {
+    let at = args.wrapping_add(pp::FREGS + 8 * index as u32);
+    u64::from_be_bytes(std::array::from_fn(|i| {
+        mem.peek_u8(at.wrapping_add(i as u32))
+    }))
+}
+
+/// Writes one of `PP_FREGS` back.
+fn write_fp_register(mem: &mut dyn AddressSpace, args: u32, index: usize, value: u64) {
+    let at = args.wrapping_add(pp::FREGS + 8 * index as u32);
+    mem.write_u32(at, (value >> 32) as u32);
+    mem.write_u32(at.wrapping_add(4), value as u32);
+}
+
 /// Moves the pending [`SHARED_SIGNALS`] of one task of a pair to the other:
 /// whoever runs has them.
 fn move_signals(mem: &mut dyn AddressSpace, from: u32, to: u32) {
@@ -727,6 +747,8 @@ pub(crate) fn run_ppc_handler<C: Cpu>(
         },
         lr: return_stub,
         pvr: outer.pvr,
+        // The task's: `RunPPC` sets no rounding mode.
+        fpscr: outer.fpscr,
         ..PpcState::default()
     };
     state.gpr[1] = frame;
@@ -738,12 +760,15 @@ pub(crate) fn run_ppc_handler<C: Cpu>(
             state.gpr[register] = peek_register(ctx.mem, args, index);
         }
     }
+    for (index, register) in FP_REGISTERS.enumerate() {
+        state.fpr[register] = peek_fp_register(ctx.mem, args, index);
+    }
     let task_ppc = pair.task_ppc;
     pair.cpu.state = state;
     pair.frames.push(Frame::RunPpc {
         args,
         linear,
-        outer,
+        outer: Box::new(outer),
         number: ctx.continuations.last_number() + 1,
     });
     move_signals(ctx.mem, task, task_ppc);
@@ -766,13 +791,17 @@ fn end_run_ppc<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchEr
     else {
         unreachable!("PowerPC code runs only in a RunPPC");
     };
-    let state = std::mem::replace(&mut pair.cpu.state, outer);
+    let state = std::mem::replace(&mut pair.cpu.state, *outer);
     for index in 0..REGISTER_MAP.len() {
         if let Some(register) = register_for(index, linear) {
             let at = args.wrapping_add(pp::REGS + 4 * index as u32);
             ctx.mem.write_u32(at, state.gpr[register]);
         }
     }
+    for (index, register) in FP_REGISTERS.enumerate() {
+        write_fp_register(ctx.mem, args, index, state.fpr[register]);
+    }
+    pair.cpu.state.fpscr = state.fpscr;
     let task_ppc = pair.task_ppc;
     move_signals(ctx.mem, task_ppc, task);
     ctx.cpu.set_data_register(DataRegister(0), PPERR_SUCCESS);
@@ -836,11 +865,19 @@ fn run_68k_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<
                 .set_address_register(AddressRegister(index - 8), value),
         }
     }
+    if ctx.cpu.has_fpu()
+        && let Some(mut fpu) = ctx.cpu.fpu_state()
+    {
+        for index in 0..fpu.fp.len() {
+            fpu.set_double(index, peek_fp_register(ctx.mem, args, index));
+        }
+        ctx.cpu.set_fpu_state(&fpu);
+    }
     let entry = field(ctx.mem, pp::CODE).wrapping_add(field(ctx.mem, pp::OFFSET));
     let pair = ctx.ppc.pair(task);
     pair.frames.push(Frame::Run68k {
         args,
-        parked,
+        parked: Box::new(parked),
         number: ctx.continuations.last_number() + 1,
     });
     let task_ppc = pair.task_ppc;
@@ -868,6 +905,14 @@ fn end_run_68k<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchEr
         };
         let at = args.wrapping_add(pp::REGS + 4 * u32::from(index));
         ctx.mem.write_u32(at, value);
+    }
+    // Without an FPU, the caller's structure keeps its values.
+    if ctx.cpu.has_fpu()
+        && let Some(fpu) = ctx.cpu.fpu_state()
+    {
+        for index in 0..fpu.fp.len() {
+            write_fp_register(ctx.mem, args, index, fpu.double(index));
+        }
     }
     move_signals(ctx.mem, task, task_ppc);
     restore(ctx.cpu, &parked);
@@ -1134,6 +1179,75 @@ mod tests {
                 );
             }
             assert_eq!(saved(&rt, DATA), SAVED, "the 68k keeps its own registers");
+        }
+    }
+
+    /// `PP_FREGS`, with `PPF_LINEAR` too, and the rounding mode, which is the
+    /// PowerPC task's: a call finds it as the last one left it.
+    #[test]
+    fn run_ppc_passes_the_floating_point_registers() {
+        for flags in [0, pp::LINEAR] {
+            let words = [run_ppc(ARGS), run_ppc(SECOND_ARGS), vec![RTS]].concat();
+            let mut rt = runtime(&words, |mem| {
+                // fadd fN,fN,fN, and mtfsfi 7,1: round toward 0
+                let mut code: Vec<u32> = (1..9)
+                    .map(|n| 0xFC00_002A | n << 21 | n << 16 | n << 11)
+                    .collect();
+                code.extend([0xFF80_110C, BLR]);
+                longs(mem, CODE_PPC, &code);
+                longs(mem, ARGS, &[CODE_PPC, 0, flags]);
+                for n in 0..8 {
+                    let bits = (f64::from(n) + 0.5).to_bits();
+                    write_fp_register(mem, ARGS, n as usize, bits);
+                }
+                // mffs f1
+                longs(mem, SECOND_PPC, &[0xFC20_048E, BLR]);
+                longs(mem, SECOND_ARGS, &[SECOND_PPC]);
+            });
+            assert_eq!(run(&mut rt), PPERR_SUCCESS);
+            for n in 0..8 {
+                let bits = peek_fp_register(rt.memory(), ARGS, n);
+                assert_eq!(f64::from_bits(bits), 2.0 * n as f64 + 1.0, "index {n}");
+            }
+            assert_eq!(peek_fp_register(rt.memory(), SECOND_ARGS, 0) & 3, 1);
+        }
+    }
+
+    /// And `Run68K` in the FPU's, if there is one; the 68k code that waits
+    /// keeps its own.
+    #[test]
+    fn run_68k_passes_the_floating_point_registers() {
+        for fpu in [true, false] {
+            let set = [0xF23C, 0x5100, 5]; // fmove.w #5,fp2
+            let get = [0xF200, 0x6100]; // fmove.l fp2,d0
+            let words = if fpu {
+                [&set[..], &run_ppc(ARGS), &get, &[RTS]].concat()
+            } else {
+                [run_ppc(ARGS), vec![RTS]].concat()
+            };
+            let cpu = M68kCpu::with_config(CpuType::M68040, fpu);
+            let mut rt = runtime_on(cpu, &words, |mem| {
+                let code = [&PROLOGUE()[..], &run_68k(SECOND_ARGS), &EPILOGUE()].concat();
+                longs(mem, CODE_PPC, &code);
+                longs(mem, ARGS, &[CODE_PPC]);
+                let add = [0xF200, 0x1D22]; // fadd.x fp7,fp2
+                let words = if fpu {
+                    [&add[..], &[RTS]].concat()
+                } else {
+                    vec![RTS]
+                };
+                words_68k(mem, SECOND_68K, &words);
+                longs(mem, SECOND_ARGS, &[SECOND_68K]);
+                for n in 0..8 {
+                    write_fp_register(mem, SECOND_ARGS, n, (n as f64).to_bits());
+                }
+            });
+            assert_eq!(run(&mut rt), if fpu { 5 } else { PPERR_SUCCESS });
+            for n in 0..8 {
+                let expected = if fpu && n == 2 { 9.0 } else { n as f64 };
+                let bits = peek_fp_register(rt.memory(), SECOND_ARGS, n);
+                assert_eq!(f64::from_bits(bits), expected, "index {n}, FPU {fpu}");
+            }
         }
     }
 
@@ -1455,7 +1569,8 @@ mod tests {
     fn what_ppc_code_cannot_do_stops_the_program_and_says_where() {
         for (code, flags, expected) in [
             (vec![0], 0, "0x00000000 is not an instruction"),
-            (vec![0xFC00_002A], 0, "volamos can't run this instruction: "),
+            // mfmsr r3
+            (vec![0x7C60_00A6], 0, "volamos can't run this instruction: "),
             (vec![0x7FE0_0008], 0, "a trap instruction"),
             (vec![0x4400_0002], 0, "a system call"),
             (
