@@ -1807,21 +1807,25 @@ mod tests {
         assert_eq!(results(&rt), [0; 3]);
         assert!(started.elapsed() >= Duration::from_millis(80));
 
-        // The other one waits too, longer, then signals.
+        // The other one waits too, and signals when it is told to: a slow host
+        // must not make both times pass at once.
         let list: &[Call<'_>] = &[
             ("WaitTime", &[Is(MASK), Is(20_000)]),
+            (UNTIL, &[Is(OTHERS)]),
+            ("SignalPPC", &[at(OTHERS), Is(MASK)]),
             ("WaitTime", &[Is(MASK), Is(20_000_000)]),
             // Not what is left of that.
             ("WaitTime", &[Is(MASK), Is(1000)]),
         ];
         let other: &[Call<'_>] = &[
-            ("WaitTime", &[Is(0), Is(60_000)]),
+            ("FindTaskPPC", &[Is(0)]),
+            ("WaitPPC", &[Is(MASK)]),
+            ("WaitTime", &[Is(0), Is(20_000)]),
             ("SignalPPC", &[at(FIRST_PPC), Is(MASK)]),
         ];
-        let started = std::time::Instant::now();
         let rt = finish(beside(list, &second_runs_ppc(), other, |_| {}));
-        assert_eq!(results(&rt), [0, MASK, 0]);
-        assert!(started.elapsed() < Duration::from_secs(60));
+        let [timed_out, _, _, signalled, again] = results(&rt);
+        assert_eq!([timed_out, signalled, again], [0, MASK, 0]);
     }
 
     #[test]
@@ -1919,12 +1923,13 @@ mod tests {
         let first: &[Call<'_>] = &[
             ("InitSemaphorePPC", &[Is(SEM)]),
             ("ObtainSemaphorePPC", &[Is(SEM)]),
-            ("WaitTime", &[Is(0), Is(60_000)]),
-            // The other waits for it by now.
-            ("CopyMemPPC", &[Is(OTHERS), Is(SCRATCH), Is(16)]),
+            // The other has got that far, and then waits for it.
+            (UNTIL, &[Is(OTHERS + 8)]),
+            ("WaitTime", &[Is(0), Is(20_000)]),
+            ("CopyMemPPC", &[Is(OTHERS), Is(SCRATCH), Is(20)]),
             ("ReleaseSemaphorePPC", &[Is(SEM)]),
             ("ObtainSemaphorePPC", &[Is(SEM)]),
-            ("CopyMemPPC", &[Is(OTHERS), Is(SCRATCH + 16), Is(16)]),
+            ("CopyMemPPC", &[Is(OTHERS), Is(SCRATCH + 0x20), Is(20)]),
             ("ReleaseSemaphorePPC", &[Is(SEM)]),
         ];
         const NONE: u32 = 0x5555_5555;
@@ -1939,17 +1944,18 @@ mod tests {
             let second: &[Call<'_>] = &[
                 ("AttemptSemaphorePPC", &[Is(SEM)]),
                 ("TrySemaphorePPC", &[Is(SEM), Is(5000)]),
+                ("FindTaskPPC", &[Is(0)]),
                 last,
                 ("ReleaseSemaphorePPC", &[Is(SEM)]),
             ];
             let rt = finish(beside(first, &second_runs_ppc(), second, |mem| {
-                longs(mem, OTHERS, &[NONE; 4]);
+                longs(mem, OTHERS, &[NONE, NONE, 0, NONE, NONE]);
             }));
             let mem = rt.memory();
-            let seen = |at: u32| [0, 4, 8, 12].map(|i| mem.read_u32(at + i));
+            let seen = |at: u32| [0, 4, 12, 16].map(|i| mem.read_u32(at + i));
             assert_eq!(seen(SCRATCH), [0, 0, NONE, NONE], "{}", last.0);
             // The second had it before the first got it back.
-            let after = seen(SCRATCH + 16);
+            let after = seen(SCRATCH + 0x20);
             assert!(after[2] != NONE && after[3] != NONE, "{}", last.0);
             if let Some(status) = status {
                 assert_eq!(after[2], status);
@@ -2022,7 +2028,6 @@ mod tests {
     /// The main task, which has the semaphore, waits for Ctrl-C alone.
     #[test]
     fn a_ctrl_c_wakes_the_owner_while_another_task_tries_a_semaphore() {
-        let _guard = exectask::tests::lock_host_break();
         fn try_it(ctx: &mut HandlerContext<'_, M68kCpu>) -> Result<(), DispatchError> {
             if ctx.mem.read_u32(SCRATCH) == 0 {
                 ctx.mem.write_u32(SCRATCH, 1);
@@ -2053,7 +2058,6 @@ mod tests {
     /// The same while the other task waits for the time alone.
     #[test]
     fn a_ctrl_c_wakes_the_main_task_while_another_waits_for_the_time() {
-        let _guard = exectask::tests::lock_host_break();
         fn wait_it(ctx: &mut HandlerContext<'_, M68kCpu>) -> Result<(), DispatchError> {
             if ctx.mem.read_u32(SCRATCH) == 0 {
                 ctx.mem.write_u32(SCRATCH, 1);
@@ -2116,10 +2120,11 @@ mod tests {
             // Its RunPPC has not started.
             ("CopyMemPPC", &[Is(OTHERS), Is(SCRATCH), Is(4)]),
             ("UnLockTaskList", &[]),
-            ("WaitTime", &[Is(0), Is(30_000)]),
+            (UNTIL, &[Is(OTHERS)]),
             // It waits in PowerPC code: this time it ends while we have it.
             ("LockTaskList", &[]),
             ("SignalPPC", &[at(OTHERS), Is(MASK)]),
+            (UNTIL, &[Is(OTHERS + 4)]),
             ("WaitTime", &[Is(0), Is(30_000)]),
             // Nobody gets this one, but the structure is still there.
             ("SignalPPC", &[at(OTHERS), Is(MASK)]),

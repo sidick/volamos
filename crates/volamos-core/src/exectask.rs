@@ -686,7 +686,38 @@ const PROCESS_NAME: &[u8] = b"volamos";
 /// by [`fold_pending_host_break`] (`swap`); tests may also set it
 /// directly to exercise the folding logic without raising a real
 /// signal.
+#[cfg(not(test))]
 static PENDING_HOST_BREAK: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static PENDING_HOST_BREAK: PerThreadFlag = PerThreadFlag;
+
+/// In place of [`PENDING_HOST_BREAK`] in this crate's tests, which run beside
+/// each other in one process: a flag for each thread, so that no test takes
+/// another's Ctrl-C (seen on a loaded machine, issue #709).
+#[cfg(test)]
+struct PerThreadFlag;
+
+#[cfg(test)]
+impl PerThreadFlag {
+    fn with<R>(f: impl FnOnce(&AtomicBool) -> R) -> R {
+        thread_local! {
+            static FLAG: AtomicBool = const { AtomicBool::new(false) };
+        }
+        FLAG.with(f)
+    }
+
+    fn load(&self, order: Ordering) -> bool {
+        Self::with(|flag| flag.load(order))
+    }
+
+    fn store(&self, value: bool, order: Ordering) {
+        Self::with(|flag| flag.store(value, order));
+    }
+
+    fn swap(&self, value: bool, order: Ordering) -> bool {
+        Self::with(|flag| flag.swap(value, order))
+    }
+}
 
 #[cfg(unix)]
 unsafe extern "C" {
@@ -4195,7 +4226,7 @@ pub fn register_exectask_handlers<C: Cpu + 'static>(
 
 #[cfg(test)]
 #[allow(clippy::vec_init_then_push)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
 
     /// The only test that touches the process-wide hook (issue #458).
@@ -4282,7 +4313,7 @@ pub(crate) mod tests {
     /// holds the returned guard for its whole body (a `let _guard = ...`
     /// at the top of the test, dropped implicitly at the end of the
     /// function).
-    pub(crate) fn lock_host_break() -> std::sync::MutexGuard<'static, ()> {
+    fn lock_host_break() -> std::sync::MutexGuard<'static, ()> {
         let guard = HOST_BREAK_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
