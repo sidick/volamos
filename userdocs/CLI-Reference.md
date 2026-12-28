@@ -14,7 +14,7 @@ volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target
         [--emu68-debug] [--stack-report] [--ppc-report] [--report-json FILE]
         [--profile FILE] [--coverage FILE] [--geiger-profile FILE [--geiger-rate HZ]]
         [--gdbserver [ADDR:]PORT [--gdbserver-nowait]] [--net[=host|loopback]]
-        [--ppc[=emu68|warpos|off]] [--ppc-clock-mhz N]
+        [--ppc[=emu68|warpos|off]] [--ppc-clock-mhz N] [--ppc-switch-cost COST]
         [--workbench] [--shell] [--config FILE|--no-config]
         <program> [args...]
 volamos --completions bash|elvish|fish|powershell|zsh
@@ -1293,9 +1293,10 @@ doesn't change what is counted.
 !!! warning "What the numbers leave out"
     - **Memory.** Every load, store and instruction fetch is taken to be in the
       first-level cache. Code that works on much data is far slower on a card.
-    - **Library functions and switches.** `RunPPC` and `Run68K` take no time,
-      and neither do the functions of `powerpc.library`. On a card a switch
-      costs a lot: [`--ppc-report`](#-ppc-report) counts them.
+    - **Library functions and switches.** The functions of `powerpc.library`
+      take no time. Neither do `RunPPC` and `Run68K`, though on a card each
+      costs a lot, unless [`--ppc-switch-cost`](#-ppc-switch-cost-cost) says
+      how much.
     - **The two processors at once.** Code started with `PPF_ASYNC` runs in
       turns with the 68k's, so its time is added and not saved.
     - **Multiplications.** The manual gives a range and not what decides it. It
@@ -1311,6 +1312,41 @@ many times over, as each wait takes the host no time.
 
 [`--profile`](#-profile-file) shows which functions the cycles went to.
 `GetInfo` reports `N` as the processor's clock. Off by default, and CLI-only.
+
+## `--ppc-switch-cost COST`
+
+Has each `RunPPC` and each `Run68K` take time, as on a real machine. `COST` is
+for one call, there and back, besides the code it runs: microseconds, or one of
+these machines.
+
+| `COST` | Microseconds | For | From |
+| --- | --- | --- | --- |
+| `csppc` | 475 | CyberStorm PPC | an estimate, 450 to 500 |
+| `bppc` | 750 | Blizzard PPC, 603e at 175 MHz, 68040 at 25 MHz | the readme of [`measureconwos`](https://aminet.net/package/dev/c/measureconwos) (1999) |
+| `pci` | 475 | PCI card with the Sonnet library | an estimate, 350 to 600 |
+| `pistorm` | 150 | PiStorm | a placeholder: nobody has measured one yet |
+
+With [`--clock-mhz`](#-clock-mhz-n) the calls take that much emulated time. With
+[`--ppc-report`](#-ppc-report) alone, the run is as fast as ever, and the report
+says how long they would take:
+
+```console
+$ volamos --cpu 68040 --ppc --ppc-report --ppc-switch-cost csppc hello
+Hello
+volamos: calls between the processors: RunPPC x1, Run68K x19
+volamos: switches between the processors: 20 at 475 us, 0.009500 s (an estimate)
+```
+
+One of the two is needed, and [`--ppc`](#-ppcemu68warposoff). It is off by
+default, and CLI-only.
+
+**Only a rough guide.** On a card, a call takes longer if the caches hold much
+modified data, which has to be written back first, and `Run68K` need not cost the
+same as `RunPPC`. If you have a PowerPC card or a PiStorm, a result of
+[`switchprobe`](https://github.com/sidick/volamos/tree/main/extras/switchprobe)
+in [issue #742](https://github.com/sidick/volamos/issues/742) would make these
+numbers better. Functions that involve the other processor in other ways, such
+as `Signal68K` and `PutXMsg`, still cost nothing.
 
 ## `--cache`
 
@@ -2367,7 +2403,7 @@ volamos:   and x8 at 8 more places
 ```
 
 Each of these calls is a switch to the other processor and back. In volamos
-that costs nothing, but on a PowerPC card each one is slow: the other processor
+that costs nothing unless [`--ppc-switch-cost`](#-ppc-switch-cost-cost) says so, but on a PowerPC card each one is slow: the other processor
 has to be signalled, and caches flushed. A program that calls `Run68K` for every
 byte it reads runs well here and crawls there.
 
@@ -2419,11 +2455,11 @@ something that was not asked for are `null`, never missing.
 | `outcome.guest_exit_code` | What the guest returned, before `97`/`99` replaced it; `null` if it never returned one |
 | `outcome.wall_seconds` | Host time the run took, from the start of option handling; the emulated time is `clock.emulated_seconds` |
 | `outcome.detail` | Where and why a run stopped, else `null`; see below |
-| `config` | The effective configuration, after the command line, config files and defaults are merged: `program`, `cpu`, `fpu`, `jit`, `ram_size`, `stack_size`, `memory_map` (each region's `kind`, `base` and `size`), `clock_mhz`, `ppc_clock_mhz` (`null` unless given), `cache`, `mem_wait` (the cost of all memory in clocks, and `regions`: for each class given its own cost, `read_clocks`, `write_clocks` and `cached`, which says whether they are per line or, when false, per access), `sanitize` (`enabled`, `uninit`, `low_memory`, `wild`), `stack_report`, `timeout_seconds`, `max_instructions`, `date`, `workbench`, `shell`, `gdbserver`. `null` for a run refused before it had one |
+| `config` | The effective configuration, after the command line, config files and defaults are merged: `program`, `cpu`, `fpu`, `jit`, `ram_size`, `stack_size`, `memory_map` (each region's `kind`, `base` and `size`), `clock_mhz`, `ppc_clock_mhz` and `ppc_switch_cost_us` (`null` unless given), `cache`, `mem_wait` (the cost of all memory in clocks, and `regions`: for each class given its own cost, `read_clocks`, `write_clocks` and `cached`, which says whether they are per line or, when false, per access), `sanitize` (`enabled`, `uninit`, `low_memory`, `wild`), `stack_report`, `timeout_seconds`, `max_instructions`, `date`, `workbench`, `shell`, `gdbserver`. `null` for a run refused before it had one |
 | `sanitizer` | `null` without [`--sanitize`](#-sanitize); see below |
 | `stack` | `null` without `--stack-report`, else a list of the regions: `lower`, `task`, `bytes_used`, `bytes_total`, `powerpc` (whether it is a PowerPC stack) (an empty list when no library call was ever dispatched) |
-| `clock` | `null` without [`--clock-mhz`](#-clock-mhz-n), else `cycles`, `clock_hz`, `emulated_seconds`, `instructions`, `bus_reads`, `bus_writes`, `mem_timing` (the [`--mem-wait`](#-mem-wait-spec) cache figures: `data_reads`, `line_fills`, `line_hits`, `writes`, `dirty_line_writebacks`; `null` when there was nothing to report), `native_calls` (`total`, `copy_mem_bytes`, and `by_function`: each `function` with its `calls`) and `powerpc` (the PowerPC's own `cycles`, `clock_hz`, `emulated_seconds` and `instructions`; `null` without `--ppc`). `cycles` and `emulated_seconds` have the PowerPC's time in them |
-| `powerpc` | `null` without [`--ppc-report`](#-ppc-report), else `run_ppc` and `run_68k` (the number of calls) and `by_place`, the most frequent first: each with `function` (`RunPPC` or `Run68K`), `calls`, `pc` and `location` (where the call is), `target` and `target_location` (what it runs; a location is `null` if it has no name), and `paths`, the ways there (at most 256), the most frequent first: each with `calls` and `from`, the calls that led there, innermost first, each with `pc` and `location` |
+| `clock` | `null` without [`--clock-mhz`](#-clock-mhz-n), else `cycles`, `clock_hz`, `emulated_seconds`, `instructions`, `bus_reads`, `bus_writes`, `mem_timing` (the [`--mem-wait`](#-mem-wait-spec) cache figures: `data_reads`, `line_fills`, `line_hits`, `writes`, `dirty_line_writebacks`; `null` when there was nothing to report), `native_calls` (`total`, `copy_mem_bytes`, and `by_function`: each `function` with its `calls`) and `powerpc` (the PowerPC's own `cycles`, `clock_hz`, `emulated_seconds` and `instructions`; `null` without `--ppc`). `cycles` and `emulated_seconds` have the PowerPC's time in them, and that of `switches`: with [`--ppc-switch-cost`](#-ppc-switch-cost-cost), how many `calls` there were between the processors, `us_each` and the `seconds` they took, else `null` |
+| `powerpc` | `null` without [`--ppc-report`](#-ppc-report), else `run_ppc` and `run_68k` (the number of calls), `switches` (as in `clock`, but what they would take without `--clock-mhz`) and `by_place`, the most frequent first: each with `function` (`RunPPC` or `Run68K`), `calls`, `pc` and `location` (where the call is), `target` and `target_location` (what it runs; a location is `null` if it has no name), and `paths`, the ways there (at most 256), the most frequent first: each with `calls` and `from`, the calls that led there, innermost first, each with `pc` and `location` |
 | `audio` | `null` without [`--audio`](#-audio), [`--audio-wav`](#-audio-wav-file) or [`--audio-stems`](#-audio-stems-dir), else `sink` (`wav`, `host` or `wav+host`), `file` (`null` without `--audio-wav`), `stems_dir` (`null` without `--audio-stems`), `rate`, `passes`, `frames`, `skipped_passes`, `late_passes`, `format_errors`, `underruns`, `underrun_frames`, `overruns`, `overrun_frames` (all 0 for a file) and `error` (the sink's failure, else `null`) |
 
 `outcome.reason` is one of:

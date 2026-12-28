@@ -58,7 +58,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::Write;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::backend::{TRAP_TABLE_BASE, TRAP_TABLE_END};
 use crate::bsdsocket::BsdSocketState;
@@ -3578,7 +3578,8 @@ pub struct PowerPcWork {
     /// The rate of that clock.
     pub hz: f64,
     pub instructions: u64,
-    /// The same time in the 68k's cycles.
+    /// The same time in the 68k's cycles, and that of the switches with it
+    /// ([`Runtime::powerpc_switch_cost`]).
     pub cycles_68k: u64,
 }
 
@@ -6341,6 +6342,17 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// (`--ppc-clock-mhz`).
     pub fn set_powerpc_clock(&mut self, hz: f64) {
         self.timers.clock().set_powerpc_hz(hz);
+    }
+
+    /// Has each call from one processor to the other take `each`
+    /// (`--ppc-switch-cost`). It is only counted without `--clock-mhz`.
+    pub fn set_powerpc_switch_cost(&mut self, each: Duration) {
+        self.ppc.switch_cost = Some(crate::ppcrun::SwitchCost { each, count: 0 });
+    }
+
+    /// What those calls have taken, or `None` if they cost nothing.
+    pub fn powerpc_switch_cost(&self) -> Option<crate::ppcrun::SwitchCost> {
+        self.ppc.switch_cost
     }
 
     /// Instructions retired, and guest-CPU bus reads and writes, over the
