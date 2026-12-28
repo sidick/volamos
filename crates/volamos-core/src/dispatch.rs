@@ -3583,7 +3583,8 @@ pub struct PowerPcSwitch {
     pub count: u64,
     /// The ways the program got there, the most frequent first, and how often:
     /// the addresses of the calls, innermost first. Not all of them if the
-    /// stack doesn't say, and none for a `RunPPC`.
+    /// stack doesn't say, and none for a `RunPPC`. Of a place with very many
+    /// ways, only the first 256 are there.
     pub paths: Vec<(Vec<u32>, u64)>,
 }
 
@@ -4960,16 +4961,13 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// Each is two switches between the processors, there and back, which
     /// cost nothing here but a lot on a PowerPC card.
     pub fn powerpc_switches(&self) -> Option<Vec<PowerPcSwitch>> {
-        let all: Vec<_> = self.ppc.switches()?.iter().collect();
-        // In the order of the map, so those of one place are together.
-        let places = all.chunk_by(|(a, _), (b, _)| a.same_place(b));
-        let mut switches: Vec<_> = places
-            .map(|place| {
-                let (switch, _) = place[0];
-                let mut paths: Vec<_> = place
-                    .iter()
-                    .map(|(switch, count)| (switch.callers.clone(), **count))
-                    .collect();
+        let mut switches: Vec<_> = self
+            .ppc
+            .switches()?
+            .iter()
+            .map(|(switch, count)| {
+                let paths = count.paths.iter();
+                let mut paths: Vec<_> = paths.map(|(calls, &n)| (calls.clone(), n)).collect();
                 paths.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
                 PowerPcSwitch {
                     call: switch.call,
@@ -4980,7 +4978,7 @@ impl<C: Cpu + 'static> Runtime<C> {
                         (Some(library), lvo) => Some(format!("{library}({lvo})")),
                         (None, lvo) => self.table.describe_function(switch.code, lvo),
                     },
-                    count: paths.iter().map(|&(_, count)| count).sum(),
+                    count: count.calls,
                     paths,
                 }
             })

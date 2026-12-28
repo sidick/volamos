@@ -361,37 +361,44 @@ impl PpcTask {
     }
 
     /// The addresses of the calls that led to the function that is running,
-    /// innermost first, without its own to the library. It must have saved its
-    /// return address, as any function does that calls another.
+    /// innermost first, without its own to the library.
     ///
-    /// Both calling conventions keep the address of the caller's frame at
-    /// `r1`. The return address is in that frame, at 4 for gcc's programs
-    /// (System V's) and at 8 for those of the other compilers and the
-    /// libraries (PowerOpen's, which has the condition register at 4): the one
-    /// that follows a call is it. Ends at a frame with neither, so also in code
-    /// that uses `r1` in another way.
-    fn callers(&self, mem: &dyn AddressSpace) -> Vec<u32> {
+    /// All calling conventions keep the address of the caller's frame at `r1`,
+    /// and the return address is at a place in that frame which the function's
+    /// code tells: see [`CallSite`]. It ends where that doesn't say, rather than
+    /// guess: what is in the other places may be from an earlier call.
+    fn callers(&self, mem: &dyn AddressSpace, sites: &mut BTreeMap<u32, CallSite>) -> Vec<u32> {
         let mut callers = Vec::new();
         let mut sp = self.cpu.state.gpr[1];
+        let mut return_addr = self.cpu.state.lr;
         let Some(end) = self.stack_at(sp).map(|stack| stack.block.end) else {
             return callers;
         };
-        if mem.is_mapped(sp, 4) {
-            let frame = peek_u32(mem, sp);
-            let size = frame.wrapping_sub(sp);
-            if has_a_frame_of_its_own(mem, self.cpu.state.lr, size) {
-                sp = frame;
-            }
-        }
-        while callers.len() < MAX_CALLERS && mem.is_mapped(sp, 4) {
-            let frame = peek_u32(mem, sp);
-            if frame <= sp || frame > end.saturating_sub(12) {
-                break;
-            }
-            let saved = [4, 8].map(|offset| peek_u32(mem, frame + offset));
-            let Some(return_addr) = saved.into_iter().find(|&a| is_return_address(mem, a)) else {
+        let caller_frame = |sp: u32| {
+            let frame = mem.is_mapped(sp, 4).then(|| peek_u32(mem, sp))?;
+            (frame > sp && frame <= end.saturating_sub(12)).then_some(frame)
+        };
+        while callers.len() < MAX_CALLERS {
+            let site = *sites
+                .entry(return_addr)
+                .or_insert_with(|| CallSite::of(mem, return_addr));
+            let Some(mut frame) = caller_frame(sp) else {
                 break;
             };
+            if site.extra_frame == Some(frame - sp) {
+                match caller_frame(frame) {
+                    Some(next) => frame = next,
+                    None => break,
+                }
+            }
+            let Some(saved_at) = site.saved_at else {
+                break;
+            };
+            return_addr = peek_u32(mem, frame + saved_at);
+            // Not one of the runtime's, which the outermost function returns to.
+            if !is_return_address(mem, return_addr) {
+                break;
+            }
             callers.push(return_addr - 4);
             sp = frame;
         }
@@ -448,19 +455,28 @@ pub(crate) struct Switch {
     /// The library's name, if it was loaded from disk: it may be gone by the
     /// time of the report, and another at its address.
     pub library: Option<String>,
-    /// The calls that led there, innermost first: see [`PpcTask::callers`].
-    /// The last field, so that those of one place are next to each other.
-    /// None for a `RunPPC`: 68k code has no chain of stack frames.
-    pub callers: Vec<u32>,
 }
 
-impl Switch {
-    /// Whether the two differ only in how the program got there.
-    pub fn same_place(&self, other: &Self) -> bool {
-        let place = |s: &Self| (s.call, s.caller, s.code, s.offset);
-        place(self) == place(other) && self.library == other.library
-    }
+/// How often a [`Switch`] was made.
+#[derive(Default)]
+pub(crate) struct SwitchCount {
+    pub calls: u64,
+    /// By the calls that led there, innermost first: see [`PpcTask::callers`].
+    /// None for a `RunPPC`, as 68k code has no chain of stack frames. Not more
+    /// than [`MAX_PATHS`]: a recursive function can have millions.
+    pub paths: BTreeMap<Vec<u32>, u64>,
 }
+
+/// What `--ppc-report` counts.
+#[derive(Default)]
+struct Switches {
+    counts: BTreeMap<Switch, SwitchCount>,
+    /// By return address.
+    sites: BTreeMap<u32, CallSite>,
+}
+
+/// The most paths kept for a [`Switch`]: the first ones.
+const MAX_PATHS: usize = 256;
 
 /// The most calls [`PpcTask::callers`] goes back.
 const MAX_CALLERS: usize = 32;
@@ -482,44 +498,96 @@ fn is_return_address(mem: &dyn AddressSpace, return_addr: u32) -> bool {
         }
 }
 
-/// Whether the code that makes the call returning to `return_addr` has put a
-/// frame of `size` bytes on the stack for that call alone. gcc does for one to
-/// a WarpOS library, whose convention isn't that of the program:
-///
-/// ```text
-/// stwu  r1,-320(r1)
-/// mfcr  r12
-/// stw   r12,124(r1)
-/// mflr  r12
-/// stw   r12,128(r1)
-/// mtlr  r31
-/// blrl
-/// ```
-///
-/// It is told from a function's own by where the link register goes: a function
-/// saves it in its caller's frame, so above `size`, and this in the new one.
-fn has_a_frame_of_its_own(mem: &dyn AddressSpace, return_addr: u32, size: u32) -> bool {
-    /// From the call back to the `stwu`: the arguments may be set in between.
-    const FAR: u32 = 24;
-    let start = return_addr.wrapping_sub(4 * FAR);
-    if !mem.is_mapped(start, 4 * FAR) {
-        return false;
+/// What the code before a return address says about the stack frames there.
+#[derive(Clone, Copy)]
+struct CallSite {
+    /// The size of a frame made for that call alone. gcc does for one to a
+    /// WarpOS library, whose convention isn't that of the program:
+    ///
+    /// ```text
+    /// stwu  r1,-320(r1)
+    /// mfcr  r12
+    /// stw   r12,124(r1)
+    /// mflr  r12
+    /// stw   r12,128(r1)
+    /// mtlr  r31
+    /// blrl
+    /// ```
+    extra_frame: Option<u32>,
+    /// Where in its caller's frame the function has saved its return address:
+    /// at 4 in gcc's programs (System V's convention), and at 8 in those of
+    /// the other compilers and in libraries (PowerOpen's).
+    saved_at: Option<u32>,
+}
+
+impl CallSite {
+    /// Looks back from `return_addr` for the places that save the link register
+    /// on the stack: `mflr rX`, and `stw rX,d(r1)`. The nearest one is the
+    /// function's own, or first that of the extra frame, which is told from it
+    /// by being in the new frame, not the caller's.
+    fn of(mem: &dyn AddressSpace, return_addr: u32) -> Self {
+        /// How long a function can be, in bytes.
+        const FAR: u32 = 0x1_0000;
+        /// From an extra frame's `stwu` to the call, in instructions.
+        const NEAR: u32 = 24;
+        let mut site = Self {
+            extra_frame: None,
+            saved_at: None,
+        };
+        for back in 1..=FAR / 4 {
+            let at = return_addr.wrapping_sub(4 * back);
+            if !at.is_multiple_of(4) || !mem.is_mapped(at, 4) {
+                break;
+            }
+            if peek_u32(mem, at) & !0x03E0_0000 != 0x7C08_02A6 {
+                continue;
+            }
+            match saved_link_register(mem, at, return_addr) {
+                Some((offset, None)) if matches!(offset, 4 | 8) => {
+                    site.saved_at = Some(offset);
+                    break;
+                }
+                Some((offset, Some(size))) if offset >= size => {
+                    let above = offset - size;
+                    site.saved_at = matches!(above, 4 | 8).then_some(above);
+                    break;
+                }
+                Some((_, Some(size))) if back <= NEAR && site.extra_frame.is_none() => {
+                    site.extra_frame = Some(size);
+                }
+                _ => {}
+            }
+        }
+        site
     }
-    let code: Vec<u32> = (0..FAR).map(|i| peek_u32(mem, start + 4 * i)).collect();
-    let stwu = 0x9421_0000 | size.wrapping_neg() & 0xFFFF;
-    let Some(at) = code.iter().rposition(|&insn| insn == stwu) else {
-        return false;
-    };
-    let code = &code[at..];
-    code.iter().enumerate().any(|(i, &insn)| {
-        // `mflr rX`, and after it `stw rX,d(r1)`.
-        let register = insn & 0x03E0_0000;
-        insn & !0x03E0_0000 == 0x7C08_02A6
-            && code[i + 1..]
-                .iter()
-                .find(|&&insn| insn & 0xFFFF_0000 == 0x9001_0000 | register)
-                .is_some_and(|&insn| insn & 0xFFFF < size)
-    })
+}
+
+/// Where the code after the `mflr` at `at` stores what that got: the offset
+/// from `r1`, and the size of the frame if one has been made before that.
+fn saved_link_register(mem: &dyn AddressSpace, at: u32, end: u32) -> Option<(u32, Option<u32>)> {
+    /// In instructions: a prologue saves other registers in between.
+    const NEAR: u32 = 32;
+    const BLR: u32 = 0x4E80_0020;
+    let register = peek_u32(mem, at) & 0x03E0_0000;
+    let store = (at + 4..end)
+        .step_by(4)
+        .take(NEAR as usize)
+        .find(|&at| peek_u32(mem, at) & 0xFFFF_0000 == 0x9001_0000 | register)?;
+    let mut size = None;
+    for back in 1..=2 * NEAR {
+        let at = store.wrapping_sub(4 * back);
+        let insn = mem.is_mapped(at, 4).then(|| peek_u32(mem, at));
+        match insn {
+            // The function before.
+            None | Some(BLR) => break,
+            Some(insn) if insn & 0xFFFF_8000 == 0x9421_8000 => {
+                size = Some(0x1_0000 - (insn & 0xFFFF));
+                break;
+            }
+            _ => {}
+        }
+    }
+    Some((peek_u32(mem, store) & 0xFFFF, size))
 }
 
 /// Reads without the sanitizer seeing it.
@@ -548,12 +616,15 @@ fn count_switch<C: Cpu>(
     caller: u32,
     (code, offset): (u32, u32),
 ) {
-    if ctx.ppc.switches.is_none() {
+    let Some(mut switches) = ctx.ppc.switches.take() else {
         return;
-    }
+    };
     let callers = match call {
         SwitchCall::RunPpc => Vec::new(),
-        SwitchCall::Run68k => ctx.ppc.pair(ctx.current_task).callers(ctx.mem),
+        SwitchCall::Run68k => {
+            let pair = ctx.ppc.pair(ctx.current_task);
+            pair.callers(ctx.mem, &mut switches.sites)
+        }
     };
     let library = match offset {
         0 => None,
@@ -565,11 +636,13 @@ fn count_switch<C: Cpu>(
         code,
         offset,
         library,
-        callers,
     };
-    if let Some(switches) = &mut ctx.ppc.switches {
-        *switches.entry(switch).or_default() += 1;
+    let count = switches.counts.entry(switch).or_default();
+    count.calls += 1;
+    if count.paths.len() < MAX_PATHS || count.paths.contains_key(&callers) {
+        *count.paths.entry(callers).or_default() += 1;
     }
+    ctx.ppc.switches = Some(switches);
 }
 
 /// Everything the runtime has about the PowerPC. Always there; without
@@ -602,7 +675,7 @@ pub struct PpcRuntime {
     last_snoop: u32,
     /// For `--ppc-report`, how often each place has called the other
     /// processor. `None`: not asked for.
-    switches: Option<BTreeMap<Switch, u64>>,
+    switches: Option<Switches>,
 }
 
 impl Default for PpcRuntime {
@@ -661,8 +734,8 @@ impl PpcRuntime {
     }
 
     /// Each place that has called the other processor, and how often.
-    pub(crate) fn switches(&self) -> Option<&BTreeMap<Switch, u64>> {
-        self.switches.as_ref()
+    pub(crate) fn switches(&self) -> Option<&BTreeMap<Switch, SwitchCount>> {
+        self.switches.as_ref().map(|switches| &switches.counts)
     }
 
     /// Whether `task` is in PowerPC code.
@@ -2426,22 +2499,57 @@ mod tests {
         );
     }
 
-    /// `RunPPC` of a function that calls another twice, that one a third, and
-    /// that `inner`, between `enter` and `leave`, which each of them has.
-    /// Returns the paths to the one place that calls the 68k, as offsets of
-    /// the calls.
-    fn paths(enter: &[u32], leave: &[u32], inner: &[u32]) -> Vec<(Vec<u32>, u64)> {
-        const MIDDLE: u32 = 0x80;
-        const INNER: u32 = 0x100;
-        let bl = |from: u32, to: u32| 18 << 26 | (to.wrapping_sub(from) & 0x03FF_FFFC) | 1;
-        let first = 4 * enter.len() as u32;
+    /// The start and the end of a function that calls others.
+    #[derive(Clone)]
+    struct Frame(Vec<u32>, Vec<u32>);
+
+    fn power_open() -> Frame {
+        Frame(PROLOGUE().to_vec(), EPILOGUE().to_vec())
+    }
+    /// As gcc's programs have.
+    fn system_v() -> Frame {
+        Frame(
+            vec![mflr(0), stwu(1, -64, 1), stw(0, 68, 1)],
+            vec![lwz(0, 68, 1), addi(1, 1, 64), mtlr(0), BLR],
+        )
+    }
+    /// The frame that gcc makes for a call to a library.
+    fn for_a_library() -> Frame {
+        Frame(
+            vec![stwu(1, -320, 1), mflr(12), stw(12, 128, 1)],
+            vec![addi(1, 1, 320)],
+        )
+    }
+    /// `frame`, with `value` left at `offset` from `r1` by an earlier call.
+    fn with_left_over(mut frame: Frame, offset: i32, value: u32) -> Frame {
+        frame.0.extend(load(12, value));
+        frame.0.push(stw(12, offset, 1));
+        frame
+    }
+    fn inside(outer: Frame, inner: Frame) -> Frame {
+        Frame([outer.0, inner.0].concat(), [inner.1, outer.1].concat())
+    }
+
+    /// Where the second and the third function of [`paths`] are.
+    const MIDDLE: u32 = 0x100;
+    const INNER: u32 = 0x200;
+
+    /// `RunPPC` of a function that calls another `calls` times, that one a
+    /// third as often, and that the 68k. Returns how often it did, and the
+    /// paths there, as offsets of the calls.
+    fn paths(frames: [Frame; 3], calls: u32) -> (u64, Vec<(Vec<u32>, u64)>) {
         let words = [run_ppc(ARGS), vec![RTS]].concat();
+        let [outer, middle, inner] = frames;
         let mut rt = runtime(&words, |mem| {
-            let calls = [bl(first, MIDDLE), bl(first + 4, MIDDLE)];
-            longs(mem, CODE_PPC, &[enter, &calls, leave].concat());
-            let calls = [bl(MIDDLE + first, INNER)];
-            longs(mem, CODE_PPC + MIDDLE, &[enter, &calls, leave].concat());
-            longs(mem, CODE_PPC + INNER, &[enter, inner, leave].concat());
+            for (at, frame, to) in [(0, outer, MIDDLE), (MIDDLE, middle, INNER)] {
+                let first = at + 4 * frame.0.len() as u32;
+                let calls = (0..calls).map(|n| 18 << 26 | (to - first - 4 * n) | 1);
+                let code = [frame.0, calls.collect(), frame.1].concat();
+                assert!(code.len() <= 0x40);
+                longs(mem, CODE_PPC + at, &code);
+            }
+            let code = [inner.0, run_68k(SECOND_ARGS), inner.1].concat();
+            longs(mem, CODE_PPC + INNER, &code);
             longs(mem, ARGS, &[CODE_PPC]);
             longs(mem, SECOND_ARGS, &[SECOND_68K]);
             words_68k(mem, SECOND_68K, &[RTS]);
@@ -2451,42 +2559,57 @@ mod tests {
         let mut switches = rt.powerpc_switches().unwrap();
         switches.retain(|switch| switch.call == SwitchCall::Run68k);
         assert_eq!(switches.len(), 1, "one place: {switches:?}");
-        assert_eq!(switches[0].count, 2);
+        let switch = switches.remove(0);
         let offsets = |calls: Vec<u32>| calls.iter().map(|call| call - CODE_PPC).collect();
-        let paths = switches.remove(0).paths.into_iter();
-        paths.map(|(calls, n)| (offsets(calls), n)).collect()
+        let paths = switch.paths.into_iter();
+        (
+            switch.count,
+            paths.map(|(calls, n)| (offsets(calls), n)).collect(),
+        )
     }
-
-    /// As gcc's programs do.
-    const SYSTEM_V_ENTER: fn() -> [u32; 3] = || [mflr(0), stwu(1, -64, 1), stw(0, 68, 1)];
-    const SYSTEM_V_LEAVE: fn() -> [u32; 4] = || [lwz(0, 68, 1), addi(1, 1, 64), mtlr(0), BLR];
 
     #[test]
     fn a_switch_has_the_calls_that_led_to_it() {
-        let expected = [(vec![0x8C, 0xC], 1), (vec![0x8C, 0x10], 1)];
-        let call = run_68k(SECOND_ARGS);
-        assert_eq!(paths(&PROLOGUE(), &EPILOGUE(), &call), expected);
-        assert_eq!(paths(&SYSTEM_V_ENTER(), &SYSTEM_V_LEAVE(), &call), expected);
+        for frame in [power_open(), system_v()] {
+            let paths = paths([frame.clone(), frame.clone(), frame], 1);
+            assert_eq!(paths, (1, vec![(vec![MIDDLE + 0xC, 0xC], 1)]));
+        }
     }
 
-    /// The frame that gcc makes for a call to a WarpOS library is no function's.
-    /// Where a caller's address would be there is one from an earlier call: that
-    /// of the function itself.
+    /// A return address from an earlier call is where the other convention
+    /// has it, or where a library's function would, in every frame.
+    #[test]
+    fn a_left_over_return_address_is_no_caller() {
+        // Behind the call that the function in the middle makes.
+        let stale = CODE_PPC + MIDDLE + 0x1C;
+        for frame in [
+            with_left_over(power_open(), 4, stale),
+            with_left_over(system_v(), 8, stale),
+        ] {
+            let paths = paths([frame.clone(), frame.clone(), frame], 1);
+            assert_eq!(paths, (1, vec![(vec![MIDDLE + 0x18, 0x18], 1)]));
+        }
+    }
+
+    /// Whether it is for the call to the 68k, or for one to a library's
+    /// function that makes that.
     #[test]
     fn gccs_frame_for_a_library_call_is_no_caller() {
-        let inner = [
-            // What `bl` and the function it calls leave: the address after it.
-            &[18 << 26 | 4 | 1, mflr(12), stw(12, 4, 1)][..],
-            &load(4, SECOND_ARGS),
-            &[stwu(1, -320, 1), mflr(12), stw(12, 128, 1)],
-            &call_ppc(-300),
-            &[addi(1, 1, 320)],
-        ]
-        .concat();
-        assert_eq!(
-            paths(&SYSTEM_V_ENTER(), &SYSTEM_V_LEAVE(), &inner),
-            [(vec![0x8C, 0xC], 1), (vec![0x8C, 0x10], 1)]
-        );
+        let stale = CODE_PPC + MIDDLE + 0x28;
+        let calls_a_library = || {
+            let function = with_left_over(system_v(), 4, stale);
+            inside(function, for_a_library())
+        };
+        let found = paths([system_v(), system_v(), calls_a_library()], 1);
+        assert_eq!(found, (1, vec![(vec![MIDDLE + 0xC, 0xC], 1)]));
+        let found = paths([system_v(), calls_a_library(), power_open()], 1);
+        assert_eq!(found, (1, vec![(vec![MIDDLE + 0x24, 0xC], 1)]));
+    }
+
+    #[test]
+    fn a_place_keeps_a_limited_number_of_paths() {
+        let (count, paths) = paths([power_open(), power_open(), power_open()], 17);
+        assert_eq!((count, paths.len()), (17 * 17, MAX_PATHS));
     }
 
     /// The library is closed and expunged, and another loaded where it was.
