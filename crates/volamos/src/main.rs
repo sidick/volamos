@@ -2256,13 +2256,14 @@ fn parse_ppc_clock_mhz(s: &str) -> Result<f64, String> {
 /// - `bppc`: `measureconwos`'s readme, 10,000 in about 7.5 s on a 603e at
 ///   175 MHz and a 68040 at 25.
 /// - `pci`: "350-600us", from memory.
-/// - `pistorm`: `measureconwos` on a PiStorm with Emu68, 0.797694 s for the
-///   65,536 calls it makes when asked for 65,535.
+/// - `pistorm`: `measureconwos` on a PiStorm with Emu68, its Raspberry Pi at
+///   1800 MHz: 0.581741, 0.589565 and 0.578527 s for the 65,536 calls it
+///   makes when asked for 65,535. Before that clock was enabled, 0.797694 s.
 const PPC_SWITCH_COSTS: [(&str, f64); 4] = [
     ("csppc", 475.0),
     ("bppc", 750.0),
     ("pci", 475.0),
-    ("pistorm", 12.0),
+    ("pistorm", 9.0),
 ];
 
 /// The most `--ppc-switch-cost` takes: a second.
@@ -8717,7 +8718,7 @@ mod tests {
     fn a_switch_cost_is_a_time_or_a_machine() {
         assert_eq!(parse_ppc_switch_cost("12.5"), Ok(12.5));
         assert_eq!(parse_ppc_switch_cost("CSPPC"), Ok(475.0));
-        assert_eq!(parse_ppc_switch_cost("pistorm"), Ok(12.0));
+        assert_eq!(parse_ppc_switch_cost("pistorm"), Ok(9.0));
         for bad in ["0", "-1", "nan", "inf", "2e6", "cyberstorm"] {
             let message = parse_ppc_switch_cost(bad).expect_err(bad);
             assert!(message.contains("csppc, bppc, pci, pistorm"), "{message}");
