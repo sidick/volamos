@@ -109,21 +109,32 @@ impl Resolver {
     }
 
     /// The start of the function `addr` is in: the greatest boundary at or
-    /// below it, in the same hunk; or the hunk's start. Outside the hunks, in
-    /// a library loaded from disk, say, a boundary with none in between.
+    /// below it, in the same hunk; or the hunk's start.
     pub fn function_start(&self, addr: u32) -> u32 {
-        let i = self.boundaries.partition_point(|&b| b <= addr);
         let Some((_, hunk)) = self.hunk_of(addr) else {
-            let boundary = i.checked_sub(1).map(|i| self.boundaries[i]);
-            let between = |b: u32| self.hunks.iter().any(|h| (b..=addr).contains(&h.base));
-            return boundary
-                .filter(|&b| self.hunk_of(b).is_none() && !between(b))
-                .unwrap_or(addr);
+            return addr;
         };
+        let i = self.boundaries.partition_point(|&b| b <= addr);
         match i.checked_sub(1).map(|i| self.boundaries[i]) {
             Some(b) if b >= hunk.base => b,
             _ => hunk.base,
         }
+    }
+
+    /// The same for PowerPC code. If it is outside the hunks, as all of a
+    /// PowerUP program is, what was called last before `addr` and not far from
+    /// it. The 68k's isn't taken for that: a disk library's functions are
+    /// called at their vectors, which are not where the code is.
+    fn powerpc_function_start(&self, addr: u32) -> u32 {
+        const FAR: u32 = 0x4000;
+        if self.hunk_of(addr).is_some() {
+            return self.function_start(addr);
+        }
+        let i = self.boundaries.partition_point(|&b| b <= addr);
+        let before = i.checked_sub(1).map(|i| self.boundaries[i]);
+        before
+            .filter(|&b| addr - b < FAR && self.hunk_of(b).is_none())
+            .unwrap_or(addr)
     }
 
     /// The name of the function that starts at `start`.
@@ -217,10 +228,14 @@ fn analyse(costs: &Costs, root: Option<u32>, cycles: bool, resolver: &Resolver) 
         cycles,
         powerpc: root.is_none(),
     };
+    let function_start = |addr| match events.powerpc {
+        true => resolver.powerpc_function_start(addr),
+        false => resolver.function_start(addr),
+    };
     let mut rows: BTreeMap<u32, Row> = BTreeMap::new();
     let mut own = SelfCosts::new();
     for (&pc, &cost) in costs.by_pc() {
-        let start = resolver.function_start(pc);
+        let start = function_start(pc);
         let row = rows.entry(start).or_default();
         row.own.instructions += cost.instructions;
         row.own.cycles += cost.cycles;
@@ -233,7 +248,7 @@ fn analyse(costs: &Costs, root: Option<u32>, cycles: bool, resolver: &Resolver) 
         entry.cycles += cost.cycles;
     }
     for (&entry, function) in costs.functions() {
-        let start = resolver.function_start(entry);
+        let start = function_start(entry);
         let row = rows.entry(start).or_default();
         row.calls += function.calls;
         row.inclusive.instructions += function.inclusive.instructions;
@@ -250,8 +265,8 @@ fn analyse(costs: &Costs, root: Option<u32>, cycles: bool, resolver: &Resolver) 
     let mut edges: BTreeMap<(u32, u32, u32), volamos_core::profile::Edge> = BTreeMap::new();
     for (&(caller, site, callee), edge) in costs.edges() {
         let key = (
-            resolver.function_start(caller),
-            resolver.function_start(callee),
+            function_start(caller),
+            function_start(callee),
             resolver.line(site).map_or(0, |(_, line)| line),
         );
         let merged = edges.entry(key).or_default();
@@ -528,15 +543,16 @@ mod tests {
     }
 
     #[test]
-    fn code_outside_the_program_is_in_the_function_called_before_it() {
+    fn powerpc_code_outside_the_program_is_in_the_function_called_before_it() {
         let resolver = resolver(&[0x1000, 0x2010, 0x3000]);
-        assert_eq!(resolver.function_start(0x1040), 0x1000);
-        assert_eq!(resolver.function_start(0x2004), 0x2000);
-        assert_eq!(resolver.function_start(0x3000), 0x3000);
-        assert_eq!(resolver.function_start(0x3040), 0x3000);
-        // Nothing known of these but where the program is.
-        assert_eq!(resolver.function_start(0x0800), 0x0800);
-        assert_eq!(resolver.function_start(0x2200), 0x2200);
+        assert_eq!(resolver.powerpc_function_start(0x1040), 0x1000);
+        assert_eq!(resolver.powerpc_function_start(0x2004), 0x2000);
+        assert_eq!(resolver.powerpc_function_start(0x3040), 0x3000);
+        // Nothing before, only the program, and too far.
+        assert_eq!(resolver.powerpc_function_start(0x0800), 0x0800);
+        assert_eq!(resolver.powerpc_function_start(0x2200), 0x2200);
+        assert_eq!(resolver.powerpc_function_start(0x9000), 0x9000);
+        assert_eq!(resolver.function_start(0x1040), 0x1040);
     }
 
     /// With `--clock-mhz`, PowerPC code can be too short to take a cycle.
