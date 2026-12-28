@@ -328,7 +328,7 @@ impl PpcState {
 
     /// Executes `insn`, which is an `op`, and moves `pc` on. On `Err` no
     /// register has changed.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn execute<B: Bus>(&mut self, bus: &mut B, op: Op, insn: Insn) -> Result<(), Stop> {
         let (d, a, b) = (insn.d(), insn.a(), insn.b());
         let (ra, rb) = (self.gpr[a], self.gpr[b]);

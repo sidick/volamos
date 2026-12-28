@@ -42,8 +42,10 @@
 mod decode;
 mod exec;
 mod fpu;
+mod timing;
 
 pub use decode::{Insn, Op, decode};
+pub use timing::Timing;
 
 use std::ops::Range;
 
@@ -87,6 +89,13 @@ pub trait Bus {
     /// The time base, which `mftb` reads the halves of. How fast it counts is
     /// the system's affair (PEM 2.2).
     fn time_base(&mut self) -> u64;
+
+    /// `cycles` more have gone by, if they are counted ([`Ppc::timing`]).
+    /// Called before anything reads the time base, and when [`Ppc::run`]
+    /// returns.
+    fn elapsed(&mut self, cycles: u64) {
+        let _ = cycles;
+    }
 }
 
 /// The registers a user-mode program has.
@@ -164,11 +173,31 @@ pub enum Stop {
     Unsupported(Op, Insn),
 }
 
+/// What follows a program instruction by instruction.
+trait Watch {
+    type Seen;
+    /// `insn`, an `op`, is about to be executed in `state`.
+    fn before<B: Bus>(&mut self, bus: &mut B, state: &PpcState, op: Op, insn: Insn) -> Self::Seen;
+    /// It has been, with `state` the result.
+    fn after(&mut self, seen: Self::Seen, state: &PpcState);
+}
+
+/// Nothing does.
+impl Watch for () {
+    type Seen = ();
+    #[inline(always)]
+    fn before<B: Bus>(&mut self, _: &mut B, _: &PpcState, _: Op, _: Insn) {}
+    #[inline(always)]
+    fn after(&mut self, (): (), _: &PpcState) {}
+}
+
 /// The processor: its registers and where the caller's functions are.
 #[derive(Debug, Default, Clone)]
 pub struct Ppc {
     /// The registers. Free to change between runs.
     pub state: PpcState,
+    /// Counts the cycles, if there. It takes time to.
+    pub timing: Option<Box<Timing>>,
     stubs: Range<u32>,
 }
 
@@ -182,6 +211,22 @@ impl Ppc {
     /// Runs up to `limit` instructions from [`PpcState::pc`]. Returns why it
     /// stopped and how many it executed.
     pub fn run<B: Bus>(&mut self, bus: &mut B, limit: u64) -> (Stop, u64) {
+        // Taken out for that long, which leaves the loop without it as it is.
+        let Some(mut timing) = self.timing.take() else {
+            return self.run_watched(bus, limit, &mut ());
+        };
+        let end = self.run_watched(bus, limit, &mut *timing);
+        bus.elapsed(timing.take_cycles());
+        self.timing = Some(timing);
+        end
+    }
+
+    fn run_watched<B: Bus, W: Watch>(
+        &mut self,
+        bus: &mut B,
+        limit: u64,
+        watch: &mut W,
+    ) -> (Stop, u64) {
         let mut executed = 0;
         loop {
             // First, so that a run ending in a call reports the call.
@@ -200,9 +245,11 @@ impl Ppc {
             let Some(op) = decode(insn) else {
                 return (Stop::Illegal(insn), executed);
             };
+            let seen = watch.before(bus, &self.state, op, insn);
             if let Err(stop) = self.state.execute(bus, op, insn) {
                 return (stop, executed);
             }
+            watch.after(seen, &self.state);
             executed += 1;
         }
     }

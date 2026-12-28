@@ -3479,6 +3479,11 @@ impl PendingTimers {
         self.clock = clock;
     }
 
+    /// The run's clock.
+    pub(crate) fn clock(&self) -> &crate::runclock::RunClock {
+        &self.clock
+    }
+
     /// Whether the run's clock is the emulated one (`--clock-mhz`).
     pub(crate) fn is_emulated(&self) -> bool {
         self.clock.is_emulated()

@@ -14,7 +14,7 @@ volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target
         [--emu68-debug] [--stack-report] [--ppc-report] [--report-json FILE]
         [--profile FILE] [--coverage FILE] [--geiger-profile FILE [--geiger-rate HZ]]
         [--gdbserver [ADDR:]PORT [--gdbserver-nowait]] [--net[=host|loopback]]
-        [--ppc[=emu68|warpos|off]]
+        [--ppc[=emu68|warpos|off]] [--ppc-clock-mhz N]
         [--workbench] [--shell] [--config FILE|--no-config]
         <program> [args...]
 volamos --completions bash|elvish|fish|powershell|zsh
@@ -1265,6 +1265,53 @@ two enables into `CACR`, so reading it back with `movec` agrees with what
 from earlier volamos versions are higher on such code and are not
 comparable.
 
+## `--ppc-clock-mhz N`
+
+With [`--clock-mhz`](#-clock-mhz-n) and [`--ppc`](#-ppcemu68warposoff), PowerPC
+code takes emulated time too, at a clock rate of its own: `N` MHz, 400 unless
+given. The exit report then has a line for it:
+
+```console
+$ volamos --cpu 68040 --ppc --clock-mhz 25 ./bench
+volamos: 964417 emulated cycles, 0.038577 s at 25 MHz
+volamos: 173 instructions, 429 bus accesses (366 read / 63 write), 2.05 cycles/instr, 2.48 accesses/instr
+volamos: PowerPC: 15425000 cycles, 0.038562 s at 400 MHz, 16628796 instructions, 0.93 cycles/instr (as a 750 with everything in its cache)
+```
+
+The first line is the whole run, with the PowerPC's time in it as the 68k would
+count it. `ReadEClock` on the 68k side, `mftb` on the PowerPC's, and all waiting
+go by that same time, so a program can time parts of itself. The PowerPC's
+cycles are the same at any `N`, and the same in every run.
+
+It is for comparing the code of two compilers, or of two versions of one. The
+cycles are those of a 750 (a G3), after its manual: two instructions in a cycle,
+the time each result takes, units that are busy, serialized instructions, and
+branches folded and predicted. A short loop can take longer if it starts in the
+last word of a 32-byte block, as on the real one. A 603e or 604e has other timings, and `--ppc=warpos`
+doesn't change what is counted.
+
+!!! warning "What the numbers leave out"
+    - **Memory.** Every load, store and instruction fetch is taken to be in the
+      first-level cache. Code that works on much data is far slower on a card.
+    - **Library functions and switches.** `RunPPC` and `Run68K` take no time,
+      and neither do the functions of `powerpc.library`. On a card a switch
+      costs a lot: [`--ppc-report`](#-ppc-report) counts them.
+    - **The two processors at once.** Code started with `PPF_ASYNC` runs in
+      turns with the 68k's, so its time is added and not saved.
+    - **Multiplications.** The manual gives a range and not what decides it. It
+      is assumed to be the size of the second factor, eight bits a cycle.
+    - **PiStorm.** It translates PowerPC code for its ARM processor, and these
+      cycles say nothing about how fast that is.
+
+`GetSysTimePPC` and the 68k's `GetSysTime` and `DateStamp` stay on the host's
+clock, and so do the C and C++ library functions made from them, such as
+`gettimeofday` and `std::chrono`. Don't time with those. A program that sleeps
+until such a clock says so, as gcc's `std::this_thread::sleep_for` does, waits
+many times over, as each wait takes the host no time.
+
+[`--profile`](#-profile-file) still has only the 68k's cycles.
+`GetInfo` reports `N` as the processor's clock. Off by default, and CLI-only.
+
 ## `--cache`
 
 Models a direct-mapped instruction cache, sized by `--cpu` (256 bytes on
@@ -2372,10 +2419,10 @@ something that was not asked for are `null`, never missing.
 | `outcome.guest_exit_code` | What the guest returned, before `97`/`99` replaced it; `null` if it never returned one |
 | `outcome.wall_seconds` | Host time the run took, from the start of option handling; the emulated time is `clock.emulated_seconds` |
 | `outcome.detail` | Where and why a run stopped, else `null`; see below |
-| `config` | The effective configuration, after the command line, config files and defaults are merged: `program`, `cpu`, `fpu`, `jit`, `ram_size`, `stack_size`, `memory_map` (each region's `kind`, `base` and `size`), `clock_mhz`, `cache`, `mem_wait` (the cost of all memory in clocks, and `regions`: for each class given its own cost, `read_clocks`, `write_clocks` and `cached`, which says whether they are per line or, when false, per access), `sanitize` (`enabled`, `uninit`, `low_memory`, `wild`), `stack_report`, `timeout_seconds`, `max_instructions`, `date`, `workbench`, `shell`, `gdbserver`. `null` for a run refused before it had one |
+| `config` | The effective configuration, after the command line, config files and defaults are merged: `program`, `cpu`, `fpu`, `jit`, `ram_size`, `stack_size`, `memory_map` (each region's `kind`, `base` and `size`), `clock_mhz`, `ppc_clock_mhz` (`null` unless given), `cache`, `mem_wait` (the cost of all memory in clocks, and `regions`: for each class given its own cost, `read_clocks`, `write_clocks` and `cached`, which says whether they are per line or, when false, per access), `sanitize` (`enabled`, `uninit`, `low_memory`, `wild`), `stack_report`, `timeout_seconds`, `max_instructions`, `date`, `workbench`, `shell`, `gdbserver`. `null` for a run refused before it had one |
 | `sanitizer` | `null` without [`--sanitize`](#-sanitize); see below |
 | `stack` | `null` without `--stack-report`, else a list of the regions: `lower`, `task`, `bytes_used`, `bytes_total`, `powerpc` (whether it is a PowerPC stack) (an empty list when no library call was ever dispatched) |
-| `clock` | `null` without [`--clock-mhz`](#-clock-mhz-n), else `cycles`, `clock_hz`, `emulated_seconds`, `instructions`, `bus_reads`, `bus_writes`, `mem_timing` (the [`--mem-wait`](#-mem-wait-spec) cache figures: `data_reads`, `line_fills`, `line_hits`, `writes`, `dirty_line_writebacks`; `null` when there was nothing to report) and `native_calls` (`total`, `copy_mem_bytes`, and `by_function`: each `function` with its `calls`) |
+| `clock` | `null` without [`--clock-mhz`](#-clock-mhz-n), else `cycles`, `clock_hz`, `emulated_seconds`, `instructions`, `bus_reads`, `bus_writes`, `mem_timing` (the [`--mem-wait`](#-mem-wait-spec) cache figures: `data_reads`, `line_fills`, `line_hits`, `writes`, `dirty_line_writebacks`; `null` when there was nothing to report), `native_calls` (`total`, `copy_mem_bytes`, and `by_function`: each `function` with its `calls`) and `powerpc` (the PowerPC's own `cycles`, `clock_hz`, `emulated_seconds` and `instructions`; `null` without `--ppc`). `cycles` and `emulated_seconds` have the PowerPC's time in them |
 | `powerpc` | `null` without [`--ppc-report`](#-ppc-report), else `run_ppc` and `run_68k` (the number of calls) and `by_place`, the most frequent first: each with `function` (`RunPPC` or `Run68K`), `calls`, `pc` and `location` (where the call is), `target` and `target_location` (what it runs; a location is `null` if it has no name), and `paths`, the ways there (at most 256), the most frequent first: each with `calls` and `from`, the calls that led there, innermost first, each with `pc` and `location` |
 | `audio` | `null` without [`--audio`](#-audio), [`--audio-wav`](#-audio-wav-file) or [`--audio-stems`](#-audio-stems-dir), else `sink` (`wav`, `host` or `wav+host`), `file` (`null` without `--audio-wav`), `stems_dir` (`null` without `--audio-stems`), `rate`, `passes`, `frames`, `skipped_passes`, `late_passes`, `format_errors`, `underruns`, `underrun_frames`, `overruns`, `overrun_frames` (all 0 for a file) and `error` (the sink's failure, else `null`) |
 
@@ -2985,8 +3032,9 @@ volamos: dsi: unexpected CPU stop at 0x08002bc4: in PowerPC code: it reads from 
 
 The other options and PowerPC code:
 
-- [`--clock-mhz`](#-clock-mhz-n) can't time it: a program that starts some is
-  stopped.
+- [`--clock-mhz`](#-clock-mhz-n) counts its cycles, as a G3 would take them,
+  whichever PowerPC `--ppc` says it is: see
+  [`--ppc-clock-mhz`](#-ppc-clock-mhz-n).
 - [`--sanitize`](#-sanitize) and [`--stack-report`](#-stack-report) cover it
   and its stacks.
 - [`--ppc-report`](#-ppc-report) counts the calls between the two processors.
