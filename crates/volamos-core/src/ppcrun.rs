@@ -105,6 +105,7 @@ use crate::taskswitch::TaskScheduler;
 
 mod checks;
 pub(crate) mod functions;
+mod profile;
 pub(crate) mod tasks;
 
 /// `struct PowerPC` (`powerpc/powerpc.i`), what both calls take and return.
@@ -761,6 +762,8 @@ pub struct PpcRuntime {
     /// For `--ppc-report`, how often each place has called the other
     /// processor. `None`: not asked for.
     switches: Option<Switches>,
+    /// For `--profile`. `None`: not asked for.
+    profile: Option<profile::Profile>,
 }
 
 impl Default for PpcRuntime {
@@ -782,6 +785,7 @@ impl Default for PpcRuntime {
             snoops: Vec::new(),
             last_snoop: 0,
             switches: None,
+            profile: None,
         }
     }
 }
@@ -824,6 +828,16 @@ impl PpcRuntime {
     /// Each place that has called the other processor, and how often.
     pub(crate) fn switches(&self) -> Option<&BTreeMap<Switch, SwitchCount>> {
         self.switches.as_ref().map(|switches| &switches.counts)
+    }
+
+    /// Keeps what the code costs from here on: see [`profile`].
+    pub(crate) fn enable_profile(&mut self) {
+        self.profile.get_or_insert_default();
+    }
+
+    /// What it has cost since then, ending that.
+    pub(crate) fn take_profile(&mut self) -> Option<crate::profile::Costs> {
+        self.profile.take().map(profile::Profile::finish)
     }
 
     /// Whether `task` is in PowerPC code.
@@ -1189,8 +1203,16 @@ pub(crate) fn run_slice<M: AddressSpace>(
 ) -> SliceEnd {
     let started = ppc.started;
     let mut ran = 0;
-    let first_stub = ppc.stubs.start;
-    let (cpu, mut checks) = Checks::of(ppc.pair(task));
+    let stubs = ppc.stubs.clone();
+    let mut profile = ppc.profile.take();
+    let pair = ppc.pair(task);
+    let place = profile.as_ref().map(|_| profile::Place {
+        task: pair.id,
+        depth: pair.frames.len(),
+        stacks: pair.stacks.iter().map(|s| s.block.clone()).collect(),
+        stubs: stubs.clone(),
+    });
+    let (cpu, mut checks) = Checks::of(pair);
     // Something else may have run since, and written there. `lwarx` promises
     // nothing about how long a reservation lasts.
     cpu.state.reservation = None;
@@ -1217,13 +1239,17 @@ pub(crate) fn run_slice<M: AddressSpace>(
                 break SliceEnd::Limit(LimitKind::Instructions);
             }
         }
-        let (stop, executed) = run_instructions(cpu, &mut checks, mem, timers, started, count);
+        let (stop, executed) = {
+            let profile = profile.as_mut().zip(place.as_ref());
+            let profile = profile.map(|(profile, place)| Profiling { profile, place });
+            run_instructions(cpu, &mut checks, profile, mem, timers, started, count)
+        };
         limits.used.fetch_add(executed, Ordering::Relaxed);
         ran += executed;
         let pc = cpu.state.pc;
         let reason = match stop {
             Stop::Limit => continue,
-            Stop::Stub => break SliceEnd::Call(((pc - first_stub) / 4) as usize),
+            Stop::Stub => break SliceEnd::Call(((pc - stubs.start) / 4) as usize),
             Stop::NoMemory => "there is no memory there to run code from".to_string(),
             Stop::BadAccess { addr, write } => format!(
                 "it {} {addr:#010x}, where there is no memory",
@@ -1255,15 +1281,23 @@ pub(crate) fn run_slice<M: AddressSpace>(
     };
     limits.phase.fetch_add(1, Ordering::Relaxed);
     ppc.instructions += ran;
+    ppc.profile = profile;
     end
+}
+
+/// Who [`run_instructions`] tells what it has run.
+struct Profiling<'a> {
+    profile: &'a mut profile::Profile,
+    place: &'a profile::Place,
 }
 
 /// [`Ppc::run`] on guest memory. Under the sanitizer, one instruction at a
 /// time, so that what it finds is reported at the right one, with the
-/// [`checks`].
+/// [`checks`]. So too for a profile.
 fn run_instructions<M: AddressSpace>(
     cpu: &mut Ppc,
     checks: &mut Checks<'_>,
+    mut profiling: Option<Profiling<'_>>,
     mem: &mut M,
     timers: &PendingTimers,
     started: Instant,
@@ -1275,20 +1309,45 @@ fn run_instructions<M: AddressSpace>(
         timers,
         started,
         sanitized,
+        cycles: 0,
     };
-    if !sanitized {
+    if !sanitized && profiling.is_none() {
         return cpu.run(&mut bus, count);
     }
     for executed in 0..count {
         if let Some(shadow) = bus.mem.shadow_mut() {
             shadow.set_current_pc(cpu.state.pc);
         }
-        let seen = checks.before(bus.mem, &cpu.state);
-        match cpu.run(&mut bus, 1) {
-            (Stop::Limit, _) => checks.after(bus.mem, &seen, cpu.state.pc),
+        let seen = sanitized.then(|| checks.before(bus.mem, &cpu.state));
+        let mut instruction = profiling.as_ref().map(|_| profile::Executed {
+            pc: cpu.state.pc,
+            insn: bus.fetch(cpu.state.pc).unwrap_or(0),
+            lr: cpu.state.lr,
+            sp: cpu.state.gpr[1],
+            cycles: 0,
+            next_pc: 0,
+        });
+        bus.cycles = 0;
+        let (stop, n) = cpu.run(&mut bus, 1);
+        if n != 0
+            && let (Some(to), Some(instruction)) = (&mut profiling, &mut instruction)
+        {
+            instruction.cycles = bus.cycles;
+            instruction.next_pc = cpu.state.pc;
+            to.profile.executed(to.place, instruction);
+        }
+        match (stop, n) {
+            (Stop::Limit, _) => {
+                if let Some(seen) = seen {
+                    checks.after(bus.mem, &seen, cpu.state.pc);
+                }
+            }
             // `n`: a call the instruction made is reported with it.
             (stop, n) => {
-                if n != 0 && matches!(stop, Stop::Stub) {
+                if n != 0
+                    && matches!(stop, Stop::Stub)
+                    && let Some(seen) = seen
+                {
                     checks.after_to_stub(bus.mem, &seen, &cpu.state);
                 }
                 return (stop, executed + n);
@@ -1304,6 +1363,8 @@ struct GuestBus<'a, M> {
     timers: &'a PendingTimers,
     started: Instant,
     sanitized: bool,
+    /// Those that have gone by, if they are counted.
+    cycles: u64,
 }
 
 impl<M: AddressSpace> Bus for GuestBus<'_, M> {
@@ -1350,6 +1411,7 @@ impl<M: AddressSpace> Bus for GuestBus<'_, M> {
     }
 
     fn elapsed(&mut self, cycles: u64) {
+        self.cycles += cycles;
         self.timers.clock().add_powerpc_cycles(cycles);
     }
 

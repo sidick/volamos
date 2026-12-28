@@ -414,6 +414,7 @@ fn change_stack<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
         frame = caller;
     }
     let pair = ctx.ppc.pair(task);
+    let (id, new_start) = (pair.id, new.block.start);
     pair.stacks.push(new);
     // The procedures it is called in go back to where their frames are now, and
     // so do callbacks.
@@ -441,9 +442,12 @@ fn change_stack<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
     });
     let nested_in = nested_in.filter(|at| (sp..=old_end).contains(at));
     let waits = |at: u32| nested_in.is_some_and(|waiting| at >= waiting);
-    pair.calls
-        .moved(|at| if waits(at) { at } else { moved(at) });
+    let call_moved = |at: u32| if waits(at) { at } else { moved(at) };
+    pair.calls.moved(call_moved);
     pair.cpu.state.gpr[1] = new_sp;
+    if let Some(profile) = &mut ctx.ppc.profile {
+        profile.moved(id, new_start, call_moved);
+    }
     answer(ctx, CHSTACK_SUCCESS);
     Ok(())
 }

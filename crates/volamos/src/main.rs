@@ -1687,6 +1687,7 @@ struct Cli {
                       and lines by its LINE debug info; a binary with neither is profiled by \
                       hunk and offset. Time inside library handlers is not counted -- they run \
                       in no emulated time -- but the table lists how many calls each served. \
+                      PowerPC code (--ppc) has events and a table of its own. \
                       Executes one instruction at a time, as --sanitize does, so it turns the \
                       JIT off if --jit was given; the bookkeeping makes a tight loop take about a quarter longer than a default run. CLI-only."
     )]
@@ -3526,6 +3527,9 @@ fn write_profile_outputs(
     let Some(profiler) = runtime.take_profile() else {
         return;
     };
+    let powerpc = runtime
+        .take_powerpc_profile()
+        .filter(|costs| costs.total().instructions > 0);
     let Some((file, load)) = program else {
         for (flag, path) in [
             ("--profile", &opts.profile),
@@ -3542,16 +3546,22 @@ fn write_profile_outputs(
         return;
     };
     if let Some(path) = &opts.profile {
-        let resolver = profile_out::Resolver::new(file, load, profile_out::entries(&profiler));
+        let resolver = {
+            let entries = profile_out::entries(&profiler, powerpc.as_ref());
+            profile_out::Resolver::new(file, load, entries)
+        };
         profile_out::write(
             "--profile",
             path,
-            &profile_out::callgrind(&profiler, &resolver, &opts.program),
+            &profile_out::callgrind(&profiler, powerpc.as_ref(), &resolver, &opts.program),
         );
         eprint!(
             "{}",
             profile_out::table(&profiler, &resolver, &library_calls)
         );
+        if let Some(costs) = &powerpc {
+            eprint!("{}", profile_out::powerpc_table(costs, &resolver));
+        }
     }
     if let (Some(path), Some(mhz)) = (&opts.geiger_profile, opts.clock_mhz) {
         let capture = geiger_prof::Capture {
@@ -5301,6 +5311,9 @@ fn run(opts: &Options) -> Result<i32, String> {
             _ => None,
         };
         runtime.enable_profile(sample_period);
+        if opts.profile.is_some() {
+            runtime.enable_powerpc_profile();
+        }
     }
     if let Some(name) = &cpu_library_name {
         runtime.prepare_cpu_library(name)?;

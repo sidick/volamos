@@ -48,6 +48,12 @@
 //! its cycles say, and the samples' shares converge on the exact costs.
 //! Nothing is sampled without a cycle count, which is `--clock-mhz`.
 //!
+//! # PowerPC code
+//!
+//! A [`Profiler`] sees the 68k only. What PowerPC code costs is kept beside
+//! it, in [`Costs`] of its own, as the two processors' cycles are not the
+//! same length: see `ppcrun/profile.rs`.
+//!
 //! # What it does not follow
 //!
 //! One call stack is kept for the whole run. Tasks created with
@@ -100,12 +106,12 @@ pub struct Cost {
 }
 
 impl Cost {
-    fn add(&mut self, other: Cost) {
+    pub(crate) fn add(&mut self, other: Cost) {
         self.instructions += other.instructions;
         self.cycles += other.cycles;
     }
 
-    fn since(self, earlier: Cost) -> Cost {
+    pub(crate) fn since(self, earlier: Cost) -> Cost {
         Cost {
             instructions: self.instructions.saturating_sub(earlier.instructions),
             cycles: self.cycles.saturating_sub(earlier.cycles),
@@ -175,9 +181,10 @@ struct Sampling {
     chain_ids: std::collections::HashMap<Vec<u32>, u32>,
 }
 
-/// Collects what `--profile` and `--coverage` report. See the module docs.
+/// What the code of one processor cost, and its call graph: the 68k's from a
+/// [`Profiler`], the PowerPC's from `ppcrun`'s.
 #[derive(Debug, Default)]
-pub struct Profiler {
+pub struct Costs {
     /// Self cost of each instruction address executed.
     by_pc: AddrMap<u32, Cost>,
     /// Calls and inclusive cost per entry address.
@@ -188,16 +195,89 @@ pub struct Profiler {
     edges: AddrMap<(u32, u32, u32), Edge>,
     /// Library calls per jump-table address.
     native: AddrMap<u32, u64>,
+    /// Everything executed so far.
+    total: Cost,
+}
+
+/// Collects what `--profile` and `--coverage` report. See the module docs.
+#[derive(Debug, Default)]
+pub struct Profiler {
+    costs: Costs,
     stack: Vec<Frame>,
     /// How many open frames each function has, so a recursive call is
     /// found without scanning the stack.
     open: AddrMap<u32, u32>,
-    /// Everything executed so far.
-    total: Cost,
     /// Where the program starts: the "function" the outermost code is in.
     root: u32,
     /// Samples, when asked for: see [`Self::enable_sampling`].
     sampling: Option<Box<Sampling>>,
+}
+
+impl Costs {
+    /// One instruction at `pc` was executed.
+    #[inline]
+    pub(crate) fn executed(&mut self, pc: u32, cost: Cost) {
+        self.total.add(cost);
+        self.by_pc.entry(pc).or_default().add(cost);
+    }
+
+    /// The library function at `target` was called.
+    pub(crate) fn called_native(&mut self, target: u32) {
+        *self.native.entry(target).or_default() += 1;
+    }
+
+    /// The function at `entry` was called, `from` a function and the address
+    /// of the call in it, or by the system.
+    pub(crate) fn called(&mut self, from: Option<(u32, u32)>, entry: u32) {
+        self.functions.entry(entry).or_default().calls += 1;
+        if let Some((caller, site)) = from {
+            self.edges.entry((caller, site, entry)).or_default().calls += 1;
+        }
+    }
+
+    /// Such a call is over and has cost `inclusive`. `outermost`: no other of
+    /// the same function is open.
+    pub(crate) fn returned(
+        &mut self,
+        from: Option<(u32, u32)>,
+        entry: u32,
+        inclusive: Cost,
+        outermost: bool,
+    ) {
+        if let Some((caller, site)) = from {
+            let edge = self.edges.entry((caller, site, entry)).or_default();
+            edge.inclusive.add(inclusive);
+        }
+        if outermost {
+            let function = self.functions.entry(entry).or_default();
+            function.inclusive.add(inclusive);
+        }
+    }
+
+    /// Self cost of every instruction address executed.
+    pub fn by_pc(&self) -> &AddrMap<u32, Cost> {
+        &self.by_pc
+    }
+
+    /// Calls and inclusive cost of every function entered by a call.
+    pub fn functions(&self) -> &AddrMap<u32, Function> {
+        &self.functions
+    }
+
+    /// The call graph's edges, by `(caller entry, call site, callee entry)`.
+    pub fn edges(&self) -> &AddrMap<(u32, u32, u32), Edge> {
+        &self.edges
+    }
+
+    /// How many library calls went to each jump-table address.
+    pub fn native_calls(&self) -> &AddrMap<u32, u64> {
+        &self.native
+    }
+
+    /// Everything executed.
+    pub fn total(&self) -> Cost {
+        self.total
+    }
 }
 
 impl Profiler {
@@ -239,32 +319,30 @@ impl Profiler {
         native: bool,
         ret: u32,
     ) {
-        self.total.add(cost);
+        self.costs.executed(pc, cost);
         // Out of line, and only when a sample is due: this runs for every
         // instruction of a profiled run.
         if self
             .sampling
             .as_deref()
-            .is_some_and(|s| s.next <= self.total.cycles)
+            .is_some_and(|s| s.next <= self.costs.total.cycles)
         {
             self.sample(pc);
         }
-        self.by_pc.entry(pc).or_default().add(cost);
         match op {
             ControlFlowOp::Jsr | ControlFlowOp::Bsr if native => {
-                *self.native.entry(new_pc).or_default() += 1;
+                self.costs.called_native(new_pc);
             }
             ControlFlowOp::Jsr | ControlFlowOp::Bsr => {
                 let caller = self.current();
-                self.functions.entry(new_pc).or_default().calls += 1;
-                self.edges.entry((caller, pc, new_pc)).or_default().calls += 1;
+                self.costs.called(Some((caller, pc)), new_pc);
                 *self.open.entry(new_pc).or_default() += 1;
                 self.stack.push(Frame {
                     entry: new_pc,
                     caller,
                     site: pc,
                     sp,
-                    start: self.total,
+                    start: self.costs.total,
                     ret,
                 });
             }
@@ -290,7 +368,7 @@ impl Profiler {
         let Some(sampling) = self.sampling.as_deref_mut() else {
             return;
         };
-        let now = self.total.cycles;
+        let now = self.costs.total.cycles;
         let chain: Vec<u32> = self.stack.iter().rev().map(|f| f.ret).collect();
         let id = match sampling.chain_ids.get(&chain) {
             Some(&id) => id,
@@ -325,22 +403,17 @@ impl Profiler {
         let Some(frame) = self.stack.pop() else {
             return;
         };
-        let inclusive = self.total.since(frame.start);
-        self.edges
-            .entry((frame.caller, frame.site, frame.entry))
-            .or_default()
-            .inclusive
-            .add(inclusive);
+        let inclusive = self.costs.total.since(frame.start);
         // Recursion: only the outermost open call of a function counts.
         let open = self.open.entry(frame.entry).or_default();
         *open -= 1;
-        if *open == 0 {
-            self.functions
-                .entry(frame.entry)
-                .or_default()
-                .inclusive
-                .add(inclusive);
-        }
+        let outermost = *open == 0;
+        self.costs.returned(
+            Some((frame.caller, frame.site)),
+            frame.entry,
+            inclusive,
+            outermost,
+        );
     }
 
     /// Closes every call still open, as the program ends with them: the exit
@@ -352,24 +425,9 @@ impl Profiler {
         }
     }
 
-    /// Self cost of every instruction address executed.
-    pub fn by_pc(&self) -> &AddrMap<u32, Cost> {
-        &self.by_pc
-    }
-
-    /// Calls and inclusive cost of every function entered by a call.
-    pub fn functions(&self) -> &AddrMap<u32, Function> {
-        &self.functions
-    }
-
-    /// The call graph's edges, by `(caller entry, call site, callee entry)`.
-    pub fn edges(&self) -> &AddrMap<(u32, u32, u32), Edge> {
-        &self.edges
-    }
-
-    /// How many library calls went to each jump-table address.
-    pub fn native_calls(&self) -> &AddrMap<u32, u64> {
-        &self.native
+    /// What the program's code cost.
+    pub fn costs(&self) -> &Costs {
+        &self.costs
     }
 
     /// The samples taken, in order, if [`Self::enable_sampling`] was called.
@@ -391,11 +449,6 @@ impl Profiler {
     /// The cycles between samples, if sampling.
     pub fn sample_period(&self) -> Option<u64> {
         self.sampling.as_deref().map(|s| s.period)
-    }
-
-    /// Everything executed.
-    pub fn total(&self) -> Cost {
-        self.total
     }
 
     /// Where the program started.
@@ -431,26 +484,26 @@ mod tests {
     fn self_cost_is_kept_per_instruction_address() {
         let mut p = Profiler::new(0x1000);
         run(&mut p);
-        assert_eq!(p.by_pc()[&0x3000].instructions, 2);
-        assert_eq!(p.by_pc()[&0x3000].cycles, 8);
-        assert_eq!(p.total().instructions, 10);
+        assert_eq!(p.costs().by_pc()[&0x3000].instructions, 2);
+        assert_eq!(p.costs().by_pc()[&0x3000].cycles, 8);
+        assert_eq!(p.costs().total().instructions, 10);
     }
 
     #[test]
     fn inclusive_cost_covers_the_callees() {
         let mut p = Profiler::new(0x1000);
         run(&mut p);
-        let f = p.functions()[&0x2000];
+        let f = p.costs().functions()[&0x2000];
         assert_eq!(f.calls, 2);
         // f's call: bsr g (counted when f's frame is open), g's two
         // instructions, f's return: the bsr in main is before f's frame.
         // Per call: f.bsr + g.other + g.rts + f.rts = 4.
         assert_eq!(f.inclusive.instructions, 8);
-        let g = p.functions()[&0x3000];
+        let g = p.costs().functions()[&0x3000];
         assert_eq!(g.calls, 2);
         assert_eq!(g.inclusive.instructions, 4);
-        assert_eq!(p.edges()[&(0x1000, 0x1000, 0x2000)].calls, 2);
-        assert_eq!(p.edges()[&(0x2000, 0x2000, 0x3000)].calls, 2);
+        assert_eq!(p.costs().edges()[&(0x1000, 0x1000, 0x2000)].calls, 2);
+        assert_eq!(p.costs().edges()[&(0x2000, 0x2000, 0x3000)].calls, 2);
     }
 
     #[test]
@@ -458,8 +511,8 @@ mod tests {
         let mut p = Profiler::new(0x1000);
         p.instruction(0x1000, ONE, ControlFlowOp::Jsr, 0x0A00, 0xFFC, true, 0);
         p.instruction(0x1004, ONE, ControlFlowOp::Rts, 0x9000, 0x1000, false, 0);
-        assert_eq!(p.native_calls()[&0x0A00], 1);
-        assert!(p.functions().is_empty());
+        assert_eq!(p.costs().native_calls()[&0x0A00], 1);
+        assert!(p.costs().functions().is_empty());
     }
 
     #[test]
@@ -470,14 +523,16 @@ mod tests {
         p.instruction(0x2000, ONE, ControlFlowOp::Bsr, 0x2000, 0xFF8, false, 0);
         p.instruction(0x2000, ONE, ControlFlowOp::Rts, 0x2002, 0xFFC, false, 0);
         p.instruction(0x2002, ONE, ControlFlowOp::Rts, 0x1002, 0x1000, false, 0);
-        let r = p.functions()[&0x2000];
+        let r = p.costs().functions()[&0x2000];
         assert_eq!(r.calls, 2);
         // Outermost call: bsr + rts + rts after its own frame opened = 3
         // (the inner call's instructions are inside it, counted once).
         assert_eq!(r.inclusive.instructions, 3);
         // The inner call alone, on the self-edge.
         assert_eq!(
-            p.edges()[&(0x2000, 0x2000, 0x2000)].inclusive.instructions,
+            p.costs().edges()[&(0x2000, 0x2000, 0x2000)]
+                .inclusive
+                .instructions,
             1
         );
     }
@@ -492,7 +547,7 @@ mod tests {
         // Nothing is left open to be charged for the rest of the run.
         p.instruction(0x1002, ONE, ControlFlowOp::Other, 0x1004, 0x1000, false, 0);
         p.finish();
-        assert_eq!(p.functions()[&0x2000].inclusive.instructions, 2);
+        assert_eq!(p.costs().functions()[&0x2000].inclusive.instructions, 2);
     }
 
     // --- samples ---
@@ -606,6 +661,6 @@ mod tests {
         p.instruction(0x1000, ONE, ControlFlowOp::Bsr, 0x2000, 0xFFC, false, 0);
         p.instruction(0x2000, ONE, ControlFlowOp::Other, 0x2002, 0xFFC, false, 0);
         p.finish();
-        assert_eq!(p.functions()[&0x2000].inclusive.instructions, 1);
+        assert_eq!(p.costs().functions()[&0x2000].inclusive.instructions, 1);
     }
 }

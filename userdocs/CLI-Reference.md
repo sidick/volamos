@@ -1309,7 +1309,7 @@ clock, and so do the C and C++ library functions made from them, such as
 until such a clock says so, as gcc's `std::this_thread::sleep_for` does, waits
 many times over, as each wait takes the host no time.
 
-[`--profile`](#-profile-file) still has only the 68k's cycles.
+[`--profile`](#-profile-file) shows which functions the cycles went to.
 `GetInfo` reports `N` as the processor's clock. Off by default, and CLI-only.
 
 ## `--cache`
@@ -2543,6 +2543,18 @@ volamos:    19.7%           60           60        3  func_b
   One call stack serves the whole run: tasks started with `CreateNewProc`
   switch on the same CPU, so a profile of a multitasking guest mixes their
   inclusive costs.
+- **PowerPC code** (with [`--ppc`](#-ppcemu68warposoff)) is in the same file,
+  in the object `PowerPC` and with event types of its own,
+  `PPCInstructions` and `PPCCycles`, and has a second table on stderr. Its
+  cycles, those of [`--ppc-clock-mhz`](#-ppc-clock-mhz-n), are not as long as
+  the 68k's, so the two are never added: a 68k function that calls `RunPPC`
+  doesn't have the PowerPC code's cost in its own. Between PowerPC functions
+  the cost does go through a `Run68K`, if the 68k code calls `RunPPC` again.
+  Each task has its own call stack.
+- **Jumps** from one function to another, as compilers make of a call at the
+  very end, are not calls. What the other function costs from there is in its
+  self cost, but in the inclusive cost of the one that was called, so a
+  function's inclusive cost can be below its self cost.
 - **Speed.** It sees every instruction on its own, as
   [`--sanitize`](#-sanitize) does, so [`--jit`](#-jit-no-jit) is ignored
   while it runs. The bookkeeping is the cost: a tight loop took 3.1 s
@@ -3038,8 +3050,9 @@ The other options and PowerPC code:
 - [`--sanitize`](#-sanitize) and [`--stack-report`](#-stack-report) cover it
   and its stacks.
 - [`--ppc-report`](#-ppc-report) counts the calls between the two processors.
-- `--timeout` and `--max-instructions` cover it too. `--profile` and
-  `--coverage` see only the 68k code.
+- [`--profile`](#-profile-file) has its functions beside the 68k's, in events of
+  their own. `--coverage` and `--geiger-profile` see only the 68k code.
+- `--timeout` and `--max-instructions` cover it too.
 - Under `--gdbserver` it runs as part of the 68k's call of `RunPPC`: there are
   no breakpoints in it, and the registers shown are the 68k's. Code started
   with `PPF_ASYNC` runs only while the 68k waits, for it or for something else:

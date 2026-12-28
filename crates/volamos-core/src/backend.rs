@@ -3524,8 +3524,8 @@ mod tests {
         cpu.set_preempt_deadline(None);
         assert!(matches!(cpu.run(&mut mem), StopReason::Trap(_)));
         let profile = cpu.take_profile().expect("a profile");
-        assert_eq!(profile.total().instructions, 50);
-        assert_eq!(profile.by_pc()[&TRAP_TABLE_END].instructions, 1);
+        assert_eq!(profile.costs().total().instructions, 50);
+        assert_eq!(profile.costs().by_pc()[&TRAP_TABLE_END].instructions, 1);
     }
 
     /// An instruction the loop stops at without running -- a `TRAP` -- is not
@@ -3547,7 +3547,7 @@ mod tests {
         cpu.set_pc(TRAP_TABLE_END + 8); // past the TRAP, as a handler would
         assert!(matches!(cpu.run(&mut mem), StopReason::Trap(_)));
         let profile = cpu.take_profile().expect("a profile");
-        assert_eq!(profile.total().instructions, 5);
+        assert_eq!(profile.costs().total().instructions, 5);
     }
 
     #[test]
