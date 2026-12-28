@@ -255,7 +255,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   but not one that is a file (`volamos program >out.txt`): that is a file's
   handle, as after `>` in an Amiga Shell, and a C runtime that asks,
   as libnix does, then writes whole buffers to it and not lines. `*`, `CONSOLE:` and `CON:` stay interactive;
-  what is written to them goes to stdout all the same. Some C runtimes ask for `-1` exactly -- SAS/C's
+  what is written to them goes to stdout all the same. `Seek` and `ExamineFH`
+  fail on such a file, as on any `Input()` or `Output()` here; on an Amiga they
+  work. Some C runtimes ask for `-1` exactly -- SAS/C's
   `getch()` waits for a reply to a packet it never sent when it finds any
   other non-zero value -- so a door game that reads single keys needs it.
 - A `FileHandle` a program builds from another's fields -- a new one from

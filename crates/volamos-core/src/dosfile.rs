@@ -1422,7 +1422,7 @@ impl DosState {
     /// `Input()` and any is left -- the part of [`Self::read_buffered_byte`]
     /// that doesn't touch the handle itself.
     pub(crate) fn buffered_input_byte(&mut self, addr: u32) -> Option<u8> {
-        if self.current_input == Some(addr) && self.input_pos < self.input_buf.len() {
+        if self.current_input_is(addr) && self.input_pos < self.input_buf.len() {
             self.input_pos += 1;
             return Some(self.input_buf[self.input_pos - 1]);
         }
@@ -1432,7 +1432,13 @@ impl DosState {
     /// Whether `addr` is the current `Input()` handle (the one
     /// [`Self::input_buf`] belongs to).
     pub(crate) fn current_input_is(&self, addr: u32) -> bool {
-        self.current_input == Some(addr)
+        // A `*` that `SelectInput` got may stand for the `Output()` handle,
+        // which `addr` is by now.
+        let current = match self.current_input {
+            Some(input) if self.console_handle == Some(input) => self.output_handle,
+            input => input,
+        };
+        current == Some(addr) || self.current_input == Some(addr)
     }
 
     /// Puts `bytes` back in front of the unread part of [`Self::input_buf`],
@@ -4219,6 +4225,12 @@ mod tests {
         assert!(dos.is_console_port(port));
         assert_eq!(dos.resolve_copied_handle(&mem, console), output);
         assert!(dos.close(&mut heap, console));
+
+        // Selected, it has the input that is buffered: calls get `output`.
+        dos.select_input(&mut heap, &mut mem, console).unwrap();
+        dos.push_back_input(b"x");
+        assert!(dos.current_input_is(output));
+        assert_eq!(dos.buffered_input_byte(output), Some(b'x'));
     }
 
     #[test]
