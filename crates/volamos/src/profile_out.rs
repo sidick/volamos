@@ -109,12 +109,17 @@ impl Resolver {
     }
 
     /// The start of the function `addr` is in: the greatest boundary at or
-    /// below it, in the same hunk; or the hunk's start.
+    /// below it, in the same hunk; or the hunk's start. Outside the hunks, in
+    /// a library loaded from disk, say, a boundary with none in between.
     pub fn function_start(&self, addr: u32) -> u32 {
-        let Some((_, hunk)) = self.hunk_of(addr) else {
-            return addr;
-        };
         let i = self.boundaries.partition_point(|&b| b <= addr);
+        let Some((_, hunk)) = self.hunk_of(addr) else {
+            let boundary = i.checked_sub(1).map(|i| self.boundaries[i]);
+            let between = |b: u32| self.hunks.iter().any(|h| (b..=addr).contains(&h.base));
+            return boundary
+                .filter(|&b| self.hunk_of(b).is_none() && !between(b))
+                .unwrap_or(addr);
+        };
         match i.checked_sub(1).map(|i| self.boundaries[i]) {
             Some(b) if b >= hunk.base => b,
             _ => hunk.base,
@@ -207,9 +212,9 @@ struct Report {
 
 /// `root` is where the program starts, in the 68k's costs. The PowerPC's have
 /// none: the system calls the functions its code starts with.
-fn analyse(costs: &Costs, root: Option<u32>, resolver: &Resolver) -> Report {
+fn analyse(costs: &Costs, root: Option<u32>, cycles: bool, resolver: &Resolver) -> Report {
     let events = Events {
-        cycles: costs.total().cycles > 0,
+        cycles,
         powerpc: root.is_none(),
     };
     let mut rows: BTreeMap<u32, Row> = BTreeMap::new();
@@ -278,8 +283,13 @@ pub fn callgrind(
     resolver: &Resolver,
     command: &str,
 ) -> String {
-    let report = analyse(profiler.costs(), Some(profiler.root()), resolver);
-    let powerpc = powerpc.map(|costs| (costs, analyse(costs, None, resolver)));
+    // For both: the PowerPC's columns come after the 68k's.
+    let cycles = [Some(profiler.costs()), powerpc]
+        .into_iter()
+        .flatten()
+        .any(|costs| costs.total().cycles > 0);
+    let report = analyse(profiler.costs(), Some(profiler.root()), cycles, resolver);
+    let powerpc = powerpc.map(|costs| (costs, analyse(costs, None, cycles, resolver)));
     let mut out = String::new();
     let _ = writeln!(out, "# callgrind format");
     let _ = writeln!(out, "version: 1");
@@ -371,7 +381,8 @@ pub fn powerpc_table(costs: &Costs, resolver: &Resolver) -> String {
 }
 
 fn functions_table(costs: &Costs, root: Option<u32>, resolver: &Resolver) -> String {
-    let report = analyse(costs, root, resolver);
+    let cycles = costs.total().cycles > 0;
+    let report = analyse(costs, root, cycles, resolver);
     let by_cycles = report.events.cycles;
     let weight = |c: Cost| if by_cycles { c.cycles } else { c.instructions };
     let total = weight(costs.total()).max(1);
@@ -497,4 +508,50 @@ pub fn entries<'a>(
         .flatten()
         .flat_map(|costs| costs.functions().keys().copied())
         .chain(std::iter::once(profiler.root()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolver(boundaries: &[u32]) -> Resolver {
+        let hunk = HunkInfo {
+            base: 0x2000,
+            size: 0x100,
+            symbols: Vec::new(),
+            lines: Vec::new(),
+        };
+        Resolver {
+            hunks: vec![hunk],
+            boundaries: boundaries.to_vec(),
+        }
+    }
+
+    #[test]
+    fn code_outside_the_program_is_in_the_function_called_before_it() {
+        let resolver = resolver(&[0x1000, 0x2010, 0x3000]);
+        assert_eq!(resolver.function_start(0x1040), 0x1000);
+        assert_eq!(resolver.function_start(0x2004), 0x2000);
+        assert_eq!(resolver.function_start(0x3000), 0x3000);
+        assert_eq!(resolver.function_start(0x3040), 0x3000);
+        // Nothing known of these but where the program is.
+        assert_eq!(resolver.function_start(0x0800), 0x0800);
+        assert_eq!(resolver.function_start(0x2200), 0x2200);
+    }
+
+    /// With `--clock-mhz`, PowerPC code can be too short to take a cycle.
+    #[test]
+    fn powerpc_costs_come_after_all_of_the_68ks() {
+        use volamos_core::m68kops::ControlFlowOp;
+        let mut profiler = Profiler::new(0x2000);
+        let cost = Cost {
+            instructions: 1,
+            cycles: 4,
+        };
+        profiler.instruction(0x2000, cost, ControlFlowOp::Other, 0x2002, 0, false, 0);
+        let none = Costs::default();
+        let text = callgrind(&profiler, Some(&none), &resolver(&[0x2000]), "prog");
+        let events = "\nevents: Instructions Cycles PPCInstructions PPCCycles\nsummary: 1 4 0 0\n";
+        assert!(text.contains(events), "{text}");
+    }
 }

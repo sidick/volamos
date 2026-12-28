@@ -11,11 +11,15 @@
 //! exception.
 //!
 //! A program that leaves functions that way over and over must not collect
-//! their calls, so those whose `r1` was below that of a new call are over too.
-//! Only on the same stack, though: `ChangeStack` moves to another, and so do
-//! coroutines. Above where the code was started it can't be the same. So is a
-//! call from the same place with the same `r1`: a function that calls itself
-//! has to keep its return address somewhere.
+//! their calls, so those whose `r1` was below that of a new call are over too,
+//! if they are the innermost and on the same stack: a coroutine that waits on
+//! its own goes on later. So is a call from the same place with the same `r1`:
+//! a function that calls itself has to keep its return address somewhere.
+//!
+//! `blrl` to the innermost call's return address is a return: position-
+//! independent code calls one to learn an address. That it has jumped over data
+//! with a `bl`, for the same reason, is not noticed: what comes after the data
+//! is taken for a function that was called.
 //!
 //! # Calls by and of the runtime
 //!
@@ -25,6 +29,11 @@
 //! callback. If a library call is open then, it is what led there, as when
 //! `Run68K` calls 68k code that calls `RunPPC`, and the cost is part of its
 //! caller's.
+//!
+//! How many calls the runtime has open itself, its `Frame`s, tells which of
+//! those here were left when the 68k code went elsewhere: a function that is
+//! started at a depth ends all others that were there. Until the runtime
+//! notices, they count as open.
 //!
 //! # Tasks
 //!
@@ -45,6 +54,10 @@ struct Call {
     return_address: u32,
     /// `r1` at the time.
     sp: u32,
+    /// The start of the stack that is on: see [`Place::stack`].
+    stack: Option<u32>,
+    /// See [`Place::depth`].
+    depth: usize,
     /// What the task had executed.
     start: Cost,
 }
@@ -53,6 +66,8 @@ struct Call {
 struct LibraryCall {
     site: u32,
     return_address: u32,
+    /// See [`Place::depth`].
+    depth: usize,
 }
 
 #[derive(Default)]
@@ -64,6 +79,29 @@ struct Task {
     executed: Cost,
     /// The last instruction went to a stub, or there was none.
     outside: bool,
+}
+
+/// Whose code is running.
+pub(super) struct Place {
+    /// The task's `tp_Id`.
+    pub(super) task: u32,
+    /// How many calls the runtime has open for it.
+    pub(super) depth: usize,
+    /// Its stacks, but for those the program has made itself.
+    pub(super) stacks: Vec<Range<u32>>,
+    /// Where library functions are, and the return addresses of functions the
+    /// runtime starts.
+    pub(super) stubs: Range<u32>,
+}
+
+impl Place {
+    /// The start of the stack that `sp` is on. `None` for one that the program
+    /// has made.
+    fn stack(&self, sp: u32) -> Option<u32> {
+        let mut stacks = self.stacks.iter();
+        let on = |stack: &&Range<u32>| (stack.start..=stack.end).contains(&sp);
+        stacks.find(on).map(|stack| stack.start)
+    }
 }
 
 /// An instruction that has been executed.
@@ -107,16 +145,15 @@ pub(crate) struct Profile {
 }
 
 impl Profile {
-    /// `task` has executed an instruction. `stubs`: where library functions
-    /// are, and the return addresses of functions the runtime starts.
-    pub(super) fn executed(&mut self, task: u32, stubs: &Range<u32>, now: &Executed) {
+    /// An instruction was executed at `place`.
+    pub(super) fn executed(&mut self, place: &Place, now: &Executed) {
         let costs = &mut self.costs;
-        let task = self.tasks.entry(task).or_insert_with(|| Task {
+        let task = self.tasks.entry(place.task).or_insert_with(|| Task {
             outside: true,
             ..Task::default()
         });
         if std::mem::take(&mut task.outside) {
-            task.enter(costs, now);
+            task.enter(costs, place, now);
         }
         let cost = Cost {
             instructions: 1,
@@ -130,18 +167,24 @@ impl Profile {
         if next_pc == after {
             return;
         }
-        let to_stub = stubs.contains(&next_pc);
-        match kind(now.insn) {
+        let to_stub = place.stubs.contains(&next_pc);
+        let kind = match kind(now.insn) {
+            Kind::Call if task.is_return(now.insn, next_pc) => Kind::Return,
+            kind => kind,
+        };
+        match kind {
             Kind::Call if to_stub => {
+                task.drop_left(costs, place, now.pc, now.sp);
                 task.library_calls.push(LibraryCall {
                     site: now.pc,
                     return_address: after,
+                    depth: place.depth,
                 });
             }
             Kind::Call => {
-                task.drop_left(costs, now.pc, now.sp);
+                task.drop_left(costs, place, now.pc, now.sp);
                 let from = task.calls.last().map(|call| (call.entry, now.pc));
-                task.call(costs, from, next_pc, after, now.sp);
+                task.call(costs, place, from, next_pc, after, now.sp);
             }
             Kind::Return => task.returned(costs, now.lr & !3, now.sp),
             // A jump there in place of a call and a return: the function
@@ -154,12 +197,25 @@ impl Profile {
                     task.library_calls.push(LibraryCall {
                         site: now.pc,
                         return_address,
+                        depth: place.depth,
                     });
                 }
             }
             Kind::Other => {}
         }
         task.outside = to_stub;
+    }
+
+    /// `ChangeStack` has moved the part of `task`'s stack in use to the one
+    /// that starts at `stack`.
+    pub(super) fn moved(&mut self, task: u32, stack: u32, moved: impl Fn(u32) -> u32) {
+        let calls = self.tasks.get_mut(&task).map(|task| &mut task.calls);
+        for call in calls.into_iter().flatten() {
+            let sp = moved(call.sp);
+            if sp != call.sp {
+                (call.sp, call.stack) = (sp, Some(stack));
+            }
+        }
     }
 
     /// Ends all calls that are open, as the program has, and gives the costs.
@@ -173,22 +229,43 @@ impl Profile {
 
 impl Task {
     /// The runtime goes on with the code at `now.pc`.
-    fn enter(&mut self, costs: &mut Costs, now: &Executed) {
-        let back = |call: &LibraryCall| call.return_address == now.pc;
+    fn enter(&mut self, costs: &mut Costs, place: &Place, now: &Executed) {
+        // Left by the 68k, or by a callback.
+        let left = |depth: usize| depth > place.depth;
+        self.library_calls.retain(|call| !left(call.depth));
+        let kept = self.calls.iter().take_while(|call| !left(call.depth));
+        self.close_from(costs, kept.count());
+        let back = |call: &LibraryCall| call.return_address == now.pc && call.depth == place.depth;
         if let Some(n) = self.library_calls.iter().rposition(back) {
             self.library_calls.truncate(n);
             return;
         }
+        // Whatever else was started at this depth is over as well.
+        self.library_calls.retain(|call| call.depth < place.depth);
+        let kept = self
+            .calls
+            .iter()
+            .take_while(|call| call.depth < place.depth);
+        self.close_from(costs, kept.count());
         let from = match (self.calls.last(), self.library_calls.last()) {
             (Some(call), Some(library_call)) => Some((call.entry, library_call.site)),
             _ => None,
         };
-        self.call(costs, from, now.pc, now.lr & !3, now.sp);
+        self.call(costs, place, from, now.pc, now.lr & !3, now.sp);
+    }
+
+    /// Whether the instruction `insn`, which sets `lr` and has gone to
+    /// `address`, is a return: see the module doc.
+    fn is_return(&self, insn: u32, address: u32) -> bool {
+        let blrl = insn >> 26 == 19 && insn >> 1 & 0x3FF == 16;
+        let innermost = self.calls.last();
+        blrl && innermost.is_some_and(|call| call.return_address == address)
     }
 
     fn call(
         &mut self,
         costs: &mut Costs,
+        place: &Place,
         from: Option<(u32, u32)>,
         entry: u32,
         return_address: u32,
@@ -201,23 +278,25 @@ impl Task {
             from,
             return_address,
             sp,
+            stack: place.stack(sp),
+            depth: place.depth,
             start: self.executed,
         });
     }
 
     /// Ends the calls that were left without a return: see the module doc.
-    fn drop_left(&mut self, costs: &mut Costs, site: u32, sp: u32) {
-        let started = self.calls.iter().rposition(|call| call.from.is_none());
-        let started = started.unwrap_or(0);
-        if self.calls.get(started).is_none_or(|call| sp > call.sp) {
-            return;
-        }
-        let kept = self.calls.iter().rposition(|call| call.sp >= sp);
-        self.close_from(costs, kept.map_or(0, |n| n + 1));
-        let again = |call: &Call| call.from.is_some_and(|(_, from)| from == site);
-        let calls = self.calls.iter().enumerate().rev();
-        let mut here = calls.take_while(|(_, call)| call.sp == sp);
-        if let Some((n, _)) = here.find(|(_, call)| again(call)) {
+    fn drop_left(&mut self, costs: &mut Costs, place: &Place, site: u32, sp: u32) {
+        let stack = place.stack(sp);
+        let innermost = self.calls.iter().enumerate().rev();
+        let here = innermost.take_while(|(_, call)| {
+            // One the runtime has started is still running.
+            call.stack == stack && call.sp <= sp && call.depth == place.depth
+        });
+        let again = |call: &Call| call.sp == sp && call.from.is_some_and(|(_, from)| from == site);
+        // How the program's own stacks are used isn't known.
+        let below = |call: &Call| stack.is_some() && call.sp < sp;
+        let left = here.filter(|(_, call)| below(call) || again(call));
+        if let Some((n, _)) = left.last() {
             self.close_from(costs, n);
         }
     }
@@ -274,6 +353,7 @@ mod tests {
         pc: u32,
         lr: u32,
         sp: u32,
+        depth: usize,
     }
 
     impl Code<'_> {
@@ -287,7 +367,13 @@ mod tests {
                 cycles: 10,
                 next_pc,
             };
-            self.profile.executed(self.task, &STUBS, &now);
+            let place = Place {
+                task: self.task,
+                depth: self.depth,
+                stacks: vec![0x7000..0x9000, 0xE000..0xF000],
+                stubs: STUBS,
+            };
+            self.profile.executed(&place, &now);
             if insn == BL {
                 self.lr = self.pc + 4;
             }
@@ -318,6 +404,7 @@ mod tests {
             pc: MAIN,
             lr: END,
             sp: 0x9000,
+            depth: 1,
         }
     }
 
@@ -395,9 +482,11 @@ mod tests {
         code.call(RUN_68K);
         let back = (code.lr, code.sp);
         (code.pc, code.lr, code.sp) = (G, END, 0x8000);
+        code.depth = 3;
         code.nops(4);
         code.ret(END);
         (code.pc, code.sp) = back;
+        code.depth = 1;
         code.nops(1);
         code.ret(MAIN + 4);
         code.ret(END);
@@ -481,5 +570,105 @@ mod tests {
         assert_eq!(costs.edges()[&(MAIN, MAIN, F)], edge(2, 1 + 101));
         assert_eq!(costs.functions()[&MAIN], function(2, 2 + 102));
         assert_eq!(costs.total(), function(0, 104).inclusive);
+    }
+
+    /// `Run68K` is called with those left, by `MAIN`.
+    #[test]
+    fn a_library_call_after_a_longjmp_is_not_the_left_functions() {
+        let mut profile = Profile::default();
+        let mut code = start(&mut profile, 1);
+        code.call(F);
+        code.sp -= 64;
+        code.call(G);
+        code.sp += 64;
+        code.step(NOP, MAIN);
+        // From the same place, or else `F` could be waiting for it.
+        code.call(RUN_68K);
+        (code.pc, code.lr, code.depth) = (0x4000, END, 3);
+        code.nops(1);
+        code.ret(END);
+        let costs = profile.finish();
+        assert_eq!(costs.edges()[&(MAIN, MAIN, 0x4000)], edge(1, 2));
+        // With the `bl` that shows it is over.
+        assert_eq!(costs.functions()[&F], function(1, 3));
+    }
+
+    /// The 68k code that `F` called with `Run68K` has gone elsewhere, as the
+    /// runtime has noticed.
+    #[test]
+    fn what_the_68k_left_is_over_when_it_starts_another_function() {
+        let mut profile = Profile::default();
+        let mut code = start(&mut profile, 1);
+        code.call(F);
+        code.call(RUN_68K);
+        for _ in 0..3 {
+            (code.pc, code.lr, code.sp, code.depth) = (G, END, 0x9000, 1);
+            code.call(RUN_68K);
+            assert_eq!(code.profile.tasks[&1].calls.len(), 1);
+            assert_eq!(code.profile.tasks[&1].library_calls.len(), 1);
+        }
+        let costs = profile.finish();
+        assert_eq!(costs.functions()[&G], function(3, 3));
+        assert_eq!(costs.functions()[&MAIN], function(1, 2));
+        assert_eq!(costs.edges().len(), 1);
+    }
+
+    #[test]
+    fn a_coroutine_on_its_own_stack_goes_on_after_other_calls() {
+        let mut profile = Profile::default();
+        let mut code = start(&mut profile, 1);
+        code.sp = 0x5000;
+        code.call(F);
+        // Back to `MAIN`, by a jump.
+        code.sp = 0x9000;
+        code.step(NOP, MAIN + 0x40);
+        code.call(G);
+        code.ret(MAIN + 0x44);
+        // And again to `F`.
+        code.sp = 0x5000;
+        code.step(NOP, F + 0x40);
+        code.nops(2);
+        code.ret(MAIN + 4);
+        let costs = profile.finish();
+        assert_eq!(costs.functions()[&G], function(1, 1));
+        assert_eq!(costs.functions()[&F], function(1, 7));
+    }
+
+    #[test]
+    fn after_change_stack_calls_are_where_they_were_moved() {
+        let mut profile = Profile::default();
+        let mut code = start(&mut profile, 1);
+        code.call(F);
+        code.sp -= 0x100;
+        code.profile.moved(1, 0xE000, |sp| sp + 0x6000);
+        code.sp += 0x6000;
+        for _ in 0..3 {
+            code.pc = F;
+            code.call(G);
+            code.sp -= 64;
+            code.call(0x4000);
+            code.sp += 64;
+            code.step(NOP, F);
+        }
+        assert_eq!(code.profile.tasks[&1].calls.len(), 4);
+        // Not the innermost, but with the `r1` it has now.
+        code.sp += 0x100;
+        code.ret(MAIN + 4);
+        assert_eq!(code.profile.tasks[&1].calls.len(), 1);
+        drop(profile.finish());
+    }
+
+    /// `bl` to a `blrl`, which goes back.
+    #[test]
+    fn a_blrl_that_goes_back_is_a_return() {
+        let mut profile = Profile::default();
+        let mut code = start(&mut profile, 1);
+        code.call(F);
+        code.step(BLR | 1, MAIN + 4);
+        code.nops(3);
+        let costs = profile.finish();
+        assert_eq!(costs.functions().len(), 2);
+        assert_eq!(costs.functions()[&F], function(1, 1));
+        assert_eq!(costs.functions()[&MAIN], function(1, 5));
     }
 }

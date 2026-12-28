@@ -1206,7 +1206,12 @@ pub(crate) fn run_slice<M: AddressSpace>(
     let stubs = ppc.stubs.clone();
     let mut profile = ppc.profile.take();
     let pair = ppc.pair(task);
-    let id = pair.id;
+    let place = profile.as_ref().map(|_| profile::Place {
+        task: pair.id,
+        depth: pair.frames.len(),
+        stacks: pair.stacks.iter().map(|s| s.block.clone()).collect(),
+        stubs: stubs.clone(),
+    });
     let (cpu, mut checks) = Checks::of(pair);
     // Something else may have run since, and written there. `lwarx` promises
     // nothing about how long a reservation lasts.
@@ -1235,11 +1240,8 @@ pub(crate) fn run_slice<M: AddressSpace>(
             }
         }
         let (stop, executed) = {
-            let profile = profile.as_mut().map(|profile| Profiling {
-                profile,
-                task: id,
-                stubs: &stubs,
-            });
+            let profile = profile.as_mut().zip(place.as_ref());
+            let profile = profile.map(|(profile, place)| Profiling { profile, place });
             run_instructions(cpu, &mut checks, profile, mem, timers, started, count)
         };
         limits.used.fetch_add(executed, Ordering::Relaxed);
@@ -1286,8 +1288,7 @@ pub(crate) fn run_slice<M: AddressSpace>(
 /// Who [`run_instructions`] tells what it has run.
 struct Profiling<'a> {
     profile: &'a mut profile::Profile,
-    task: u32,
-    stubs: &'a Range<u32>,
+    place: &'a profile::Place,
 }
 
 /// [`Ppc::run`] on guest memory. Under the sanitizer, one instruction at a
@@ -1333,7 +1334,7 @@ fn run_instructions<M: AddressSpace>(
         {
             instruction.cycles = bus.cycles;
             instruction.next_pc = cpu.state.pc;
-            to.profile.executed(to.task, to.stubs, instruction);
+            to.profile.executed(to.place, instruction);
         }
         match (stop, n) {
             (Stop::Limit, _) => {
