@@ -7,5 +7,5 @@
 # installs them for this toolchain. `.dockerignore` keeps this file out of
 # the Docker build, which uses its base image's Rust.
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"
 components = ["clippy", "rustfmt"]
