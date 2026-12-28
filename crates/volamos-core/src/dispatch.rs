@@ -6399,6 +6399,17 @@ impl<C: Cpu + 'static> Runtime<C> {
         self.cpu.enable_profile(sample_period);
     }
 
+    /// The same for PowerPC code, which has a profile of its own.
+    pub fn enable_powerpc_profile(&mut self) {
+        self.ppc.enable_profile();
+    }
+
+    /// What PowerPC code has cost since [`Self::enable_powerpc_profile`],
+    /// ending collection; `None` if it was not enabled.
+    pub fn take_powerpc_profile(&mut self) -> Option<crate::profile::Costs> {
+        self.ppc.take_profile()
+    }
+
     /// The profile [`Self::enable_profile`] collected, ending collection;
     /// `None` if it was not enabled.
     pub fn take_profile(&mut self) -> Option<crate::profile::Profiler> {

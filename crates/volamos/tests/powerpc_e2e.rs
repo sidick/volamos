@@ -298,3 +298,35 @@ fn clock_mhz_counts_powerpc_cycles() {
     assert_eq!(none, "");
     assert!(json.contains("\"clock\": null"), "{json}");
 }
+
+/// Issue #755. The PowerPC's costs are in columns and a table of their own,
+/// and looking at each instruction changes none of them.
+#[test]
+fn a_profile_has_powerpc_code_beside_the_68ks() {
+    let stem = std::env::temp_dir().join(format!("volamos-ppc-profiled-{}", std::process::id()));
+    let file = stem.with_extension("cg");
+    let clock = ["--clock-mhz", "25"];
+    let profiled = |test: &str, clock: &[&str]| {
+        let flags = [clock, &["--profile", file.to_str().unwrap()]].concat();
+        let (line, _) = run_counting(test, &flags);
+        let profile = fs::read_to_string(&file).unwrap_or_default();
+        let _ = fs::remove_file(&file);
+        (line, profile)
+    };
+    let (line, profile) = profiled("profiled", &[]);
+    assert_eq!(line, "");
+    assert!(
+        profile.contains("\nevents: Instructions PPCInstructions\nsummary: 11 2004\n"),
+        "{profile}"
+    );
+    let (_, powerpc) = profile.split_once("\nob=PowerPC\n").expect(&profile);
+    assert_eq!(powerpc, "\nfl=???\nfn=hunk0+0xc4\n0 0 2004\n");
+
+    let (line, profile) = profiled("profiled-clock", &clock);
+    assert_eq!(line, run_counting("profiled-not", &clock).0);
+    let cycles = number_before(&line, " cycles,");
+    let events = "\nevents: Instructions Cycles PPCInstructions PPCCycles\n";
+    assert!(profile.contains(events), "{profile}");
+    let costs = format!("\nfn=hunk0+0xc4\n0 0 0 2004 {cycles}\n");
+    assert!(profile.contains(&costs), "{profile}");
+}
