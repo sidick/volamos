@@ -5500,18 +5500,26 @@ fn report_stack_usage<C: volamos_core::cpu::Cpu + 'static>(runtime: &Runtime<C>)
 
 /// `--ppc-report`'s calls, the most frequent first, each with the names of the
 /// place that made it and of the code it ran.
-struct PpcSwitches(
-    Vec<(
-        volamos_core::dispatch::PowerPcSwitch,
-        Option<String>,
-        Option<String>,
-    )>,
-);
+struct PpcSwitches(Vec<PpcPlace>);
+
+/// One place that calls the other processor, with its addresses named.
+#[derive(Debug)]
+struct PpcPlace {
+    switch: volamos_core::dispatch::PowerPcSwitch,
+    caller: Option<String>,
+    target: Option<String>,
+    /// Those of [`PowerPcSwitch::paths`], in the same order.
+    ///
+    /// [`PowerPcSwitch::paths`]: volamos_core::dispatch::PowerPcSwitch::paths
+    paths: Vec<Vec<Option<String>>>,
+}
 
 impl PpcSwitches {
     /// How many places the text report has a line for: the busiest are the
     /// ones that matter. `--report-json` has all of them.
     const LINES: usize = 10;
+    /// How many of the ways to get to a place it shows.
+    const PATHS: usize = 3;
 
     /// `None` without `--ppc-report`.
     fn of<C: volamos_core::cpu::Cpu + 'static>(
@@ -5524,14 +5532,22 @@ impl PpcSwitches {
                 .function
                 .clone()
                 .or_else(|| locate(runtime, program, switch.target));
-            (switch, caller, target)
+            let name = |&address: &u32| locate(runtime, program, address);
+            let paths = switch.paths.iter();
+            let paths = paths.map(|(calls, _)| calls.iter().map(name).collect());
+            PpcPlace {
+                paths: paths.collect(),
+                switch,
+                caller,
+                target,
+            }
         });
         Some(Self(switches.collect()))
     }
 
     fn total(&self, call: volamos_core::ppcrun::SwitchCall) -> u64 {
-        let of_that = self.0.iter().filter(|(switch, ..)| switch.call == call);
-        of_that.map(|(switch, ..)| switch.count).sum()
+        let of_that = self.0.iter().filter(|place| place.switch.call == call);
+        of_that.map(|place| place.switch.count).sum()
     }
 
     /// The text report, in lines, for stderr as the other exit reports.
@@ -5547,7 +5563,13 @@ impl PpcSwitches {
             Some(name) => format!("{address:#010x} ({name})"),
             None => format!("{address:#010x}"),
         };
-        for (switch, caller, target) in self.0.iter().take(Self::LINES) {
+        for found in self.0.iter().take(Self::LINES) {
+            let PpcPlace {
+                switch,
+                caller,
+                target,
+                paths,
+            } = found;
             let target = match &switch.function {
                 Some(function) => function.clone(),
                 None => place(switch.target, target),
@@ -5559,9 +5581,29 @@ impl PpcSwitches {
                 switch.count,
                 place(switch.caller, caller)
             );
+            let paths = switch.paths.iter().zip(paths);
+            for ((calls, count), names) in paths.take(Self::PATHS) {
+                if calls.is_empty() {
+                    continue;
+                }
+                let calls: Vec<_> = calls
+                    .iter()
+                    .zip(names)
+                    .map(|(address, name)| match name {
+                        // `dir/prog hunk 1+0x20`, for a program without
+                        // symbols: the line above has the directory.
+                        Some(name) if name.contains(" hunk ") => {
+                            name.rsplit('/').next().unwrap_or(name).to_string()
+                        }
+                        Some(name) => name.clone(),
+                        None => format!("{address:#010x}"),
+                    })
+                    .collect();
+                let _ = writeln!(text, "volamos:     x{count} from {}", calls.join(", "));
+            }
         }
         if let Some(rest) = self.0.get(Self::LINES..).filter(|rest| !rest.is_empty()) {
-            let calls: u64 = rest.iter().map(|(switch, ..)| switch.count).sum();
+            let calls: u64 = rest.iter().map(|place| place.switch.count).sum();
             let _ = writeln!(
                 text,
                 "volamos:   and x{calls} at {} more places",
@@ -5575,7 +5617,26 @@ impl PpcSwitches {
     fn json(&self) -> report::Json {
         use report::Json;
         use volamos_core::ppcrun::SwitchCall;
-        let calls = self.0.iter().map(|(switch, caller, target)| {
+        let calls = self.0.iter().map(|found| {
+            let PpcPlace {
+                switch,
+                caller,
+                target,
+                paths,
+            } = found;
+            let paths = switch.paths.iter().zip(paths);
+            let paths = paths.map(|((calls, count), names)| {
+                let calls = calls.iter().zip(names).map(|(&pc, name)| {
+                    Json::object([
+                        ("pc", Json::UInt(u64::from(pc))),
+                        ("location", Json::opt(name.clone(), Json::Str)),
+                    ])
+                });
+                Json::object([
+                    ("calls", Json::UInt(*count)),
+                    ("from", Json::Array(calls.collect())),
+                ])
+            });
             Json::object([
                 ("function", Json::str(switch.call.name())),
                 ("calls", Json::UInt(switch.count)),
@@ -5583,6 +5644,7 @@ impl PpcSwitches {
                 ("location", Json::opt(caller.clone(), Json::Str)),
                 ("target", Json::UInt(u64::from(switch.target))),
                 ("target_location", Json::opt(target.clone(), Json::Str)),
+                ("paths", Json::Array(paths.collect())),
             ])
         });
         Json::object([
@@ -8365,21 +8427,44 @@ mod tests {
                 target: 0x2000,
                 function: (n == 1).then(|| "dos.library/Read".to_string()),
                 count: u64::from(20 - n),
+                paths: match n {
+                    0 => vec![
+                        (vec![0x3000, 0x4000], 9),
+                        (vec![0x3004], 8),
+                        (vec![], 2),
+                        (vec![0x3008], 1),
+                    ],
+                    _ => vec![(vec![], u64::from(20 - n))],
+                },
             };
-            let caller = (n == 0).then(|| "loop.c:7".to_string());
-            (switch, caller, None)
+            PpcPlace {
+                switch,
+                caller: (n == 0).then(|| "loop.c:7".to_string()),
+                target: None,
+                paths: match n {
+                    0 => vec![
+                        vec![Some("dir/prog hunk 1+0x8".to_string()), None],
+                        vec![Some("main+0x4".to_string())],
+                        vec![],
+                        vec![None],
+                    ],
+                    _ => vec![vec![]],
+                },
+            }
         });
         let report = PpcSwitches(switches.collect()).report();
         let lines: Vec<_> = report.lines().collect();
         assert_eq!(
-            lines[..3],
+            lines[..5],
             [
                 "volamos: calls between the processors: RunPPC x0, Run68K x174",
                 "volamos:   Run68K x20 at 0x00001000 (loop.c:7): 0x00002000",
+                "volamos:     x9 from prog hunk 1+0x8, 0x00004000",
+                "volamos:     x8 from main+0x4",
                 "volamos:   Run68K x19 at 0x00001004: dos.library/Read",
             ]
         );
-        assert_eq!(lines[11..], ["volamos:   and x19 at 2 more places"]);
+        assert_eq!(lines[13..], ["volamos:   and x19 at 2 more places"]);
     }
 
     // --- --uae-debug (issue #140) ---
