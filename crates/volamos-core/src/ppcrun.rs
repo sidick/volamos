@@ -1155,6 +1155,16 @@ fn failed(name: &str, lvo: i32, message: String) -> DispatchError {
     }
 }
 
+/// When [`run_slice`] is to return. The two clocks are the same without
+/// `--clock-mhz`.
+pub(crate) enum SliceDeadline {
+    /// On the run's clock ([`crate::runclock`]): a task's turn ends.
+    Run(Instant),
+    /// On the host's, whatever the run's is: a debugger looks after its
+    /// connection.
+    Host(Instant),
+}
+
 /// Why [`run_slice`] returned.
 pub(crate) enum SliceEnd {
     /// At the address with this index: a function was called.
@@ -1174,7 +1184,7 @@ pub(crate) fn run_slice<M: AddressSpace>(
     mem: &mut M,
     task: u32,
     timers: &PendingTimers,
-    deadline: Option<Instant>,
+    deadline: Option<SliceDeadline>,
     limits: &RunLimits,
 ) -> SliceEnd {
     let started = ppc.started;
@@ -1187,7 +1197,10 @@ pub(crate) fn run_slice<M: AddressSpace>(
     // See `RunLimits::phase`: odd while guest code runs.
     limits.phase.fetch_add(1, Ordering::Relaxed);
     let end = loop {
-        if deadline.is_some_and(|deadline| timers.now() >= deadline) {
+        if deadline.as_ref().is_some_and(|deadline| match deadline {
+            SliceDeadline::Run(at) => timers.now() >= *at,
+            SliceDeadline::Host(at) => Instant::now() >= *at,
+        }) {
             break SliceEnd::Preempted;
         }
         if limits
@@ -3360,6 +3373,36 @@ mod tests {
         assert_eq!(work.cycles_68k, work.cycles / 4);
         assert!(all.expect("counted").0 > work.cycles_68k);
         assert_eq!(run(), (work, ticks, all), "the same every time");
+    }
+
+    /// Emulated time is behind the host's by all the time the program was
+    /// stopped in the debugger, whose deadline is in the host's.
+    #[test]
+    fn a_debuggers_deadline_is_on_the_hosts_clock_under_clock_mhz() {
+        use crate::dispatch::{DebugLimits, DebugStop};
+        let words = [run_ppc(ARGS), vec![RTS]].concat();
+        let mut cpu = M68kCpu::with_config(CpuType::M68040, false);
+        cpu.set_clock_mhz(Some(25.0));
+        let mut rt = runtime_on(cpu, &words, |mem| {
+            longs(mem, CODE_PPC, &[0x4800_0000]); // b .
+            longs(mem, ARGS, &[CODE_PPC]);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // Far fewer than 200 ms of emulated time would take, 80 million cycles.
+        rt.set_run_limits(RunLimits {
+            max_instructions: Some(10_000_000),
+            ..RunLimits::default()
+        });
+        let mut limits = DebugLimits {
+            breakpoints: &[],
+            budget: u64::MAX,
+            // Ahead, or the run stops at the end of `RunPPC`'s own call.
+            deadline: Some(Instant::now() + std::time::Duration::from_millis(20)),
+        };
+        let stop = rt.run_debug(&mut Vec::new(), None, &mut limits);
+        assert!(matches!(stop, Ok(DebugStop::BudgetExhausted)), "{stop:?}");
+        let work = rt.powerpc_work().unwrap();
+        assert!(work.instructions > 0, "no PowerPC code ran");
     }
 
     #[test]

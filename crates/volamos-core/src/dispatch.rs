@@ -7139,7 +7139,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         trace: Option<&mut (dyn FnMut(&TraceEvent) + '_)>,
         debug: Option<&DebugLimits<'_>>,
     ) -> Result<bool, RuntimeError> {
-        use crate::ppcrun::{SliceEnd, run_slice};
+        use crate::ppcrun::{SliceDeadline, SliceEnd, run_slice};
         // On the 68k, which another task may have for itself.
         if crate::execint::softints_pending(&self.tasks.softints)
             && !self.tasks.another_holds_the_68k()
@@ -7153,8 +7153,8 @@ impl<C: Cpu + 'static> Runtime<C> {
         }
         // As for the 68k, no preemption under the debugger.
         let deadline = match debug {
-            Some(limits) => limits.deadline,
-            None => self.next_deadline(),
+            Some(limits) => limits.deadline.map(SliceDeadline::Host),
+            None => self.next_deadline().map(SliceDeadline::Run),
         };
         let end = run_slice(
             &mut self.ppc,
