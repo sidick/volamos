@@ -465,6 +465,8 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   accepts any version, each time it is opened. A library whose vector table
   has fewer than three entries (it has no room for the Open, Close and
   Expunge vectors the runtime calls) does not load, and is treated the same.
+  So is one with more than 10922, as many as `lib_NegSize` can count; real
+  libraries come to half of that (AmiSSL's have over 5000).
   A library that is loaded is one copy however it is spelled, as on a real
   Kickstart 3.1: `x.library` and `LIBS:x.library` (or `SYS:Libs/x.library`)
   open the same base, with `lib_OpenCnt` 2. Names are compared with their case,
