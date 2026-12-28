@@ -4602,6 +4602,10 @@ fn build_nested_runtime(
     // A nested System()/Execute() run is still the real CLI process --
     // see Runtime::enable_host_break_folding's doc (issue #210).
     runtime.enable_host_break_folding();
+    let (stdin_is_file, stdout_is_file) = standard_files();
+    runtime
+        .set_standard_files(stdin_is_file, stdout_is_file)
+        .ok()?;
     // --stack-report: a nested System()/Execute() run shares the
     // parent's --stack-report setting, same as --cache/--fpsp
     // above -- its own report just isn't surfaced anywhere yet (nothing
@@ -4851,6 +4855,10 @@ fn build_runtime_with_vfs(
     // Runtime::enable_host_break_folding's doc for why this is opt-in
     // rather than Runtime::new's default.
     runtime.enable_host_break_folding();
+    let (stdin_is_file, stdout_is_file) = standard_files();
+    runtime
+        .set_standard_files(stdin_is_file, stdout_is_file)
+        .map_err(|_| "the guest heap is full".to_string())?;
     if opts.stack_report {
         runtime.enable_stack_report();
     }
@@ -5880,6 +5888,25 @@ fn format_emulated_cycles(cycles: u64, clock_hz: f64) -> Option<String> {
 /// Amiga console.
 static TERMINAL_FILTER: std::sync::OnceLock<std::sync::Mutex<volamos_core::termout::TermFilter>> =
     std::sync::OnceLock::new();
+
+/// Whether the host's stdin and stdout are regular files, which makes the
+/// guest's `Input()` and `Output()` ones too. A terminal, a pipe (a door game
+/// reads its keys from one) and `/dev/null` aren't. Not known on Windows,
+/// where they count as a console.
+fn standard_files() -> (bool, bool) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        let is_file = |stream: std::os::fd::BorrowedFd<'_>| {
+            let file = stream.try_clone_to_owned().map(std::fs::File::from);
+            file.and_then(|file| file.metadata())
+                .is_ok_and(|metadata| metadata.is_file())
+        };
+        (is_file(io::stdin().as_fd()), is_file(io::stdout().as_fd()))
+    }
+    #[cfg(not(unix))]
+    (false, false)
+}
 
 /// Resolves `--term-escapes`/`--term-charset` against the host and sets
 /// up both directions (issues #426/#427): `auto` means "when the stream

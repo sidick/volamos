@@ -251,7 +251,11 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   a real `FileHandle`, the same allocation `Open` itself uses).
 - `Input()` and `Output()` are interactive, as a console's are: `IsInteractive()`
   is `TRUE` and `fh_Port` is `DOSTRUE` (`-1`) as on Kickstart 3.1 and 3.2
-  (a file's is `0`). Some C runtimes ask for `-1` exactly -- SAS/C's
+  (a file's is `0`). So they are when the host's stdin and stdout are pipes,
+  but not one that is a file (`volamos program >out.txt`): that is a file's
+  handle, as after `>` in an Amiga Shell, and a C runtime that asks,
+  as libnix does, then writes whole buffers to it and not lines. `*`, `CONSOLE:` and `CON:` stay interactive;
+  what is written to them goes to stdout all the same. Some C runtimes ask for `-1` exactly -- SAS/C's
   `getch()` waits for a reply to a packet it never sent when it finds any
   other non-zero value -- so a door game that reads single keys needs it.
 - A `FileHandle` a program builds from another's fields -- a new one from
