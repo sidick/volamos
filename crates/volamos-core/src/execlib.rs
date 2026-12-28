@@ -122,16 +122,15 @@ const JMP_ABS_L_OPCODE: u16 = 0x4EF9;
 /// legitimate load.
 const MAX_SEGLIST_SEGMENTS: u32 = 4096;
 
-/// A cap on how many entries [`read_vectors`] will decode before giving
+/// The most entries [`read_vectors`] and `MakeFunctions` take before giving
 /// up loudly, so a vector table missing its terminator (`$FFFF`/`-1` for
 /// the word-displacement form, `$FFFFFFFF` for the absolute-pointer
-/// form) can't be read forever. Most libraries have at most a few dozen
-/// vectors (`dos.library` has about 170); a shared C library like
-/// `ixemul.library` is the known outlier, exporting around 720
-/// (issue #171) -- `256` was comfortable headroom for ordinary AmigaOS
-/// libraries but rejected `ixemul.library` outright as "corrupt". `1024`
-/// is generous headroom above that real outlier instead.
-const MAX_VECTORS: usize = 1024;
+/// form) can't be read forever. `lib_NegSize`, a `UWORD`, holds the size of
+/// the jump table, so no library can have more than this: 10922. A guess at
+/// what is enough has been too low twice, 256 for `ixemul.library`'s 720 or so
+/// (issue #171) and 1024 for AmiSSL's: 5363 in `amissl_v41x.library` (6.2),
+/// and 5461 in `amissl_v362.library` (5.27), as many as `jsr d16(a6)` reaches.
+const MAX_VECTORS: usize = u16::MAX as usize / LIB_VECTSIZE as usize;
 
 /// `sizeof(struct Library)` (`exec/libraries.h`): `Node` (14) +
 /// `lib_Flags`/`lib_pad` (1 each, 2) + `lib_NegSize`/`lib_PosSize` (2
@@ -380,7 +379,7 @@ pub fn read_vectors(mem: &dyn AddressSpace, vectors_addr: u32) -> Result<Vec<u32
     if mem.read_u16(vectors_addr) == 0xFFFF {
         let mut idx: u32 = 1; // entry 0 is the $FFFF format flag, not a vector.
         loop {
-            if result.len() >= MAX_VECTORS {
+            if result.len() > MAX_VECTORS {
                 return Err(format!(
                     "vector table at {vectors_addr:#010x} (word-displacement form) exceeded \
                      {MAX_VECTORS} entries without a terminating $FFFF word -- treating as \
@@ -398,7 +397,7 @@ pub fn read_vectors(mem: &dyn AddressSpace, vectors_addr: u32) -> Result<Vec<u32
     } else {
         let mut idx: u32 = 0;
         loop {
-            if result.len() >= MAX_VECTORS {
+            if result.len() > MAX_VECTORS {
                 return Err(format!(
                     "vector table at {vectors_addr:#010x} (absolute-pointer form) exceeded \
                      {MAX_VECTORS} entries without a terminating $FFFFFFFF longword -- \
@@ -1900,7 +1899,7 @@ fn make_functions_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
 
     let mut vectors = Vec::new();
     loop {
-        if vectors.len() >= MAX_VECTORS {
+        if vectors.len() > MAX_VECTORS {
             return Err(handler_failed(
                 -90,
                 "MakeFunctions",
@@ -2349,7 +2348,7 @@ mod tests {
 
     #[test]
     fn read_vectors_unterminated_table_errors_loudly() {
-        let mut mem = FlatMemory::new(0x2000);
+        let mut mem = FlatMemory::new(0x1_0000);
         let addr = 0x10u32;
         // Fill far more than MAX_VECTORS entries, none of them the
         // $FFFFFFFF terminator.
@@ -2358,6 +2357,33 @@ mod tests {
         }
         let err = read_vectors(&mem, addr).unwrap_err();
         assert!(err.contains("exceeded"));
+
+        // With one terminator after the most entries a library can have, it
+        // is a table like any other.
+        mem.write_u32(addr + MAX_VECTORS as u32 * 4, 0xFFFF_FFFF);
+        assert_eq!(read_vectors(&mem, addr).unwrap().len(), MAX_VECTORS);
+    }
+
+    /// AmiSSL 5.27's `amissl_v362.library` has a vector for every offset
+    /// `jsr d16(a6)` reaches, and was refused as corrupt.
+    #[test]
+    fn a_library_can_have_as_many_vectors_as_a_call_can_reach() {
+        const VECTORS: u32 = 0x8000 / LIB_VECTSIZE;
+        let mut mem = FlatMemory::new(0x2_0000);
+        let mut heap = GuestHeap::new(0x1_0000, 0x2_0000);
+        let table = 0x100u32;
+        for i in 0..VECTORS {
+            mem.write_u32(table + i * 4, 0x4000 + i * 2);
+        }
+        mem.write_u32(table + VECTORS * 4, 0xFFFF_FFFF);
+
+        let vectors = read_vectors(&mem, table).unwrap();
+        assert_eq!(vectors.len(), 5461);
+        let made = build_library(&mut mem, &mut heap, 36, 0, &vectors, None).unwrap();
+        assert_eq!(mem.read_u16(made.base + LIB_NEGSIZE_OFFSET), 0x8000);
+        let last = made.base - VECTORS * LIB_VECTSIZE;
+        assert_eq!(mem.read_u16(last), JMP_ABS_L_OPCODE);
+        assert_eq!(mem.read_u32(last + 2), 0x4000 + (VECTORS - 1) * 2);
     }
 
     // --- make_library ---
