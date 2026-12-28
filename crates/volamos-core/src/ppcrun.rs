@@ -528,24 +528,25 @@ struct CallSite {
 }
 
 impl CallSite {
-    /// Whether the code is still what this is from.
+    /// Whether the code is still what this is from. Not known if it said
+    /// nothing.
     fn holds(&self, mem: &dyn AddressSpace) -> bool {
         let mut seen = self.seen.iter();
-        seen.all(|&(at, insn)| mem.is_mapped(at, 4) && peek_u32(mem, at) == insn)
+        self.saved_at.is_some()
+            && seen.all(|&(at, insn)| mem.is_mapped(at, 4) && peek_u32(mem, at) == insn)
     }
 
     /// Looks back from `return_addr` for the places that save the link register
     /// on the stack: `mflr rX`, and `stw rX,d(r1)`. The nearest one is the
-    /// function's own, or first that of the extra frame, which is told from it
-    /// by being in the new frame, not the caller's.
+    /// function's own, or first those of extra frames, which are told from it
+    /// by the `mfcr r12` after their `stwu`.
     ///
     /// A function that keeps its return address in another way has no
     /// `saved_at`.
     fn of(mem: &dyn AddressSpace, return_addr: u32) -> Self {
         /// How long a function can be, in bytes.
         const FAR: u32 = 0x1_0000;
-        /// From an extra frame's `stwu` to the call, in instructions.
-        const NEAR: u32 = 24;
+        const MFCR_R12: u32 = 0x7D80_0026;
         let call = return_addr.wrapping_sub(4);
         let call = match mem.is_mapped(call, 4) {
             true => (call, peek_u32(mem, call)),
@@ -572,23 +573,22 @@ impl CallSite {
                 break;
             };
             let seen = [(at, insn), (save.at, peek_u32(mem, save.at))];
-            match save.frame {
-                Some(size) if save.offset < size => {
-                    if back <= NEAR
-                        && site.extra_frame.is_none()
-                        && !removes_frame(mem, save.at..return_addr, size)
-                    {
-                        site.extra_frame = Some(size);
-                        site.seen[1..3].copy_from_slice(&seen);
-                    }
+            if let Some((stwu, size)) = save.frame
+                && save.offset < size
+                && peek_u32(mem, stwu + 4) == MFCR_R12
+            {
+                let gone = removes_frame(mem, save.at..return_addr, size);
+                if !gone && site.extra_frame.is_none() {
+                    site.extra_frame = Some(size);
+                    site.seen[1..3].copy_from_slice(&seen);
                 }
-                frame => {
-                    let above = save.offset - frame.unwrap_or(0);
-                    site.saved_at = matches!(above, 4 | 8).then_some(above);
-                    site.seen[3..].copy_from_slice(&seen);
-                    break;
-                }
+                continue;
             }
+            let size = save.frame.map_or(0, |(_, size)| size);
+            site.saved_at = save.offset.checked_sub(size);
+            site.saved_at = site.saved_at.filter(|above| matches!(above, 4 | 8));
+            site.seen[3..].copy_from_slice(&seen);
+            break;
         }
         site
     }
@@ -625,8 +625,8 @@ struct SavedLinkRegister {
     /// The address of the `stw rX,offset(r1)`.
     at: u32,
     offset: u32,
-    /// The size of the frame, if one has been made before that.
-    frame: Option<u32>,
+    /// The `stwu` that has made a frame before that, if one has, and the size.
+    frame: Option<(u32, u32)>,
 }
 
 impl SavedLinkRegister {
@@ -652,11 +652,13 @@ impl SavedLinkRegister {
             let insn = peek_u32(mem, at);
             // `stwu r1,-size(r1)`
             if insn & 0xFFFF_8000 == 0x9421_8000 {
-                frame = Some(0x1_0000 - (insn & 0xFFFF));
+                frame = Some((at, 0x1_0000 - (insn & 0xFFFF)));
                 break;
             }
-            // The end of the function before: `blr`, `bctr` or `b`.
-            if matches!(insn, BLR | BCTR) || insn >> 26 == 18 && insn & 1 == 0 {
+            // The end of the function before: `blr`, `bctr` or `b`, or a `bl`
+            // that doesn't return.
+            let ends = matches!(insn, BLR | BCTR) || insn >> 26 == 18 && insn & 1 == 0;
+            if ends || at < mflr && is_return_address(mem, at + 4) {
                 break;
             }
         }
@@ -2594,7 +2596,13 @@ mod tests {
     /// The frame that gcc makes for a call to a library.
     fn for_a_library() -> Frame {
         Frame(
-            vec![stwu(1, -320, 1), mflr(12), stw(12, 128, 1)],
+            vec![
+                stwu(1, -320, 1),
+                0x7D80_0026, // mfcr r12
+                stw(12, 124, 1),
+                mflr(12),
+                stw(12, 128, 1),
+            ],
             vec![addi(1, 1, 320)],
         )
     }
@@ -2673,7 +2681,7 @@ mod tests {
     /// function that makes that.
     #[test]
     fn gccs_frame_for_a_library_call_is_no_caller() {
-        let stale = CODE_PPC + MIDDLE + 0x28;
+        let stale = CODE_PPC + MIDDLE + 0x30;
         let calls_a_library = || {
             let function = with_left_over(system_v(), 4, stale);
             inside(function, for_a_library())
@@ -2681,7 +2689,7 @@ mod tests {
         let found = paths([system_v(), system_v(), calls_a_library()], 1);
         assert_eq!(found, (1, vec![(vec![MIDDLE + 0xC, 0xC], 1)]));
         let found = paths([system_v(), calls_a_library(), power_open()], 1);
-        assert_eq!(found, (1, vec![(vec![MIDDLE + 0x24, 0xC], 1)]));
+        assert_eq!(found, (1, vec![(vec![MIDDLE + 0x2C, 0xC], 1)]));
     }
 
     /// `(extra_frame, saved_at)` for the call at the end of `code`.
@@ -2703,6 +2711,9 @@ mod tests {
             let site = call_site(&[before, power_open().0]);
             assert_eq!(site, (None, Some(8)), "{end:#010x}");
         }
+        // `bl abort`, at the end of one.
+        let before = [power_open().0, vec![BL]].concat();
+        assert_eq!(call_site(&[before, power_open().0]), (None, Some(8)));
     }
 
     /// Not at the place where the function before has.
@@ -2710,7 +2721,15 @@ mod tests {
     fn a_return_address_kept_in_a_register_is_not_looked_for() {
         let before = power_open();
         let function = vec![mflr(31), stwu(1, -64, 1)];
-        assert_eq!(call_site(&[before.0, before.1, function]), (None, None));
+        let before = [before.0, before.1].concat();
+        assert_eq!(call_site(&[before.clone(), function]), (None, None));
+        // Or where only the function knows.
+        let function = vec![stwu(1, -64, 1), mflr(0), stw(0, 56, 1)];
+        assert_eq!(call_site(&[before.clone(), function]), (None, None));
+        // `li r0,5` in between: what is stored is something else.
+        let function = vec![mflr(0), stwu(1, -64, 1), mr(31, 0), addi(0, 0, 5)];
+        let site = call_site(&[before, function, vec![stw(0, 12, 1)]]);
+        assert_eq!(site, (None, None));
     }
 
     /// The start of a function in a program made by gcc 16.2, which gets its
@@ -2739,6 +2758,9 @@ mod tests {
         let call = vec![BL];
         let site = call_site(&[system_v().0, library.0.clone()]);
         assert_eq!(site, (Some(320), Some(4)));
+        let arguments = vec![addi(3, 3, 1); 100];
+        let site = call_site(&[system_v().0, library.0.clone(), arguments]);
+        assert_eq!(site, (Some(320), Some(4)));
         let site = call_site(&[system_v().0, library.0, call, library.1]);
         assert_eq!(site, (None, Some(4)));
     }
@@ -2754,6 +2776,9 @@ mod tests {
         assert!(site.holds(&mem));
         put(&mut mem, system_v());
         assert!(!site.holds(&mem));
+        // One that says nothing would hold for any code with the same call.
+        put(&mut mem, Frame(vec![mflr(31), 0, 0], vec![]));
+        assert!(!CallSite::of(&mem, 0x110).holds(&mem));
     }
 
     #[test]
