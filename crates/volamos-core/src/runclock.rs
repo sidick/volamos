@@ -17,7 +17,8 @@
 //! - `now()` is a fixed base [`Instant`] plus the emulated cycles run so far
 //!   (the CPU publishes them after each batch) divided by the clock rate, plus
 //!   any idle time already skipped and the time PowerPC code has taken on its
-//!   own clock (`--ppc-clock-mhz`). The values are real `Instant`s, so the
+//!   own clock (`--ppc-clock-mhz`) and the switches to it and back have
+//!   (`--ppc-switch-cost`). The values are real `Instant`s, so the
 //!   timer code compares, adds and subtracts them as before, only in
 //!   emulated time.
 //! - Waiting does not sleep. When every task is blocked and the next event is
@@ -66,6 +67,9 @@ struct Shared {
     /// has run: see [`RunClock::add_powerpc_cycles`].
     powerpc_hz_bits: AtomicU64,
     powerpc_cycles: AtomicU64,
+    /// What the switches between the processors took:
+    /// [`RunClock::add_switch_time`].
+    switch_nanos: AtomicU64,
 }
 
 impl RunClock {
@@ -78,6 +82,7 @@ impl RunClock {
             idle_cycles: AtomicU64::new(0),
             powerpc_hz_bits: AtomicU64::new(0),
             powerpc_cycles: AtomicU64::new(0),
+            switch_nanos: AtomicU64::new(0),
         }))
     }
 
@@ -137,12 +142,21 @@ impl RunClock {
         self.0.powerpc_cycles.load(Ordering::Relaxed)
     }
 
-    fn powerpc_seconds(&self) -> f64 {
-        self.powerpc_hz()
-            .map_or(0.0, |hz| self.powerpc_cycles() as f64 / hz)
+    /// Neither processor's code ran for `time`: one was calling the other.
+    pub fn add_switch_time(&self, time: Duration) {
+        let nanos = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+        self.0.switch_nanos.fetch_add(nanos, Ordering::Relaxed);
     }
 
-    /// The cycles the 68k would have run in the PowerPC's time, which it adds
+    /// With the switches.
+    fn powerpc_seconds(&self) -> f64 {
+        let switches = self.0.switch_nanos.load(Ordering::Relaxed) as f64 / 1e9;
+        self.powerpc_hz()
+            .map_or(0.0, |hz| self.powerpc_cycles() as f64 / hz + switches)
+    }
+
+    /// The cycles the 68k would have run in the PowerPC's time and that of the
+    /// switches, which it adds
     /// to its own count as it does [`Self::idle_cycles`].
     pub fn powerpc_time_in_cycles(&self) -> u64 {
         (self.powerpc_seconds() * self.hz().unwrap_or(0.0)) as u64
@@ -268,6 +282,11 @@ mod tests {
         assert_eq!(clock.now() - start, Duration::from_millis(2));
         assert_eq!(clock.powerpc_cycles(), 400_000);
         assert_eq!(clock.powerpc_time_in_cycles(), 25_000);
+        let before = clock.now();
+        clock.add_switch_time(Duration::from_micros(500));
+        assert_eq!(clock.now() - before, Duration::from_micros(500));
+        assert_eq!(clock.powerpc_time_in_cycles(), 37_500);
+        assert_eq!(clock.powerpc_cycles(), 400_000);
     }
 
     #[test]

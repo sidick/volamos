@@ -573,6 +573,9 @@ struct Options {
     /// `None` for [`volamos_core::powerpc::DEFAULT_CLOCK_HZ`]. CLI-only, as
     /// `clock_mhz` is.
     ppc_clock_mhz: Option<f64>,
+    /// `--ppc-switch-cost`: how long a call from one processor to the other
+    /// takes, in microseconds, or `None` for nothing. CLI-only too.
+    ppc_switch_cost: Option<f64>,
     /// `--net[=MODE]`: whether the guest gets `bsdsocket.library`, and
     /// what its sockets reach. CLI-only: see `config::Overrides::net`.
     net: Net,
@@ -1367,11 +1370,27 @@ struct Cli {
                       rate: N MHz, 400 by default. Its cycles are those of a 750 (a G3) that \
                       finds all of its code and data in the first-level cache, so they are for \
                       comparing pieces of code with each other, not for predicting the speed of \
-                      a PowerPC card. Library functions, and the switch from one processor to \
-                      the other, take no time. The exit report has a line for the PowerPC. Needs \
+                      a PowerPC card. Library functions take no time, nor does the switch from \
+                      one processor to the other without --ppc-switch-cost. The exit report has a line for the PowerPC. Needs \
                       --clock-mhz and --ppc."
     )]
     ppc_clock_mhz: Option<f64>,
+
+    /// What a call from one processor to the other costs, in microseconds, or for a machine (needs --ppc)
+    #[arg(
+        long = "ppc-switch-cost",
+        value_name = "COST",
+        value_parser = parse_ppc_switch_cost,
+        help_heading = "Execution",
+        long_help = "How long each RunPPC and each Run68K takes, there and back, besides the \
+                      code it runs: a number of microseconds, or a machine whose cost is \
+                      roughly known: csppc (CyberStorm PPC), bppc (Blizzard PPC), pci (a card \
+                      with the Sonnet library) or pistorm. These are estimates, and pistorm's \
+                      is hardly more than a guess. With --clock-mhz the calls take that much \
+                      emulated time; with --ppc-report it says how long they would take. Needs \
+                      --ppc and one of these."
+    )]
+    ppc_switch_cost: Option<f64>,
 
     /// Model a direct-mapped instruction cache sized by --cpu, for more realistic --clock-mhz timings (off by default)
     #[arg(
@@ -2225,6 +2244,42 @@ fn parse_clock_mhz(s: &str) -> Result<f64, String> {
 /// The same for `--ppc-clock-mhz`.
 fn parse_ppc_clock_mhz(s: &str) -> Result<f64, String> {
     parse_mhz("--ppc-clock-mhz", s)
+}
+
+/// What `--ppc-switch-cost` knows machines by: microseconds for a `RunPPC` of
+/// a function that does nothing, which is what Aminet's `dev/c/measureconwos`
+/// and `extras/switchprobe` measure.
+///
+/// None is from a careful measurement yet (issue #742):
+/// - `csppc`: "around 450-500us", from memory.
+/// - `bppc`: `measureconwos`'s readme, 10,000 in about 7.5 s on a 603e at
+///   175 MHz and a 68040 at 25.
+/// - `pci`: "350-600us", from memory.
+/// - `pistorm`: only a placeholder, from an emulated Amiga.
+const PPC_SWITCH_COSTS: [(&str, f64); 4] = [
+    ("csppc", 475.0),
+    ("bppc", 750.0),
+    ("pci", 475.0),
+    ("pistorm", 150.0),
+];
+
+/// The most `--ppc-switch-cost` takes: a second.
+const MAX_SWITCH_COST: f64 = 1e6;
+
+/// Parses `--ppc-switch-cost`, to microseconds.
+fn parse_ppc_switch_cost(s: &str) -> Result<f64, String> {
+    let mut known = PPC_SWITCH_COSTS.iter();
+    if let Some((_, cost)) = known.find(|(name, _)| name.eq_ignore_ascii_case(s)) {
+        return Ok(*cost);
+    }
+    match s.parse() {
+        Ok(cost) if cost > 0.0 && cost <= MAX_SWITCH_COST => Ok(cost),
+        _ => Err(format!(
+            "--ppc-switch-cost expects microseconds (up to {MAX_SWITCH_COST}), or one of {}, got \
+             {s:?}",
+            PPC_SWITCH_COSTS.map(|(name, _)| name).join(", ")
+        )),
+    }
 }
 
 fn parse_mhz(flag: &str, s: &str) -> Result<f64, String> {
@@ -3195,6 +3250,7 @@ fn resolve(
         stack_report,
         ppc_report: false,
         ppc_clock_mhz: None,
+        ppc_switch_cost: None,
         net: overrides.net.unwrap_or_default(),
         ppc: overrides.ppc.unwrap_or_default(),
         term_escapes: overrides.term_escapes.unwrap_or_default(),
@@ -3644,6 +3700,10 @@ fn config_json(opts: &Options) -> report::Json {
         ("memory_map", Json::Array(regions)),
         ("clock_mhz", Json::opt(opts.clock_mhz, Json::Float)),
         ("ppc_clock_mhz", Json::opt(opts.ppc_clock_mhz, Json::Float)),
+        (
+            "ppc_switch_cost_us",
+            Json::opt(opts.ppc_switch_cost, Json::Float),
+        ),
         ("cache", Json::Bool(opts.cache)),
         (
             "mem_wait",
@@ -4070,6 +4130,20 @@ fn clock_json<C: volamos_core::cpu::Cpu + 'static>(runtime: &Runtime<C>) -> repo
         ("mem_timing", Json::opt(mem_timing, |j| j)),
         ("native_calls", Json::opt(native_calls, |j| j)),
         ("powerpc", Json::opt(powerpc, |j| j)),
+        (
+            "switches",
+            Json::opt(runtime.powerpc_switch_cost(), switch_cost_json),
+        ),
+    ])
+}
+
+/// What `--ppc-switch-cost` has charged, for the report.
+fn switch_cost_json(cost: volamos_core::ppcrun::SwitchCost) -> report::Json {
+    use report::Json;
+    Json::object([
+        ("calls", Json::UInt(cost.count)),
+        ("us_each", Json::Float(cost.each.as_nanos() as f64 / 1e3)),
+        ("seconds", Json::Float(cost.total().as_secs_f64())),
     ])
 }
 
@@ -4460,7 +4534,40 @@ fn check_ppc_options(opts: &Options) -> Result<(), String> {
                 .to_string(),
         );
     }
+    let shown = opts.clock_mhz.is_some() || opts.ppc_report;
+    if opts.ppc_switch_cost.is_some() && !(has_ppc && shown) {
+        return Err(
+            "--ppc-switch-cost needs --ppc, and --clock-mhz or --ppc-report to have an effect"
+                .to_string(),
+        );
+    }
     Ok(())
+}
+
+/// What PowerPC work costs, for a run and those nested in it.
+#[derive(Clone, Copy)]
+struct PpcCosts {
+    clock_mhz: Option<f64>,
+    switch_us: Option<f64>,
+}
+
+impl PpcCosts {
+    fn of(opts: &Options) -> Self {
+        Self {
+            clock_mhz: opts.ppc_clock_mhz,
+            switch_us: opts.ppc_switch_cost,
+        }
+    }
+
+    /// For a runtime that has a PowerPC.
+    fn set(self, runtime: &mut Runtime<M68kCpu>) {
+        if let Some(mhz) = self.clock_mhz {
+            runtime.set_powerpc_clock(mhz * 1e6);
+        }
+        if let Some(us) = self.switch_us {
+            runtime.set_powerpc_switch_cost(std::time::Duration::from_secs_f64(us / 1e6));
+        }
+    }
 }
 
 /// Refuses `--clock-mhz` together with `jit` set (issue #102): `jit`
@@ -4602,7 +4709,7 @@ fn build_nested_runtime(
     stack_report: bool,
     net: Net,
     ppc: Ppc,
-    ppc_clock_mhz: Option<f64>,
+    ppc_costs: PpcCosts,
     libs_dir_override: bool,
     cpu_library: Option<&str>,
     mounts: &volamos_core::dispatch::SharedMounts,
@@ -4733,9 +4840,7 @@ fn build_nested_runtime(
     }
     if let Some(personality) = ppc.personality() {
         runtime.enable_powerpc(personality).ok()?;
-        if let Some(mhz) = ppc_clock_mhz {
-            runtime.set_powerpc_clock(mhz * 1e6);
-        }
+        ppc_costs.set(&mut runtime);
     }
     // `--cpu-library` is system-wide on a real machine, so a nested
     // System()/Execute() run opens it again: its runtime starts with none.
@@ -4781,7 +4886,7 @@ fn run_nested_program(
     stack_report: bool,
     net: Net,
     ppc: Ppc,
-    ppc_clock_mhz: Option<f64>,
+    ppc_costs: PpcCosts,
     libs_dir_override: bool,
     cpu_library: Option<String>,
     run_limits: volamos_core::cpu::RunLimits,
@@ -4816,7 +4921,7 @@ fn run_nested_program(
         stack_report,
         net,
         ppc,
-        ppc_clock_mhz,
+        ppc_costs,
         libs_dir_override,
         cpu_library.as_deref(),
         mounts,
@@ -4857,7 +4962,7 @@ fn run_nested_program(
                 stack_report,
                 net,
                 ppc,
-                ppc_clock_mhz,
+                ppc_costs,
                 libs_dir_override,
                 cpu_library.clone(),
                 run_limits.clone(),
@@ -4987,9 +5092,7 @@ fn build_runtime_with_vfs(
         runtime
             .enable_powerpc(personality)
             .map_err(|e| format!("--ppc: {e}"))?;
-        if let Some(mhz) = opts.ppc_clock_mhz {
-            runtime.set_powerpc_clock(mhz * 1e6);
-        }
+        PpcCosts::of(opts).set(&mut runtime);
     }
     if let Some(sink) = make_audio_sink(opts)? {
         runtime.enable_audio(sink);
@@ -5226,7 +5329,7 @@ fn run(opts: &Options) -> Result<i32, String> {
 
     let nested_net = opts.net;
     let nested_ppc = opts.ppc;
-    let nested_ppc_clock_mhz = opts.ppc_clock_mhz;
+    let nested_ppc_costs = PpcCosts::of(opts);
     let nested_libs_dir_override = opts.libs_dir.is_some();
     let cpu_library_name = opts
         .cpu_library
@@ -5264,7 +5367,7 @@ fn run(opts: &Options) -> Result<i32, String> {
             nested_stack_report,
             nested_net,
             nested_ppc,
-            nested_ppc_clock_mhz,
+            nested_ppc_costs,
             nested_libs_dir_override,
             nested_cpu_library.clone(),
             nested_limits.clone(),
@@ -5595,7 +5698,7 @@ fn report_stack_usage<C: volamos_core::cpu::Cpu + 'static>(runtime: &Runtime<C>)
 
 /// `--ppc-report`'s calls, the most frequent first, each with the names of the
 /// place that made it and of the code it ran.
-struct PpcSwitches(Vec<PpcPlace>);
+struct PpcSwitches(Vec<PpcPlace>, Option<volamos_core::ppcrun::SwitchCost>);
 
 /// One place that calls the other processor, with its addresses named.
 #[derive(Debug)]
@@ -5641,7 +5744,7 @@ impl PpcSwitches {
                 target,
             }
         });
-        Some(Self(switches.collect()))
+        Some(Self(switches.collect(), runtime.powerpc_switch_cost()))
     }
 
     fn total(&self, call: volamos_core::ppcrun::SwitchCall) -> u64 {
@@ -5658,6 +5761,9 @@ impl PpcSwitches {
             self.total(SwitchCall::RunPpc),
             self.total(SwitchCall::Run68k)
         );
+        if let Some(cost) = self.1 {
+            let _ = writeln!(text, "volamos: {}", format_switch_cost(cost));
+        }
         let place = |address: u32, name: &Option<String>| match name {
             Some(name) => format!("{address:#010x} ({name})"),
             None => format!("{address:#010x}"),
@@ -5749,6 +5855,7 @@ impl PpcSwitches {
         Json::object([
             ("run_ppc", Json::UInt(self.total(SwitchCall::RunPpc))),
             ("run_68k", Json::UInt(self.total(SwitchCall::Run68k))),
+            ("switches", Json::opt(self.1, switch_cost_json)),
             ("by_place", Json::Array(calls.collect())),
         ])
     }
@@ -5794,6 +5901,12 @@ fn report_emulated_cycles<C: volamos_core::cpu::Cpu + 'static>(runtime: &Runtime
     if let Some(line) = runtime.powerpc_work().and_then(format_powerpc_work) {
         eprintln!("volamos: {line}");
     }
+    if runtime.emulated_cycles().is_some()
+        && let Some(cost) = runtime.powerpc_switch_cost()
+        && cost.count != 0
+    {
+        eprintln!("volamos: {}", format_switch_cost(cost));
+    }
     if let Some(counts) = runtime.mem_timing_counts()
         && let Some(line) = format_mem_timing(counts)
     {
@@ -5821,6 +5934,16 @@ fn format_powerpc_work(work: volamos_core::dispatch::PowerPcWork) -> Option<Stri
         work.instructions,
         work.cycles as f64 / work.instructions as f64
     ))
+}
+
+/// The line for what the calls from one processor to the other took.
+fn format_switch_cost(cost: volamos_core::ppcrun::SwitchCost) -> String {
+    format!(
+        "switches between the processors: {} at {} us, {:.6} s (an estimate)",
+        cost.count,
+        cost.each.as_nanos() as f64 / 1e3,
+        cost.total().as_secs_f64()
+    )
 }
 
 /// How many `library/handler` entries [`format_native_calls`] names
@@ -6277,6 +6400,7 @@ fn main() -> ExitCode {
     let report_json = cli.report_json.take();
     let ppc_report = cli.ppc_report;
     let ppc_clock_mhz = cli.ppc_clock_mhz;
+    let ppc_switch_cost = cli.ppc_switch_cost;
     let audio_wav = cli.audio_wav.take();
     let audio_stems = cli.audio_stems.take();
     let audio_live = cli.audio;
@@ -6355,6 +6479,7 @@ fn main() -> ExitCode {
     opts.report_json = report_json;
     opts.ppc_report = ppc_report;
     opts.ppc_clock_mhz = ppc_clock_mhz;
+    opts.ppc_switch_cost = ppc_switch_cost;
     if let Err(msg) = check_ppc_options(&opts) {
         eprintln!("volamos: {msg}");
         report::write_config_error(i32::from(RUNTIME_ERROR_EXIT_CODE), msg);
@@ -7906,6 +8031,7 @@ mod tests {
             "--timeout",
             "--max-instructions",
             "--ppc-clock-mhz",
+            "--ppc-switch-cost",
             "--date",
             "--var",
             "--term-escapes",
@@ -8586,6 +8712,31 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_cost_is_a_time_or_a_machine() {
+        assert_eq!(parse_ppc_switch_cost("12.5"), Ok(12.5));
+        assert_eq!(parse_ppc_switch_cost("CSPPC"), Ok(475.0));
+        for bad in ["0", "-1", "nan", "inf", "2e6", "cyberstorm"] {
+            let message = parse_ppc_switch_cost(bad).expect_err(bad);
+            assert!(message.contains("csppc, bppc, pci, pistorm"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_switch_cost_needs_something_that_shows_it() {
+        let mut opts = parse_args(args(&["prog"])).unwrap();
+        opts.ppc_switch_cost = Some(100.0);
+        opts.ppc = Ppc::Emu68;
+        assert!(check_ppc_options(&opts).is_err());
+        opts.ppc_report = true;
+        assert!(check_ppc_options(&opts).is_ok());
+        opts.ppc_report = false;
+        opts.clock_mhz = Some(25.0);
+        assert!(check_ppc_options(&opts).is_ok());
+        opts.ppc = Ppc::Off;
+        assert!(check_ppc_options(&opts).is_err());
+    }
+
+    #[test]
     fn the_powerpc_line_is_left_out_when_no_powerpc_code_ran() {
         let work = volamos_core::dispatch::PowerPcWork {
             cycles: 1500,
@@ -8645,7 +8796,7 @@ mod tests {
                 },
             }
         });
-        let report = PpcSwitches(switches.collect()).report();
+        let report = PpcSwitches(switches.collect(), None).report();
         let lines: Vec<_> = report.lines().collect();
         assert_eq!(
             lines[..5],
@@ -9041,7 +9192,10 @@ mod tests {
             false,     // stack_report
             Net::Off,  // net
             Ppc::Off,  // ppc
-            None,
+            PpcCosts {
+                clock_mhz: None,
+                switch_us: None,
+            },
             false,                                            // libs_dir_override
             None,                                             // cpu_library
             &volamos_core::dispatch::SharedMounts::default(), // no disks

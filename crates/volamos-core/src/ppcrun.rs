@@ -77,7 +77,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use checks::Checks;
 use volamos_ppc::{Bus, Ppc, PpcState, Stop};
@@ -692,13 +692,18 @@ fn jsr_before(mem: &dyn AddressSpace, return_addr: u32) -> u32 {
     }
 }
 
-/// Counts a call that has been made, not one that failed or has to wait first.
+/// Counts a call that has been made, not one that failed or has to wait first,
+/// and has it take its time.
 fn count_switch<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     call: SwitchCall,
     caller: u32,
     (code, offset): (u32, u32),
 ) {
+    if let Some(cost) = &mut ctx.ppc.switch_cost {
+        cost.count += 1;
+        ctx.timers.clock().add_switch_time(cost.each);
+    }
     let Some(mut switches) = ctx.ppc.switches.take() else {
         return;
     };
@@ -764,6 +769,30 @@ pub struct PpcRuntime {
     switches: Option<Switches>,
     /// For `--profile`. `None`: not asked for.
     profile: Option<profile::Profile>,
+    /// See [`SwitchCost`]. `None`: not asked for.
+    pub(crate) switch_cost: Option<SwitchCost>,
+}
+
+/// What `--ppc-switch-cost` charges for the calls from one processor to the
+/// other (issue #742).
+///
+/// On a PowerPC card each is slow: the other processor has to be signalled,
+/// and what is in the caches written back. How much is there makes a
+/// difference, which one time for all of them leaves out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchCost {
+    /// There and back, for a `RunPPC` or a `Run68K`.
+    pub each: Duration,
+    /// How many there have been.
+    pub count: u64,
+}
+
+impl SwitchCost {
+    /// What all of them took.
+    pub fn total(&self) -> Duration {
+        let each = u64::try_from(self.each.as_nanos()).unwrap_or(u64::MAX);
+        Duration::from_nanos(each.saturating_mul(self.count))
+    }
 }
 
 impl Default for PpcRuntime {
@@ -786,6 +815,7 @@ impl Default for PpcRuntime {
             last_snoop: 0,
             switches: None,
             profile: None,
+            switch_cost: None,
         }
     }
 }

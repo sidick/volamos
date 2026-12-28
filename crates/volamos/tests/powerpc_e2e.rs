@@ -330,3 +330,38 @@ fn a_profile_has_powerpc_code_beside_the_68ks() {
     let costs = format!("\nfn=hunk0+0xc4\n0 0 0 2004 {cycles}\n");
     assert!(profile.contains(&costs), "{profile}");
 }
+
+/// Issue #742. One `RunPPC`: the run is longer by its cost, and the PowerPC's
+/// own cycles are not.
+#[test]
+fn a_switch_takes_its_time_under_clock_mhz() {
+    let clock = ["--clock-mhz", "25", "--ppc-clock-mhz", "400"];
+    let seconds = |json: &str| {
+        let (_, clock) = json.split_once("\"clock\": {").expect(json);
+        let (_, rest) = clock.split_once("\"cycles\": ").expect(json);
+        let end = rest.find(',').expect(json);
+        rest[..end].parse::<u64>().expect(json)
+    };
+    let (free, without) = run_counting("switch-free", &clock);
+    let costly = [&clock[..], &["--ppc-switch-cost", "1000"]].concat();
+    let (line, with) = run_counting("switch-cost", &costly);
+    assert_eq!(line, free);
+    // 1 ms at 25 MHz, but for what is rounded.
+    let more = seconds(&with) - seconds(&without);
+    assert!((24_999..=25_001).contains(&more), "{more}");
+    assert!(without.contains("\"switches\": null"), "{without}");
+    assert!(with.contains("\"us_each\": 1000.0"), "{with}");
+    assert!(with.contains("\"seconds\": 0.001"), "{with}");
+}
+
+#[test]
+fn ppc_report_says_what_the_switches_would_take() {
+    let flags = ["--cpu", "68040", "--ppc", "--ppc-report"];
+    let out = run(
+        "report-cost",
+        &[&flags[..], &["--ppc-switch-cost", "bppc"]].concat(),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let line = "volamos: switches between the processors: 1 at 750 us, 0.000750 s (an estimate)\n";
+    assert!(stderr.contains(line), "{stderr}");
+}
