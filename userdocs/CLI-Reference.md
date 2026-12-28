@@ -1324,7 +1324,7 @@ these machines.
 | `csppc` | 475 | CyberStorm PPC | an estimate, 450 to 500 |
 | `bppc` | 750 | Blizzard PPC, 603e at 175 MHz, 68040 at 25 MHz | the readme of [`measureconwos`](https://aminet.net/package/dev/c/measureconwos) (1999) |
 | `pci` | 475 | PCI card with the Sonnet library | an estimate, 350 to 600 |
-| `pistorm` | 150 | PiStorm | a placeholder: nobody has measured one yet |
+| `pistorm` | 12 | PiStorm with Emu68 | one run of `measureconwos` |
 
 With [`--clock-mhz`](#-clock-mhz-n) the calls take that much emulated time. With
 [`--ppc-report`](#-ppc-report) alone, the run is as fast as ever, and the report

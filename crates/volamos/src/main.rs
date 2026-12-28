@@ -1385,8 +1385,8 @@ struct Cli {
         long_help = "How long each RunPPC and each Run68K takes, there and back, besides the \
                       code it runs: a number of microseconds, or a machine whose cost is \
                       roughly known: csppc (CyberStorm PPC), bppc (Blizzard PPC), pci (a card \
-                      with the Sonnet library) or pistorm. These are estimates, and pistorm's \
-                      is hardly more than a guess. With --clock-mhz the calls take that much \
+                      with the Sonnet library) or pistorm. These are estimates, from one \
+                      machine each at best. With --clock-mhz the calls take that much \
                       emulated time; with --ppc-report it says how long they would take. Needs \
                       --ppc and one of these."
     )]
@@ -2250,17 +2250,18 @@ fn parse_ppc_clock_mhz(s: &str) -> Result<f64, String> {
 /// a function that does nothing, which is what Aminet's `dev/c/measureconwos`
 /// and `extras/switchprobe` measure.
 ///
-/// None is from a careful measurement yet (issue #742):
+/// Most are not from a careful measurement yet (issue #742):
 /// - `csppc`: "around 450-500us", from memory.
 /// - `bppc`: `measureconwos`'s readme, 10,000 in about 7.5 s on a 603e at
 ///   175 MHz and a 68040 at 25.
 /// - `pci`: "350-600us", from memory.
-/// - `pistorm`: only a placeholder, from an emulated Amiga.
+/// - `pistorm`: `measureconwos` on a PiStorm with Emu68, 0.797694 s for the
+///   65,536 calls it makes when asked for 65,535.
 const PPC_SWITCH_COSTS: [(&str, f64); 4] = [
     ("csppc", 475.0),
     ("bppc", 750.0),
     ("pci", 475.0),
-    ("pistorm", 150.0),
+    ("pistorm", 12.0),
 ];
 
 /// The most `--ppc-switch-cost` takes: a second.
@@ -8715,6 +8716,7 @@ mod tests {
     fn a_switch_cost_is_a_time_or_a_machine() {
         assert_eq!(parse_ppc_switch_cost("12.5"), Ok(12.5));
         assert_eq!(parse_ppc_switch_cost("CSPPC"), Ok(475.0));
+        assert_eq!(parse_ppc_switch_cost("pistorm"), Ok(12.0));
         for bad in ["0", "-1", "nan", "inf", "2e6", "cyberstorm"] {
             let message = parse_ppc_switch_cost(bad).expect_err(bad);
             assert!(message.contains("csppc, bppc, pci, pistorm"), "{message}");
