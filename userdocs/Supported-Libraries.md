@@ -1090,8 +1090,9 @@ From PowerPC code:
   (`FindTagItemPPC`, `GetTagDataPPC`, `NextTagItemPPC`), time (`GetSysTimePPC`,
   `AddTimePPC`, `SubTimePPC`, `CmpTimePPC`) and `CopyMemPPC`: as the 68k
   functions they mirror.
-- `GetInfo`: the CPU of `GetCPU`, a bus of 100 MHz, 0 for the CPU's clock, both
-  caches on, no page table. `GetHALInfo`: no alignment exceptions.
+- `GetInfo`: the CPU of `GetCPU`, a bus of 100 MHz, both caches on, no page
+  table. The CPU's clock is 0, but under `--clock-mhz` the rate of
+  [`--ppc-clock-mhz`](CLI-Reference.md#-ppc-clock-mhz-n). `GetHALInfo`: no alignment exceptions.
 - `RawDoFmtPPC`, with a PowerPC procedure, a buffer or neither, and `SPrintF`,
   to stderr.
 - `SetCache`, `ChangeMMU`, `SetExcMMU`, `ClearExcMMU`: accepted, and change

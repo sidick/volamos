@@ -16,7 +16,8 @@
 //!
 //! - `now()` is a fixed base [`Instant`] plus the emulated cycles run so far
 //!   (the CPU publishes them after each batch) divided by the clock rate, plus
-//!   any idle time already skipped. The values are real `Instant`s, so the
+//!   any idle time already skipped and the time PowerPC code has taken on its
+//!   own clock (`--ppc-clock-mhz`). The values are real `Instant`s, so the
 //!   timer code compares, adds and subtracts them as before, only in
 //!   emulated time.
 //! - Waiting does not sleep. When every task is blocked and the next event is
@@ -61,6 +62,10 @@ struct Shared {
     cycles: AtomicU64,
     /// Cycles skipped while waiting for a deadline with nothing to run.
     idle_cycles: AtomicU64,
+    /// The PowerPC's clock rate, as `hz_bits`, and the cycles of its own it
+    /// has run: see [`RunClock::add_powerpc_cycles`].
+    powerpc_hz_bits: AtomicU64,
+    powerpc_cycles: AtomicU64,
 }
 
 impl RunClock {
@@ -71,6 +76,8 @@ impl RunClock {
             hz_bits: AtomicU64::new(0),
             cycles: AtomicU64::new(0),
             idle_cycles: AtomicU64::new(0),
+            powerpc_hz_bits: AtomicU64::new(0),
+            powerpc_cycles: AtomicU64::new(0),
         }))
     }
 
@@ -105,6 +112,42 @@ impl RunClock {
         self.0.idle_cycles.load(Ordering::Relaxed)
     }
 
+    /// Sets the rate of the PowerPC's own clock (`--ppc-clock-mhz`), which
+    /// counts only while time is emulated.
+    pub fn set_powerpc_hz(&self, hz: f64) {
+        self.0
+            .powerpc_hz_bits
+            .store(hz.to_bits(), Ordering::Relaxed);
+    }
+
+    /// That rate, `None` if there is none or the clock is the host's.
+    pub fn powerpc_hz(&self) -> Option<f64> {
+        let hz = f64::from_bits(self.0.powerpc_hz_bits.load(Ordering::Relaxed));
+        (self.is_emulated() && hz > 0.0).then_some(hz)
+    }
+
+    /// The PowerPC has run for `cycles` of its own clock. The two processors
+    /// take turns here, so that is time the 68k's cycles don't have.
+    pub fn add_powerpc_cycles(&self, cycles: u64) {
+        self.0.powerpc_cycles.fetch_add(cycles, Ordering::Relaxed);
+    }
+
+    /// All of them so far.
+    pub fn powerpc_cycles(&self) -> u64 {
+        self.0.powerpc_cycles.load(Ordering::Relaxed)
+    }
+
+    fn powerpc_seconds(&self) -> f64 {
+        self.powerpc_hz()
+            .map_or(0.0, |hz| self.powerpc_cycles() as f64 / hz)
+    }
+
+    /// The cycles the 68k would have run in the PowerPC's time, which it adds
+    /// to its own count as it does [`Self::idle_cycles`].
+    pub fn powerpc_time_in_cycles(&self) -> u64 {
+        (self.powerpc_seconds() * self.hz().unwrap_or(0.0)) as u64
+    }
+
     /// The time now: the host's, or the emulated clock's.
     pub fn now(&self) -> Instant {
         match self.hz() {
@@ -115,9 +158,10 @@ impl RunClock {
                     .cycles
                     .load(Ordering::Relaxed)
                     .saturating_add(self.idle_cycles());
+                let powerpc = self.powerpc_seconds();
                 // Saturating: a guest can ask to wait for 2^32 seconds, and
                 // neither the `Duration` nor the `Instant` may overflow.
-                let span = Duration::try_from_secs_f64(cycles as f64 / hz)
+                let span = Duration::try_from_secs_f64(cycles as f64 / hz + powerpc)
                     .unwrap_or(FAR)
                     .min(FAR);
                 self.0.base + span
@@ -208,6 +252,22 @@ mod tests {
         // A deadline already past is no wait.
         clock.sleep_until(start);
         assert_eq!(clock.idle_cycles(), idle);
+    }
+
+    #[test]
+    fn powerpc_cycles_are_time_at_their_own_rate() {
+        let clock = RunClock::host();
+        clock.set_powerpc_hz(400_000_000.0);
+        assert_eq!(clock.powerpc_hz(), None, "not on the host's clock");
+        clock.set_hz(Some(25_000_000.0));
+        assert_eq!(clock.powerpc_hz(), Some(400_000_000.0));
+        let start = clock.now();
+        clock.publish_cycles(25_000);
+        clock.add_powerpc_cycles(300_000);
+        clock.add_powerpc_cycles(100_000);
+        assert_eq!(clock.now() - start, Duration::from_millis(2));
+        assert_eq!(clock.powerpc_cycles(), 400_000);
+        assert_eq!(clock.powerpc_time_in_cycles(), 25_000);
     }
 
     #[test]

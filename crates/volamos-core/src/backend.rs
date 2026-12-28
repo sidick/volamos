@@ -1747,8 +1747,10 @@ impl Cpu for M68kCpu {
 
     fn emulated_cycles(&self) -> u64 {
         // The idle time skipped while every task waited is emulated time
-        // too ([`crate::runclock`]).
-        self.cycles.saturating_add(self.clock.idle_cycles())
+        // too ([`crate::runclock`]), and so is the PowerPC's.
+        self.cycles
+            .saturating_add(self.clock.idle_cycles())
+            .saturating_add(self.clock.powerpc_time_in_cycles())
     }
 
     fn emulated_instructions(&self) -> u64 {

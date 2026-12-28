@@ -862,6 +862,7 @@ fn get_info<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError
     /// `CACHEF_ON_UNLOCKED`.
     const ON_UNLOCKED: u32 = 1 << 0;
     let personality = ctx.ppc.personality;
+    let cpu_clock = ctx.timers.clock().powerpc_hz().unwrap_or(0.0) as u32;
     answer_tags(ctx, |tag| {
         Some(match tag.wrapping_sub(PPCINFO_TAGS) {
             // PPCINFO_CPU, PPCINFO_PVR
@@ -874,8 +875,9 @@ fn get_info<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError
             5 => 0,
             // PPCINFO_BUSCLOCK
             6 => BUS_CLOCK,
-            // PPCINFO_CPUCLOCK: "0 is returned" when it "cannot be evaluated".
-            7 => 0,
+            // PPCINFO_CPUCLOCK: "0 is returned" when it "cannot be evaluated",
+            // which is without `--clock-mhz`.
+            7 => cpu_clock,
             // PPCINFO_CPULOAD, PPCINFO_SYSTEMLOAD, in hundredths of a percent:
             // the caller runs.
             8 | 9 => 10_000,

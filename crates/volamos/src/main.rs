@@ -569,6 +569,10 @@ struct Options {
     /// [`volamos_core::dispatch::Runtime::powerpc_switches`]. CLI-only, as
     /// `stack_report` is.
     ppc_report: bool,
+    /// `--ppc-clock-mhz`: the PowerPC's clock rate under `--clock-mhz`, or
+    /// `None` for [`volamos_core::powerpc::DEFAULT_CLOCK_HZ`]. CLI-only, as
+    /// `clock_mhz` is.
+    ppc_clock_mhz: Option<f64>,
     /// `--net[=MODE]`: whether the guest gets `bsdsocket.library`, and
     /// what its sockets reach. CLI-only: see `config::Overrides::net`.
     net: Net,
@@ -1352,6 +1356,22 @@ struct Cli {
                       bytes) so it's at least visible."
     )]
     clock_mhz: Option<f64>,
+
+    /// The PowerPC's clock rate under --clock-mhz, in MHz (default: 400; needs --ppc)
+    #[arg(
+        long = "ppc-clock-mhz",
+        value_name = "N",
+        value_parser = parse_ppc_clock_mhz,
+        help_heading = "Execution",
+        long_help = "With --clock-mhz, PowerPC code takes emulated time too, at its own clock \
+                      rate: N MHz, 400 by default. Its cycles are those of a 750 (a G3) that \
+                      finds all of its code and data in the first-level cache, so they are for \
+                      comparing pieces of code with each other, not for predicting the speed of \
+                      a PowerPC card. Library functions, and the switch from one processor to \
+                      the other, take no time. The exit report has a line for the PowerPC. Needs \
+                      --clock-mhz and --ppc."
+    )]
+    ppc_clock_mhz: Option<f64>,
 
     /// Model a direct-mapped instruction cache sized by --cpu, for more realistic --clock-mhz timings (off by default)
     #[arg(
@@ -2198,23 +2218,32 @@ const MIN_CLOCK_MHZ: f64 = 0.000_001;
 /// downstream division in `Cpu::run_via_cycles`/`read_eclock_handler`),
 /// and anything outside [`MIN_CLOCK_MHZ`]..=[`MAX_CLOCK_MHZ`].
 fn parse_clock_mhz(s: &str) -> Result<f64, String> {
+    parse_mhz("--clock-mhz", s)
+}
+
+/// The same for `--ppc-clock-mhz`.
+fn parse_ppc_clock_mhz(s: &str) -> Result<f64, String> {
+    parse_mhz("--ppc-clock-mhz", s)
+}
+
+fn parse_mhz(flag: &str, s: &str) -> Result<f64, String> {
     let value: f64 = s
         .parse()
-        .map_err(|_| format!("--clock-mhz expects a positive number of MHz, got {s:?}"))?;
+        .map_err(|_| format!("{flag} expects a positive number of MHz, got {s:?}"))?;
     if !value.is_finite() || value <= 0.0 {
         return Err(format!(
-            "--clock-mhz expects a positive number of MHz, got {s:?}"
+            "{flag} expects a positive number of MHz, got {s:?}"
         ));
     }
     if value < MIN_CLOCK_MHZ {
         return Err(format!(
-            "--clock-mhz {value} is implausibly low (under {MIN_CLOCK_MHZ} MHz) -- check for a \
+            "{flag} {value} is implausibly low (under {MIN_CLOCK_MHZ} MHz) -- check for a \
              typo"
         ));
     }
     if value > MAX_CLOCK_MHZ {
         return Err(format!(
-            "--clock-mhz {value} is implausibly high (over {MAX_CLOCK_MHZ} MHz) -- check for a \
+            "{flag} {value} is implausibly high (over {MAX_CLOCK_MHZ} MHz) -- check for a \
              typo"
         ));
     }
@@ -3164,6 +3193,7 @@ fn resolve(
         fpsp,
         stack_report,
         ppc_report: false,
+        ppc_clock_mhz: None,
         net: overrides.net.unwrap_or_default(),
         ppc: overrides.ppc.unwrap_or_default(),
         term_escapes: overrides.term_escapes.unwrap_or_default(),
@@ -3603,6 +3633,7 @@ fn config_json(opts: &Options) -> report::Json {
         ("stack_size", Json::UInt(u64::from(opts.stack_size))),
         ("memory_map", Json::Array(regions)),
         ("clock_mhz", Json::opt(opts.clock_mhz, Json::Float)),
+        ("ppc_clock_mhz", Json::opt(opts.ppc_clock_mhz, Json::Float)),
         ("cache", Json::Bool(opts.cache)),
         (
             "mem_wait",
@@ -4008,6 +4039,17 @@ fn clock_json<C: volamos_core::cpu::Cpu + 'static>(runtime: &Runtime<C>) -> repo
                 ),
             ])
         });
+    let powerpc = runtime.powerpc_work().map(|work| {
+        Json::object([
+            ("cycles", Json::UInt(work.cycles)),
+            ("clock_hz", Json::Float(work.hz)),
+            (
+                "emulated_seconds",
+                Json::Float(work.cycles as f64 / work.hz),
+            ),
+            ("instructions", Json::UInt(work.instructions)),
+        ])
+    });
     Json::object([
         ("cycles", Json::UInt(cycles)),
         ("clock_hz", Json::Float(clock_hz)),
@@ -4017,6 +4059,7 @@ fn clock_json<C: volamos_core::cpu::Cpu + 'static>(runtime: &Runtime<C>) -> repo
         ("bus_writes", Json::opt(work, |(_, _, w)| Json::UInt(w))),
         ("mem_timing", Json::opt(mem_timing, |j| j)),
         ("native_calls", Json::opt(native_calls, |j| j)),
+        ("powerpc", Json::opt(powerpc, |j| j)),
     ])
 }
 
@@ -4391,6 +4434,25 @@ fn check_ppc_cpu(ppc: Ppc, cpu_type: CpuType) -> Result<(), String> {
     ))
 }
 
+/// Refuses options about PowerPC code in a run that has none, and a clock for
+/// it in one where nothing is counted.
+fn check_ppc_options(opts: &Options) -> Result<(), String> {
+    let has_ppc = opts.ppc.personality().is_some();
+    if opts.ppc_report && !has_ppc {
+        return Err(
+            "--ppc-report needs --ppc: without it the program has no PowerPC to call".to_string(),
+        );
+    }
+    if opts.ppc_clock_mhz.is_some() && !(has_ppc && opts.clock_mhz.is_some()) {
+        return Err(
+            "--ppc-clock-mhz needs --ppc and --clock-mhz: without them no PowerPC cycles are \
+             counted"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Refuses `--clock-mhz` together with `jit` set (issue #102): `jit`
 /// only ever becomes `true` via an explicit override -- `--jit` on the
 /// command line, or `JIT=true` in a config file -- since
@@ -4530,6 +4592,7 @@ fn build_nested_runtime(
     stack_report: bool,
     net: Net,
     ppc: Ppc,
+    ppc_clock_mhz: Option<f64>,
     libs_dir_override: bool,
     cpu_library: Option<&str>,
     mounts: &volamos_core::dispatch::SharedMounts,
@@ -4660,6 +4723,9 @@ fn build_nested_runtime(
     }
     if let Some(personality) = ppc.personality() {
         runtime.enable_powerpc(personality).ok()?;
+        if let Some(mhz) = ppc_clock_mhz {
+            runtime.set_powerpc_clock(mhz * 1e6);
+        }
     }
     // `--cpu-library` is system-wide on a real machine, so a nested
     // System()/Execute() run opens it again: its runtime starts with none.
@@ -4705,6 +4771,7 @@ fn run_nested_program(
     stack_report: bool,
     net: Net,
     ppc: Ppc,
+    ppc_clock_mhz: Option<f64>,
     libs_dir_override: bool,
     cpu_library: Option<String>,
     run_limits: volamos_core::cpu::RunLimits,
@@ -4739,6 +4806,7 @@ fn run_nested_program(
         stack_report,
         net,
         ppc,
+        ppc_clock_mhz,
         libs_dir_override,
         cpu_library.as_deref(),
         mounts,
@@ -4779,6 +4847,7 @@ fn run_nested_program(
                 stack_report,
                 net,
                 ppc,
+                ppc_clock_mhz,
                 libs_dir_override,
                 cpu_library.clone(),
                 run_limits.clone(),
@@ -4908,6 +4977,9 @@ fn build_runtime_with_vfs(
         runtime
             .enable_powerpc(personality)
             .map_err(|e| format!("--ppc: {e}"))?;
+        if let Some(mhz) = opts.ppc_clock_mhz {
+            runtime.set_powerpc_clock(mhz * 1e6);
+        }
     }
     if let Some(sink) = make_audio_sink(opts)? {
         runtime.enable_audio(sink);
@@ -5144,6 +5216,7 @@ fn run(opts: &Options) -> Result<i32, String> {
 
     let nested_net = opts.net;
     let nested_ppc = opts.ppc;
+    let nested_ppc_clock_mhz = opts.ppc_clock_mhz;
     let nested_libs_dir_override = opts.libs_dir.is_some();
     let cpu_library_name = opts
         .cpu_library
@@ -5181,6 +5254,7 @@ fn run(opts: &Options) -> Result<i32, String> {
             nested_stack_report,
             nested_net,
             nested_ppc,
+            nested_ppc_clock_mhz,
             nested_libs_dir_override,
             nested_cpu_library.clone(),
             nested_limits.clone(),
@@ -5694,8 +5768,17 @@ fn report_emulated_cycles<C: volamos_core::cpu::Cpu + 'static>(runtime: &Runtime
     if let Some((cycles, _)) = runtime.emulated_cycles()
         && let Some((instructions, reads, writes)) =
             runtime.emulated_instruction_and_access_counts()
-        && let Some(line) = format_emulated_work(cycles, instructions, reads, writes)
+        // The 68k's own, whose instructions these are.
+        && let Some(line) = format_emulated_work(
+            cycles - runtime.powerpc_work().map_or(0, |work| work.cycles_68k),
+            instructions,
+            reads,
+            writes,
+        )
     {
+        eprintln!("volamos: {line}");
+    }
+    if let Some(line) = runtime.powerpc_work().and_then(format_powerpc_work) {
         eprintln!("volamos: {line}");
     }
     if let Some(counts) = runtime.mem_timing_counts()
@@ -5708,6 +5791,23 @@ fn report_emulated_cycles<C: volamos_core::cpu::Cpu + 'static>(runtime: &Runtime
     {
         eprintln!("volamos: {line}");
     }
+}
+
+/// Formats [`report_emulated_cycles`]' line for PowerPC code, whose time is in
+/// the total of the first line. `None` when none ran.
+fn format_powerpc_work(work: volamos_core::dispatch::PowerPcWork) -> Option<String> {
+    if work.instructions == 0 {
+        return None;
+    }
+    Some(format!(
+        "PowerPC: {} cycles, {:.6} s at {} MHz, {} instructions, {:.2} cycles/instr (as a 750 \
+         with everything in its cache)",
+        work.cycles,
+        work.cycles as f64 / work.hz,
+        work.hz / 1e6,
+        work.instructions,
+        work.cycles as f64 / work.instructions as f64
+    ))
 }
 
 /// How many `library/handler` entries [`format_native_calls`] names
@@ -6163,6 +6263,7 @@ fn main() -> ExitCode {
     let gdbserver_nowait = cli.gdbserver_nowait;
     let report_json = cli.report_json.take();
     let ppc_report = cli.ppc_report;
+    let ppc_clock_mhz = cli.ppc_clock_mhz;
     let audio_wav = cli.audio_wav.take();
     let audio_stems = cli.audio_stems.take();
     let audio_live = cli.audio;
@@ -6240,10 +6341,10 @@ fn main() -> ExitCode {
     };
     opts.report_json = report_json;
     opts.ppc_report = ppc_report;
-    if opts.ppc_report && opts.ppc.personality().is_none() {
-        let msg = "--ppc-report needs --ppc: without it the program has no PowerPC to call";
+    opts.ppc_clock_mhz = ppc_clock_mhz;
+    if let Err(msg) = check_ppc_options(&opts) {
         eprintln!("volamos: {msg}");
-        report::write_config_error(i32::from(RUNTIME_ERROR_EXIT_CODE), msg.to_string());
+        report::write_config_error(i32::from(RUNTIME_ERROR_EXIT_CODE), msg);
         return ExitCode::from(RUNTIME_ERROR_EXIT_CODE);
     }
     opts.audio_wav = audio_wav;
@@ -7791,6 +7892,7 @@ mod tests {
             "--path",
             "--timeout",
             "--max-instructions",
+            "--ppc-clock-mhz",
             "--date",
             "--var",
             "--term-escapes",
@@ -8446,6 +8548,53 @@ mod tests {
         let _ = overrides;
     }
 
+    // --- --ppc-clock-mhz (issue #753) ---
+
+    #[test]
+    fn a_powerpc_clock_needs_something_to_count() {
+        let mut opts = parse_args(args(&["prog"])).unwrap();
+        opts.ppc_clock_mhz = Some(200.0);
+        assert!(check_ppc_options(&opts).is_err());
+        opts.clock_mhz = Some(25.0);
+        assert!(check_ppc_options(&opts).is_err());
+        opts.ppc = Ppc::Emu68;
+        assert!(check_ppc_options(&opts).is_ok());
+        opts.clock_mhz = None;
+        assert!(check_ppc_options(&opts).is_err());
+    }
+
+    #[test]
+    fn a_bad_powerpc_clock_is_refused_by_its_own_name() {
+        assert_eq!(parse_ppc_clock_mhz("233.5"), Ok(233.5));
+        for bad in ["0", "-1", "nan", "fast", "1e30"] {
+            let message = parse_ppc_clock_mhz(bad).expect_err(bad);
+            assert!(message.starts_with("--ppc-clock-mhz "), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_powerpc_line_is_left_out_when_no_powerpc_code_ran() {
+        let work = volamos_core::dispatch::PowerPcWork {
+            cycles: 1500,
+            hz: 400e6,
+            instructions: 1000,
+            cycles_68k: 94,
+        };
+        assert_eq!(
+            format_powerpc_work(work).as_deref(),
+            Some(
+                "PowerPC: 1500 cycles, 0.000004 s at 400 MHz, 1000 instructions, 1.50 \
+                 cycles/instr (as a 750 with everything in its cache)"
+            )
+        );
+        let none = volamos_core::dispatch::PowerPcWork {
+            cycles: 0,
+            instructions: 0,
+            ..work
+        };
+        assert_eq!(format_powerpc_work(none), None);
+    }
+
     // --- --ppc-report (issue #742) ---
 
     #[test]
@@ -8873,12 +9022,13 @@ mod tests {
             false,
             &InstrumentationOptions::default(),
             None,
-            false,                                            // cache
-            None,                                             // mem_wait
-            Fpsp::Off,                                        // fpsp
-            false,                                            // stack_report
-            Net::Off,                                         // net
-            Ppc::Off,                                         // ppc
+            false,     // cache
+            None,      // mem_wait
+            Fpsp::Off, // fpsp
+            false,     // stack_report
+            Net::Off,  // net
+            Ppc::Off,  // ppc
+            None,
             false,                                            // libs_dir_override
             None,                                             // cpu_library
             &volamos_core::dispatch::SharedMounts::default(), // no disks

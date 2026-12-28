@@ -205,3 +205,96 @@ fn ppc_report_without_ppc_is_refused() {
     assert_eq!(out.status.code(), Some(98), "{stderr}");
     assert!(stderr.contains("--ppc-report needs --ppc"), "{stderr}");
 }
+
+/// ```text
+/// movea.l 4.w,a6
+/// lea     name(pc),a1
+/// moveq   #15,d0
+/// jsr     -552(a6)        ; OpenLibrary
+/// movea.l d0,a6
+/// lea     args(pc),a0
+/// lea     ppc(pc),a1
+/// move.l  a1,(a0)         ; PP_Code
+/// jsr     -30(a6)         ; RunPPC
+/// moveq   #5,d0
+/// rts
+/// name:   dc.b "powerpc.library",0
+/// args:   ds.b 144
+/// ppc:    nop; li r4,1000; mtctr r4; loop: addi r3,r3,1; bdnz loop; blr
+/// ```
+fn counting_program() -> Vec<u8> {
+    let words: [u16; 18] = [
+        0x2C78, 0x0004, 0x43FA, 0x001E, 0x700F, 0x4EAE, 0xFDD8, 0x2C40, 0x41FA, 0x0022, 0x43FA,
+        0x00AE, 0x2089, 0x4EAE, 0xFFE2, 0x7005, 0x4E75, 0x4E71,
+    ];
+    let ppc: [u32; 6] = [
+        0x6000_0000,
+        0x3880_03E8,
+        0x7C89_03A6,
+        0x3863_0001,
+        0x4200_FFFC,
+        0x4E80_0020,
+    ];
+    let mut code: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
+    code.extend(b"powerpc.library\0");
+    code.extend([0; 144]);
+    code.extend(ppc.iter().flat_map(|word| word.to_be_bytes()));
+    executable(&code)
+}
+
+/// Runs [`counting_program`], and returns the line about the PowerPC and the
+/// `clock` section of the JSON report.
+fn run_counting(test: &str, flags: &[&str]) -> (String, String) {
+    let stem = std::env::temp_dir().join(format!("volamos-ppc-{test}-{}", std::process::id()));
+    let report = stem.with_extension("json");
+    fs::write(&stem, counting_program()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_volamos"))
+        .args(["--no-config", "--cpu", "68040", "--ppc", "--report-json"])
+        .arg(&report)
+        .args(flags)
+        .arg(&stem)
+        .output()
+        .expect("failed to run the volamos binary");
+    let json = fs::read_to_string(&report).unwrap_or_default();
+    let _ = fs::remove_file(&stem);
+    let _ = fs::remove_file(&report);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(5), "{stderr}");
+    let line = stderr
+        .lines()
+        .find(|line| line.starts_with("volamos: PowerPC: "));
+    (line.unwrap_or_default().to_string(), json)
+}
+
+/// The number before `unit` in `line`.
+fn number_before(line: &str, unit: &str) -> u64 {
+    let end = line.find(unit).unwrap_or_else(|| panic!("{line}"));
+    line[..end]
+        .rsplit(' ')
+        .next()
+        .and_then(|number| number.parse().ok())
+        .unwrap_or_else(|| panic!("{line}"))
+}
+
+/// Issue #753. The loop has two instructions and takes a cycle a turn. (Without
+/// the `nop` it would start in the last word of a cache block, and take two.)
+#[test]
+fn clock_mhz_counts_powerpc_cycles() {
+    let (line, json) = run_counting("clock", &["--clock-mhz", "25"]);
+    assert_eq!(number_before(&line, " instructions"), 2004);
+    let cycles = number_before(&line, " cycles,");
+    assert!((1000..1050).contains(&cycles), "{line}");
+    assert!(line.contains(" at 400 MHz"), "{line}");
+    assert!(json.contains("\"clock_hz\": 400000000.0"), "{json}");
+
+    // At another rate the same cycles, and each run is the same.
+    let flags = ["--clock-mhz", "25", "--ppc-clock-mhz", "200"];
+    let (slower, _) = run_counting("clock-200", &flags);
+    assert!(slower.contains(" at 200 MHz"), "{slower}");
+    assert_eq!(number_before(&slower, " cycles,"), cycles);
+    assert_eq!(run_counting("clock-200b", &flags).0, slower);
+
+    let (none, json) = run_counting("clock-off", &[]);
+    assert_eq!(none, "");
+    assert!(json.contains("\"clock\": null"), "{json}");
+}

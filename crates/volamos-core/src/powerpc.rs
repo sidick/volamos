@@ -68,6 +68,11 @@ const CPUF_G3: u32 = 1 << 21;
 /// `CPUF_EMU68`, Emu68's addition to the `CPUF_` bits.
 const CPUF_EMU68: u32 = 1 << 28;
 
+/// The rate of the PowerPC's clock under `--clock-mhz`, unless
+/// `--ppc-clock-mhz` has another: 400 MHz, as fast as the first 750s got, and
+/// four times the bus clock that `GetInfo` reports.
+pub const DEFAULT_CLOCK_HZ: f64 = 400_000_000.0;
+
 /// Which implementation of `powerpc.library` this one presents itself as.
 ///
 /// The one place for a value that differs between them. The Emu68 ones are

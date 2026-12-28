@@ -3569,6 +3569,19 @@ pub struct Runtime<C: Cpu> {
     cpu_library_name: Option<String>,
 }
 
+/// What PowerPC code has run under `--clock-mhz`, as reported by
+/// [`Runtime::powerpc_work`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PowerPcWork {
+    /// Cycles of the PowerPC's own clock ([`volamos_ppc::Timing`]).
+    pub cycles: u64,
+    /// The rate of that clock.
+    pub hz: f64,
+    pub instructions: u64,
+    /// The same time in the 68k's cycles.
+    pub cycles_68k: u64,
+}
+
 /// How often one place in the program has called the other processor, as
 /// reported by [`Runtime::powerpc_switches`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4107,7 +4120,12 @@ impl<C: Cpu + 'static> Runtime<C> {
         // is only ever one such address (not one per fake library), so
         // its opcode word is written directly here rather than by
         // another handler on demand.
-        table.register_fixed_slot(CONTINUATION_SLOT, continuation_stub_handler::<C>);
+        table.register_fixed_slot_named(
+            CONTINUATION_SLOT,
+            "<volamos>",
+            "<return-from-guest-code>",
+            continuation_stub_handler::<C>,
+        );
         mem.write_u16(CONTINUATION_STUB_ADDR, 0xA000 | CONTINUATION_SLOT);
 
         // The task-exit stub (issue #121): bound once, to
@@ -4757,8 +4775,14 @@ impl<C: Cpu + 'static> Runtime<C> {
         self.mem
             .write_u16(base + LIB_REVISION_OFFSET, personality.revision);
         crate::powerpc::write_ppcbase_fields(&mut self.mem, base);
-        self.ppc
-            .enable(&mut self.mem, base, base + stubs, personality);
+        self.set_powerpc_clock(crate::powerpc::DEFAULT_CLOCK_HZ);
+        self.ppc.enable(
+            &mut self.mem,
+            base,
+            base + stubs,
+            personality,
+            self.timers.now(),
+        );
         self.ppc_calls = crate::ppcrun::ppc_calls();
         let id_string = base + id_string;
         crate::guestmem::write_c_string(&mut self.mem, id_string, id.as_bytes());
@@ -6301,6 +6325,24 @@ impl<C: Cpu + 'static> Runtime<C> {
             .map(|hz| (self.cpu.emulated_cycles(), hz))
     }
 
+    /// What PowerPC code has run, or `None` as for [`Self::emulated_cycles`],
+    /// whose cycles have its time in them.
+    pub fn powerpc_work(&self) -> Option<PowerPcWork> {
+        let clock = self.timers.clock();
+        clock.powerpc_hz().map(|hz| PowerPcWork {
+            cycles: clock.powerpc_cycles(),
+            hz,
+            instructions: self.ppc.instructions,
+            cycles_68k: clock.powerpc_time_in_cycles(),
+        })
+    }
+
+    /// Sets the rate PowerPC cycles are counted at under `--clock-mhz`, in Hz
+    /// (`--ppc-clock-mhz`).
+    pub fn set_powerpc_clock(&mut self, hz: f64) {
+        self.timers.clock().set_powerpc_hz(hz);
+    }
+
     /// Instructions retired, and guest-CPU bus reads and writes, over the
     /// same span [`Runtime::emulated_cycles`] reports -- `None` under the
     /// same condition, since without a cycle count beside them these have
@@ -7097,7 +7139,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         trace: Option<&mut (dyn FnMut(&TraceEvent) + '_)>,
         debug: Option<&DebugLimits<'_>>,
     ) -> Result<bool, RuntimeError> {
-        use crate::ppcrun::{SliceEnd, run_slice};
+        use crate::ppcrun::{SliceDeadline, SliceEnd, run_slice};
         // On the 68k, which another task may have for itself.
         if crate::execint::softints_pending(&self.tasks.softints)
             && !self.tasks.another_holds_the_68k()
@@ -7111,8 +7153,8 @@ impl<C: Cpu + 'static> Runtime<C> {
         }
         // As for the 68k, no preemption under the debugger.
         let deadline = match debug {
-            Some(limits) => limits.deadline,
-            None => self.next_deadline(),
+            Some(limits) => limits.deadline.map(SliceDeadline::Host),
+            None => self.next_deadline().map(SliceDeadline::Run),
         };
         let end = run_slice(
             &mut self.ppc,

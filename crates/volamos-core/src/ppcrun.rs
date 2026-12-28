@@ -69,7 +69,9 @@
 //! - So does 68k code called by `Run68K` that returns without a `WaitForPPC`
 //!   for the asynchronous `RunPPC` it has made. PowerPC code that returns
 //!   without a `WaitFor68K` waits for the 68k code instead.
-//! - PowerPC time is not modelled: `RunPPC` refuses under `--clock-mhz`.
+//! - Under `--clock-mhz` PowerPC code takes time too, at the rate of
+//!   `--ppc-clock-mhz`: [`volamos_ppc::Timing`] says how many cycles. Library
+//!   functions, and the switch from one processor to the other, take none.
 //! - The sanitizer doesn't check stacks that PowerPC code has made itself.
 
 use std::collections::BTreeMap;
@@ -745,7 +747,10 @@ pub struct PpcRuntime {
     /// Memory that PowerPC code has allocated, by address.
     blocks: BTreeMap<u32, functions::Block>,
     personality: Personality,
+    /// When the time base was 0.
     started: Instant,
+    /// How many instructions PowerPC code has executed.
+    pub(crate) instructions: u64,
     /// By the address of the task it is part of, the process or, while the two
     /// are [`split`], its own `struct TaskPPC`.
     tasks: BTreeMap<u32, PpcTask>,
@@ -771,6 +776,7 @@ impl Default for PpcRuntime {
             blocks: BTreeMap::new(),
             personality: Personality::EMU68,
             started: Instant::now(),
+            instructions: 0,
             tasks: BTreeMap::new(),
             last_id: 0,
             snoops: Vec::new(),
@@ -789,7 +795,9 @@ impl PpcRuntime {
         base: u32,
         at: u32,
         personality: Personality,
+        now: Instant,
     ) {
+        self.started = now;
         self.base = base;
         self.personality = personality;
         self.stubs = at..at + stub_bytes();
@@ -1147,6 +1155,16 @@ fn failed(name: &str, lvo: i32, message: String) -> DispatchError {
     }
 }
 
+/// When [`run_slice`] is to return. The two clocks are the same without
+/// `--clock-mhz`.
+pub(crate) enum SliceDeadline {
+    /// On the run's clock ([`crate::runclock`]): a task's turn ends.
+    Run(Instant),
+    /// On the host's, whatever the run's is: a debugger looks after its
+    /// connection.
+    Host(Instant),
+}
+
 /// Why [`run_slice`] returned.
 pub(crate) enum SliceEnd {
     /// At the address with this index: a function was called.
@@ -1166,10 +1184,11 @@ pub(crate) fn run_slice<M: AddressSpace>(
     mem: &mut M,
     task: u32,
     timers: &PendingTimers,
-    deadline: Option<Instant>,
+    deadline: Option<SliceDeadline>,
     limits: &RunLimits,
 ) -> SliceEnd {
     let started = ppc.started;
+    let mut ran = 0;
     let first_stub = ppc.stubs.start;
     let (cpu, mut checks) = Checks::of(ppc.pair(task));
     // Something else may have run since, and written there. `lwarx` promises
@@ -1178,7 +1197,10 @@ pub(crate) fn run_slice<M: AddressSpace>(
     // See `RunLimits::phase`: odd while guest code runs.
     limits.phase.fetch_add(1, Ordering::Relaxed);
     let end = loop {
-        if deadline.is_some_and(|deadline| timers.now() >= deadline) {
+        if deadline.as_ref().is_some_and(|deadline| match deadline {
+            SliceDeadline::Run(at) => timers.now() >= *at,
+            SliceDeadline::Host(at) => Instant::now() >= *at,
+        }) {
             break SliceEnd::Preempted;
         }
         if limits
@@ -1197,6 +1219,7 @@ pub(crate) fn run_slice<M: AddressSpace>(
         }
         let (stop, executed) = run_instructions(cpu, &mut checks, mem, timers, started, count);
         limits.used.fetch_add(executed, Ordering::Relaxed);
+        ran += executed;
         let pc = cpu.state.pc;
         let reason = match stop {
             Stop::Limit => continue,
@@ -1231,6 +1254,7 @@ pub(crate) fn run_slice<M: AddressSpace>(
         };
     };
     limits.phase.fetch_add(1, Ordering::Relaxed);
+    ppc.instructions += ran;
     end
 }
 
@@ -1323,6 +1347,10 @@ impl<M: AddressSpace> Bus for GuestBus<'_, M> {
         self.mem
             .is_mapped(addr, 4)
             .then(|| self.mem.write_u32(addr, value))
+    }
+
+    fn elapsed(&mut self, cycles: u64) {
+        self.timers.clock().add_powerpc_cycles(cycles);
     }
 
     fn time_base(&mut self) -> u64 {
@@ -1456,6 +1484,9 @@ fn make_side<C: Cpu>(
 
     ctx.tasks.set_runs_as(task_ppc, task);
     let mut cpu = Ppc::default();
+    if ctx.timers.clock().powerpc_hz().is_some() {
+        cpu.timing = Some(Box::default());
+    }
     cpu.set_stubs(ctx.ppc.stubs.clone());
     cpu.state.pvr = ctx.ppc.personality.pvr;
     PpcTask {
@@ -1710,9 +1741,6 @@ pub(crate) fn run_ppc_handler<C: Cpu + 'static>(
     let fail = |message: &str| Err(failed("RunPPC", LVO, message.to_string()));
     if flags & pp::THROW != 0 {
         return fail("volamos can't raise a PowerPC exception (PPF_THROW) yet");
-    }
-    if ctx.cpu.clock_hz().is_some() {
-        return fail("--clock-mhz can't count the cycles of PowerPC code");
     }
     if ctx.cpu.sr() & 0x2000 != 0 {
         return fail("called in supervisor mode, where a task can't wait for the PowerPC");
@@ -3296,13 +3324,96 @@ mod tests {
         ));
     }
 
+    /// A loop of 1000 turns of a cycle each, and the time base before and after.
     #[test]
-    fn run_ppc_refuses_when_cycles_are_counted() {
+    fn powerpc_code_takes_time_under_clock_mhz() {
+        const RESULTS: u32 = ARGS + 0x200;
+        let run = || {
+            let words = [run_ppc(ARGS), vec![RTS]].concat();
+            let mut cpu = M68kCpu::with_config(CpuType::M68040, false);
+            cpu.set_clock_mhz(Some(25.0));
+            let mut rt = runtime_on(cpu, &words, |mem| {
+                longs(
+                    mem,
+                    CODE_PPC,
+                    &[
+                        0x7C0C_42E6,                    // mftb r0
+                        0x3CC0_0000 | RESULTS >> 16,    // lis r6,RESULTS@h
+                        0x60C6_0000 | RESULTS & 0xFFFF, // ori r6,r6,RESULTS@l
+                        0x9006_0000,                    // stw r0,0(r6)
+                        0x3880_2710,                    // li r4,10000
+                        0x7C89_03A6,                    // mtctr r4
+                        0x6000_0000,                    // nop: see below
+                        0x3863_0001,                    // loop: addi r3,r3,1
+                        0x4200_FFFC,                    // bdnz loop
+                        0x7C0C_42E6,                    // mftb r0
+                        0x9006_0004,                    // stw r0,4(r6)
+                        0x4E80_0020,                    // blr
+                    ],
+                );
+                longs(mem, ARGS, &[CODE_PPC]);
+            });
+            // Not in the last word of a cache block, which takes another cycle.
+            assert_ne!((CODE_PPC + 7 * 4) % 32, 28);
+            assert_eq!((CODE_PPC + 6 * 4) % 32, 28, "no use for the nop");
+            rt.set_powerpc_clock(100_000_000.0);
+            rt.run(&mut std::io::sink(), None).expect("runs");
+            let ticks = rt.memory().read_u32(RESULTS + 4) - rt.memory().read_u32(RESULTS);
+            (
+                rt.powerpc_work().expect("counted"),
+                ticks,
+                rt.emulated_cycles(),
+            )
+        };
+        let (work, ticks, all) = run();
+        assert_eq!(work.instructions, 7 + 20_000 + 3);
+        assert!((10_000..10_100).contains(&work.cycles), "{work:?}");
+        // 40 ns a tick, and 10 a cycle.
+        assert!((2_500..2_510).contains(&ticks), "{ticks}");
+        assert_eq!(work.cycles_68k, work.cycles / 4);
+        assert!(all.expect("counted").0 > work.cycles_68k);
+        assert_eq!(run(), (work, ticks, all), "the same every time");
+    }
+
+    /// Emulated time is behind the host's by all the time the program was
+    /// stopped in the debugger, whose deadline is in the host's.
+    #[test]
+    fn a_debuggers_deadline_is_on_the_hosts_clock_under_clock_mhz() {
+        use crate::dispatch::{DebugLimits, DebugStop};
         let words = [run_ppc(ARGS), vec![RTS]].concat();
         let mut cpu = M68kCpu::with_config(CpuType::M68040, false);
         cpu.set_clock_mhz(Some(25.0));
-        let mut rt = runtime_on(cpu, &words, |mem| longs(mem, ARGS, &[CODE_PPC]));
-        assert!(error(&mut rt).contains("--clock-mhz"));
+        let mut rt = runtime_on(cpu, &words, |mem| {
+            longs(mem, CODE_PPC, &[0x4800_0000]); // b .
+            longs(mem, ARGS, &[CODE_PPC]);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // Far fewer than 200 ms of emulated time would take, 80 million cycles.
+        rt.set_run_limits(RunLimits {
+            max_instructions: Some(10_000_000),
+            ..RunLimits::default()
+        });
+        let mut limits = DebugLimits {
+            breakpoints: &[],
+            budget: u64::MAX,
+            // Ahead, or the run stops at the end of `RunPPC`'s own call.
+            deadline: Some(Instant::now() + std::time::Duration::from_millis(20)),
+        };
+        let stop = rt.run_debug(&mut Vec::new(), None, &mut limits);
+        assert!(matches!(stop, Ok(DebugStop::BudgetExhausted)), "{stop:?}");
+        let work = rt.powerpc_work().unwrap();
+        assert!(work.instructions > 0, "no PowerPC code ran");
+    }
+
+    #[test]
+    fn powerpc_work_is_only_counted_when_asked() {
+        let words = [run_ppc(ARGS), vec![RTS]].concat();
+        let mut rt = runtime(&words, |mem| {
+            longs(mem, CODE_PPC, &[0x4E80_0020]);
+            longs(mem, ARGS, &[CODE_PPC]);
+        });
+        rt.run(&mut std::io::sink(), None).expect("runs");
+        assert_eq!(rt.powerpc_work(), None);
     }
 
     /// PowerPC code reads past an `AllocVec32` block: reported, at that
