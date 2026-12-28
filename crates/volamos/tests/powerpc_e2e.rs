@@ -365,3 +365,41 @@ fn ppc_report_says_what_the_switches_would_take() {
     let line = "volamos: switches between the processors: 1 at 750 us, 0.000750 s (an estimate)\n";
     assert!(stderr.contains(line), "{stderr}");
 }
+
+/// Issue #756. Lines of the 68k's code and of the PowerPC's, with the first
+/// instruction of each: `lea`, the name (never run), `nop`, `addi`, `blr`.
+#[test]
+fn coverage_has_the_lines_of_powerpc_code() {
+    let lines: [(u32, u32); 5] = [(1, 4), (2, 36), (10, 196), (11, 208), (12, 216)];
+    let mut debug: Vec<u8> = [0u32, 0x4C49_4E45, 1] // base, "LINE", the name's longwords
+        .iter()
+        .flat_map(|long| long.to_be_bytes())
+        .collect();
+    debug.extend(b"wo.s");
+    for (line, offset) in lines {
+        debug.extend([line, offset].iter().flat_map(|long| long.to_be_bytes()));
+    }
+    let mut program = counting_program();
+    let end = program.len() - 4;
+    let header = [0x3F1, (debug.len() / 4) as u32];
+    let header = header.iter().flat_map(|long: &u32| long.to_be_bytes());
+    program.splice(end..end, header.chain(debug));
+
+    let stem = std::env::temp_dir().join(format!("volamos-ppc-cover-{}", std::process::id()));
+    let info = stem.with_extension("info");
+    fs::write(&stem, program).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_volamos"))
+        .args(["--no-config", "--cpu", "68040", "--ppc", "--coverage"])
+        .arg(&info)
+        .arg(&stem)
+        .output()
+        .expect("failed to run the volamos binary");
+    let text = fs::read_to_string(&info).unwrap_or_default();
+    let _ = fs::remove_file(&stem);
+    let _ = fs::remove_file(&info);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    assert_eq!(
+        text,
+        "TN:\nSF:wo.s\nDA:1,1\nDA:2,0\nDA:10,1\nDA:11,1000\nDA:12,1\nLF:5\nLH:4\nend_of_record\n"
+    );
+}

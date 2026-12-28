@@ -1719,7 +1719,8 @@ struct Cli {
         help_heading = "Instrumentation",
         long_help = "Write line coverage of the run to FILE, in the lcov .info format: for \
                       every source line the program's LINE debug info names, how many times its \
-                      code was entered, with zero for the lines that never ran. A binary \
+                      code was entered, with zero for the lines that never ran, PowerPC code \
+                      included. A binary \
                       without LINE info (gcc builds carry symbols but not lines) has nothing to \
                       report, and says so. Executes one instruction at a time, as --sanitize \
                       does, so it turns the JIT off if --jit was given; the bookkeeping makes a tight loop take about a quarter longer than a default run. CLI-only."
@@ -3661,7 +3662,7 @@ fn write_profile_outputs(
         }
     }
     if let Some(path) = &opts.coverage {
-        let text = profile_out::lcov(&profiler, file, load);
+        let text = profile_out::lcov(&profiler, powerpc.as_ref(), file, load);
         if text.is_empty() {
             eprintln!(
                 "volamos: --coverage: {} has no LINE debug info, so there are no source \
@@ -5414,7 +5415,7 @@ fn run(opts: &Options) -> Result<i32, String> {
             _ => None,
         };
         runtime.enable_profile(sample_period);
-        if opts.profile.is_some() {
+        if opts.profile.is_some() || opts.coverage.is_some() {
             runtime.enable_powerpc_profile();
         }
     }

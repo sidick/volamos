@@ -2629,6 +2629,10 @@ end_of_record
   of code the info assigns to the line ran, summed when a line has several
   (a loop's test and its body). It is a count of entries into the line, not
   of instructions.
+- **PowerPC code** (with [`--ppc`](#-ppcemu68warposoff)) is covered too, if its
+  compiler or assembler wrote `LINE` info. vasm does with `-linedebug`, for the
+  lines of the assembler source. vbcc's `-g` writes DWARF instead, which
+  volamos doesn't read.
 - Like `--profile`, it runs one instruction at a time with the JIT off, and
   covers only the top-level program. The two can be given together.
 
@@ -3087,7 +3091,8 @@ The other options and PowerPC code:
   and its stacks.
 - [`--ppc-report`](#-ppc-report) counts the calls between the two processors.
 - [`--profile`](#-profile-file) has its functions beside the 68k's, in events of
-  their own. `--coverage` and `--geiger-profile` see only the 68k code.
+  their own, and [`--coverage`](#-coverage-file) its lines. `--geiger-profile`
+  sees only the 68k code.
 - `--timeout` and `--max-instructions` cover it too.
 - Under `--gdbserver` it runs as part of the 68k's call of `RunPPC`: there are
   no breakpoints in it, and the registers shown are the 68k's. Code started

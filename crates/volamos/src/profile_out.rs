@@ -472,18 +472,23 @@ fn calls_line(library_calls: &[(String, u64)]) -> String {
 
 /// The lcov `.info` text for what the program ran: every line of the
 /// `LINE` info, with how many times its code was entered. Empty when the
-/// program has no `LINE` info at all.
-pub fn lcov(profiler: &Profiler, file: &HunkFile, load: &LoadResult) -> String {
+/// program has no `LINE` info at all. A line is one processor's or the other's,
+/// so the two counts are added.
+pub fn lcov(
+    profiler: &Profiler,
+    powerpc: Option<&Costs>,
+    file: &HunkFile,
+    load: &LoadResult,
+) -> String {
+    let entered = |costs: &Costs, addr: u32| costs.by_pc().get(&addr).map_or(0, |c| c.instructions);
     // `(file, line)` to the times entered, summed over the line's pieces of
     // code (a line can have several: a loop's test and its body).
     let mut lines: BTreeMap<String, BTreeMap<u32, u64>> = BTreeMap::new();
     for (hunk, &base) in file.hunks.iter().zip(&load.hunk_addrs) {
         for (source, line, offset) in hunk.line_info().entries() {
-            let hits = profiler
-                .costs()
-                .by_pc()
-                .get(&(base + offset))
-                .map_or(0, |c| c.instructions);
+            let addr = base + offset;
+            let hits =
+                entered(profiler.costs(), addr) + powerpc.map_or(0, |costs| entered(costs, addr));
             *lines
                 .entry(source.to_string())
                 .or_default()
