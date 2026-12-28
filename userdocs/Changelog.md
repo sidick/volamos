@@ -3,6 +3,53 @@
 This page tracks major milestones during development, following the
 version scheme in `Cargo.toml`.
 
+## [0.29.0](https://github.com/sidick/volamos/compare/v0.28.0...v0.29.0) (2026-12-28)
+
+
+### Features
+
+* **cli:** --clock-mhz counts the cycles of PowerPC code ([#754](https://github.com/sidick/volamos/issues/754)) ([a171f4b](https://github.com/sidick/volamos/commit/a171f4b9698a62ff3e8ca653b91a730430339870))
+* **cli:** --coverage counts the lines of PowerPC code ([#756](https://github.com/sidick/volamos/issues/756)) ([#762](https://github.com/sidick/volamos/issues/762)) ([3224878](https://github.com/sidick/volamos/commit/322487871092f9a4b919775114cbe3b95af2cefc))
+* **cli:** --mem-wait presets for RAM on a 68060 card ([#702](https://github.com/sidick/volamos/issues/702)) ([457d71f](https://github.com/sidick/volamos/commit/457d71f9c94fa0a3d7c888655da68edaf0fd6477))
+* **cli:** --ppc-report counts the calls between 68k and PowerPC code ([#747](https://github.com/sidick/volamos/issues/747)) ([13e5d0d](https://github.com/sidick/volamos/commit/13e5d0da6b24992d3e99715caf21226646bd0163))
+* **cli:** --ppc-report shows the calls that led to each place ([#751](https://github.com/sidick/volamos/issues/751)) ([eedce7b](https://github.com/sidick/volamos/commit/eedce7bc264255e693b326bd471c3e1102d198ea))
+* **cli:** --ppc-switch-cost charges for calls between the processors ([#742](https://github.com/sidick/volamos/issues/742)) ([#761](https://github.com/sidick/volamos/issues/761)) ([c3f6025](https://github.com/sidick/volamos/commit/c3f6025b4b9d7958e1e71aaac7fb80df43bc21fc))
+* **cli:** --profile covers PowerPC code ([#760](https://github.com/sidick/volamos/issues/760)) ([a919101](https://github.com/sidick/volamos/commit/a91910171400b3839282d92432e35e8684e9961c))
+* **dos:** implement SetOwner ([#717](https://github.com/sidick/volamos/issues/717)) ([04b7e58](https://github.com/sidick/volamos/commit/04b7e584e0e28c460a56271ea29c7855f3a2cdda))
+* **extras:** switchprobe measures the cost of switching between 68k and PowerPC ([#743](https://github.com/sidick/volamos/issues/743)) ([dd8d307](https://github.com/sidick/volamos/commit/dd8d3077be2aacb3960ca4018eed8fc021c337c8))
+* **powerpc:** a warp.library to open, for programs that look for WarpOS ([#737](https://github.com/sidick/volamos/issues/737)) ([4acec4c](https://github.com/sidick/volamos/commit/4acec4c6c04a1dda1f92030f89296a10255b5e98))
+* **powerpc:** arguments and results of PowerPC calls in --verbose ([#741](https://github.com/sidick/volamos/issues/741)) ([22762b9](https://github.com/sidick/volamos/commit/22762b9f42c97ddf52a025c82f90b449168592a1))
+* **powerpc:** asynchronous calls ([#733](https://github.com/sidick/volamos/issues/733)) ([69d469b](https://github.com/sidick/volamos/commit/69d469b500f7f97007f8e4cbb0f7d58c0c65e8f6))
+* **powerpc:** floating point ([#725](https://github.com/sidick/volamos/issues/725)) ([2dd86c7](https://github.com/sidick/volamos/commit/2dd86c7b5399cc07fb543de32986b6b024611cf9))
+* **powerpc:** ports and messages ([#731](https://github.com/sidick/volamos/issues/731)) ([500538f](https://github.com/sidick/volamos/commit/500538f47a16d1d4d57c7edf5847be70b8e15c2a))
+* **powerpc:** powerpc.library opens with --ppc ([#721](https://github.com/sidick/volamos/issues/721)) ([484afd6](https://github.com/sidick/volamos/commit/484afd6ecc7330d538320f38f32f83d5ef986e10))
+* **powerpc:** RunPPC and Run68K ([#724](https://github.com/sidick/volamos/issues/724)) ([db3db0f](https://github.com/sidick/volamos/commit/db3db0fde453f7ab676b076f30fd10c2b40fadb0))
+* **powerpc:** signals and semaphores ([#729](https://github.com/sidick/volamos/issues/729)) ([1fd3947](https://github.com/sidick/volamos/commit/1fd3947502e80ed3dc7c45551ac32afec7f51b42))
+* **powerpc:** Super and User, and the registers of a crash ([#738](https://github.com/sidick/volamos/issues/738)) ([263b245](https://github.com/sidick/volamos/commit/263b245d95d6cd43950fae18a19ebeaa7896f6c0))
+* **powerpc:** tasks of their own ([#734](https://github.com/sidick/volamos/issues/734)) ([55ba4a6](https://github.com/sidick/volamos/commit/55ba4a6d793e05edfcb41da3615f97407f39bd0b))
+* **powerpc:** what vbcc's programs need ([#727](https://github.com/sidick/volamos/issues/727)) ([20a047a](https://github.com/sidick/volamos/commit/20a047ad1553f5d9ca60ed2dbe7e5218d32bb354))
+* **sanitize:** check PowerPC stacks and return addresses ([#736](https://github.com/sidick/volamos/issues/736)) ([072a026](https://github.com/sidick/volamos/commit/072a02651121fdb8c004487514f2bf29e5c91fc5))
+* **utility:** implement CallHookPkt ([#719](https://github.com/sidick/volamos/issues/719)) ([a5511a2](https://github.com/sidick/volamos/commit/a5511a2dbbc970c1fdf5684fc85e05ae11a4c6b6))
+
+
+### Bug Fixes
+
+* **cli:** --ppc-switch-cost pistorm is 12 us, as measured ([#742](https://github.com/sidick/volamos/issues/742)) ([#763](https://github.com/sidick/volamos/issues/763)) ([e0553d7](https://github.com/sidick/volamos/commit/e0553d75dd6c09e8a0ab5cfd3a1525e30159b72a))
+* **cli:** --ppc-switch-cost pistorm is 9 us, with the Pi at 1800 MHz ([#742](https://github.com/sidick/volamos/issues/742)) ([#764](https://github.com/sidick/volamos/issues/764)) ([733c6d1](https://github.com/sidick/volamos/commit/733c6d135a3a5685a65fd2c8108a1fa38f21d5cf))
+* **deps:** update rust crate m68k to v0.20.0 ([#716](https://github.com/sidick/volamos/issues/716)) ([14edfac](https://github.com/sidick/volamos/commit/14edfacfbd245f86b8a0d4f002049a88b0a99a17))
+* **dos:** Output() and Input() aren't interactive when the host's are files ([#752](https://github.com/sidick/volamos/issues/752)) ([367c93a](https://github.com/sidick/volamos/commit/367c93a4f18f54ffaeb1923bb592f3c8046cdd64))
+* **exec:** call library vectors with task switching forbidden ([#712](https://github.com/sidick/volamos/issues/712)) ([f78be20](https://github.com/sidick/volamos/commit/f78be2056502186d904d054fc933e6068a66e067))
+* **exec:** Deallocate rounds an unaligned block down, as exec does ([#720](https://github.com/sidick/volamos/issues/720)) ([e1d6ddf](https://github.com/sidick/volamos/commit/e1d6ddf3d5b4dac91ff4cb9da696268277d8095a))
+* **exec:** don't call tc_TrapCode for exceptions in supervisor mode ([#710](https://github.com/sidick/volamos/issues/710)) ([70aa9ba](https://github.com/sidick/volamos/commit/70aa9ba07cab922db7513c66ee53236e6c44ad66))
+* **exec:** don't point the supervisor-mode FPU hint at a trap handler ([#713](https://github.com/sidick/volamos/issues/713)) ([0476fe1](https://github.com/sidick/volamos/commit/0476fe144e6b1f108eaff8e54778b7067b08d446))
+* **exec:** give --cpu-library's input.device a jump table ([#706](https://github.com/sidick/volamos/issues/706)) ([72b34d4](https://github.com/sidick/volamos/commit/72b34d4da5caefe1b0c80291b1ba38202c61c80a))
+* **exec:** Insert after a list's tail marker makes the last node ([#744](https://github.com/sidick/volamos/issues/744)) ([0b2e499](https://github.com/sidick/volamos/commit/0b2e4994275bec0673ec32e55eaaa9c3801b6181))
+* **exec:** load libraries with more than 1024 vectors, such as AmiSSL's ([#750](https://github.com/sidick/volamos/issues/750)) ([6237ebc](https://github.com/sidick/volamos/commit/6237ebc98eb482296738e1f76ad8350280fa85f0))
+* **exec:** never load dos.library or exec.library from disk ([#708](https://github.com/sidick/volamos/issues/708)) ([6d12eaa](https://github.com/sidick/volamos/commit/6d12eaaa7553d038c34134031c312cf75e0c7cf8))
+* **exec:** RawPutChar skips NUL, as the ROM does ([#714](https://github.com/sidick/volamos/issues/714)) ([84fd9ac](https://github.com/sidick/volamos/commit/84fd9ac5966a20e8ef874f9b4e08e402c363b341))
+* **loader:** ignore a HUNK_END that ends no hunk ([#735](https://github.com/sidick/volamos/issues/735)) ([9d68644](https://github.com/sidick/volamos/commit/9d68644a6c15dc00e291c76615075133bbc8c0a4))
+* **powerpc:** NewListPPC writes a list's three pointers and no more ([#740](https://github.com/sidick/volamos/issues/740)) ([d6a92e8](https://github.com/sidick/volamos/commit/d6a92e8bc0430a4cffea366e652d9691695ac09b))
+
 ## [0.28.0](https://github.com/sidick/volamos/compare/v0.27.0...v0.28.0) (2026-12-22)
 
 
