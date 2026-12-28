@@ -519,6 +519,7 @@ fn ppc_report_adds_the_calls_between_the_processors() {
         "\"function\": \"RunPPC\"",
         "\"location\": \"",
         "\"target_location\": \"",
+        "\"paths\": [",
     ] {
         assert!(calls.contains(field), "{field}: {calls}");
     }

@@ -2309,8 +2309,12 @@ volamos --cpu 68040 --ppc --ppc-report hello
 Hello
 volamos: calls between the processors: RunPPC x1, Run68K x19
 volamos:   Run68K x3 at 0x08006b08 (exit+0x134): dos.library/IsInteractive
+volamos:     x1 from __sinit+0x78, _puts_r+0x110, main+0x24, __start+0x150
+volamos:     x1 from __sinit+0x90, _puts_r+0x110, main+0x24, __start+0x150
+volamos:     x1 from __sinit+0xa8, _puts_r+0x110, main+0x24, __start+0x150
 volamos:   RunPPC x1 at 0x08002c1a (hello hunk 0+0xea): 0x08002cd8 (__stext)
 volamos:   Run68K x1 at 0x08003474 (__initcommandline+0xa0): exec.library/FindTask
+volamos:     x1 from __start+0xd0
 ...
 volamos:   and x8 at 8 more places
 ```
@@ -2327,6 +2331,14 @@ calls are shown; [`--report-json`](#-report-json-file) has all of them. Calls
 that return an error without running anything aren't counted. Nor are functions
 other than these two that involve the other processor, such as `Signal68K` and
 `PutXMsg`.
+
+The place is often in the C library. The lines below it are the calls that led
+there, innermost first, for the three most frequent ways, so that you can see
+which part of the program is behind them. They are read from the PowerPC stack,
+up to 32 calls back, and end early where a function has no ordinary stack
+frame. A `RunPPC` has none: 68k code keeps no such chain. Of a place that is
+reached in more than 256 ways, as from a recursive function, only the first 256
+are kept; its number of calls is still of all.
 
 Printed to stderr, also when the program ends in an error. Only the top-level
 program is reported, not those it starts with `System()` or `Execute()`.
@@ -2364,7 +2376,7 @@ something that was not asked for are `null`, never missing.
 | `sanitizer` | `null` without [`--sanitize`](#-sanitize); see below |
 | `stack` | `null` without `--stack-report`, else a list of the regions: `lower`, `task`, `bytes_used`, `bytes_total`, `powerpc` (whether it is a PowerPC stack) (an empty list when no library call was ever dispatched) |
 | `clock` | `null` without [`--clock-mhz`](#-clock-mhz-n), else `cycles`, `clock_hz`, `emulated_seconds`, `instructions`, `bus_reads`, `bus_writes`, `mem_timing` (the [`--mem-wait`](#-mem-wait-spec) cache figures: `data_reads`, `line_fills`, `line_hits`, `writes`, `dirty_line_writebacks`; `null` when there was nothing to report) and `native_calls` (`total`, `copy_mem_bytes`, and `by_function`: each `function` with its `calls`) |
-| `powerpc` | `null` without [`--ppc-report`](#-ppc-report), else `run_ppc` and `run_68k` (the number of calls) and `by_place`, the most frequent first: each with `function` (`RunPPC` or `Run68K`), `calls`, `pc` and `location` (where the call is), `target` and `target_location` (what it runs; a location is `null` if it has no name) |
+| `powerpc` | `null` without [`--ppc-report`](#-ppc-report), else `run_ppc` and `run_68k` (the number of calls) and `by_place`, the most frequent first: each with `function` (`RunPPC` or `Run68K`), `calls`, `pc` and `location` (where the call is), `target` and `target_location` (what it runs; a location is `null` if it has no name), and `paths`, the ways there (at most 256), the most frequent first: each with `calls` and `from`, the calls that led there, innermost first, each with `pc` and `location` |
 | `audio` | `null` without [`--audio`](#-audio), [`--audio-wav`](#-audio-wav-file) or [`--audio-stems`](#-audio-stems-dir), else `sink` (`wav`, `host` or `wav+host`), `file` (`null` without `--audio-wav`), `stems_dir` (`null` without `--audio-stems`), `rate`, `passes`, `frames`, `skipped_passes`, `late_passes`, `format_errors`, `underruns`, `underrun_frames`, `overruns`, `overrun_frames` (all 0 for a file) and `error` (the sink's failure, else `null`) |
 
 `outcome.reason` is one of:

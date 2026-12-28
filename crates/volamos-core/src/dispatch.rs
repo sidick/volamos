@@ -3581,6 +3581,11 @@ pub struct PowerPcSwitch {
     /// The function's name, if that is a library's.
     pub function: Option<String>,
     pub count: u64,
+    /// The ways the program got there, the most frequent first, and how often:
+    /// the addresses of the calls, innermost first. Not all of them if the
+    /// stack doesn't say, and none for a `RunPPC`. Of a place with very many
+    /// ways, only the first 256 are there.
+    pub paths: Vec<(Vec<u32>, u64)>,
 }
 
 /// One distinct stack region's high-water mark, as reported by
@@ -4960,16 +4965,22 @@ impl<C: Cpu + 'static> Runtime<C> {
             .ppc
             .switches()?
             .iter()
-            .map(|(switch, &count)| PowerPcSwitch {
-                call: switch.call,
-                caller: switch.caller,
-                target: switch.code.wrapping_add(switch.offset),
-                function: match (&switch.library, switch.offset as i32) {
-                    (_, 0) => None,
-                    (Some(library), lvo) => Some(format!("{library}({lvo})")),
-                    (None, lvo) => self.table.describe_function(switch.code, lvo),
-                },
-                count,
+            .map(|(switch, count)| {
+                let paths = count.paths.iter();
+                let mut paths: Vec<_> = paths.map(|(calls, &n)| (calls.clone(), n)).collect();
+                paths.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+                PowerPcSwitch {
+                    call: switch.call,
+                    caller: switch.caller,
+                    target: switch.code.wrapping_add(switch.offset),
+                    function: match (&switch.library, switch.offset as i32) {
+                        (_, 0) => None,
+                        (Some(library), lvo) => Some(format!("{library}({lvo})")),
+                        (None, lvo) => self.table.describe_function(switch.code, lvo),
+                    },
+                    count: count.calls,
+                    paths,
+                }
             })
             .collect();
         // Stable: those with the same count stay in the order of the map.

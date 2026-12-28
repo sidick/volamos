@@ -360,6 +360,54 @@ impl PpcTask {
         Some((sp, stack.block.clone()))
     }
 
+    /// The addresses of the calls that led to the function that is running,
+    /// innermost first, without its own to the library.
+    ///
+    /// All calling conventions keep the address of the caller's frame at `r1`,
+    /// and the return address is at a place in that frame which the function's
+    /// code tells: see [`CallSite`]. It ends where that doesn't say, rather than
+    /// guess: what is in the other places may be from an earlier call.
+    fn callers(&self, mem: &dyn AddressSpace, sites: &mut BTreeMap<u32, CallSite>) -> Vec<u32> {
+        let mut callers = Vec::new();
+        let mut sp = self.cpu.state.gpr[1];
+        let mut return_addr = self.cpu.state.lr;
+        let Some(end) = self.stack_at(sp).map(|stack| stack.block.end) else {
+            return callers;
+        };
+        let caller_frame = |sp: u32| {
+            let frame = mem.is_mapped(sp, 4).then(|| peek_u32(mem, sp))?;
+            (frame > sp && frame <= end.saturating_sub(12)).then_some(frame)
+        };
+        while callers.len() < MAX_CALLERS {
+            let known = sites.get(&return_addr).filter(|site| site.holds(mem));
+            let site = known.copied().unwrap_or_else(|| {
+                let site = CallSite::of(mem, return_addr);
+                sites.insert(return_addr, site);
+                site
+            });
+            let Some(mut frame) = caller_frame(sp) else {
+                break;
+            };
+            if site.extra_frame == Some(frame - sp) {
+                match caller_frame(frame) {
+                    Some(next) => frame = next,
+                    None => break,
+                }
+            }
+            let Some(saved_at) = site.saved_at else {
+                break;
+            };
+            return_addr = peek_u32(mem, frame + saved_at);
+            // Not one of the runtime's, which the outermost function returns to.
+            if !is_return_address(mem, return_addr) {
+                break;
+            }
+            callers.push(return_addr - 4);
+            sp = frame;
+        }
+        callers
+    }
+
     /// The end of the stack for the outermost `RunPPC`.
     fn stack_top(&self) -> u32 {
         self.stacks.last().expect("made with one").block.end
@@ -412,6 +460,223 @@ pub(crate) struct Switch {
     pub library: Option<String>,
 }
 
+/// How often a [`Switch`] was made.
+#[derive(Default)]
+pub(crate) struct SwitchCount {
+    pub calls: u64,
+    /// By the calls that led there, innermost first: see [`PpcTask::callers`].
+    /// None for a `RunPPC`, as 68k code has no chain of stack frames. Not more
+    /// than [`MAX_PATHS`]: a recursive function can have millions.
+    pub paths: BTreeMap<Vec<u32>, u64>,
+}
+
+/// What `--ppc-report` counts.
+#[derive(Default)]
+struct Switches {
+    counts: BTreeMap<Switch, SwitchCount>,
+    /// By return address.
+    sites: BTreeMap<u32, CallSite>,
+}
+
+/// The most paths kept for a [`Switch`]: the first ones.
+const MAX_PATHS: usize = 256;
+
+/// The most calls [`PpcTask::callers`] goes back.
+const MAX_CALLERS: usize = 32;
+
+/// Whether `return_addr` can be one: a branch that sets the link register is
+/// in front of it (`bl`, `bcl`, or `bclrl` and `bcctrl`).
+fn is_return_address(mem: &dyn AddressSpace, return_addr: u32) -> bool {
+    let at = return_addr.wrapping_sub(4);
+    if !at.is_multiple_of(4) || !mem.is_mapped(at, 4) {
+        return false;
+    }
+    let insn = peek_u32(mem, at);
+    let extended = insn >> 1 & 0x3FF;
+    insn & 1 != 0
+        && match insn >> 26 {
+            16 | 18 => true,
+            19 => matches!(extended, 16 | 528),
+            _ => false,
+        }
+}
+
+/// What the code before a return address says about the stack frames there.
+#[derive(Clone, Copy)]
+struct CallSite {
+    /// The size of a frame made for that call alone. gcc does for one to a
+    /// WarpOS library, whose convention isn't that of the program:
+    ///
+    /// ```text
+    /// stwu  r1,-320(r1)
+    /// mfcr  r12
+    /// stw   r12,124(r1)
+    /// mflr  r12
+    /// stw   r12,128(r1)
+    /// mtlr  r31
+    /// blrl
+    /// ```
+    extra_frame: Option<u32>,
+    /// Where in its caller's frame the function has saved its return address:
+    /// at 4 in gcc's programs (System V's convention), and at 8 in those of
+    /// the other compilers and in libraries (PowerOpen's).
+    saved_at: Option<u32>,
+    /// Instructions that this is from, with their addresses: the call, and
+    /// those that save the return address in the two frames. Other code may be
+    /// loaded there later.
+    seen: [(u32, u32); 5],
+}
+
+impl CallSite {
+    /// Whether the code is still what this is from. Not known if it said
+    /// nothing.
+    fn holds(&self, mem: &dyn AddressSpace) -> bool {
+        let mut seen = self.seen.iter();
+        self.saved_at.is_some()
+            && seen.all(|&(at, insn)| mem.is_mapped(at, 4) && peek_u32(mem, at) == insn)
+    }
+
+    /// Looks back from `return_addr` for the places that save the link register
+    /// on the stack: `mflr rX`, and `stw rX,d(r1)`. The nearest one is the
+    /// function's own, or first those of extra frames, which are told from it
+    /// by the `mfcr r12` after their `stwu`.
+    ///
+    /// A function that keeps its return address in another way has no
+    /// `saved_at`.
+    fn of(mem: &dyn AddressSpace, return_addr: u32) -> Self {
+        /// How long a function can be, in bytes.
+        const FAR: u32 = 0x1_0000;
+        const MFCR_R12: u32 = 0x7D80_0026;
+        let call = return_addr.wrapping_sub(4);
+        let call = match mem.is_mapped(call, 4) {
+            true => (call, peek_u32(mem, call)),
+            false => (0, 0),
+        };
+        let mut site = Self {
+            extra_frame: None,
+            saved_at: None,
+            seen: [call; 5],
+        };
+        for back in 1..=FAR / 4 {
+            let at = return_addr.wrapping_sub(4 * back);
+            if !at.is_multiple_of(4) || !mem.is_mapped(at, 4) {
+                break;
+            }
+            let insn = peek_u32(mem, at);
+            if insn & !0x03E0_0000 != 0x7C08_02A6 {
+                continue;
+            }
+            if gets_own_address(mem, at) {
+                continue;
+            }
+            let Some(save) = SavedLinkRegister::after(mem, at, return_addr) else {
+                break;
+            };
+            let seen = [(at, insn), (save.at, peek_u32(mem, save.at))];
+            if let Some((stwu, size)) = save.frame
+                && save.offset < size
+                && peek_u32(mem, stwu + 4) == MFCR_R12
+            {
+                let gone = removes_frame(mem, save.at..return_addr, size);
+                if !gone && site.extra_frame.is_none() {
+                    site.extra_frame = Some(size);
+                    site.seen[1..3].copy_from_slice(&seen);
+                }
+                continue;
+            }
+            let size = save.frame.map_or(0, |(_, size)| size);
+            site.saved_at = save.offset.checked_sub(size);
+            site.saved_at = site.saved_at.filter(|above| matches!(above, 4 | 8));
+            site.seen[3..].copy_from_slice(&seen);
+            break;
+        }
+        site
+    }
+}
+
+/// Whether the `mflr` at `mflr` is for the address of the code itself, which
+/// the program finds its data by: there is a call of the next instruction not
+/// far before it, `bcl 20,31,$+4` or `bl $+4`.
+fn gets_own_address(mem: &dyn AddressSpace, mflr: u32) -> bool {
+    /// In instructions: gcc's prologue has others in between.
+    const NEAR: u32 = 16;
+    let before = (1..=NEAR).map(|back| mflr.wrapping_sub(4 * back));
+    before
+        .take_while(|&at| mem.is_mapped(at, 4))
+        .map(|at| peek_u32(mem, at))
+        // The nearest that sets the link register, by `bl`, `bcl` or `bcctrl`,
+        // unless another `mflr` has had that already.
+        .find(|insn| {
+            insn & 1 != 0 && matches!(insn >> 26, 16 | 18 | 19)
+                || insn & !0x03E0_0000 == 0x7C08_02A6
+        })
+        .is_some_and(|insn| matches!(insn, 0x429F_0005 | 0x4800_0005))
+}
+
+/// Whether `code` takes a frame of `size` bytes off the stack.
+fn removes_frame(mem: &dyn AddressSpace, code: Range<u32>, size: u32) -> bool {
+    // `addi r1,r1,size` and `lwz r1,0(r1)`
+    let ends = [0x3821_0000 | size & 0xFFFF, 0x8021_0000];
+    code.step_by(4).any(|at| ends.contains(&peek_u32(mem, at)))
+}
+
+/// Where a function stores what an `mflr` got.
+struct SavedLinkRegister {
+    /// The address of the `stw rX,offset(r1)`.
+    at: u32,
+    offset: u32,
+    /// The `stwu` that has made a frame before that, if one has, and the size.
+    frame: Option<(u32, u32)>,
+}
+
+impl SavedLinkRegister {
+    /// For the `mflr` at `mflr`, in the code up to `end`.
+    fn after(mem: &dyn AddressSpace, mflr: u32, end: u32) -> Option<Self> {
+        /// In instructions: a prologue saves other registers in between.
+        const NEAR: u32 = 32;
+        /// From the `stwu` to an `mflr` after it.
+        const NEARER: u32 = 12;
+        const BLR: u32 = 0x4E80_0020;
+        const BCTR: u32 = 0x4E80_0420;
+        let register = peek_u32(mem, mflr) & 0x03E0_0000;
+        let at = (mflr + 4..end)
+            .step_by(4)
+            .take(NEAR as usize)
+            .find(|&at| peek_u32(mem, at) & 0xFFFF_0000 == 0x9001_0000 | register)?;
+        let mut frame = None;
+        let start = mflr.saturating_sub(4 * NEARER);
+        for at in (start..at).step_by(4).rev() {
+            if !mem.is_mapped(at, 4) {
+                break;
+            }
+            let insn = peek_u32(mem, at);
+            // `stwu r1,-size(r1)`
+            if insn & 0xFFFF_8000 == 0x9421_8000 {
+                frame = Some((at, 0x1_0000 - (insn & 0xFFFF)));
+                break;
+            }
+            // The end of the function before: `blr`, `bctr` or `b`, or a `bl`
+            // that doesn't return.
+            let ends = matches!(insn, BLR | BCTR) || insn >> 26 == 18 && insn & 1 == 0;
+            if ends || at < mflr && is_return_address(mem, at + 4) {
+                break;
+            }
+        }
+        Some(Self {
+            at,
+            offset: peek_u32(mem, at) & 0xFFFF,
+            frame,
+        })
+    }
+}
+
+/// Reads without the sanitizer seeing it.
+fn peek_u32(mem: &dyn AddressSpace, addr: u32) -> u32 {
+    u32::from_be_bytes(std::array::from_fn(|i| {
+        mem.peek_u8(addr.wrapping_add(i as u32))
+    }))
+}
+
 /// Where the `jsr` is that returns to `return_addr`: the four bytes of a
 /// `jsr d16(an)`, which is how a library is called, or else the two of a
 /// `jsr (an)`.
@@ -431,8 +696,15 @@ fn count_switch<C: Cpu>(
     caller: u32,
     (code, offset): (u32, u32),
 ) {
-    let Some(switches) = &mut ctx.ppc.switches else {
+    let Some(mut switches) = ctx.ppc.switches.take() else {
         return;
+    };
+    let callers = match call {
+        SwitchCall::RunPpc => Vec::new(),
+        SwitchCall::Run68k => {
+            let pair = ctx.ppc.pair(ctx.current_task);
+            pair.callers(ctx.mem, &mut switches.sites)
+        }
     };
     let library = match offset {
         0 => None,
@@ -445,7 +717,12 @@ fn count_switch<C: Cpu>(
         offset,
         library,
     };
-    *switches.entry(switch).or_default() += 1;
+    let count = switches.counts.entry(switch).or_default();
+    count.calls += 1;
+    if count.paths.len() < MAX_PATHS || count.paths.contains_key(&callers) {
+        *count.paths.entry(callers).or_default() += 1;
+    }
+    ctx.ppc.switches = Some(switches);
 }
 
 /// Everything the runtime has about the PowerPC. Always there; without
@@ -478,7 +755,7 @@ pub struct PpcRuntime {
     last_snoop: u32,
     /// For `--ppc-report`, how often each place has called the other
     /// processor. `None`: not asked for.
-    switches: Option<BTreeMap<Switch, u64>>,
+    switches: Option<Switches>,
 }
 
 impl Default for PpcRuntime {
@@ -537,8 +814,8 @@ impl PpcRuntime {
     }
 
     /// Each place that has called the other processor, and how often.
-    pub(crate) fn switches(&self) -> Option<&BTreeMap<Switch, u64>> {
-        self.switches.as_ref()
+    pub(crate) fn switches(&self) -> Option<&BTreeMap<Switch, SwitchCount>> {
+        self.switches.as_ref().map(|switches| &switches.counts)
     }
 
     /// Whether `task` is in PowerPC code.
@@ -1059,9 +1336,7 @@ impl<M: AddressSpace> Bus for GuestBus<'_, M> {
 /// others is no use of it.
 fn peek_register(mem: &dyn AddressSpace, args: u32, index: usize) -> u32 {
     let at = args.wrapping_add(pp::REGS + 4 * index as u32);
-    u32::from_be_bytes(std::array::from_fn(|i| {
-        mem.peek_u8(at.wrapping_add(i as u32))
-    }))
+    peek_u32(mem, at)
 }
 
 /// [`peek_register`] for one of `PP_FREGS`.
@@ -2302,6 +2577,214 @@ mod tests {
                 (RunPpc, jsrs[0], CODE_PPC, None, 1),
             ]
         );
+    }
+
+    /// The start and the end of a function that calls others.
+    #[derive(Clone)]
+    struct Frame(Vec<u32>, Vec<u32>);
+
+    fn power_open() -> Frame {
+        Frame(PROLOGUE().to_vec(), EPILOGUE().to_vec())
+    }
+    /// As gcc's programs have.
+    fn system_v() -> Frame {
+        Frame(
+            vec![mflr(0), stwu(1, -64, 1), stw(0, 68, 1)],
+            vec![lwz(0, 68, 1), addi(1, 1, 64), mtlr(0), BLR],
+        )
+    }
+    /// The frame that gcc makes for a call to a library.
+    fn for_a_library() -> Frame {
+        Frame(
+            vec![
+                stwu(1, -320, 1),
+                0x7D80_0026, // mfcr r12
+                stw(12, 124, 1),
+                mflr(12),
+                stw(12, 128, 1),
+            ],
+            vec![addi(1, 1, 320)],
+        )
+    }
+    /// `frame`, with `value` left at `offset` from `r1` by an earlier call.
+    fn with_left_over(mut frame: Frame, offset: i32, value: u32) -> Frame {
+        frame.0.extend(load(12, value));
+        frame.0.push(stw(12, offset, 1));
+        frame
+    }
+    fn inside(outer: Frame, inner: Frame) -> Frame {
+        Frame([outer.0, inner.0].concat(), [inner.1, outer.1].concat())
+    }
+
+    /// Where the second and the third function of [`paths`] are.
+    const MIDDLE: u32 = 0x100;
+    const INNER: u32 = 0x200;
+
+    /// `RunPPC` of a function that calls another `calls` times, that one a
+    /// third as often, and that the 68k. Returns how often it did, and the
+    /// paths there, as offsets of the calls.
+    fn paths(frames: [Frame; 3], calls: u32) -> (u64, Vec<(Vec<u32>, u64)>) {
+        let words = [run_ppc(ARGS), vec![RTS]].concat();
+        let [outer, middle, inner] = frames;
+        let mut rt = runtime(&words, |mem| {
+            for (at, frame, to) in [(0, outer, MIDDLE), (MIDDLE, middle, INNER)] {
+                let first = at + 4 * frame.0.len() as u32;
+                let calls = (0..calls).map(|n| 18 << 26 | (to - first - 4 * n) | 1);
+                let code = [frame.0, calls.collect(), frame.1].concat();
+                assert!(code.len() <= 0x40);
+                longs(mem, CODE_PPC + at, &code);
+            }
+            let code = [inner.0, run_68k(SECOND_ARGS), inner.1].concat();
+            longs(mem, CODE_PPC + INNER, &code);
+            longs(mem, ARGS, &[CODE_PPC]);
+            longs(mem, SECOND_ARGS, &[SECOND_68K]);
+            words_68k(mem, SECOND_68K, &[RTS]);
+        });
+        rt.count_powerpc_switches();
+        run(&mut rt);
+        let mut switches = rt.powerpc_switches().unwrap();
+        switches.retain(|switch| switch.call == SwitchCall::Run68k);
+        assert_eq!(switches.len(), 1, "one place: {switches:?}");
+        let switch = switches.remove(0);
+        let offsets = |calls: Vec<u32>| calls.iter().map(|call| call - CODE_PPC).collect();
+        let paths = switch.paths.into_iter();
+        (
+            switch.count,
+            paths.map(|(calls, n)| (offsets(calls), n)).collect(),
+        )
+    }
+
+    #[test]
+    fn a_switch_has_the_calls_that_led_to_it() {
+        for frame in [power_open(), system_v()] {
+            let paths = paths([frame.clone(), frame.clone(), frame], 1);
+            assert_eq!(paths, (1, vec![(vec![MIDDLE + 0xC, 0xC], 1)]));
+        }
+    }
+
+    /// A return address from an earlier call is where the other convention
+    /// has it, or where a library's function would, in every frame.
+    #[test]
+    fn a_left_over_return_address_is_no_caller() {
+        // Behind the call that the function in the middle makes.
+        let stale = CODE_PPC + MIDDLE + 0x1C;
+        for frame in [
+            with_left_over(power_open(), 4, stale),
+            with_left_over(system_v(), 8, stale),
+        ] {
+            let paths = paths([frame.clone(), frame.clone(), frame], 1);
+            assert_eq!(paths, (1, vec![(vec![MIDDLE + 0x18, 0x18], 1)]));
+        }
+    }
+
+    /// Whether it is for the call to the 68k, or for one to a library's
+    /// function that makes that.
+    #[test]
+    fn gccs_frame_for_a_library_call_is_no_caller() {
+        let stale = CODE_PPC + MIDDLE + 0x30;
+        let calls_a_library = || {
+            let function = with_left_over(system_v(), 4, stale);
+            inside(function, for_a_library())
+        };
+        let found = paths([system_v(), system_v(), calls_a_library()], 1);
+        assert_eq!(found, (1, vec![(vec![MIDDLE + 0xC, 0xC], 1)]));
+        let found = paths([system_v(), calls_a_library(), power_open()], 1);
+        assert_eq!(found, (1, vec![(vec![MIDDLE + 0x2C, 0xC], 1)]));
+    }
+
+    /// `(extra_frame, saved_at)` for the call at the end of `code`.
+    fn call_site(code: &[Vec<u32>]) -> (Option<u32>, Option<u32>) {
+        let code = [&code.concat()[..], &[BL]].concat();
+        let mut mem = FlatMemory::new(0x1000);
+        longs(&mut mem, 0x100, &code);
+        let site = CallSite::of(&mem, 0x100 + 4 * code.len() as u32);
+        (site.extra_frame, site.saved_at)
+    }
+    const BL: u32 = 18 << 26 | 0x40 | 1;
+
+    #[test]
+    fn the_frame_of_the_function_before_is_not_this_ones() {
+        const B: u32 = 18 << 26 | 0x40;
+        const BCTR: u32 = 0x4E80_0420;
+        for end in [BLR, B, BCTR] {
+            let before = vec![stwu(1, -64, 1), addi(1, 1, 64), end];
+            let site = call_site(&[before, power_open().0]);
+            assert_eq!(site, (None, Some(8)), "{end:#010x}");
+        }
+        // `bl abort`, at the end of one.
+        let before = [power_open().0, vec![BL]].concat();
+        assert_eq!(call_site(&[before, power_open().0]), (None, Some(8)));
+    }
+
+    /// Not at the place where the function before has.
+    #[test]
+    fn a_return_address_kept_in_a_register_is_not_looked_for() {
+        let before = power_open();
+        let function = vec![mflr(31), stwu(1, -64, 1)];
+        let before = [before.0, before.1].concat();
+        assert_eq!(call_site(&[before.clone(), function]), (None, None));
+        // Or where only the function knows.
+        let function = vec![stwu(1, -64, 1), mflr(0), stw(0, 56, 1)];
+        assert_eq!(call_site(&[before.clone(), function]), (None, None));
+        // `li r0,5` in between: what is stored is something else.
+        let function = vec![mflr(0), stwu(1, -64, 1), mr(31, 0), addi(0, 0, 5)];
+        let site = call_site(&[before, function, vec![stw(0, 12, 1)]]);
+        assert_eq!(site, (None, None));
+    }
+
+    /// The start of a function in a program made by gcc 16.2, which gets its
+    /// own address before it stores the one it returns to.
+    #[test]
+    fn code_that_gets_its_own_address_has_a_return_address_too() {
+        let function = vec![
+            stwu(1, -208, 1),
+            mflr(0),
+            0x429F_0005, // bcl 20,31,$+4
+            addi(9, 0, 0),
+            addi(8, 0, -294),
+            stw(30, 200, 1),
+            mflr(30),
+            stw(0, 212, 1),
+        ];
+        let site = call_site(std::slice::from_ref(&function));
+        assert_eq!(site, (None, Some(4)));
+        let site = call_site(&[function, for_a_library().0]);
+        assert_eq!(site, (Some(320), Some(4)));
+    }
+
+    #[test]
+    fn an_extra_frame_is_only_there_until_it_is_removed() {
+        let library = for_a_library();
+        let call = vec![BL];
+        let site = call_site(&[system_v().0, library.0.clone()]);
+        assert_eq!(site, (Some(320), Some(4)));
+        let arguments = vec![addi(3, 3, 1); 100];
+        let site = call_site(&[system_v().0, library.0.clone(), arguments]);
+        assert_eq!(site, (Some(320), Some(4)));
+        let site = call_site(&[system_v().0, library.0, call, library.1]);
+        assert_eq!(site, (None, Some(4)));
+    }
+
+    #[test]
+    fn a_call_site_does_not_hold_for_other_code_at_its_address() {
+        let mut mem = FlatMemory::new(0x1000);
+        let put = |mem: &mut FlatMemory, frame: Frame| {
+            longs(mem, 0x100, &[&frame.0[..], &[BL]].concat());
+        };
+        put(&mut mem, power_open());
+        let site = CallSite::of(&mem, 0x110);
+        assert!(site.holds(&mem));
+        put(&mut mem, system_v());
+        assert!(!site.holds(&mem));
+        // One that says nothing would hold for any code with the same call.
+        put(&mut mem, Frame(vec![mflr(31), 0, 0], vec![]));
+        assert!(!CallSite::of(&mem, 0x110).holds(&mem));
+    }
+
+    #[test]
+    fn a_place_keeps_a_limited_number_of_paths() {
+        let (count, paths) = paths([power_open(), power_open(), power_open()], 17);
+        assert_eq!((count, paths.len()), (17 * 17, MAX_PATHS));
     }
 
     /// The library is closed and expunged, and another loaded where it was.
