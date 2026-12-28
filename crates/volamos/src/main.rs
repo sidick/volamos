@@ -5526,15 +5526,19 @@ impl PpcSwitches {
         runtime: &Runtime<C>,
         program: Option<(&loader::HunkFile, &loader::LoadResult)>,
     ) -> Option<Self> {
-        let switches = runtime.powerpc_switches()?.into_iter().map(|switch| {
-            let caller = locate(runtime, program, switch.caller);
-            let target = switch
-                .function
+        // The paths have the same addresses again and again, and each lookup
+        // goes through all the symbols.
+        let mut names = std::collections::HashMap::new();
+        let mut name = |address: u32| {
+            let name = names.entry(address);
+            name.or_insert_with(|| locate(runtime, program, address))
                 .clone()
-                .or_else(|| locate(runtime, program, switch.target));
-            let name = |&address: &u32| locate(runtime, program, address);
+        };
+        let switches = runtime.powerpc_switches()?.into_iter().map(|switch| {
+            let caller = name(switch.caller);
+            let target = switch.function.clone().or_else(|| name(switch.target));
             let paths = switch.paths.iter();
-            let paths = paths.map(|(calls, _)| calls.iter().map(name).collect());
+            let paths = paths.map(|(calls, _)| calls.iter().map(|&pc| name(pc)).collect());
             PpcPlace {
                 paths: paths.collect(),
                 switch,
