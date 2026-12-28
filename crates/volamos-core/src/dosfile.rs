@@ -219,9 +219,10 @@ pub(crate) const FH_TYPE_OFFSET: u32 = 8;
 /// `files.md`), consulted directly by `IsInteractive()`. It is
 /// [`FH_PORT_INTERACTIVE`] (`DOSTRUE`, `-1`: some programs test for that
 /// exact value) only for the lazily-created `Input()`/`Output()` default
-/// handles (stdin/stdout are conceptually a console, always interactive,
+/// handles (stdin/stdout are conceptually a console, interactive
 /// whether the host's are a terminal or a pipe, so that a door game run
-/// through one can read single keys); real
+/// through one can read single keys, but not if the host's are a file: see
+/// [`DosState::set_standard_files`]); real
 /// host files opened via `Open()` leave it `0` (correctly
 /// non-interactive, matching "the FFS and the RAM-Handler are file
 /// systems and thus create non-interactive files").
@@ -494,6 +495,12 @@ pub struct DosState {
     /// [`Self::close`], regardless of what `SelectOutput` has
     /// redirected `Output()` to.
     output_handle: Option<u32>,
+    /// Whether the host's stdout is a file, so that `Output()` is not a
+    /// console: see [`Self::set_standard_files`].
+    output_is_file: bool,
+    /// The handle of `*`, `CON:` and the like while `output_is_file`: see
+    /// [`Self::console_handle`].
+    console_handle: Option<u32>,
     /// The handle `Input()`/`FGetC` et al currently read from -- starts
     /// out mirroring `input_handle` once that's created, but
     /// `SelectInput` can repoint it at any open handle.
@@ -787,6 +794,8 @@ impl DosState {
             io_err: 0,
             input_handle: None,
             output_handle: None,
+            output_is_file: false,
+            console_handle: None,
             current_input: None,
             current_output: None,
             current_file_sys_task: DEFAULT_FILE_SYS_TASK,
@@ -910,6 +919,59 @@ impl DosState {
         Ok(addr)
     }
 
+    /// Makes the default `Input()` and/or `Output()` handle a file's, as for
+    /// `<file` and `>file` in an Amiga Shell, for when the host's stdin or
+    /// stdout is one: `fh_Port` is `0`, so that `IsInteractive()` is `FALSE`,
+    /// and `fh_Type` is the filesystem's port, both as measured on Kickstart
+    /// 3.1 and 3.2 for a redirected `Output()` (#590). libnix, for one,
+    /// writes a line at a time to a console, and whole buffers to a file. `pr_ConsoleTask`
+    /// stays the console's, as there.
+    pub fn set_standard_files(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+        input: bool,
+        output: bool,
+    ) -> Result<(), i32> {
+        self.output_is_file = output;
+        for (is_file, addr) in [
+            (input, self.input_addr(heap, mem)?),
+            (output, self.console_output_addr(heap, mem)?),
+        ] {
+            if is_file {
+                let port = self.fs_port_addr(heap, mem)?;
+                mem.write_u32(addr.wrapping_add(FH_PORT_OFFSET), 0);
+                mem.write_u32(addr.wrapping_add(FH_TYPE_OFFSET), port);
+            }
+        }
+        Ok(())
+    }
+
+    /// The handle that opening `*`, `CONSOLE:`, `CON:` or `RAW:` gives: the
+    /// `Output()` default handle, or one that stands for it if that is a file's.
+    /// A console is one wherever `Output()` goes, and a program that asks for
+    /// keys on it may need its `fh_Port` to say so (see
+    /// [`FH_PORT_INTERACTIVE`]). It is a copy as
+    /// [`Self::resolve_copied_handle`] knows them, so what is written to it
+    /// still goes to the host's stdout, and closing it does nothing.
+    fn console_handle(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+    ) -> Result<u32, i32> {
+        if !self.output_is_file {
+            return self.output_addr(heap, mem);
+        }
+        if let Some(addr) = self.console_handle {
+            return Ok(addr);
+        }
+        let output = self.console_output_addr(heap, mem)?;
+        let addr = self.alloc_console_handle(heap, mem)?;
+        mem.write_u32(addr.wrapping_add(FH_ARG1_OFFSET), output);
+        self.console_handle = Some(addr);
+        Ok(addr)
+    }
+
     /// [`alloc_handle_on_port`] for a file's handle, whose `fh_Type` is
     /// the filesystem handler port, or with `nil` for a `NIL:` one, which
     /// keeps the real AmigaOS `fh_Type = 0`, "no handler process" (see
@@ -975,7 +1037,8 @@ impl DosState {
         // the existing "closing the Input()/Output() default is a
         // no-op" path for free, and any `Write`/`IsInteractive()` call
         // against it already works through the existing default-output
-        // machinery.
+        // machinery. While stdout is a file, it is a handle that stands for
+        // that one (see `Self::console_handle`).
         // `CON:`/`RAW:` with or without a window spec (issue #345): the C
         // runtimes' Workbench startup opens `CON://///AUTO/CLOSE/WAIT`
         // for stdio. There are no windows here, so the spec is ignored
@@ -989,7 +1052,7 @@ impl DosState {
             || is_console_window("CON:")
             || is_console_window("RAW:")
         {
-            return self.output_addr(heap, mem).map(bptr_from_addr);
+            return self.console_handle(heap, mem).map(bptr_from_addr);
         }
         if let Some(key) = crate::dospipe::pipe_key(name) {
             return self.open_pipe(heap, mem, key, access_mode);
@@ -1317,7 +1380,8 @@ impl DosState {
     /// real `ixemul.library` `__close()` does exactly "send
     /// `ACTION_END`, then `FreeDosObject`").
     pub fn close(&mut self, heap: &mut GuestHeap, addr: u32) -> bool {
-        if self.input_handle == Some(addr) || self.output_handle == Some(addr) {
+        let own = [self.input_handle, self.output_handle, self.console_handle];
+        if own.contains(&Some(addr)) {
             return true;
         }
         if self.dev_close(heap, addr) {
@@ -1358,7 +1422,7 @@ impl DosState {
     /// `Input()` and any is left -- the part of [`Self::read_buffered_byte`]
     /// that doesn't touch the handle itself.
     pub(crate) fn buffered_input_byte(&mut self, addr: u32) -> Option<u8> {
-        if self.current_input == Some(addr) && self.input_pos < self.input_buf.len() {
+        if self.current_input_is(addr) && self.input_pos < self.input_buf.len() {
             self.input_pos += 1;
             return Some(self.input_buf[self.input_pos - 1]);
         }
@@ -1368,7 +1432,13 @@ impl DosState {
     /// Whether `addr` is the current `Input()` handle (the one
     /// [`Self::input_buf`] belongs to).
     pub(crate) fn current_input_is(&self, addr: u32) -> bool {
-        self.current_input == Some(addr)
+        // A `*` that `SelectInput` got may stand for the `Output()` handle,
+        // which `addr` is by now.
+        let current = match self.current_input {
+            Some(input) if self.console_handle == Some(input) => self.output_handle,
+            input => input,
+        };
+        current == Some(addr) || self.current_input == Some(addr)
     }
 
     /// Puts `bytes` back in front of the unread part of [`Self::input_buf`],
@@ -2069,7 +2139,9 @@ fn input_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
 /// Whether the `dos.library` function `name` takes a `FileHandle` `BPTR`
 /// in `D1` that it does something to: [`resolve_file_handle_arg`] gives it
 /// the handle a copy stands for (see [`DosState::resolve_copied_handle`]).
-/// Not `Close`, which a copy's owner does by `FreeDosObject`, nor
+/// Not `IsInteractive`, which asks nobody and tells from the `fh_Port` of the
+/// struct it is given, nor `Close`, which a copy's owner does by
+/// `FreeDosObject`, nor
 /// `SelectInput`/`SelectOutput`, which store the handle as given, nor
 /// `OpenFromLock` and `ChangeMode`, whose argument is a lock or depends on
 /// its type. From the NDK 3.2 `dos.library` autodocs. The list is kept by
@@ -2085,7 +2157,6 @@ pub(crate) fn takes_file_handle_in_d1(name: &str) -> bool {
             | "SetFileSize"
             | "LockRecord"
             | "UnLockRecord"
-            | "IsInteractive"
             | "WaitForChar"
             | "Flush"
             | "SetVBuf"
@@ -4127,6 +4198,39 @@ mod tests {
         let out_addr = dos.output_addr(&mut heap, &mut mem).unwrap();
         assert_eq!(mem.read_u32(in_addr + FH_PORT_OFFSET), 0xFFFF_FFFF);
         assert_eq!(mem.read_u32(out_addr + FH_PORT_OFFSET), 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn a_standard_handle_for_a_file_is_the_filesystems_742() {
+        let mut heap = GuestHeap::new(0x1000, 0x2000);
+        let mut mem = FlatMemory::new(0x2000);
+        let mut dos = DosState::new(None);
+        let output = dos.output_addr(&mut heap, &mut mem).unwrap();
+        let input = dos.input_addr(&mut heap, &mut mem).unwrap();
+        dos.set_standard_files(&mut heap, &mut mem, false, true)
+            .unwrap();
+        let fs_port = dos.fs_port_addr(&mut heap, &mut mem).unwrap();
+        assert_eq!(mem.read_u32(output + FH_PORT_OFFSET), 0);
+        assert_eq!(mem.read_u32(output + FH_TYPE_OFFSET), fs_port);
+        assert_eq!(mem.read_u32(input + FH_PORT_OFFSET), FH_PORT_INTERACTIVE);
+
+        // The console is one still, and stands for the same output.
+        let console = dos.open(&mut heap, &mut mem, "*", MODE_OLDFILE).unwrap();
+        let again = dos.open(&mut heap, &mut mem, "CON:", MODE_OLDFILE);
+        assert_eq!(again, Ok(console));
+        let console = addr_from_bptr(console);
+        assert_ne!(console, output);
+        assert_eq!(mem.read_u32(console + FH_PORT_OFFSET), FH_PORT_INTERACTIVE);
+        let port = mem.read_u32(console + FH_TYPE_OFFSET);
+        assert!(dos.is_console_port(port));
+        assert_eq!(dos.resolve_copied_handle(&mem, console), output);
+        assert!(dos.close(&mut heap, console));
+
+        // Selected, it has the input that is buffered: calls get `output`.
+        dos.select_input(&mut heap, &mut mem, console).unwrap();
+        dos.push_back_input(b"x");
+        assert!(dos.current_input_is(output));
+        assert_eq!(dos.buffered_input_byte(output), Some(b'x'));
     }
 
     #[test]

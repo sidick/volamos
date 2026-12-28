@@ -828,6 +828,8 @@ fn answer_question_marks<C: Cpu>(
         let (Ok(out), Ok(input)) = (out, input) else {
             return Ok(true); // no handles to prompt on: the line stays as it is
         };
+        let out = ctx.dos.resolve_copied_handle(&*ctx.mem, out);
+        let input = ctx.dos.resolve_copied_handle(&*ctx.mem, input);
         if out == 0 || input == 0 {
             return Ok(true);
         }

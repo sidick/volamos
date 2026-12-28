@@ -4830,6 +4830,23 @@ impl<C: Cpu + 'static> Runtime<C> {
         self.stack_report_enabled = true;
     }
 
+    /// Makes the program's default `Input()` and/or `Output()` a file's
+    /// handle instead of a console's, for when the host's stdin or stdout is
+    /// one: see [`crate::dosfile::DosState::set_standard_files`]. An `IoErr()`
+    /// code if the guest heap is full. Opt-in, like
+    /// [`Self::enable_host_break_folding`]: an embedder's output may go
+    /// somewhere else than the host's stdout.
+    ///
+    /// `cli_StandardInput` stays the same handle as `Input()`, as in a CLI
+    /// whose own input is the file. After `command <file` in an Amiga Shell it
+    /// is the Shell's, and `C:Search`, which compares the two, then searches
+    /// its input and takes no file names. A host's stdin is often a file that
+    /// is not meant for the program, as in a shell script's loop.
+    pub fn set_standard_files(&mut self, input: bool, output: bool) -> Result<(), i32> {
+        self.dos
+            .set_standard_files(&mut self.heap, &mut self.mem, input, output)
+    }
+
     /// Stops [`Self::run`] with [`RuntimeError::LimitReached`] once
     /// `limits`' instruction budget is spent or its stop flag is raised
     /// (issue #453). The CPU checks between batches of instructions, so

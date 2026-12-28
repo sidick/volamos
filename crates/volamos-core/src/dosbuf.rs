@@ -726,6 +726,45 @@ mod tests {
         (code, out)
     }
 
+    /// `ReadArgs` of `?` while `Output()` is an opened `*` and the host's
+    /// stdout a file. The answer is read from `NIL:`.
+    #[test]
+    fn a_selected_console_shows_the_template_with_stdout_in_a_file_742() {
+        const STAR: u32 = 0x1_0000;
+        const NIL: u32 = STAR + 4;
+        const TEMPLATE: u32 = NIL + 8;
+        const ARRAY: u32 = TEMPLATE + 8;
+        let mut words = Vec::new();
+        for (name, select) in [(STAR, -300), (NIL, -294)] {
+            push_move_imm_to_d(&mut words, 1, name);
+            push_move_imm_to_d(&mut words, 2, 1005);
+            push_jsr(&mut words, 6, -30); // Open(name, MODE_OLDFILE)
+            words.push(0x2200); // move.l d0,d1
+            push_jsr(&mut words, 6, select); // SelectOutput, SelectInput
+        }
+        push_move_imm_to_d(&mut words, 1, TEMPLATE);
+        push_move_imm_to_d(&mut words, 2, ARRAY);
+        push_move_imm_to_d(&mut words, 3, 0);
+        push_jsr(&mut words, 6, -798); // ReadArgs
+        words.push(RTS);
+        let mut mem = FlatMemory::new(0x2_0000);
+        load_words(&mut mem, TRAP_TABLE_END, &words);
+        for (i, &b) in b"*\0\0\0NIL:\0\0\0\0NAME\0".iter().enumerate() {
+            mem.write_u8(STAR + i as u32, b);
+        }
+        let config = StartConfig {
+            entry: TRAP_TABLE_END,
+            load_end: TRAP_TABLE_END + 0x400,
+            args: vec!["?".into()],
+            ..StartConfig::default()
+        };
+        let mut rt = Runtime::new(M68kCpu::new(), mem, config);
+        rt.set_standard_files(false, true).unwrap();
+        let mut out = Vec::new();
+        rt.run(&mut out, None).expect("run should succeed");
+        assert_eq!(String::from_utf8_lossy(&out), "NAME: ");
+    }
+
     #[test]
     fn a_copy_of_the_output_handle_writes_to_the_output_571() {
         let mut words = Vec::new();
