@@ -94,13 +94,11 @@ after the others.
 
 The Homebrew formula (`Formula/volamos.rb`, this repository is its own
 tap) pins the release tarball's checksum, which cannot exist until the
-tag does, so release-please cannot write it. Instead the `homebrew` job
-in `release-please.yml` runs after each release: it rewrites the
-formula's `url` and `sha256` with `tools/bump_homebrew_formula.sh`,
-audits, builds and tests the result, and opens a
-`chore(release): update the Homebrew formula to vX.Y.Z` PR for you to
-merge. (That PR is created with `GITHUB_TOKEN`, so its own CI checks do
-not run; the job has already run them.) If the job fails, run
-`tools/bump_homebrew_formula.sh vX.Y.Z` yourself and open the PR by
-hand. A weekly run of the `Homebrew formula` workflow fails if the
-formula is behind the latest release, which is the reminder.
+tag does, so release-please cannot write it. Instead Renovate notices
+the new release and opens a `chore(deps): update homebrew formula ...` PR
+that updates the formula's `url` and `sha256`. The `Homebrew formula`
+workflow audits, builds and tests it there; merge it when the checks
+pass. If the PR does not appear, run `tools/bump_homebrew_formula.sh
+vX.Y.Z` yourself and open the PR by hand. A weekly run of the same
+workflow fails if the formula is behind the latest release, which is the
+reminder.

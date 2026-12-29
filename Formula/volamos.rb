@@ -17,9 +17,9 @@
 #   brew install --HEAD volamos
 #
 # Releases are cut by release-please, which cannot write the tarball
-# checksum (the tag does not exist yet). After each release a job in
-# .github/workflows/release-please.yml runs tools/bump_homebrew_formula.sh,
-# which rewrites the `url` and `sha256` lines below, and opens a PR.
+# checksum (the tag does not exist yet). After each release Renovate opens a
+# PR that updates the `url` and `sha256` lines below;
+# tools/bump_homebrew_formula.sh does the same by hand.
 
 class Volamos < Formula
   desc "Wine-style runtime for classic AmigaOS m68k CLI binaries"

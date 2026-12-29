@@ -3,7 +3,8 @@
 #
 # release-please cannot do this itself, because the checksum is of the tag's
 # source tarball and the tag does not exist until the release PR is merged.
-# The release-please workflow's `homebrew` job runs this after the release.
+# Renovate normally opens a PR with this change after the release; this script
+# is for doing it by hand when that PR does not appear.
 #
 #   tools/bump_homebrew_formula.sh v0.23.0
 #
