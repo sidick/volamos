@@ -1,8 +1,8 @@
 name: Homebrew formula
 
 # The repository doubles as its own Homebrew tap (Formula/volamos.rb). Its
-# url/sha256 are updated by hand after each release (see the formula's header
-# and CONTRIBUTING.md), which is the error-prone step this workflow guards:
+# url/sha256 are updated by a Renovate PR after each release (see the
+# formula's header and CONTRIBUTING.md), and this workflow tests that PR:
 # a stale checksum, an unreachable tarball, deprecated formula syntax, or a
 # mismatch between the formula's install steps and the tagged source archive
 # all fail this job. Scoped to formula changes so it does not run on unrelated
@@ -71,8 +71,8 @@ jobs:
 
   current:
     name: Formula is at the latest release
-    # The release-please workflow opens the bump PR; this catches it failing
-    # or sitting unmerged.
+    # Renovate opens the bump PR; this catches it not appearing or sitting
+    # unmerged.
     if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -87,7 +87,7 @@ jobs:
         run: |
           latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
           if ! grep -q "refs/tags/${latest}.tar.gz" Formula/volamos.rb; then
-            echo "::error::Formula/volamos.rb is not at the latest release ${latest}: merge the bump PR or run tools/bump_homebrew_formula.sh (see CONTRIBUTING.md)"
+            echo "::error::Formula/volamos.rb is not at the latest release ${latest}: merge Renovate's PR or run tools/bump_homebrew_formula.sh (see CONTRIBUTING.md)"
             exit 1
           fi
           echo "Formula/volamos.rb is at ${latest}"
