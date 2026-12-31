@@ -22,6 +22,9 @@ const DOSFALSE: u32 = 0;
 /// `SetComment` (`D1` = name `CString*`, `D2` = comment `CString*`).
 /// `D0` = `DOSTRUE`/`DOSFALSE` (+ `IoErr()` set on failure).
 fn set_comment_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::set_comment(ctx)? {
+        return Ok(());
+    }
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let comment_ptr = ctx.cpu.data_register(DataRegister(2));
     let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));

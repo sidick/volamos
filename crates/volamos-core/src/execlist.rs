@@ -350,6 +350,12 @@ pub(crate) fn remove_impl<M: AddressSpace + ?Sized>(mem: &mut M, node: u32) {
     mem.write_u32(succ + LN_PRED, pred);
 }
 
+/// The message at the head of `port`'s queue, which stays there.
+pub(crate) fn first_message<M: AddressSpace>(mem: &M, port: u32) -> Option<u32> {
+    let node = mem.read_u32(port + MP_MSGLIST + LH_HEAD);
+    (mem.read_u32(node + LN_SUCC) != 0).then_some(node)
+}
+
 /// Takes `msg` off `port`'s queue if it is there, and says whether it was;
 /// any other message is left queued.
 pub(crate) fn take_msg_impl<M: AddressSpace>(mem: &mut M, port: u32, msg: u32) -> bool {

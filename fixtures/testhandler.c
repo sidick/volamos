@@ -120,10 +120,17 @@ void handler(ULONG a0, ULONG d0, ULONG d1)
         }
         if (r->mode != MODE_PER_OPEN)
             node->dn_Task = &me->pr_MsgPort;
+        /* Two that start at once have both set it before either answers. */
+        if (r->delay)
+            Delay(5);
         r->port = port;
     } else {
         struct FileSysStartupMsg *fssm = (struct FileSysStartupMsg *)BADDR(pkt->dp_Arg2);
         env = (struct DosEnvec *)BADDR(fssm->fssm_Environ);
+        if (env->de_DosType == 0x4641494C) { /* "FAIL" */
+            ReplyPkt(pkt, DOSFALSE, ERROR_NOT_A_DOS_DISK);
+            return;
+        }
         devport = CreateMsgPort();
         io = (struct IOStdReq *)CreateIORequest(devport, sizeof(struct IOExtTD));
         if (OpenDevice((STRPTR)BADDR(fssm->fssm_Device) + 1, fssm->fssm_Unit,

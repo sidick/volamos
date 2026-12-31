@@ -40,16 +40,11 @@
 //!
 //! [`exchange`] is the general form, for a packet of any kind to any port:
 //! `DoPkt()`, and a handler process's startup packet
-//! ([`crate::doshandler`]).
-//!
-//! # Limits
-//!
-//! - `Seek`, `Flush` and the rest are not sent: a guest handler's reads and
-//!   writes are packet-for-call, with no buffering of the stream's own (the
-//!   buffered calls, `FGetC` and `FPuts` among them, go through `Read`/`Write`
-//!   one at a time).
-//! - `Close()` sends `ACTION_END` and does not free the handle: the guest made
-//!   it.
+//! ([`crate::doshandler`]), and everything about a handler's volume
+//! ([`crate::dosfilepkt`]), which is also where `Read()`, `Write()`, `Seek()`
+//! and `Close()` send theirs from. [`read`] and [`write`] here are what the
+//! buffered calls use, `FGetC` and `FPuts` among them, one at a time: there is
+//! no buffering of the stream's own.
 
 use crate::cpu::Cpu;
 use crate::dispatch::{DispatchError, HandlerContext};
@@ -59,11 +54,10 @@ use crate::execlist::{LN_NAME, LN_TYPE, MSGPORT_SIZE, NT_MESSAGE, NT_MSGPORT};
 use crate::memory::AddressSpace;
 use std::collections::BTreeMap;
 
-/// `ACTION_READ`, `ACTION_WRITE`, `ACTION_END`, `ACTION_WAIT_CHAR` and
+/// `ACTION_READ`, `ACTION_WRITE`, `ACTION_WAIT_CHAR` and
 /// `ACTION_SCREEN_MODE` (`<dos/dosextens.h>`).
 pub(crate) const ACTION_READ: u32 = 82;
 pub(crate) const ACTION_WRITE: u32 = 87;
-pub(crate) const ACTION_END: u32 = 1007;
 pub(crate) const ACTION_WAIT_CHAR: u32 = 20;
 pub(crate) const ACTION_SCREEN_MODE: u32 = 994;
 
@@ -97,8 +91,11 @@ const FILE_HANDLE_SIZE: u32 = 44;
 struct Request {
     /// The heap block holding the message and the packet.
     block: u32,
-    /// The data buffer handed to the handler (`dp_Arg2`), or 0.
-    buffer: u32,
+    /// The data buffer handed to the handler (`dp_Arg2`) or the names
+    /// ([`Transfer::Names`]), or 0.
+    buffers: [u32; 2],
+    /// `dp_Arg1` as it was sent.
+    arg1: u32,
     /// The reply port named in the packet: the process's `pr_MsgPort`.
     reply_port: u32,
     /// Whether the port was made for this request, by a task that is not a
@@ -115,6 +112,8 @@ struct Request {
 #[derive(Debug, Default)]
 pub struct GuestIo {
     requests: BTreeMap<u32, Request>,
+    /// Where the answers to [`post`]ed packets go, and those on their way.
+    ignored: Option<u32>,
 }
 
 /// What a call hands the handler.
@@ -126,12 +125,16 @@ pub(crate) enum Transfer<'a> {
     Read(u32),
     /// A buffer holding these bytes for the handler to take.
     Write(&'a [u8]),
+    /// Up to two BSTRs, each a BPTR in the argument of its number.
+    Names(&'a [(usize, &'a [u8])]),
 }
 
 /// The handler's answer to a request.
 pub(crate) struct Reply {
     pub res1: u32,
     pub res2: u32,
+    /// `dp_Arg1` as it was sent: the packet's is the handler's to change.
+    pub arg1: u32,
     /// `dp_Arg4` as it came back: the port a starting handler wants its packets
     /// at.
     pub arg4: u32,
@@ -259,23 +262,41 @@ fn start<C: Cpu>(
     task: u32,
 ) -> Result<Request, i32> {
     let own_port = ctx.mem.read_u8(task + LN_TYPE) != crate::exectask::NT_PROCESS;
-    let (buffer, len) = match transfer {
-        Transfer::None => (0, 0),
-        Transfer::Read(len) => (alloc(ctx, *len)?, *len),
+    let mut buffers = [0; 2];
+    let len = match transfer {
+        Transfer::None => 0,
+        Transfer::Read(len) => {
+            buffers[0] = alloc(ctx, *len)?;
+            *len
+        }
         Transfer::Write(data) => {
             let buffer = alloc(ctx, data.len() as u32)?;
             for (i, &b) in data.iter().enumerate() {
                 ctx.mem.write_u8(buffer.wrapping_add(i as u32), b);
             }
-            (buffer, data.len() as u32)
+            buffers[0] = buffer;
+            data.len() as u32
+        }
+        Transfer::Names(names) => {
+            for (buffer, (arg, name)) in buffers.iter_mut().zip(*names) {
+                let name = &name[..name.len().min(255)];
+                *buffer = match alloc(ctx, name.len() as u32 + 2) {
+                    Ok(buffer) => buffer,
+                    Err(code) => {
+                        free_all(ctx, buffers);
+                        return Err(code);
+                    }
+                };
+                crate::guestmem::write_bstr(ctx.mem, *buffer, name);
+                args[*arg] = crate::guestmem::bptr_from_addr(*buffer);
+            }
+            0
         }
     };
     let block = match ctx.heap.alloc(&mut *ctx.mem, PACKET_BLOCK_SIZE) {
         Ok(block) => block,
         Err(_) => {
-            if buffer != 0 {
-                let _ = ctx.heap.free(buffer);
-            }
+            free_all(ctx, buffers);
             return Err(crate::dosfile::ERROR_NO_FREE_STORE);
         }
     };
@@ -285,9 +306,7 @@ fn start<C: Cpu>(
         // scheduler, so the port needs no signal.
         let Ok(port) = ctx.heap.alloc(&mut *ctx.mem, MSGPORT_SIZE) else {
             let _ = ctx.heap.free(block);
-            if buffer != 0 {
-                let _ = ctx.heap.free(buffer);
-            }
+            free_all(ctx, buffers);
             return Err(crate::dosfile::ERROR_NO_FREE_STORE);
         };
         crate::execlist::init_msg_port_fields(ctx.mem, port, task);
@@ -295,10 +314,72 @@ fn start<C: Cpu>(
     } else {
         task + crate::exectask::PR_MSGPORT_OFFSET
     };
-    if !matches!(transfer, Transfer::None) {
-        args[1] = buffer;
+    if matches!(transfer, Transfer::Read(_) | Transfer::Write(_)) {
+        args[1] = buffers[0];
         args[2] = len;
     }
+    put_packet(ctx, port, block, reply_port, action, args);
+    let wait_id = ctx.dos.next_pipe_id;
+    ctx.dos.next_pipe_id += 1;
+    let request = Request {
+        block,
+        buffers,
+        arg1: args[0],
+        reply_port,
+        own_port,
+        wait_id,
+        len,
+    };
+    ctx.dos.guest_io.requests.insert(task, request);
+    Ok(request)
+}
+
+/// Frees what of `buffers` there is.
+fn free_all<C: Cpu>(ctx: &mut HandlerContext<'_, C>, buffers: [u32; 2]) {
+    for buffer in buffers.into_iter().filter(|&buffer| buffer != 0) {
+        let _ = ctx.heap.free(buffer);
+    }
+}
+
+/// Sends `action` with `dp_Arg1` to `port` without waiting for the answer, for
+/// a process that is ending and has no port to be answered at much longer. The
+/// answer goes to a port of the runtime's that signals nobody.
+pub(crate) fn post<C: Cpu>(ctx: &mut HandlerContext<'_, C>, port: u32, action: u32, arg1: u32) {
+    /// `mp_Flags` (`<exec/ports.h>`).
+    const MP_FLAGS: u32 = 14;
+    const PA_IGNORE: u8 = 2;
+    let ignored = match ctx.dos.guest_io.ignored {
+        Some(ignored) => ignored,
+        None => {
+            let Ok(ignored) = ctx.heap.alloc(&mut *ctx.mem, MSGPORT_SIZE) else {
+                return;
+            };
+            crate::execlist::init_msg_port_fields(ctx.mem, ignored, 0);
+            ctx.mem.write_u8(ignored + MP_FLAGS, PA_IGNORE);
+            ctx.dos.guest_io.ignored = Some(ignored);
+            ignored
+        }
+    };
+    // The answers since the last time.
+    while let Some(message) = crate::execlist::first_message(ctx.mem, ignored) {
+        crate::execlist::take_msg_impl(ctx.mem, ignored, message);
+        let _ = ctx.heap.free(message);
+    }
+    let Ok(block) = ctx.heap.alloc(&mut *ctx.mem, PACKET_BLOCK_SIZE) else {
+        return;
+    };
+    put_packet(ctx, port, block, ignored, action, [arg1, 0, 0, 0, 0, 0, 0]);
+}
+
+/// Fills in the message and packet at `block` and queues it on `port`.
+fn put_packet<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    port: u32,
+    block: u32,
+    reply_port: u32,
+    action: u32,
+    args: [u32; 7],
+) {
     for i in 0..PACKET_BLOCK_SIZE {
         ctx.mem.write_u8(block + i, 0);
     }
@@ -315,18 +396,6 @@ fn start<C: Cpu>(
     }
     crate::execlist::put_msg_impl(ctx.mem, port, msg, NT_MESSAGE);
     crate::execlist::signal_port_task(ctx.mem, ctx.tasks, port);
-    let wait_id = ctx.dos.next_pipe_id;
-    ctx.dos.next_pipe_id += 1;
-    let request = Request {
-        block,
-        buffer,
-        reply_port,
-        own_port,
-        wait_id,
-        len,
-    };
-    ctx.dos.guest_io.requests.insert(task, request);
-    Ok(request)
 }
 
 /// A heap block of `len` bytes (at least 4, so a zero-length transfer still
@@ -353,14 +422,12 @@ fn finish<C: Cpu>(
     if matches!(transfer, Transfer::Read(_)) && (res1 as i32) > 0 {
         let n = res1.min(request.len);
         data = (0..n)
-            .map(|i| ctx.mem.read_u8(request.buffer.wrapping_add(i)))
+            .map(|i| ctx.mem.read_u8(request.buffers[0].wrapping_add(i)))
             .collect();
     }
     ctx.tasks.unwatch_reply_port(request.reply_port);
     ctx.dos.guest_io.requests.remove(&task);
-    if request.buffer != 0 {
-        let _ = ctx.heap.free(request.buffer);
-    }
+    free_all(ctx, request.buffers);
     let _ = ctx.heap.free(request.block);
     if request.own_port {
         let _ = ctx.heap.free(request.reply_port);
@@ -368,6 +435,7 @@ fn finish<C: Cpu>(
     Reply {
         res1,
         res2,
+        arg1: request.arg1,
         arg4,
         data,
     }
@@ -431,7 +499,7 @@ pub(crate) fn write<C: Cpu>(
     })
 }
 
-/// A packet with no data buffer (`ACTION_END`, `ACTION_WAIT_CHAR`,
+/// A packet with no data buffer (`ACTION_WAIT_CHAR`,
 /// `ACTION_SCREEN_MODE`): `(dp_Res1, dp_Res2)`, `dp_Arg1` replacing
 /// `fh_Arg1` where the action takes something else first.
 pub(crate) fn simple<C: Cpu>(
@@ -451,7 +519,7 @@ pub(crate) fn simple<C: Cpu>(
     })
 }
 
-/// A call the handler answers yes or no (`Close`, `SetMode`, `WaitForChar`):
+/// A call the handler answers yes or no (`SetMode`, `WaitForChar`):
 /// sends `action`, then sets `IoErr()` from `dp_Res2` and `D0` to `DOSTRUE`
 /// or `DOSFALSE` from `dp_Res1`. With the task parked, returns at once; the
 /// call is entered again when the reply is in.

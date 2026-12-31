@@ -185,6 +185,14 @@ int main(int argc, char **argv)
     NameFromLock(GetProgramDir(), handler, sizeof(handler));
     AddPart(handler, "testhandler", sizeof(handler));
 
+    if (argc > 2 && strcmp(argv[1], "listed") == 0) {
+        struct DosList *entry = LockDosList(LDF_DEVICES | LDF_READ);
+        entry = FindDosEntry(entry, argv[2], LDF_DEVICES);
+        printf("%s on the list: %s, dol_Task set: %s\n", argv[2], entry ? "yes" : "no",
+               entry && entry->dol_Task ? "yes" : "no");
+        UnLockDosList(LDF_DEVICES | LDF_READ);
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "busy") == 0) {
         /* The deaf one first, and then one that keeps the machine busy. */
         static struct Report busy;

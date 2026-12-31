@@ -187,7 +187,7 @@ fn get_device_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
     let found = match crate::doshandler::device_proc(ctx, &name, "GetDeviceProc")? {
         Some(crate::dospipe::Outcome::Switched) => return Ok(()),
         Some(crate::dospipe::Outcome::Done(found)) => found.and_then(|found| {
-            new_devproc(ctx.heap, ctx.mem, found.port, 0, found.entry)
+            new_devproc(ctx.heap, ctx.mem, found.port, found.lock, found.entry)
                 .ok_or(crate::dosfile::ERROR_NO_FREE_STORE)
         }),
         None => {

@@ -1421,6 +1421,16 @@ fn create_new_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
     });
     let command_path = tag_data(ctx.mem, tags, NP_PATH);
 
+    // A copy of the caller's current directory by default, which a handler has
+    // to be asked for if it is one of its own.
+    let current_dir = match tag_data(ctx.mem, tags, NP_CURRENTDIR) {
+        Some(lock) => Some(lock),
+        None => match crate::dosfilepkt::inherited_dir(ctx, "CreateNewProc")? {
+            crate::dospipe::Outcome::Switched => return Ok(()),
+            crate::dospipe::Outcome::Done(lock) => lock.unwrap_or(None),
+        },
+    };
+
     let spec = SpawnSpec {
         entry,
         stack_size,
@@ -1435,7 +1445,7 @@ fn create_new_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
         window: tag_data(ctx.mem, tags, NP_WINDOWPTR),
         exit_code: tag_data(ctx.mem, tags, NP_EXITCODE).unwrap_or(0),
         exit_data: tag_data(ctx.mem, tags, NP_EXITDATA).unwrap_or(0),
-        current_dir: tag_data(ctx.mem, tags, NP_CURRENTDIR),
+        current_dir,
         home_dir: tag_data(ctx.mem, tags, NP_HOMEDIR),
         copy_vars: tag_data(ctx.mem, tags, NP_COPYVARS).is_none_or(|v| v != 0),
         cli_command_name,
@@ -1912,6 +1922,16 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     };
     end_dos_waits_on(ctx.dos, ctx.tasks, task, code);
     let flags = ctx.mem.read_u32(task + PR_FLAGS_OFFSET);
+    // DOS unlocks the current directory when `PRF_FREECURRDIR` is set (see
+    // there), before it closes the handles (measured on Kickstart 3.1 and 3.2,
+    // `fixtures/packetcalls`).
+    if flags & PRF_FREECURRDIR != 0 {
+        let lock = ctx.mem.read_u32(task + PR_CURRENT_DIR_OFFSET);
+        if !crate::dosfilepkt::unlock_later(ctx, lock) {
+            ctx.dos
+                .unlock(ctx.heap, crate::guestmem::addr_from_bptr(lock));
+        }
+    }
     for (flag, offset) in [
         (PRF_CLOSEINPUT, PR_CIS_OFFSET),
         (PRF_CLOSEOUTPUT, PR_COS_OFFSET),
@@ -1919,20 +1939,19 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     ] {
         let bptr = ctx.mem.read_u32(task + offset);
         if flags & flag != 0 && bptr != 0 {
-            crate::dospipe::close(ctx, crate::guestmem::addr_from_bptr(bptr));
+            let addr = crate::guestmem::addr_from_bptr(bptr);
+            if !crate::dosfilepkt::close_later(ctx, addr) {
+                crate::dospipe::close(ctx, addr);
+            }
         }
     }
-    // DOS unlocks the current directory when `PRF_FREECURRDIR` is set (see
-    // there) and the home directory always: "`dos.library` unlocks it when
-    // the process dies" (RKRM *AmigaDOS Manual*, `pr_HomeDir`).
-    if flags & PRF_FREECURRDIR != 0 {
-        let lock = ctx.mem.read_u32(task + PR_CURRENT_DIR_OFFSET);
-        ctx.dos
-            .unlock(ctx.heap, crate::guestmem::addr_from_bptr(lock));
-    }
+    // The home directory always: "`dos.library` unlocks it when the process
+    // dies" (RKRM *AmigaDOS Manual*, `pr_HomeDir`).
     let home = ctx.mem.read_u32(task + PR_HOMEDIR_OFFSET);
-    ctx.dos
-        .unlock(ctx.heap, crate::guestmem::addr_from_bptr(home));
+    if !crate::dosfilepkt::unlock_later(ctx, home) {
+        ctx.dos
+            .unlock(ctx.heap, crate::guestmem::addr_from_bptr(home));
+    }
     // The `FindVar` structures of this process's local variables (its
     // variables themselves go with its `ProcessState`).
     for blocks in std::mem::take(&mut ctx.dos.local_var_nodes).into_values() {

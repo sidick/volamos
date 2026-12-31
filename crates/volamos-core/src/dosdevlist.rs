@@ -89,6 +89,8 @@ const ID_DOS_DISK: u32 = 0x444F_5300;
 const DOL_NEXT_OFFSET: u32 = 0;
 pub(crate) const DOL_TYPE_OFFSET: u32 = 4;
 pub(crate) const DOL_TASK_OFFSET: u32 = 8;
+/// `dol_Lock`: an assign's lock on its directory.
+const DOL_LOCK_OFFSET: u32 = 12;
 /// `dol_handler`'s fields, for a `DLT_DEVICE`.
 pub(crate) const DOL_HANDLER_OFFSET: u32 = 16;
 pub(crate) const DOL_STACKSIZE_OFFSET: u32 = 20;
@@ -331,13 +333,14 @@ pub(crate) fn entry_name(mem: &dyn AddressSpace, entry: u32) -> String {
 }
 
 /// The entry a path that starts with `name` and a colon is for: the first
-/// device or volume of that name on the list, unless it is one of the
-/// runtime's own volumes, which [`crate::vfs`] serves.
+/// device, volume or assign of that name on the list, unless it is one of the
+/// runtime's own volumes, which [`crate::vfs`] serves (as it does its own
+/// assigns, which are not on the list).
 pub(crate) fn entry_for_path(mem: &dyn AddressSpace, dos: &DosState, name: &str) -> Option<u32> {
     entries(mem, dos.dos_list)
         .find(|&addr| {
             let kind = mem.read_u32(addr.wrapping_add(DOL_TYPE_OFFSET)) as i32;
-            matches!(kind, DLT_DEVICE | DLT_VOLUME)
+            matches!(kind, DLT_DEVICE | DLT_VOLUME | DLT_DIRECTORY)
                 && entry_name(mem, addr).eq_ignore_ascii_case(name)
         })
         .filter(|entry| !dos.volume_nodes.values().any(|node| node == entry))
@@ -360,6 +363,57 @@ pub(crate) fn add_device(
     let entry = new_entry(heap, mem, name.as_bytes(), DLT_DEVICE as u32)?;
     add_dos_entry(mem, dos, entry).ok()?;
     Some(entry)
+}
+
+/// Whether `entry` is an assign to a directory.
+pub(crate) fn is_assign(mem: &dyn AddressSpace, entry: u32) -> bool {
+    mem.read_u32(entry + DOL_TYPE_OFFSET) as i32 == DLT_DIRECTORY
+}
+
+/// `dol_Lock` of an assign, a BPTR.
+pub(crate) fn assigned_lock(mem: &dyn AddressSpace, entry: u32) -> u32 {
+    mem.read_u32(entry + DOL_LOCK_OFFSET)
+}
+
+/// Makes `name` an assign to the directory of a handler's `lock`, in place of
+/// one of the runtime's own; an `IoErr()` code if the name is a device's or a
+/// volume's, or the guest heap is full.
+pub(crate) fn add_assign(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    dos: &mut DosState,
+    name: &str,
+    port: u32,
+    lock: u32,
+) -> Result<(), i32> {
+    let full = crate::dosfile::ERROR_NO_FREE_STORE;
+    ensure_list(heap, mem, dos).ok_or(full)?;
+    if has_entry_named(mem, dos, name) {
+        return Err(crate::dosfile::ERROR_OBJECT_EXISTS);
+    }
+    let text = crate::dosdev::latin1_bytes(name);
+    let entry = new_entry(heap, mem, &text, DLT_DIRECTORY as u32).ok_or(full)?;
+    mem.write_u32(entry + DOL_TASK_OFFSET, port);
+    mem.write_u32(entry + DOL_LOCK_OFFSET, lock);
+    if let Some(vfs) = dos.vfs.as_mut() {
+        vfs.remove_assign(name);
+    }
+    add_dos_entry(mem, dos, entry)
+}
+
+/// Takes an assign off the list and frees it, but not its lock.
+pub(crate) fn remove_assign(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    dos: &mut DosState,
+    entry: u32,
+) {
+    if rem_dos_entry(mem, dos.dos_list, entry) {
+        let name = addr_from_bptr(mem.read_u32(entry + DOL_NAME_OFFSET));
+        for block in [name, entry] {
+            let _ = heap.free(block.wrapping_sub(VEC_HEADER));
+        }
+    }
 }
 
 /// Whether anything on the list has this name, which `AssignLock` then refuses

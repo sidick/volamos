@@ -142,6 +142,43 @@ fn a_handler_mounted_on_an_image_is_flushed_and_ended_with_the_program() {
     assert_flushed_and_ended(&image);
 }
 
+/// As a real system starts those of a disk's partitions when it boots: a
+/// program that looks at the device list first finds the port there.
+#[test]
+fn a_mounted_handler_runs_before_the_program_does() {
+    let dir = TempDir::new();
+    let image = dir.0.join("t.hdf");
+    fs::write(&image, vec![0; 64 * 512]).unwrap();
+    let disk = format!("t.hdf,rw,mount=TEST,handler={}", fixture("testhandler"));
+    let output = run(&dir.0, &["-D", &disk], &["listed", "TEST"]);
+    assert_eq!(
+        text(&output.stdout),
+        "TEST on the list: yes, dol_Task set: yes\n",
+        "{output:?}"
+    );
+    assert_flushed_and_ended(&image);
+}
+
+/// The program runs all the same, and may try again.
+#[test]
+fn a_mounted_handler_that_refuses_to_start_is_reported() {
+    let dir = TempDir::new();
+    let mut disk = vec![0; 64 * 512];
+    disk[..4].copy_from_slice(b"FAIL"); // the disk type `testhandler` refuses
+    fs::write(dir.0.join("t.hdf"), disk).unwrap();
+    let disk = format!("t.hdf,rw,mount=TEST,handler={}", fixture("testhandler"));
+    let output = run(&dir.0, &["-D", &disk], &["listed", "TEST"]);
+    assert_eq!(
+        text(&output.stdout),
+        "TEST on the list: yes, dol_Task set: no\n",
+        "{output:?}"
+    );
+    assert!(
+        text(&output.stderr).contains("the handler of TEST: did not start (DOS error 225)"),
+        "{output:?}"
+    );
+}
+
 #[test]
 fn a_relative_handler_in_a_config_file_is_taken_from_its_directory() {
     let dir = TempDir::new();

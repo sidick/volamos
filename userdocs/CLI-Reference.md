@@ -222,7 +222,7 @@ its caller's list, but a `Path ADD` it does is its own: it doesn't reach the
 caller. The `.volamos` key is `PATH`, and a name with a volume in it
 (`SYS:tools/cc`) is never searched for.
 
-## `-D`, `--disk IMAGE[,rw][,unit=N][,removable][,mount=NAME][,part=NAME][,handler=FILE][,mountall]`
+## `-D`, `--disk IMAGE[,rw][,unit=N][,removable][,mount=NAME][,part=NAME][,handler=FILE][,mountall]` {#-d-disk}
 
 Exposes a raw disk image to the guest as a `scsi.device` unit. `IMAGE`
 is an ADF, HDF or hard-disk image file, or the same compressed with gzip
@@ -279,9 +279,9 @@ volamos -D disk.hdf,rw some-disk-tool 0
   OFS/FFS one volamos has. `NAME:` is then a device on the device list with the
   partition's parameters (the first partition's, or the one `,part=` names; a
   disk without a partition table is one partition), and the handler is started
-  as a process when `GetDeviceProc` first asks for the device. It has to be a C
-  or assembler handler (`GlobVec = -1`). So far a program reaches it with
-  packets only: `Lock`, `Open` and the rest do not find `NAME:`. See
+  as a process before the program is. It has to be a C or assembler handler
+  (`GlobVec = -1`). `Lock`, `Open`, `Examine` and the other file calls go to it;
+  some calls don't yet. See
   [Filesystem handlers](Volumes-and-Assigns.md#filesystem-handlers).
 - **`,mountall`** mounts every OFS/FFS partition of the disk's Rigid Disk Block,
   each under its own drive name (`DH0:`, `DH1:`, ...), as a real Amiga does with
@@ -2281,7 +2281,7 @@ volamos --audio --cpu 68030 --jit ari-or-an-ahi-program
   *overrun* is the program producing more than the buffer holds (the new frames are dropped).
   Running dry once the program has stopped is the end of the audio, not an underrun. The
   usual cause of underruns is a host too slow for the program's own mixing: try
-  [`--jit`](#-jit) or a release build.
+  [`--jit`](#-jit-no-jit) or a release build.
 - **With `--audio-wav` as well,** the same audio also goes to the file.
 - If the device cannot be opened (none, or it is busy), volamos says so at once and the
   program runs on without sound.

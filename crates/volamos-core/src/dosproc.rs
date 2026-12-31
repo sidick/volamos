@@ -149,7 +149,12 @@ impl DosState {
         let (lock, cwd) = match np_current_dir.map(addr_from_bptr) {
             // Given: used as is.
             Some(addr) if addr != 0 => {
-                let path = self.lock_amiga_path(addr).or(caller_cwd);
+                let path =
+                    if crate::dosfilepkt::lock_port(self, mem, bptr_from_addr(addr)).is_some() {
+                        Some(crate::dosfilepkt::HANDLER_CWD.to_string())
+                    } else {
+                        self.lock_amiga_path(addr).or(caller_cwd)
+                    };
                 (Some(addr), path)
             }
             // An explicit 0: no current directory, i.e. where the program

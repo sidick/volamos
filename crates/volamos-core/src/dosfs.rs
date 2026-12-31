@@ -37,6 +37,9 @@ const DOSFALSE: u32 = 0;
 /// `IsFileSystem` (`D1` = path). `D0` = `DOSTRUE`/`DOSFALSE`. Cannot
 /// fail (no `IoErr()` is set either way, per the RKRM).
 fn is_file_system_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::is_file_system(ctx)? {
+        return Ok(());
+    }
     let path_addr = ctx.cpu.data_register(DataRegister(1));
     let path = read_c_string(ctx.mem, path_addr);
 

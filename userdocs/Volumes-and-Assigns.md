@@ -19,7 +19,7 @@ while everything else (`Input`/`Output`/`PutStr`/...) still works.
 ## Disk-image volumes
 
 `-D IMAGE,mount=NAME` makes the filesystem of a disk image a volume, `NAME:`,
-beside the host-directory ones (see [`-D`](CLI-Reference.md#-d-disk-imagerwunitnremovablemountnamepartname)).
+beside the host-directory ones (see [`-D`](CLI-Reference.md#-d-disk)).
 It is the image's own OFS or FFS (all of `DOS\0` to `DOS\7`, long names
 included) that the guest sees, read from and written to the blocks of the file,
 so a floppy or a hard-disk image you have on hand can be listed, read and (with
@@ -116,12 +116,27 @@ filesystem in the host file `myfs` serves, for developing or testing one. A
 program can also put a `DLT_DEVICE` entry with a handler on the device list
 itself (`MakeDosEntry`, `AddDosEntry`).
 
-- The handler is started when `GetDeviceProc("TEST:", NULL)` or `DeviceProc`
-  first asks for it, as a process of its own that gets the usual startup packet,
-  and opens the disk as `scsi.device`.
-- **Only packets reach it so far**: `DoPkt`, `SendPkt` and `WaitPkt` to the port
-  `GetDeviceProc` gives. `Lock`, `Open`, `Examine` and the other calls do not go
-  to a handler yet, and don't find `TEST:`.
+- The handler of `-D ...,handler=` is started before the program is, as a
+  process of its own that gets the usual startup packet, and opens the disk as
+  `scsi.device`. The volume it adds to the device list is there from the start,
+  so `TEST:` and the disk's own name both work. If it refuses the disk, that is
+  a warning on stderr when the program ends, and the program's first use of
+  `TEST:` tries again. The handler of a device that a program put on the list
+  is started when it is first used.
+- These calls go to the handler, as the packets AmigaOS sends: `Lock`, `UnLock`,
+  `DupLock`, `ParentDir`, `SameLock`, `Examine`, `ExNext`, `CreateDir`,
+  `DeleteFile`, `Rename`, `CurrentDir` and names relative to it, `Open`,
+  `OpenFromLock`, `Close`, `Read`, `Write`, `Seek`, `SetFileSize`, `ExamineFH`,
+  `DupLockFromFH`, `ParentOfFH`, `ChangeMode`, `SetProtection`, `SetComment`,
+  `SetFileDate`, `SetOwner`, `IsFileSystem` and `AssignLock`, and the buffered
+  calls (`FGetC`, `FGets`, `FPuts` and so on, slowly: a packet for each byte
+  read). `DoPkt` and `SendPkt` reach it too.
+- **Not yet**: `NameFromLock`, `MatchFirst`, `ExAll`, `Info`, `MakeLink`, record
+  locks, `Format`, `AssignAdd`, and loading a program from the volume. They
+  fail, so most of the `C:` commands don't work on `TEST:`. A soft link is not
+  followed: the call fails with error 233.
+- `Rename` between the handler's volume and any other is error 215, as on
+  AmigaOS. A name longer than 255 bytes is error 120, where AmigaOS 3.x crashes.
 - When the program ends, volamos sends each handler it started `ACTION_FLUSH`
   and `ACTION_DIE`, so that what it has cached is written to the image, and
   waits up to 10 seconds in all (less if nothing more can happen). One that doesn't answer is reported on stderr.
@@ -321,7 +336,7 @@ directories of the program and its project files without any `-V`.
 
 The new volume is added last, and a directory already inside a `-V` volume
 (or the host's current directory, which the guest starts in and `WORK:`
-covers, see [`--cwd`](#setting-the-initial-current-directory---cwd)) is left as
+covers, see [`--cwd`](#setting-the-initial-current-directory-cwd)) is left as
 it is. Names that would clash with `PROGDIR`, a DOS device (`NIL`, `CON`,
 `RAW`, `PIPE`, `PRT`), or a directory `--auto-assign` already provides are
 skipped with the same suffix. It is not the starting directory, except with
