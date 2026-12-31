@@ -127,8 +127,8 @@ itself (`MakeDosEntry`, `AddDosEntry`).
 - Commodore's own `FastFileSystem` works, as a Kickstart 2.05, 3.0, 3.1 or 3.2
   ROM has it (`romtool split` gets `filesystem` out of a ROM image), on OFS, FFS,
   international and, from 3.0 on, directory cache disks, and with 3.2's on ones
-  with long names. PFS3 (`pfs3aio` 19.2 from Aminet) and SFS (`SFS.lha` there) work
-  too. The 3.1 ROM's, PFS3 and SFS were compared with a real Kickstart 3.1 on the
+  with long names. PFS3 (`pfs3aio` 19.2 from Aminet and AmiKit's 26.0) and SFS
+  (`SFS.lha` on Aminet) work too. The 3.1 ROM's, PFS3 and SFS were compared with a real Kickstart 3.1 on the
   same images, and gave the same answers. The real `Format` command formats a
   disk with them (it wants a terminal, to press Return).
 - These calls go to the handler, as the packets AmigaOS sends: `Lock`, `UnLock`,
@@ -159,8 +159,9 @@ itself (`MakeDosEntry`, `AddDosEntry`).
   `OpenDevice` devices, with `DEVS:` in place of `LIBS:`. So a
   compiler can be installed on the volume and work there. The program that
   volamos itself is given to run has to be a host file.
-- Record locks and notification are up to the filesystem. FFS has both. PFS3 and
-  SFS have notification, and refuse record locks (error 236 and 209).
+- Record locks and notification are up to the filesystem. FFS and PFS3 26.0
+  have both. PFS3 19.2 and SFS have notification, and refuse record locks (error
+  236 and 209).
 - `Rename` between the handler's volume and any other is error 215, as on
   AmigaOS. A name longer than 255 bytes is error 120, where AmigaOS 3.x crashes.
 - When the program ends, volamos sends each handler it started `ACTION_FLUSH`

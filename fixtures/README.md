@@ -1818,6 +1818,18 @@ it. `crates/volamos/tests/doscalls.txt` is what it printed on a real Kickstart
     -o fixtures/doscalls fixtures/doscalls.c
 ```
 
+## `pathparts`
+
+Source: `pathparts.c`. What `FilePart`, `PathPart` and `AddPart` make of paths with
+slashes at the end, parent steps and colons in odd places.
+`crates/volamos/tests/pathparts.txt` is what it printed on real Kickstarts 3.1 and
+3.2 (A1200 under Copperline), which agree.
+
+```sh
+/opt/m68k-amigaos-gcc-16.2/bin/m68k-amigaos-gcc -O1 -m68000 -mcrt=nix20 -s \
+    -Wno-incompatible-pointer-types -o fixtures/pathparts fixtures/pathparts.c
+```
+
 ## issue #523 fixture: `notifies`
 
 Source: `notifies.c`. Which changes `StartNotify` tells of, and how: `notifies

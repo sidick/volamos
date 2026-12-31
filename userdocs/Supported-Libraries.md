@@ -379,6 +379,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `PathPart` keeps a device name's colon, as Kickstart 3.1 does: the
   directory of `W:test.db` is `W:`, and a name with no directory gives
   an empty one.
+  A path that ends in `/` has an empty last part, and `AddPart` leaves
+  parent steps in the path (`x/y` and `/f` make `x/y//f`) and takes a
+  file part with a volume of its own alone, as Kickstart 3.1 and 3.2 do.
 - Formatted output: `VPrintf`/`VFPrintf` (C `printf` directives) and
   `VFWritef`/`FWritef` (the BCPL set: `%S %Tw %C %Ow %Xw %Iw %Uw %N %$`,
   with `w` one base-36 digit). Any other `%c` prints `c` and takes no
