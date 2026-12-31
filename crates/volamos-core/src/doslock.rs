@@ -1236,13 +1236,29 @@ impl DosState {
         // lock's directory. `Path::join` with an absolute path discards
         // the lock entirely, which let a guest read any host symlink's
         // target (issue #358).
-        // An empty component is the Amiga "parent" (a leading or doubled
-        // `/`), which this lookup doesn't support: refuse rather than
-        // silently reading the wrong directory.
+        // An empty component is the parent (a leading or doubled `/`, as
+        // `AddPart` makes), but not above the root of the volume.
         let mut target_path = entry.host_path.clone();
         let mut at = 0;
         let mut link = None;
         for comp in rel_path.split('/') {
+            if comp.is_empty() {
+                // A slash at the end is no step.
+                if at < rel_path.len() {
+                    let vfs = self.vfs.as_ref();
+                    let up = target_path.parent().filter(|up| {
+                        vfs.is_some_and(|vfs| {
+                            !vfs.is_volume_root(&target_path)
+                                && vfs.amiga_path_for_host_dir(up).is_some()
+                        })
+                    });
+                    target_path = up
+                        .ok_or(crate::dosfile::ERROR_OBJECT_NOT_FOUND)?
+                        .to_path_buf();
+                }
+                at += 1;
+                continue;
+            }
             let found = if crate::vfs::is_safe_component(comp) {
                 crate::vfs::find_case_insensitive(&target_path, comp)
                     .map_err(|e| crate::dosfile::map_vfs_error(&e))?
@@ -4295,6 +4311,46 @@ mod tests {
             dos.read_link(dir_addr, "far").unwrap(),
             outside.path().to_path_buf().into_os_string().into_vec()
         );
+    }
+
+    /// `AddPart` leaves them in the path.
+    #[cfg(unix)]
+    #[test]
+    fn read_link_takes_parent_steps_but_not_out_of_the_volume() {
+        let tmp = TempDir::new("readlink-parent");
+        let vol = tmp.path().join("vol");
+        fs::create_dir_all(vol.join("dir/sub")).unwrap();
+        for link in [tmp.path().join("outside"), vol.join("link")] {
+            std::os::unix::fs::symlink("target", link).unwrap();
+        }
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x4000);
+        let mut dos = DosState::new(Some(vfs_over(&vol)));
+        let mut lock = |name| {
+            let lock = dos.lock(&mut heap, &mut mem, name, SHARED_LOCK).unwrap();
+            addr_from_bptr(lock)
+        };
+        let (root, sub) = (lock("SYS:"), lock("SYS:dir/sub"));
+        for (lock, path, before) in [
+            (root, "dir//link", "dir//"),
+            (root, "dir/sub///link", "dir/sub///"),
+            (sub, "//link", "//"),
+        ] {
+            let target = format!("{before}target").into_bytes();
+            assert_eq!(dos.read_link(lock, path), Ok(target), "{path}");
+        }
+        for (lock, path) in [
+            (root, "/outside"),
+            (root, "dir///outside"),
+            (sub, "///outside"),
+            (root, "dir/"),
+        ] {
+            assert_eq!(
+                dos.read_link(lock, path),
+                Err(crate::dosfile::ERROR_OBJECT_NOT_FOUND),
+                "{path}"
+            );
+        }
     }
 
     #[test]

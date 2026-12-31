@@ -26,72 +26,41 @@ use crate::memory::AddressSpace;
 const DOSTRUE: u32 = 0xFFFF_FFFF;
 const DOSFALSE: u32 = 0;
 
-/// Core of `AddPart`: appends `filename` to `dirname` per the real
-/// algorithm (matching the RKRM's documented rules, and the classic
-/// AmigaDOS `AddPart()` implementation):
+/// Core of `AddPart`: `filename` as seen from `dirname`, as Kickstart 3.1 and
+/// 3.2 join them (`fixtures/pathparts`, on an A1200 under Copperline):
 ///
-/// - a leading `:` in `filename` truncates `dirname` to just its
-///   device-name prefix (up to and including the `:`), discarding
-///   everything else -- "the colon identifies the root of the volume";
-/// - each further leading `/` in `filename` pops one trailing path
-///   component off `dirname` (or, once only `device:` remains, is a
-///   no-op) -- "a leading slash the parent directory which removes the
-///   trailing component";
-/// - the (now slash/colon-stripped) remainder of `filename` is appended,
-///   inserting a `/` separator first unless `dirname` already ends in
-///   `/` or `:` (or is empty).
+/// - One that begins with `:` is from the root of the volume that `dirname`
+///   names, if it names one.
+/// - One that names a volume of its own takes the place of `dirname`.
+/// - Any other is appended, after a `/` unless `dirname` is empty or ends in `/`
+///   or `:`. The slashes it begins with are appended like the rest, so
+///   `"x/y"` and `"/f"` make `"x/y//f"`: the filesystem takes the parent.
 ///
 /// Returns the joined path, or `None` if it wouldn't fit in `cap` bytes
 /// (including the `NUL` terminator) -- the caller maps that to
 /// [`ERROR_LINE_TOO_LONG`].
 fn add_part(dirname: &[u8], filename: &[u8], cap: usize) -> Option<Vec<u8>> {
-    let mut dir = dirname.to_vec();
-    let mut rest = filename;
-
-    if let Some((b':', tail)) = rest.split_first() {
-        match dir.iter().position(|&b| b == b':') {
-            Some(colon) => dir.truncate(colon + 1),
-            None => dir.clear(),
-        }
-        rest = tail;
-    } else {
-        while let Some((b'/', tail)) = rest.split_first() {
-            match dir.iter().rposition(|&b| b == b'/' || b == b':') {
-                Some(sep) if dir[sep] == b'/' => dir.truncate(sep),
-                Some(sep) => dir.truncate(sep + 1), // stop at "device:"
-                None => dir.clear(),
-            }
-            rest = tail;
-        }
-        if !dir.is_empty() && *dir.last().unwrap() != b'/' && *dir.last().unwrap() != b':' {
-            dir.push(b'/');
-        }
+    let colon = |path: &[u8]| path.iter().position(|&b| b == b':');
+    let mut path = match colon(filename) {
+        Some(0) => dirname[..colon(dirname).unwrap_or(0)].to_vec(),
+        Some(_) => Vec::new(),
+        None => dirname.to_vec(),
+    };
+    if colon(filename).is_none() && !matches!(path.last(), None | Some(b'/' | b':')) {
+        path.push(b'/');
     }
-
-    dir.extend_from_slice(rest);
-    if dir.len() + 1 > cap {
-        return None;
-    }
-    Some(dir)
+    path.extend_from_slice(filename);
+    (path.len() < cap).then_some(path)
 }
 
 /// Core of `FilePart`: the byte offset (from `path`'s start) of the last
-/// path component. If `path` ends in two or more `/`, that's the offset
-/// of the final `/` itself (per the RKRM: "a pointer to '/' in case the
-/// input path terminates with at least two slashes").
+/// path component, which is what is after the last `/`, or without one after the
+/// first `:`. So it is empty for a path that ends in one of them (measured, as
+/// [`add_part`]).
 fn file_part_offset(path: &[u8]) -> usize {
-    if path.len() >= 2 && path[path.len() - 1] == b'/' && path[path.len() - 2] == b'/' {
-        return path.len() - 1;
-    }
-    let trimmed = if path.last() == Some(&b'/') {
-        &path[..path.len() - 1]
-    } else {
-        path
-    };
-    match trimmed.iter().rposition(|&b| b == b'/' || b == b':') {
-        Some(sep) => sep + 1,
-        None => 0,
-    }
+    let slash = path.iter().rposition(|&b| b == b'/');
+    let separator = slash.or_else(|| path.iter().position(|&b| b == b':'));
+    separator.map_or(0, |at| at + 1)
 }
 
 /// Core of `PathPart`: the byte offset of the end of the next-to-last
@@ -102,19 +71,14 @@ fn file_part_offset(path: &[u8]) -> usize {
 /// (`"xxx:yyy/zzz/qqq"` gives the last `/`), but a `:` is kept
 /// (`"xxx:yyy"` gives the first `y`, so the directory is `"xxx:"`), and
 /// "if there is only one component, it returns a pointer to the beginning
-/// of the string". Slashes that start the path are kept too, as each
-/// names a parent directory (several of them as AROS's `PathPart` has
-/// it; one was checked). Checked against Kickstart 3.1 (40.68, A1200,
-/// under Copperline) with `W:test.db`, `W:`, `RAM:x`, `test.db`,
-/// `dir/test.db`, `/test.db` and `W:dir/test.db`.
+/// of the string". A slash that names a parent directory, as it begins the path
+/// or is after another or a `:`, is kept too (measured, as [`add_part`]).
 fn path_part_offset(path: &[u8]) -> usize {
-    let off = file_part_offset(path);
-    // Slashes that start the path are parent steps, not separators.
-    let separator = path[..off].iter().any(|&b| b != b'/');
-    if separator && path[off - 1] == b'/' {
-        off - 1
-    } else {
-        off
+    match file_part_offset(path) {
+        end if end >= 2 && path[end - 1] == b'/' && !matches!(path[end - 2], b'/' | b':') => {
+            end - 1
+        }
+        end => end,
     }
 }
 
@@ -289,29 +253,23 @@ mod tests {
             add_part(b"SYS:work/sub", b":other", 64).unwrap(),
             b"SYS:other"
         );
+        assert_eq!(add_part(b"work", b":other", 64).unwrap(), b":other");
     }
 
     #[test]
-    fn add_part_leading_slash_pops_one_trailing_component() {
+    fn add_part_leaves_parent_steps_to_the_filesystem() {
         assert_eq!(
             add_part(b"SYS:work/sub", b"/foo.txt", 64).unwrap(),
-            b"SYS:work/foo.txt"
+            b"SYS:work/sub//foo.txt"
         );
+        assert_eq!(add_part(b"SYS:", b"/foo.txt", 64).unwrap(), b"SYS:/foo.txt");
     }
 
     #[test]
-    fn add_part_two_leading_slashes_pop_two_components() {
+    fn add_part_takes_a_path_with_a_volume_alone() {
         assert_eq!(
-            add_part(b"SYS:work/sub/deep", b"//foo.txt", 64).unwrap(),
-            b"SYS:work/foo.txt"
-        );
-    }
-
-    #[test]
-    fn add_part_leading_slash_past_device_root_is_a_no_op_pop() {
-        assert_eq!(
-            add_part(b"SYS:work", b"/foo.txt", 64).unwrap(),
-            b"SYS:foo.txt"
+            add_part(b"SYS:work", b"RAM:foo.txt", 64).unwrap(),
+            b"RAM:foo.txt"
         );
     }
 
@@ -330,9 +288,11 @@ mod tests {
     }
 
     #[test]
-    fn file_part_offset_double_trailing_slash_points_at_the_slash() {
-        let path = b"SYS:work//";
-        assert_eq!(file_part_offset(path), path.len() - 1);
+    fn a_path_that_ends_in_a_slash_has_an_empty_last_part() {
+        assert_eq!(file_part_offset(b"SYS:work/"), 9);
+        assert_eq!(path_part_offset(b"SYS:work/"), 8);
+        assert_eq!(file_part_offset(b"SYS:work//"), 10);
+        assert_eq!(path_part_offset(b"SYS:work//"), 10);
     }
 
     #[test]
