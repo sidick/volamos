@@ -384,12 +384,27 @@ struct OpenFile {
 // FfsVolume
 // ---------------------------------------------------------------------------
 
+/// Why [`Backing::Writable`] is never seen empty.
+const SESSION: &str = "the write session is put back as soon as its clock is set";
+
 enum Backing {
     ReadOnly {
         vol: Volume<Medium>,
         alloc: Allocator<io::Error>,
     },
-    Writable(Mutator<Medium>),
+    /// `None` only inside [`FfsVolume::mutator_mut`], which has to move the
+    /// session out to set its clock.
+    Writable(Option<Mutator<Medium>>),
+}
+
+/// The guest's clock as the filesystem stores it.
+fn now() -> DateStamp {
+    let (days, mins, ticks) = crate::dosdate::now_as_datestamp();
+    DateStamp {
+        days: days as u32,
+        mins: mins as u32,
+        ticks: ticks as u32,
+    }
 }
 
 /// One FFS/OFS volume served out of an `.hdf` image, implementing
@@ -598,7 +613,7 @@ impl FfsVolume {
             Volume::open_with(medium, expect, len_blocks, reserved).map_err(OpenError::Ffs)?;
 
         let backing = if writable {
-            Backing::Writable(Mutator::open(vol).map_err(OpenError::Mutate)?)
+            Backing::Writable(Some(Mutator::open(vol).map_err(OpenError::Mutate)?))
         } else {
             let alloc = Allocator::load(&mut vol).map_err(OpenError::Alloc)?;
             Backing::ReadOnly { vol, alloc }
@@ -661,7 +676,7 @@ impl FfsVolume {
         let mut vol = Volume::open_with(medium, None, self.len_blocks, self.reserved)
             .map_err(|e| map_read_error(&e))?;
         self.backing = if self.writable {
-            Backing::Writable(Mutator::open(vol).map_err(|e| map_mutate_error(&e))?)
+            Backing::Writable(Some(Mutator::open(vol).map_err(|e| map_mutate_error(&e))?))
         } else {
             let alloc = Allocator::load(&mut vol).map_err(|e| map_alloc_error(&e))?;
             Backing::ReadOnly { vol, alloc }
@@ -674,13 +689,19 @@ impl FfsVolume {
     fn volume(&mut self) -> AnyVolume<'_> {
         match &mut self.backing {
             Backing::ReadOnly { vol, .. } => AnyVolume::Ro(vol),
-            Backing::Writable(m) => AnyVolume::Mutator(m.volume()),
+            Backing::Writable(m) => AnyVolume::Mutator(m.as_mut().expect(SESSION).volume()),
         }
     }
 
+    /// The write session, with its clock set to now. `amiga-ffs` stamps what
+    /// a change alters (the file, or the directory an entry came or went in,
+    /// and the disk) with that clock, and leaves the dates alone without one.
     fn mutator_mut(&mut self) -> Option<&mut Mutator<Medium>> {
         match &mut self.backing {
-            Backing::Writable(m) => Some(m),
+            Backing::Writable(m) => {
+                let session = m.take().expect(SESSION).clock(now());
+                Some(m.insert(session))
+            }
             Backing::ReadOnly { .. } => None,
         }
     }
@@ -688,7 +709,7 @@ impl FfsVolume {
     fn blocks_used(&self) -> u64 {
         match &self.backing {
             Backing::ReadOnly { alloc, .. } => alloc.blocks_used(),
-            Backing::Writable(m) => m.allocator().blocks_used(),
+            Backing::Writable(m) => m.as_ref().expect(SESSION).allocator().blocks_used(),
         }
     }
 
@@ -1507,7 +1528,7 @@ impl FfsVolume {
         let Some(mutator) = self.mutator_mut() else {
             return (DOSFALSE, err::WRITE_PROTECTED);
         };
-        match mutator.create_file(parent_lba, &leaf, &Metadata::new(), &[]) {
+        match mutator.create_file(parent_lba, &leaf, &Metadata::new().date(now()), &[]) {
             Ok(lba) => self.open_file(parent_lba, leaf, lba),
             Err(e) => (DOSFALSE, map_mutate_error(&e)),
         }
@@ -1775,7 +1796,7 @@ impl FfsVolume {
             Err(code) => return (0, code),
         };
         let mutator = self.mutator_mut().expect("writable checked above");
-        match mutator.create_dir(parent_lba, &leaf, &Metadata::new()) {
+        match mutator.create_dir(parent_lba, &leaf, &Metadata::new().date(now())) {
             Ok(lba) => (self.alloc_handle(Handle::Lock(lba)), 0),
             Err(e) => (0, map_mutate_error(&e)),
         }
@@ -1804,13 +1825,13 @@ impl FfsVolume {
                 return (DOSFALSE, err::OBJECT_NOT_FOUND);
             };
             let mutator = self.mutator_mut().expect("writable checked above");
-            mutator.create_hardlink(parent_lba, &leaf, &Metadata::new(), target)
+            mutator.create_hardlink(parent_lba, &leaf, &Metadata::new().date(now()), target)
         } else {
             let Some(path) = read_cstr(mem, args[2]) else {
                 return (DOSFALSE, err::BAD_NUMBER);
             };
             let mutator = self.mutator_mut().expect("writable checked above");
-            mutator.create_softlink(parent_lba, &leaf, &Metadata::new(), &path)
+            mutator.create_softlink(parent_lba, &leaf, &Metadata::new().date(now()), &path)
         };
         match result {
             Ok(_) => (DOSTRUE, 0),
@@ -2093,7 +2114,7 @@ impl FfsVolume {
     /// bytes it would have flushed are already correct on the medium as
     /// far as this backend's own model of it goes.
     fn flush(&mut self) -> (u32, u32) {
-        if let Backing::Writable(m) = &mut self.backing {
+        if let Backing::Writable(Some(m)) = &mut self.backing {
             let _ = m.volume().source_mut().dev.borrow_mut().sync();
         }
         (DOSTRUE, 0)
@@ -2176,7 +2197,8 @@ impl FfsVolume {
             // cannot mount.
             None => return (DOSFALSE, err::NOT_A_DOS_DISK),
         };
-        let opts = FormatOptions::new(variant, self.len_blocks, &name).reserved(self.reserved);
+        let mut opts = FormatOptions::new(variant, self.len_blocks, &name).reserved(self.reserved);
+        opts.created = now();
         let mutator = match self.mutator_mut() {
             Some(m) => m,
             // Unreachable in practice: `self.writable` was just checked

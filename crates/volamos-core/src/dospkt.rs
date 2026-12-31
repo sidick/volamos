@@ -7,14 +7,14 @@
 //! `NameOfVolume` example code does the same thing for
 //! `ACTION_CURRENT_VOLUME`).
 //!
-//! # Scope: three packet types, real host capacity
+//! # Scope: volume information, real host capacity
 //!
 //! This runtime has no real handler processes (see `crate::dosdevproc`'s
 //! module docs for the established "no packet round-trip" scope
 //! boundary this continues), so `DoPkt` doesn't actually send anything
 //! anywhere -- it recognizes `port` as one of `crate::dosdevlist`'s
 //! per-volume synthetic task ids ([`crate::dosdevlist::volume_for_task_id`])
-//! and answers three packet types directly for a known volume:
+//! and answers these three packet types itself for a known volume:
 //! `ACTION_IS_FILESYSTEM` (always `DOSTRUE` -- every volume this runtime
 //! knows about is backed by a real host directory), and
 //! `ACTION_DISK_INFO`/`ACTION_INFO`, which fill a `struct InfoData`.
@@ -30,7 +30,8 @@
 //! numbers change as the host fills up. The earlier fixed answer (a
 //! constant 100,000 blocks, nothing used) is kept only as the fallback
 //! when the host can't be asked (non-Unix hosts, or a `statvfs`
-//! failure). Any other packet type, or a `port` this runtime doesn't
+//! failure). The rest go to `service_action`, which `PutMsg` packets share.
+//! A packet type neither knows, or a `port` this runtime doesn't
 //! recognize, fails cleanly with `ERROR_ACTION_NOT_KNOWN` (the real,
 //! documented "handler doesn't understand this packet" convention)
 //! rather than panicking or lying.
@@ -106,6 +107,18 @@ const ACTION_READ_LINK: u32 = 1024;
 // unlink/rmdir, rename, chmod, utime, chown, link/symlink, statfs, and
 // select() on a console), each over the same DosState code the
 // matching dos.library call uses.
+// The rest of what a program that walks a volume by packet sends: found
+// missing by running stressfs, a filesystem conformance test, whose
+// `DoPkt`s got a lock from `ACTION_LOCATE_OBJECT` and could then neither
+// examine nor free it.
+const ACTION_CURRENT_VOLUME: u32 = 7;
+const ACTION_FREE_LOCK: u32 = 15;
+const ACTION_COPY_DIR: u32 = 19;
+const ACTION_EXAMINE_OBJECT: u32 = 23;
+const ACTION_EXAMINE_NEXT: u32 = 24;
+const ACTION_PARENT: u32 = 29;
+const ACTION_SAME_LOCK: u32 = 40;
+
 const ACTION_CREATE_DIR: u32 = 22;
 const ACTION_DELETE_OBJECT: u32 = 16;
 const ACTION_RENAME_OBJECT: u32 = 17;
@@ -208,6 +221,77 @@ fn path_arg(
 ) -> Result<String, i32> {
     let name = crate::guestmem::guest_name(&read_bstr(mem, addr_from_bptr(name_bptr)));
     dos.combine_lock_path(addr_from_bptr(lock_bptr), &name)
+}
+
+/// `Res1`/`Res2` for an action that answers a lock: its `BPTR`, or `ZERO`
+/// and an error code.
+fn lock_result(result: Result<u32, i32>) -> (u32, u32) {
+    match result {
+        Ok(bptr) => (bptr, 0),
+        Err(code) => (0, code as u32),
+    }
+}
+
+/// A shared lock on the root of the volume `port` is the task of, or, for
+/// the port all volumes share, of the current directory's: what a `ZERO`
+/// lock stands for.
+fn root_lock<C: Cpu>(ctx: &mut HandlerContext<'_, C>, port: u32) -> Result<u32, i32> {
+    let volume = crate::dosdevlist::volume_for_task_id(ctx.dos, port).unwrap_or_default();
+    ctx.dos.lock(
+        ctx.heap,
+        ctx.mem,
+        &format!("{volume}:"),
+        crate::doslock::SHARED_LOCK,
+    )
+}
+
+/// Turns `fib_FileName` and `fib_Comment` of the `FileInfoBlock` at `fib`
+/// into BSTRs. A handler fills them as BSTRs, and it is `dos.library` that
+/// makes C strings of them (RKRM `packet-documentation.md`,
+/// `ACTION_EXAMINE_OBJECT`), so what `Examine` leaves is one step too far
+/// for a caller that sent the packet itself.
+fn fib_strings_to_bstrs(mem: &mut dyn AddressSpace, fib: u32) {
+    /// The offset and size of each.
+    const FIELDS: [(u32, u32); 2] = [(8, 108), (144, 80)];
+    for (offset, size) in FIELDS {
+        let at = fib + offset;
+        let text: Vec<u8> = (0..size - 1)
+            .map(|i| mem.read_u8(at + i))
+            .take_while(|&b| b != 0)
+            .collect();
+        mem.write_u8(at, text.len() as u8);
+        for (i, b) in text.iter().enumerate() {
+            mem.write_u8(at + 1 + i as u32, *b);
+        }
+    }
+}
+
+/// `Res1`/`Res2` for an action that filled the `FileInfoBlock` at `fib`.
+fn fib_result(mem: &mut dyn AddressSpace, fib: u32, result: Result<(), i32>) -> (u32, u32) {
+    if result.is_ok() {
+        fib_strings_to_bstrs(mem, fib);
+    }
+    bool_result(result)
+}
+
+/// The volume `ACTION_CURRENT_VOLUME` asks for: the one the file `fh_arg1`
+/// is on, or for `0` the one `port` stands for.
+fn current_volume<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    port: u32,
+    fh_arg1: u32,
+) -> Result<String, i32> {
+    let path = if fh_arg1 != 0 {
+        ctx.dos.name_from_fh(fh_arg1)?
+    } else {
+        let root = addr_from_bptr(root_lock(ctx, port)?);
+        let path = ctx.dos.name_from_lock(root);
+        ctx.dos.unlock(ctx.heap, root);
+        path?
+    };
+    path.split_once(':')
+        .map(|(volume, _)| volume.to_string())
+        .ok_or(ERROR_OBJECT_NOT_FOUND)
 }
 
 /// `Res1`/`Res2` for a boolean action.
@@ -468,10 +552,21 @@ fn do_pkt_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
             let mut root_lock = None;
             let mut args = [arg1, arg2, arg3, arg4];
             let lock_arg = match action {
-                ACTION_SET_PROTECT | ACTION_SET_DATE | ACTION_SET_OWNER => 1,
-                _ => 0,
+                ACTION_SET_PROTECT | ACTION_SET_DATE | ACTION_SET_OWNER => Some(1),
+                // dp_Arg1 is the FileHandle, dp_Arg2 the lock.
+                ACTION_FINDINPUT | ACTION_FINDOUTPUT | ACTION_FINDUPDATE => Some(1),
+                // These say themselves what a ZERO dp_Arg1 means.
+                ACTION_CURRENT_VOLUME
+                | ACTION_FREE_LOCK
+                | ACTION_COPY_DIR
+                | ACTION_EXAMINE_OBJECT
+                | ACTION_EXAMINE_NEXT
+                | ACTION_PARENT
+                | ACTION_SAME_LOCK => None,
+                _ => Some(0),
             };
-            if args[lock_arg] == 0
+            if let Some(lock_arg) = lock_arg
+                && args[lock_arg] == 0
                 && let Some(volume) = crate::dosdevlist::volume_for_task_id(ctx.dos, port)
             {
                 // With no lock to be had on the volume root (it vanished
@@ -652,14 +747,92 @@ fn service_action<C: Cpu>(
         }
         // ACTION_EXAMINE_FH (1034): Arg1 = fh_Arg1 of the FileHandle
         // being examined (a raw value, not a BPTR -- same convention
-        // as ACTION_READ/WRITE/SEEK's own Arg1 above), Arg2 = APTR
-        // (not BPTR) to a FileInfoBlock to fill, same raw-pointer
-        // convention the ExamineFH LVO handler's own D2 uses. Res1 =
-        // boolean.
-        ACTION_EXAMINE_FH => match ctx.dos.examine_fh(ctx.mem, arg1, arg2) {
-            Ok(()) => (DOSTRUE, 0),
-            Err(code) => (DOSFALSE, code as u32),
-        },
+        // as ACTION_READ/WRITE/SEEK's own Arg1 above), Arg2 = BPTR to a
+        // FileInfoBlock to fill, with BSTRs as for ACTION_EXAMINE_OBJECT.
+        // Res1 = boolean.
+        ACTION_EXAMINE_FH => {
+            let fib = addr_from_bptr(arg2);
+            let done = ctx.dos.examine_fh(ctx.mem, arg1, fib);
+            fib_result(ctx.mem, fib, done)
+        }
+        // ACTION_EXAMINE_OBJECT (23): Arg1 = lock (ZERO = the volume's
+        // root), Arg2 = BPTR to a FileInfoBlock. Res1 = boolean.
+        ACTION_EXAMINE_OBJECT => {
+            let fib = addr_from_bptr(arg2);
+            let done = if arg1 == 0 {
+                root_lock(ctx, port).and_then(|root| {
+                    let root = addr_from_bptr(root);
+                    let done = ctx.dos.examine(ctx.mem, root, fib);
+                    ctx.dos.unlock(ctx.heap, root);
+                    done
+                })
+            } else {
+                ctx.dos.examine(ctx.mem, addr_from_bptr(arg1), fib)
+            };
+            fib_result(ctx.mem, fib, done)
+        }
+        // ACTION_EXAMINE_NEXT (24): as ACTION_EXAMINE_OBJECT, for the next
+        // entry of the directory. The place in it is kept with the lock,
+        // so ZERO is ERROR_INVALID_LOCK, which the RKRM permits.
+        ACTION_EXAMINE_NEXT => {
+            let fib = addr_from_bptr(arg2);
+            let done = ctx.dos.ex_next(ctx.mem, addr_from_bptr(arg1), fib);
+            fib_result(ctx.mem, fib, done)
+        }
+        // ACTION_FREE_LOCK (15): Arg1 = the lock. Res1 = boolean; ZERO is
+        // ignored, with success.
+        ACTION_FREE_LOCK => {
+            let lock = addr_from_bptr(arg1);
+            if lock == 0 || ctx.dos.locks.contains_key(&lock) {
+                ctx.dos.unlock(ctx.heap, lock);
+                (DOSTRUE, 0)
+            } else {
+                (DOSFALSE, crate::dosfile::ERROR_INVALID_LOCK as u32)
+            }
+        }
+        // ACTION_COPY_DIR (19): Arg1 = the lock. Res1 = a shared lock on
+        // the same object, or ZERO. For ZERO it is a lock on the root,
+        // unlike DupLock(ZERO), which dos.library answers itself.
+        ACTION_COPY_DIR => lock_result(if arg1 == 0 {
+            root_lock(ctx, port)
+        } else {
+            ctx.dos.dup_lock(ctx.heap, ctx.mem, addr_from_bptr(arg1))
+        }),
+        // ACTION_PARENT (29): Arg1 = the lock. Res1 = a shared lock on the
+        // directory it is in, or ZERO; for the root, and for ZERO, which
+        // stands for it, that is no error.
+        ACTION_PARENT if arg1 == 0 => (0, 0),
+        ACTION_PARENT => lock_result(ctx.dos.parent_dir(ctx.heap, ctx.mem, addr_from_bptr(arg1))),
+        // ACTION_SAME_LOCK (40): Arg1, Arg2 = the locks. Res1 = DOSTRUE for
+        // one object, DOSFALSE with no error for two.
+        ACTION_SAME_LOCK => {
+            let locks = [addr_from_bptr(arg1), addr_from_bptr(arg2)];
+            if locks
+                .iter()
+                .any(|lock| *lock != 0 && !ctx.dos.locks.contains_key(lock))
+            {
+                (DOSFALSE, crate::dosfile::ERROR_INVALID_LOCK as u32)
+            } else if ctx.dos.same_lock(locks[0], locks[1]) == crate::doslock::LOCK_SAME {
+                (DOSTRUE, 0)
+            } else {
+                (DOSFALSE, 0)
+            }
+        }
+        // ACTION_CURRENT_VOLUME (7): Arg1 = fh_Arg1 of a file, or ZERO.
+        // Res1 = BPTR to the DosList node of the volume it is on, or for
+        // ZERO of the volume itself. A console has none.
+        ACTION_CURRENT_VOLUME if !ctx.dos.is_console_port(port) => {
+            match current_volume(ctx, port, arg1) {
+                Ok(name) => {
+                    let node = crate::dosdevlist::volume_node(ctx.heap, ctx.mem, ctx.dos, &name);
+                    match node {
+                        0 => (0, crate::dosfile::ERROR_NO_FREE_STORE as u32),
+                        node => (bptr_from_addr(node), 0),
+                    }
+                }
+                Err(code) => (0, code as u32),
+            }
+        }
         // ACTION_READ_LINK (1024): Arg1 = BPTR to a FileLock the path
         // in Arg2 is relative to, Arg2 = APTR (*not* a BSTR -- the
         // RKRM is explicit this one's path argument differs from
@@ -1364,6 +1537,293 @@ mod tests {
             rt.memory().read_u32(lock_cell) as i32,
             rt.memory().read_u32(err_cell) as i32,
         )
+    }
+
+    /// An argument of a packet [`run_packets`] sends.
+    #[derive(Clone, Copy)]
+    enum Arg {
+        Value(u32),
+        /// The `BPTR` of a BSTR with this text.
+        Name(&'static [u8]),
+        /// `dp_Res1` of an earlier packet, counted from 0.
+        Res1Of(usize),
+    }
+
+    /// Where [`run_packets`] keeps the results, the names, and what the
+    /// packets may use: `FileInfoBlock`s, a `FileHandle` and a buffer.
+    const RESULTS: u32 = 0x1_4000;
+    const NAMES: u32 = 0x1_5000;
+    const FIB: u32 = 0x1_6000;
+    const HANDLE: u32 = 0x1_7000;
+    const BUFFER: u32 = 0x1_7100;
+
+    /// Sends `packets` with `DoPkt`, one after the other, to the port of the
+    /// volume `SYS:` (the host directory `root`) or, with `on_disk`, of
+    /// `Disk:`, a disk image with a `readme.txt` and a `sub/nested.txt`. The
+    /// current directory is `cwd`. Each packet's `dp_Res1` and `IoErr()`,
+    /// and the memory they left.
+    fn run_packets(
+        root: &std::path::Path,
+        cwd: &str,
+        on_disk: bool,
+        packets: &[(u32, [Arg; 3])],
+    ) -> (Vec<(u32, u32)>, Runtime<M68kCpu>) {
+        let port_cell = RESULTS - 4;
+        let mut mem = FlatMemory::new(0x4_0000);
+        let mut words = Vec::new();
+        let push_long = |words: &mut Vec<u16>, opcode: u16, addr: u32| {
+            words.extend_from_slice(&[opcode, (addr >> 16) as u16, addr as u16]);
+        };
+        push_move_imm_to_d(&mut words, 1, 0x8); // LDF_VOLUMES
+        push_jsr(&mut words, 6, -654); // LockDosList
+        for _ in 0..if on_disk { 2 } else { 1 } {
+            words.push(MOVE_L_D0_D1);
+            push_move_imm_to_d(&mut words, 2, 0x8);
+            push_jsr(&mut words, 6, -690); // NextDosEntry -> D0 = entry
+        }
+        words.push(0x2040); // MOVEA.L D0,A0
+        words.extend_from_slice(&[0x2028, 8]); // MOVE.L (8,A0),D0: dol_Task
+        push_long(&mut words, 0x23C0, port_cell); // MOVE.L D0,(xxx).L
+
+        for (i, (action, args)) in packets.iter().enumerate() {
+            push_long(&mut words, 0x2239, port_cell); // MOVE.L (xxx).L,D1
+            push_move_imm_to_d(&mut words, 2, *action);
+            for (n, arg) in args.iter().enumerate() {
+                let reg = 3 + n as u16;
+                match arg {
+                    Arg::Value(v) => push_move_imm_to_d(&mut words, reg, *v),
+                    Arg::Name(text) => {
+                        let at = NAMES + (i * 3 + n) as u32 * 32;
+                        crate::guestmem::write_bstr(&mut mem, at, text);
+                        push_move_imm_to_d(&mut words, reg, bptr_from_addr(at));
+                    }
+                    // MOVE.L (xxx).L,Dreg
+                    Arg::Res1Of(step) => {
+                        push_long(&mut words, 0x2039 | (reg << 9), RESULTS + *step as u32 * 8);
+                    }
+                }
+            }
+            push_jsr(&mut words, 6, -240); // DoPkt
+            push_long(&mut words, 0x23C0, RESULTS + i as u32 * 8);
+            push_jsr(&mut words, 6, -132); // IoErr
+            push_long(&mut words, 0x23C0, RESULTS + i as u32 * 8 + 4);
+        }
+        words.push(RTS);
+        assert!(TRAP_TABLE_END + words.len() as u32 * 2 < port_cell);
+        load_words(&mut mem, TRAP_TABLE_END, &words);
+
+        let mut rt = Runtime::new(
+            M68kCpu::new(),
+            mem,
+            StartConfig {
+                entry: TRAP_TABLE_END,
+                load_end: 0x1_8000,
+                args: Vec::new(),
+                ..StartConfig::default()
+            },
+        );
+        rt.set_vfs(
+            Vfs::new(VfsConfig {
+                volumes: vec![("SYS".to_string(), root.to_path_buf())],
+                assigns: vec![],
+                auto_assign_root: None,
+                cwd: cwd.to_string(),
+                ..Default::default()
+            })
+            .expect("build vfs"),
+        );
+        if on_disk {
+            use std::{cell::RefCell, rc::Rc};
+            let disk = crate::diskimage::MemBlockDevice::from_bytes(
+                crate::ffsvol::tests::build_test_volume(),
+                false,
+            );
+            let vol =
+                crate::ffsvol::FfsVolume::open(Rc::new(RefCell::new(disk)), true, None).unwrap();
+            rt.dos
+                .mount_device_volume("Disk", Rc::new(RefCell::new(vol)))
+                .unwrap();
+        }
+        rt.run(&mut Vec::new(), None).expect("run should succeed");
+        let results = (0..packets.len() as u32)
+            .map(|i| {
+                let at = RESULTS + i * 8;
+                (rt.memory().read_u32(at), rt.memory().read_u32(at + 4))
+            })
+            .collect();
+        (results, rt)
+    }
+
+    /// The host directory with what the test disk image has.
+    fn like_the_test_volume(tag: &str) -> TempDir {
+        let dir = TempDir::new(tag);
+        std::fs::write(dir.path.join("readme.txt"), b"hello, pktvol").unwrap();
+        std::fs::create_dir(dir.path.join("sub")).unwrap();
+        std::fs::write(dir.path.join("sub/nested.txt"), b"nested content").unwrap();
+        dir
+    }
+
+    const ZERO: Arg = Arg::Value(0);
+    const SHARED: Arg = Arg::Value(crate::doslock::SHARED_LOCK as u32);
+    const INVALID_LOCK: u32 = crate::dosfile::ERROR_INVALID_LOCK as u32;
+
+    #[test]
+    fn locks_are_copied_compared_and_freed_by_packet() {
+        let dir = like_the_test_volume("pkt-locks");
+        for on_disk in [false, true] {
+            let (r, _) = run_packets(
+                &dir.path,
+                "SYS:",
+                on_disk,
+                &[
+                    (ACTION_LOCATE_OBJECT, [ZERO, Arg::Name(b"sub"), SHARED]),
+                    (ACTION_COPY_DIR, [Arg::Res1Of(0), ZERO, ZERO]),
+                    (ACTION_SAME_LOCK, [Arg::Res1Of(0), Arg::Res1Of(1), ZERO]),
+                    (ACTION_PARENT, [Arg::Res1Of(0), ZERO, ZERO]),
+                    (ACTION_SAME_LOCK, [Arg::Res1Of(0), Arg::Res1Of(3), ZERO]),
+                    // ZERO is the root: a lock on it is what PARENT gave.
+                    (ACTION_COPY_DIR, [ZERO, ZERO, ZERO]),
+                    (ACTION_SAME_LOCK, [Arg::Res1Of(3), Arg::Res1Of(5), ZERO]),
+                    // The root has no parent, which is no error.
+                    (ACTION_PARENT, [Arg::Res1Of(3), ZERO, ZERO]),
+                    (ACTION_PARENT, [ZERO, ZERO, ZERO]),
+                    (ACTION_FREE_LOCK, [Arg::Res1Of(1), ZERO, ZERO]),
+                    (ACTION_FREE_LOCK, [Arg::Res1Of(1), ZERO, ZERO]),
+                    (ACTION_SAME_LOCK, [Arg::Res1Of(0), Arg::Res1Of(1), ZERO]),
+                    (ACTION_FREE_LOCK, [ZERO, ZERO, ZERO]),
+                ],
+            );
+            for lock in [0, 1, 3, 5] {
+                assert!(r[lock].0 != 0 && r[lock].1 == 0, "{on_disk} {lock}: {r:?}");
+            }
+            assert_eq!(r[2], (DOSTRUE, 0), "one object, on disk: {on_disk}");
+            assert_eq!(r[4], (DOSFALSE, 0), "two objects are no error");
+            assert_eq!(r[6], (DOSTRUE, 0));
+            assert_eq!(r[7], (0, 0));
+            assert_eq!(r[8], (0, 0));
+            assert_eq!(r[9], (DOSTRUE, 0));
+            assert_eq!(r[10], (DOSFALSE, INVALID_LOCK), "freed already");
+            assert_eq!(r[11], (DOSFALSE, INVALID_LOCK));
+            assert_eq!(r[12], (DOSTRUE, 0), "ZERO is ignored");
+        }
+    }
+
+    #[test]
+    fn a_directory_is_examined_by_packet_with_bstr_names() {
+        let dir = like_the_test_volume("pkt-examine");
+        let fib = |n: u32| Arg::Value(bptr_from_addr(FIB + n * 0x120));
+        for on_disk in [false, true] {
+            let (r, rt) = run_packets(
+                &dir.path,
+                "SYS:",
+                on_disk,
+                &[
+                    (ACTION_LOCATE_OBJECT, [ZERO, Arg::Name(b"sub"), SHARED]),
+                    (ACTION_EXAMINE_OBJECT, [Arg::Res1Of(0), fib(0), ZERO]),
+                    (ACTION_EXAMINE_NEXT, [Arg::Res1Of(0), fib(0), ZERO]),
+                    (ACTION_EXAMINE_OBJECT, [ZERO, fib(1), ZERO]),
+                    (
+                        ACTION_FINDINPUT,
+                        [
+                            Arg::Value(bptr_from_addr(HANDLE)),
+                            Arg::Res1Of(0),
+                            Arg::Name(b"nested.txt"),
+                        ],
+                    ),
+                    (ACTION_EXAMINE_FH, [Arg::Value(HANDLE), fib(2), ZERO]),
+                ],
+            );
+            assert_eq!(r[1..], [(DOSTRUE, 0); 5], "on disk: {on_disk}");
+            let name = |n: u32| read_bstr(rt.memory(), FIB + n * 0x120 + 8);
+            assert_eq!(name(0), b"nested.txt");
+            let root: &[u8] = if on_disk { b"TestVol" } else { b"SYS" };
+            assert_eq!(name(1), root, "ZERO examines the volume's root");
+            assert_eq!(name(2), b"nested.txt");
+
+            // The end of the directory, and a scan without a lock.
+            let (r, _) = run_packets(
+                &dir.path,
+                "SYS:",
+                on_disk,
+                &[
+                    (ACTION_LOCATE_OBJECT, [ZERO, Arg::Name(b"sub"), SHARED]),
+                    (ACTION_EXAMINE_OBJECT, [Arg::Res1Of(0), fib(0), ZERO]),
+                    (ACTION_EXAMINE_NEXT, [Arg::Res1Of(0), fib(0), ZERO]),
+                    (ACTION_EXAMINE_NEXT, [Arg::Res1Of(0), fib(0), ZERO]),
+                    (ACTION_EXAMINE_NEXT, [ZERO, fib(0), ZERO]),
+                ],
+            );
+            let no_more = crate::doslock::ERROR_NO_MORE_ENTRIES as u32;
+            assert_eq!(r[3], (DOSFALSE, no_more));
+            assert_eq!(r[4], (DOSFALSE, INVALID_LOCK));
+        }
+    }
+
+    #[test]
+    fn a_file_is_opened_written_and_read_by_packet() {
+        let dir = like_the_test_volume("pkt-open");
+        let fh = Arg::Value(bptr_from_addr(HANDLE));
+        let fh_arg1 = Arg::Value(HANDLE);
+        for on_disk in [false, true] {
+            // The current directory is not the root, which a ZERO lock is.
+            let (r, rt) = run_packets(
+                &dir.path,
+                "SYS:sub",
+                on_disk,
+                &[
+                    (ACTION_FINDOUTPUT, [fh, ZERO, Arg::Name(b"new.txt")]),
+                    // The name's own BSTR is as good as any data.
+                    (
+                        ACTION_WRITE,
+                        [fh_arg1, Arg::Value(NAMES + 65), Arg::Value(7)],
+                    ),
+                    (ACTION_END, [fh_arg1, ZERO, ZERO]),
+                    (ACTION_FINDINPUT, [fh, ZERO, Arg::Name(b"new.txt")]),
+                    (ACTION_READ, [fh_arg1, Arg::Value(BUFFER), Arg::Value(64)]),
+                    (ACTION_END, [fh_arg1, ZERO, ZERO]),
+                    (ACTION_FINDINPUT, [fh, ZERO, Arg::Name(b"nothing")]),
+                ],
+            );
+            assert_eq!(r[0], (DOSTRUE, 0), "on disk: {on_disk}");
+            assert_eq!(r[1], (7, 0));
+            assert_eq!(r[2], (DOSTRUE, 0));
+            assert_eq!(r[3], (DOSTRUE, 0));
+            assert_eq!(r[4], (7, 0));
+            assert_eq!(r[5], (DOSTRUE, 0));
+            assert_eq!(r[6], (DOSFALSE, ERROR_OBJECT_NOT_FOUND as u32));
+            let read: Vec<u8> = (0..7).map(|i| rt.memory().read_u8(BUFFER + i)).collect();
+            assert_eq!(read, b"new.txt");
+        }
+        assert!(dir.path.join("new.txt").exists());
+        assert!(!dir.path.join("sub/new.txt").exists());
+    }
+
+    #[test]
+    fn current_volume_answers_the_volume_node_by_packet() {
+        let dir = like_the_test_volume("pkt-volume");
+        for (on_disk, volume) in [(false, &b"SYS"[..]), (true, b"Disk")] {
+            let (r, rt) = run_packets(
+                &dir.path,
+                "SYS:",
+                on_disk,
+                &[
+                    (ACTION_CURRENT_VOLUME, [ZERO, ZERO, ZERO]),
+                    (
+                        ACTION_FINDINPUT,
+                        [
+                            Arg::Value(bptr_from_addr(HANDLE)),
+                            ZERO,
+                            Arg::Name(b"readme.txt"),
+                        ],
+                    ),
+                    (ACTION_CURRENT_VOLUME, [Arg::Value(HANDLE), ZERO, ZERO]),
+                ],
+            );
+            assert_ne!(r[0].0, 0);
+            assert_eq!(r[0], r[2], "the file is on the same volume");
+            let name = rt.memory().read_u32(addr_from_bptr(r[0].0) + 40);
+            assert_eq!(read_bstr(rt.memory(), addr_from_bptr(name)), volume);
+        }
     }
 
     #[test]

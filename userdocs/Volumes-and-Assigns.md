@@ -60,6 +60,9 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
 - A partition of the same disk is also open through `scsi.device` as a whole;
   writing blocks that way while it is mounted isn't coordinated with the volume,
   so don't both mount a disk `,rw` and write to it raw.
+- What a program changes is dated with the guest's clock (`--date` included): a
+  file it creates or writes, the directory an entry is added to or removed from,
+  and the disk itself.
 - `Rename` from one volume to another is error 215, as it is for any two.
 - Wildcards work: `MatchFirst`/`MatchNext` (so `List`, `Dir` and `Delete ALL`
   scan a mounted volume, `APF_DODIR` descent included) and `ExAll` list it, and

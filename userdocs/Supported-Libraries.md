@@ -284,14 +284,18 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   port (the real AmigaOS idiom some runtime libraries use, e.g.
   `ixemul.library`) is answered the same as the library calls:
   `ACTION_READ`/`ACTION_WRITE`/`ACTION_SEEK`/`ACTION_END`,
-  `ACTION_LOCATE_OBJECT` (`Lock`), `ACTION_FINDINPUT`/
-  `ACTION_FINDOUTPUT`/`ACTION_FINDUPDATE` (`Open`), `ACTION_EXAMINE_FH`,
+  `ACTION_LOCATE_OBJECT` (`Lock`), `ACTION_FREE_LOCK`, `ACTION_COPY_DIR`
+  (`DupLock`), `ACTION_PARENT`, `ACTION_SAME_LOCK`, `ACTION_FINDINPUT`/
+  `ACTION_FINDOUTPUT`/`ACTION_FINDUPDATE` (`Open`),
+  `ACTION_EXAMINE_OBJECT`/`ACTION_EXAMINE_NEXT`/`ACTION_EXAMINE_FH` (the
+  name and comment are BSTRs, as from a real handler), `ACTION_CURRENT_VOLUME`,
   `ACTION_READ_LINK`, `ACTION_CREATE_DIR`/`ACTION_DELETE_OBJECT`/
   `ACTION_RENAME_OBJECT`/`ACTION_MAKE_LINK` (hard and soft),
   `ACTION_SET_PROTECT`/`ACTION_SET_DATE`/`ACTION_SET_OWNER`/
   `ACTION_SET_FILE_SIZE`, `ACTION_WAIT_CHAR`, and
   `ACTION_DISK_INFO`/`ACTION_INFO`/`ACTION_IS_FILESYSTEM` sent to a
-  volume's own task. Every open file's `fh_Type`, every lock's `fl_Task`
+  volume's own task. They work on host directories and on
+  [disk-image volumes](Volumes-and-Assigns.md#disk-image-volumes) alike. Every open file's `fh_Type`, every lock's `fl_Task`
   and `GetDeviceProc`'s `dvp_Port` point at the same synthetic
   filesystem handler port, so a caller that resolves it itself (as `ixemul.library`'s `__plock()` does)
   reaches it too. `GetDeviceProc`'s `dvp_Lock` is what the name is

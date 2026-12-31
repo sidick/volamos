@@ -1236,6 +1236,10 @@ impl DosState {
         access_mode: i32,
     ) -> Result<(), i32> {
         let combined = self.combine_lock_path(parent_lock_addr, name)?;
+        if let Some(opened) = self.dev_open_file(&combined, access_mode) {
+            self.handles.insert(fh_addr, opened?);
+            return Ok(());
+        }
         let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
         let resolve_mode = match access_mode {
             MODE_OLDFILE => ResolveMode::MustExist,
