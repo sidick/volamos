@@ -5820,10 +5820,12 @@ impl<C: Cpu + 'static> Runtime<C> {
     }
 
     /// Syncs every writable disk image, as the run ends, and returns what
-    /// failed (the units also sync as the runtime is dropped, but nothing
+    /// failed, with any filesystem handler that did not answer as it ended (the units also sync as the runtime is dropped, but nothing
     /// can report an error from there).
     pub fn sync_disks(&mut self) -> Vec<String> {
-        self.disks.close_all()
+        let mut problems = std::mem::take(&mut self.dos.handlers.problems);
+        problems.extend(self.disks.close_all());
+        problems
     }
 
     /// Gives `scsi.device` a unit backed by the disk image `spec` names
@@ -5902,7 +5904,9 @@ impl<C: Cpu + 'static> Runtime<C> {
                 .expect("the unit was added just above");
             warnings.extend(self.mount_all_partitions(&spec.path, dev, !spec.read_only)?);
         }
-        if let Some(name) = &spec.mount {
+        if let (Some(name), Some(handler)) = (&spec.mount, &spec.handler) {
+            self.mount_with_handler(spec, unit, name, handler)?;
+        } else if let Some(name) = &spec.mount {
             let dev = self
                 .disks
                 .device_of(unit)
@@ -5916,6 +5920,63 @@ impl<C: Cpu + 'static> Runtime<C> {
                 .mount_device_volume(name, std::rc::Rc::new(std::cell::RefCell::new(vol)))?;
         }
         Ok((unit, warnings))
+    }
+
+    /// `,mount=NAME,handler=FILE`: the disk `spec` describes, which is `unit`,
+    /// as a device the handler in `FILE` serves.
+    fn mount_with_handler(
+        &mut self,
+        spec: &crate::diskimage::DiskImageSpec,
+        unit: u32,
+        name: &str,
+        handler: &std::path::Path,
+    ) -> Result<(), String> {
+        let fail = |e: String| format!("{}: can't mount it as {name}: {e}", spec.path.display());
+        let dev = self
+            .disks
+            .device_of(unit)
+            .expect("the caller added the unit");
+        let table = crate::rdbdisk::PartitionTable::read(&mut *dev.borrow_mut())
+            .map_err(|e| fail(format!("can't read the partition table: {e}")))?;
+        let environment = match (table, &spec.partition) {
+            (Some(table), wanted) => table
+                .partitions()
+                .iter()
+                .find(|p| {
+                    wanted
+                        .as_ref()
+                        .is_none_or(|name| p.name.eq_ignore_ascii_case(name))
+                })
+                .ok_or_else(|| {
+                    fail(match wanted {
+                        Some(name) => format!("no partition {name} on the disk"),
+                        None => "the disk has no partitions".to_string(),
+                    })
+                })?
+                .envec_raw
+                .clone(),
+            (None, Some(_)) => {
+                return Err(fail(
+                    "part= needs a disk with a partition table".to_string(),
+                ));
+            }
+            (None, None) => {
+                let mut dev = dev.borrow_mut();
+                let mut block = [0; crate::diskimage::SECTOR_SIZE as usize];
+                dev.read_blocks(0, &mut block)
+                    .map_err(|e| fail(e.to_string()))?;
+                let dos_type = u32::from_be_bytes([block[0], block[1], block[2], block[3]]);
+                crate::doshandler::whole_disk_environment(dev.total_blocks(), dos_type)
+            }
+        };
+        let mount = crate::doshandler::Mount {
+            unit,
+            environment: &environment,
+            handler,
+        };
+        self.dos
+            .mount_handler(&mut self.heap, &mut self.mem, name, &mount)
+            .map_err(fail)
     }
 
     /// `,mountall`: mounts every OFS/FFS partition of the RDB on `dev` as a
@@ -7540,6 +7601,16 @@ impl<C: Cpu + 'static> Runtime<C> {
                         limits.budget -= 1;
                     }
                     if info.pc == EXIT_STUB_ADDR {
+                        // The program's filesystem handlers write what
+                        // they have first. The task waits for them here
+                        // as in any call, coming back to this stub.
+                        let mut call_detail = None;
+                        self.continuations.set_owner(self.task);
+                        let mut ctx = handler_context!(self, out, info.pc, call_detail);
+                        if !crate::doshandler::end_handlers(&mut ctx)? {
+                            self.apply_pending_task_switch()?;
+                            continue;
+                        }
                         let code = self.cpu.data_register(DataRegister(0)) as i32;
                         return Ok(DebugStop::Exited(code));
                     }
@@ -12420,6 +12491,45 @@ mod tests {
         let path = dir.0.join("disk.hdf");
         fs::write(&path, dev.bytes()).unwrap();
         crate::diskimage::DiskImageSpec::parse(&path.display().to_string()).unwrap()
+    }
+
+    /// `,handler=` gives the handler the partition's own `DosEnvec`, unit and
+    /// device (issue #115).
+    #[test]
+    fn a_handler_gets_the_partition_it_is_mounted_on() {
+        use crate::dosdevlist::{DOL_STARTUP_OFFSET, entry_for_path};
+        let dir = DiskDir::new("handler");
+        let mut spec = rdb_image(&dir, false);
+        let table = {
+            let mut image = crate::diskimage::open_image(&spec.path, true).unwrap();
+            crate::rdbdisk::PartitionTable::read(&mut *image)
+                .unwrap()
+                .unwrap()
+        };
+        let partition = &table.partitions()[0];
+        spec.unit = Some(3);
+        spec.mount = Some("WORK".to_string());
+        spec.handler =
+            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/testhandler"));
+
+        let mut rt = bare_runtime();
+        spec.partition = Some("nope".to_string());
+        let refused = rt.add_disk_image(&spec).unwrap_err();
+        assert!(refused.contains("no partition nope"), "{refused}");
+
+        let mut rt = bare_runtime();
+        spec.partition = Some(partition.name.to_lowercase());
+        rt.add_disk_image(&spec).unwrap();
+        let entry = entry_for_path(&rt.mem, &rt.dos, "work").expect("on the device list");
+        let long = |addr: u32| rt.mem.read_u32(addr);
+        let fssm = crate::guestmem::addr_from_bptr(long(entry + DOL_STARTUP_OFFSET));
+        assert_eq!(long(fssm), 3, "fssm_Unit");
+        let device = crate::guestmem::addr_from_bptr(long(fssm + 4));
+        assert_eq!(crate::guestmem::read_bstr(&rt.mem, device), b"scsi.device");
+        let environment = crate::guestmem::addr_from_bptr(long(fssm + 8));
+        for (i, &value) in partition.envec_raw.iter().enumerate() {
+            assert_eq!(long(environment + i as u32 * 4), value, "longword {i}");
+        }
     }
 
     /// An in-memory block device for `amiga-ffs` to format a partition on.

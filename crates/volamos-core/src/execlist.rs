@@ -73,14 +73,12 @@
 //! [`PA_SIGNAL`] (`0`), `mp_SigTask` = [`HandlerContext::current_task`],
 //! and `mp_SigBit` = a real `AllocSignal(-1)` bit (the highest free one;
 //! `NULL` is returned if none is left, and `DeleteMsgPort` frees it).
-//! Ports initialised by [`init_msg_port_fields`] alone -- the embedded
-//! `pr_MsgPort` of the main process and Intuition's window ports -- carry
+//! Ports initialised by [`init_msg_port_fields`] alone -- Intuition's window
+//! ports -- carry
 //! [`MSGPORT_SIGBIT_PLACEHOLDER`] (`0`) instead, a bit that is never a
 //! genuine port bit (bits 0-15 are pre-allocated system bits), meaning
-//! "no real signal": nothing ever signals or waits on those. A process
-//! made by `CreateNewProc` is the exception: its `pr_MsgPort` gets a real
-//! bit (`exectask::give_process_port_a_signal`), since such a process may
-//! wait on its own port.
+//! "no real signal": nothing ever signals or waits on those. A process's
+//! embedded `pr_MsgPort` has `SIGB_DOS` (`exectask::init_process_port`).
 //!
 //! [`GetMsg`] (LVO -372) never blocks: it's a plain `RemHead` of
 //! `mp_MsgList`, returning `NULL` on an empty port -- real `GetMsg`'s own
@@ -218,8 +216,8 @@ pub const PF_ACTION: u8 = 3;
 
 /// Placeholder `mp_SigBit` that [`init_msg_port_fields`] writes: "no
 /// real signal bit". Ports made by [`create_msg_port_handler`] get a
-/// real `AllocSignal`'d bit instead; the embedded `pr_MsgPort` and
-/// Intuition's window ports keep this. See the module docs' message-port
+/// real `AllocSignal`'d bit instead; Intuition's window ports keep
+/// this. See the module docs' message-port
 /// section.
 pub const MSGPORT_SIGBIT_PLACEHOLDER: u8 = 0;
 
@@ -251,8 +249,7 @@ pub(crate) fn port_signal_target<M: AddressSpace + ?Sized>(
 /// left alone.
 ///
 /// Skips a port whose `mp_SigBit` is [`MSGPORT_SIGBIT_PLACEHOLDER`] --
-/// the embedded `pr_MsgPort` and Intuition's window ports carry no
-/// real allocated bit (bits 0-15 are pre-allocated system bits that
+/// Intuition's window ports carry no real allocated bit (bits 0-15 are pre-allocated system bits that
 /// `AllocSignal` never hands out, so bit 0 can never be a genuine port
 /// bit) -- and a task this runtime doesn't know about, so a stale or
 /// garbage `mp_SigTask` can't make the host write through it.
@@ -573,7 +570,7 @@ pub(crate) fn send_message<C: Cpu>(
     message: u32,
     ln_type: u8,
 ) -> Result<(), DispatchError> {
-    if ctx.dos.is_host_handler_port(port) {
+    if crate::dospkt::is_host_port(ctx.dos, port) {
         return crate::dospkt::handle_fs_packet(ctx, port, message);
     }
     put_msg_impl(ctx.mem, port, message, ln_type);
@@ -616,6 +613,20 @@ fn wait_port_handler<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
     let port = ctx.cpu.address_register(AddressRegister(0));
+    if let Some(message) = wait_port(ctx, port, "WaitPort")? {
+        ctx.cpu.set_data_register(DataRegister(0), message);
+    }
+    Ok(())
+}
+
+/// What `WaitPort` does, for the call `name`: the first message at `port`,
+/// still queued, or `None` if the task is parked and the call is to return and
+/// be entered again.
+pub(crate) fn wait_port<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+    port: u32,
+    name: &str,
+) -> Result<Option<u32>, DispatchError> {
     let list = port + MP_MSGLIST;
     ctx.timers.fire_due(ctx.mem, ctx.tasks);
 
@@ -636,22 +647,30 @@ fn wait_port_handler<C: Cpu + 'static>(
                     .write_u32(task + crate::exectask::TC_SIGRECVD, recvd & !(1u32 << bit));
                 ctx.mem.write_u32(task + crate::exectask::TC_SIGWAIT, 0);
             }
-            ctx.cpu.set_data_register(DataRegister(0), node);
-            return Ok(());
+            return Ok(Some(node));
         }
 
         let bit = ctx.mem.read_u8(port + MP_SIGBIT);
         let fail = |message: String| DispatchError::HandlerFailed {
-            library: "exec.library".to_string(),
-            lvo: -384,
-            handler_name: "WaitPort".to_string(),
+            library: if name == "WaitPort" {
+                "exec.library"
+            } else {
+                "dos.library"
+            }
+            .to_string(),
+            lvo: if name == "WaitPort" {
+                -384
+            } else {
+                crate::dospipe::dos_lvo(name)
+            },
+            handler_name: name.to_string(),
             message,
         };
         if bit == MSGPORT_SIGBIT_PLACEHOLDER || bit >= 32 {
             // Nothing could ever signal this port, so blocking on it
             // would be a permanent hang.
             return Err(fail(format!(
-                "WaitPort({port:#010x}) on an empty port with no allocated signal bit \
+                "{name}({port:#010x}) on an empty port with no allocated signal bit \
                  (mp_SigBit = {bit}): nothing could ever wake it"
             )));
         }
@@ -671,14 +690,14 @@ fn wait_port_handler<C: Cpu + 'static>(
         // runs first, as for `Wait`.
         if crate::execint::retry_after_softints(ctx)? {
             ctx.mem.write_u32(task + crate::exectask::TC_SIGWAIT, 0);
-            return Ok(());
+            return Ok(None);
         }
         if ctx
             .tasks
             .block_current_on_signal(ctx.cpu, ctx.mem, ctx.retry(), mask)
             .is_ok()
         {
-            return Ok(());
+            return Ok(None);
         }
         // No other task is runnable: a pending timer request may be the
         // only thing left that can deliver a message (the timer.device
@@ -686,7 +705,7 @@ fn wait_port_handler<C: Cpu + 'static>(
         if !ctx.timers.fire_earliest(ctx.mem, ctx.tasks) {
             ctx.mem.write_u32(task + crate::exectask::TC_SIGWAIT, 0);
             return Err(fail(format!(
-                "WaitPort({port:#010x}) would deadlock: the port is empty, no other task \
+                "{name}({port:#010x}) would deadlock: the port is empty, no other task \
                  is runnable and no timer request is pending"
             )));
         }

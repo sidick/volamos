@@ -362,7 +362,7 @@ impl BlockDevice for MemBlockDevice {
 }
 
 /// A parsed `-D`/`--disk` argument:
-/// `IMAGE[,rw][,ro][,removable][,unit=N][,mount=NAME][,part=NAME][,mountall]`.
+/// `IMAGE[,rw][,ro][,removable][,unit=N][,mount=NAME][,part=NAME][,handler=FILE][,mountall]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiskImageSpec {
     pub path: PathBuf,
@@ -377,6 +377,9 @@ pub struct DiskImageSpec {
     /// `,part=NAME`: which partition of the disk's RDB `mount=` mounts, by its
     /// drive name; the first filesystem partition when not given.
     pub partition: Option<String>,
+    /// `,handler=FILE`: `mount=` makes it a device that this Amiga filesystem,
+    /// a host file, serves, not one the runtime reads itself.
+    pub handler: Option<PathBuf>,
     /// `,mountall`: mount every OFS/FFS partition of the disk's RDB, each
     /// under its own drive name (`DH0:`, `DH1:`, ...).
     pub mount_all: bool,
@@ -403,6 +406,7 @@ impl DiskImageSpec {
         let mut removable = false;
         let mut mount = None;
         let mut partition = None;
+        let mut handler = None;
         let mut mount_all = false;
         for option in fields {
             match option {
@@ -410,6 +414,13 @@ impl DiskImageSpec {
                 "ro" => read_only = true,
                 "removable" => removable = true,
                 "mountall" => mount_all = true,
+                _ if option.starts_with("handler=") => {
+                    let file = &option["handler=".len()..];
+                    if file.is_empty() {
+                        return Err(format!("handler= needs a file name: {spec:?}"));
+                    }
+                    handler = Some(PathBuf::from(file));
+                }
                 _ if option.starts_with("mount=") || option.starts_with("part=") => {
                     let (key, value) = option.split_once('=').expect("checked above");
                     if value.is_empty() || value.contains([':', '/']) {
@@ -427,7 +438,7 @@ impl DiskImageSpec {
                     let number = option.strip_prefix("unit=").ok_or_else(|| {
                         format!(
                             "unknown disk option {option:?} (expected rw, ro, removable, unit=N, \
-                             mount=NAME, part=NAME or mountall)"
+                             mount=NAME, part=NAME, handler=FILE or mountall)"
                         )
                     })?;
                     let number: u32 = number
@@ -456,6 +467,11 @@ impl DiskImageSpec {
                 "part= needs mount=NAME to say what to mount: {spec:?}"
             ));
         }
+        if handler.is_some() && mount.is_none() {
+            return Err(format!(
+                "handler= needs mount=NAME to say what to mount: {spec:?}"
+            ));
+        }
         if mount_all && (mount.is_some() || partition.is_some()) {
             return Err(format!(
                 "mountall mounts every partition under its own name, so it can't be \
@@ -469,6 +485,7 @@ impl DiskImageSpec {
             removable,
             mount,
             partition,
+            handler,
             mount_all,
         })
     }
@@ -505,6 +522,20 @@ mod tests {
             "a.hdf,mountall,part=DH0",
             "a.hdf,mountall,removable",
         ] {
+            assert!(DiskImageSpec::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_handler_needs_a_name_to_mount_the_disk_under() {
+        let spec = DiskImageSpec::parse("a.hdf,rw,mount=WORK,part=DH1,handler=fs/my-fs").unwrap();
+        assert_eq!(spec.handler, Some(PathBuf::from("fs/my-fs")));
+        assert_eq!(spec.partition.as_deref(), Some("DH1"));
+        assert_eq!(
+            DiskImageSpec::parse("a.hdf,mount=WORK").unwrap().handler,
+            None
+        );
+        for bad in ["a.hdf,handler=my-fs", "a.hdf,mount=WORK,handler="] {
             assert!(DiskImageSpec::parse(bad).is_err(), "{bad}");
         }
     }

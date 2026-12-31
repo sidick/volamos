@@ -351,9 +351,12 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   It is one list for the whole run, with volamos's volumes on it (assigns are
   not). Locking and which names clash are as measured on real Kickstart 3.1
   and 3.2: one lock covers the whole list, and `AttemptLockDosList` fails
-  while anyone else has it, even for reading. A `DLT_DEVICE` entry can be
-  added and found, but no handler is started for it, so a path on it is not
-  found.
+  while anyone else has it, even for reading.
+- Handler processes: `GetDeviceProc` and `DeviceProc` start the handler of a
+  `DLT_DEVICE` entry (`GlobVec` -1 or -2; a BCPL handler is an error), and
+  `DoPkt`, `SendPkt` and `WaitPkt` talk to it. `AbortPkt` does nothing, as on
+  AmigaOS. `Lock`, `Open` and the rest don't go to a handler yet. See
+  [Filesystem handlers](Volumes-and-Assigns.md#filesystem-handlers).
 - `Info`.
   `Info` and `ACTION_DISK_INFO`/`ACTION_INFO` report the real size and
   free space of the host filesystem behind the volume (in 512-byte

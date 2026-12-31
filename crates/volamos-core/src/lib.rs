@@ -34,6 +34,7 @@ pub mod dosfault;
 pub mod dosfile;
 pub mod dosfs;
 pub mod dosguest;
+pub(crate) mod doshandler;
 pub mod doslock;
 pub mod dosmeta;
 pub mod dosnote;

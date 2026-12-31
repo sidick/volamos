@@ -222,7 +222,7 @@ its caller's list, but a `Path ADD` it does is its own: it doesn't reach the
 caller. The `.volamos` key is `PATH`, and a name with a volume in it
 (`SYS:tools/cc`) is never searched for.
 
-## `-D`, `--disk IMAGE[,rw][,unit=N][,removable][,mount=NAME][,part=NAME][,mountall]`
+## `-D`, `--disk IMAGE[,rw][,unit=N][,removable][,mount=NAME][,part=NAME][,handler=FILE][,mountall]`
 
 Exposes a raw disk image to the guest as a `scsi.device` unit. `IMAGE`
 is an ADF, HDF or hard-disk image file, or the same compressed with gzip
@@ -274,6 +274,15 @@ volamos -D disk.hdf,rw some-disk-tool 0
   `C`, a `-V` or `-a` name), and `,mount=` can't be combined with
   `,removable`: a mounted volume doesn't follow the unit's media changes.
   See [Disk-image volumes](Volumes-and-Assigns.md#disk-image-volumes).
+- **`,handler=FILE`**, with `,mount=NAME`, leaves the filesystem to an Amiga
+  filesystem handler, `FILE` (a host path; no commas in it), in place of the
+  OFS/FFS one volamos has. `NAME:` is then a device on the device list with the
+  partition's parameters (the first partition's, or the one `,part=` names; a
+  disk without a partition table is one partition), and the handler is started
+  as a process when `GetDeviceProc` first asks for the device. It has to be a C
+  or assembler handler (`GlobVec = -1`). So far a program reaches it with
+  packets only: `Lock`, `Open` and the rest do not find `NAME:`. See
+  [Filesystem handlers](Volumes-and-Assigns.md#filesystem-handlers).
 - **`,mountall`** mounts every OFS/FFS partition of the disk's Rigid Disk Block,
   each under its own drive name (`DH0:`, `DH1:`, ...), as a real Amiga does with
   the partitions on its drive. A partition that is some other filesystem is left
@@ -282,7 +291,7 @@ volamos -D disk.hdf,rw some-disk-tool 0
   mount; if none can be, or the disk has no partition table, it is an error
   (exit `98`). It can't be combined with `,mount=`, `,part=` or `,removable`.
 - The `.volamos` key is `DISK`, with the same value; a relative path is
-  taken from the config file's directory.
+  taken from the config file's directory, and so is a relative `handler=`.
 
 A command the guest starts with `Execute()` or `System()` sees the same
 units, disks, media and mounted volumes as its parent, so `tdeject` run that way ejects the

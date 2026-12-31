@@ -1541,6 +1541,24 @@ Kickstart 3.1 and 3.2 (A1200, Copperline), and is what
 system). Source of truth: `doslist.c`, built with m68k-amigaos-gcc by
 `fixtures/build_doslist.sh`.
 
+## Handler-start fixtures: `handlerstart` and `testhandler`
+
+How `dos.library` starts the handler of a device (issue #115). `handlerstart`
+puts `DLT_DEVICE` entries for `testhandler`, a file in its own directory, on the
+device list and has `GetDeviceProc` start it in several ways, also from two
+processes at once; the handler reports the process and the startup packet it
+got. Then `DoPkt`, `SendPkt`, `WaitPkt` and `AbortPkt` to it. The output was the
+same on real Kickstart 3.1 and 3.2 (A1200, Copperline), and is what
+`crates/volamos/tests/handler_start_e2e.rs` expects.
+
+`testhandler` has no C startup. Given a real `FileSysStartupMsg` (`-D
+IMAGE,rw,mount=NAME,handler=fixtures/testhandler`) it writes to the partition's
+first block at `ACTION_FLUSH` and to its second at `ACTION_DIE`, which shows
+that volamos sends both as the program ends. The arguments `use NAME:`, `deaf`
+and `task` are for volamos only. Source of truth: `handlerstart.c`,
+`testhandler.c` and `testhandler.h`, built with m68k-amigaos-gcc by
+`fixtures/build_testhandler.sh`.
+
 ## Guest-handler fixture: `guesthandler`
 
 A program that is the DOS handler for a `FileHandle` of its own (issue

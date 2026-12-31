@@ -710,6 +710,8 @@ pub struct DosState {
     pub(crate) next_pipe_id: u32,
     /// Packets in flight to handlers the guest runs ([`crate::dosguest`]).
     pub(crate) guest_io: crate::dosguest::GuestIo,
+    /// The handler processes of the devices on the list.
+    pub(crate) handlers: crate::doshandler::Handlers,
     /// Callers of a synchronous `SystemTagList` waiting for a command that runs
     /// in this runtime, by the calling task.
     pub(crate) system_waits: HashMap<u32, SystemWait>,
@@ -828,6 +830,7 @@ impl DosState {
             pipes: HashMap::new(),
             next_pipe_id: 0,
             guest_io: crate::dosguest::GuestIo::default(),
+            handlers: crate::doshandler::Handlers::default(),
             system_waits: HashMap::new(),
             images: Vec::new(),
             pipe_write_progress: HashMap::new(),
