@@ -4011,6 +4011,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         crate::dosnote::register_dosnote_handlers(&mut table, &mut mem);
         // dos.library SetOwner -- see crate::dosowner's module docs.
         crate::dosowner::register_dosowner_handlers(&mut table, &mut mem);
+        crate::dosrecord::register_dosrecord_handlers(&mut table, &mut mem);
 
         // dos.library SetFileDate -- see crate::dossetfiledate's module
         // docs.
@@ -4969,6 +4970,13 @@ impl<C: Cpu + 'static> Runtime<C> {
     pub fn set_run_limits(&mut self, limits: crate::cpu::RunLimits) {
         self.cpu.set_run_limits(limits.clone());
         self.run_limits = limits;
+    }
+
+    /// Makes the program CLI `number` instead of 1 (`pr_TaskNum`), for one that
+    /// another program started.
+    pub fn set_cli_number(&mut self, number: u32) {
+        self.mem
+            .write_u32(self.task + crate::exectask::PR_TASK_NUM_OFFSET, number);
     }
 
     /// The check of `a7` against the current task's stack that

@@ -32,20 +32,29 @@
 //! The struct's guest *address* keys a host-side registry entry
 //! ([`LockEntry`], in [`crate::dosfile::DosState::locks`]) holding the
 //! resolved host path, the *normalized Amiga path* that reached it (see
-//! below), and the requested access mode. `Lock` succeeds regardless of
-//! what other locks exist on the same object; the access mode is recorded
-//! for debuggability only.
+//! below), and the access mode.
 //!
-//! A file open with an exclusive lock is the exception: the calls that take
-//! its name (`Lock`, `Open`, `DeleteFile`, `Rename`, `SetProtection`,
-//! `SetComment` and `SetFileDate`) and `DupLockFromFH` fail on it with
-//! `ERROR_OBJECT_IN_USE`. This matches FFS on Kickstart 3.1 (tested under
-//! Copperline), but not `RAM:`, where `Rename` and the `Set` calls succeed.
-//! `MODE_NEWFILE` opens a file that way (NDK 3.2 `dos/dos.h`), so a C
+//! An object is held by the locks on it and by the files open on it, each
+//! exclusively or shared, as on FFS on Kickstart 3.1 and 3.2
+//! (`fixtures/doscalls`):
+//!
+//! - While something holds it exclusively, the calls that take its name
+//!   (`Lock`, `Open`, `DeleteFile`, `Rename`, `SetProtection`, `SetComment` and
+//!   `SetFileDate`), `DupLock` and `DupLockFromFH` fail with
+//!   `ERROR_OBJECT_IN_USE`, and so does the way to it from inside, with
+//!   `ParentDir` and `NameFromLock`. What is in a directory can still be
+//!   locked and opened by name.
+//! - While something holds it at all, an exclusive lock, `MODE_NEWFILE`,
+//!   `DeleteFile` and `ChangeMode` to exclusive fail with it.
+//!
+//! `RAM:` differs a little there: `Rename` and the `Set` calls succeed.
+//! `MODE_NEWFILE` opens a file exclusively (NDK 3.2 `dos/dos.h`), so a C
 //! library that checks for a file by locking it does not find one it is
 //! still writing.
-//! `ChangeMode` can make a handle's lock shared or exclusive. This covers
-//! host volumes only, not ones on a disk image ([`crate::dosdev`]).
+//! `ChangeMode` can make a handle's lock shared or exclusive. On a disk image
+//! [`crate::ffsvol`] keeps the same rules, by header block instead of path.
+//! Each run has its own list for host volumes, so a program started by another
+//! one doesn't see what that holds there.
 //!
 //! # `CurrentDir` and Amiga-path reconstruction
 //!
@@ -238,10 +247,8 @@ pub struct LockEntry {
     /// The normalized Amiga path that reached it (see the module docs'
     /// "`CurrentDir` and Amiga-path reconstruction" section).
     pub amiga_path: String,
-    /// The access mode requested at `Lock` time ([`SHARED_LOCK`] or
-    /// [`EXCLUSIVE_LOCK`]). Another lock on the object is not refused for
-    /// it, but `OpenFromLock` makes the handle of an exclusive one
-    /// exclusive (see [`DosState::open_from_lock`]).
+    /// The access mode: [`EXCLUSIVE_LOCK`], or anything else for a shared one.
+    /// `OpenFromLock` hands it on to the file.
     pub access: i32,
 }
 
@@ -327,7 +334,11 @@ impl DosState {
         let resolved = vfs
             .resolve_with_amiga_path(name, ResolveMode::MustExist)
             .map_err(|e| map_vfs_error(&e))?;
-        self.check_not_in_use(&resolved.host_path)?;
+        if access_mode == EXCLUSIVE_LOCK {
+            self.check_not_held(&resolved.host_path, None)?;
+        } else {
+            self.check_not_in_use(&resolved.host_path)?;
+        }
         self.new_lock(
             heap,
             mem,
@@ -345,18 +356,89 @@ impl DosState {
             .is_none_or(|vfs| vfs.sidecars_enabled(host_path))
     }
 
-    /// Fails with [`ERROR_OBJECT_IN_USE`] if the file at `host_path` is open
-    /// with an exclusive lock.
+    /// Fails with [`ERROR_OBJECT_IN_USE`] if something holds the object at
+    /// `host_path` exclusively: a lock, or a file opened with one.
     pub(crate) fn check_not_in_use(&self, host_path: &Path) -> Result<(), i32> {
-        let in_use = self.handles.values().any(|handle| {
-            matches!(handle,
-                     HostHandle::HostFile { host_path: path, exclusive: true, .. }
-                         if path == host_path)
-        });
-        if in_use {
+        self.check_holders(host_path, true, None)
+    }
+
+    /// Fails with [`ERROR_OBJECT_IN_USE`] if anything holds the object at
+    /// `host_path`, shared or not: what an exclusive lock, `MODE_NEWFILE` and
+    /// `DeleteFile` need. The lock or handle at `except` doesn't count.
+    pub(crate) fn check_not_held(&self, host_path: &Path, except: Option<u32>) -> Result<(), i32> {
+        self.check_holders(host_path, false, except)
+    }
+
+    fn check_holders(
+        &self,
+        host_path: &Path,
+        only_exclusive: bool,
+        except: Option<u32>,
+    ) -> Result<(), i32> {
+        let counts = |addr: &u32, path: &Path, exclusive: bool| {
+            (exclusive || !only_exclusive) && Some(*addr) != except && path == host_path
+        };
+        let held = self
+            .locks
+            .iter()
+            .any(|(addr, lock)| counts(addr, &lock.host_path, lock.access == EXCLUSIVE_LOCK))
+            || self.handles.iter().any(|(addr, handle)| match handle {
+                HostHandle::HostFile {
+                    host_path: path,
+                    exclusive,
+                    ..
+                } => counts(addr, path, *exclusive),
+                _ => false,
+            });
+        if held {
             Err(ERROR_OBJECT_IN_USE)
         } else {
             Ok(())
+        }
+    }
+
+    /// The locks and open files on `old`, or in it, are on `new` once it has
+    /// been renamed, whose name for the guest is `new_name`.
+    fn move_holders(&mut self, old: &Path, new: &Path, new_name: &str) {
+        let moved = |path: &Path| {
+            let rest = path.strip_prefix(old).ok()?;
+            if rest.as_os_str().is_empty() {
+                return Some((new.to_path_buf(), new_name.to_string()));
+            }
+            let inside: Vec<_> = rest.iter().map(|part| part.to_string_lossy()).collect();
+            Some((new.join(rest), format!("{new_name}/{}", inside.join("/"))))
+        };
+        let mut cwd = None;
+        for (addr, lock) in &mut self.locks {
+            if let Some((path, name)) = moved(&lock.host_path) {
+                if self.current_dir_lock == Some(*addr) {
+                    cwd = Some(name.clone());
+                }
+                lock.host_path = path;
+                lock.amiga_path = name;
+            }
+        }
+        for handle in self.handles.values_mut() {
+            if let HostHandle::HostFile {
+                host_path,
+                amiga_path,
+                ..
+            } = handle
+                && let Some((path, name)) = moved(host_path)
+            {
+                *host_path = path;
+                *amiga_path = name;
+            }
+        }
+        for scan in self.exnext.values_mut() {
+            for (_, entry) in &mut scan.entries {
+                if let Some((path, _)) = moved(entry) {
+                    *entry = path;
+                }
+            }
+        }
+        if let (Some(vfs), Some(cwd)) = (self.vfs.as_mut(), cwd) {
+            vfs.restore_cwd(&cwd);
         }
     }
 
@@ -425,11 +507,10 @@ impl DosState {
 
     /// `DeleteFile(name)`: removes a file, empty directory, or link.
     /// Fails with [`crate::dosfile::ERROR_DIRECTORY_NOT_EMPTY`] for a
-    /// non-empty directory, and with [`ERROR_OBJECT_IN_USE`] for a file open
-    /// with an exclusive lock. This runtime never marks anything
-    /// delete-protected (`fill_fib` always reports `fib_Protection ==
-    /// 0`), so unlike real `DeleteFile` there's no
-    /// `ERROR_DELETE_PROTECTED` case here. Also removes the target's own
+    /// non-empty directory, then with [`ERROR_OBJECT_IN_USE`] for an object
+    /// with any lock on it or open, and then with
+    /// [`crate::dosfile::ERROR_DELETE_PROTECTED`] for one whose sidecar has the
+    /// delete bit (`fixtures/doscalls`). Also removes the target's own
     /// `.uaem` sidecar ([`crate::dosmeta`]), if it has one -- best-effort
     /// (a sidecar removal failure doesn't fail the whole call, since the
     /// primary object is already gone by that point), so a deleted
@@ -448,21 +529,25 @@ impl DosState {
         if vfs.is_volume_root(&host_path) {
             return Err(ERROR_OBJECT_WRONG_TYPE);
         }
-        self.check_not_in_use(&host_path)?;
         vfs.check_writable(&host_path)
             .map_err(|e| map_vfs_error(&e))?;
         // symlink_metadata: deleting a soft link removes the link itself.
         // `metadata` followed it, so a link to a directory took the
         // `remove_dir` path and a dangling link reported NotFound.
         let meta = std::fs::symlink_metadata(&host_path).map_err(|e| map_io_error(&e))?;
-        if meta.is_dir() {
-            if std::fs::read_dir(&host_path)
+        if meta.is_dir()
+            && std::fs::read_dir(&host_path)
                 .map_err(|e| map_io_error(&e))?
                 .next()
                 .is_some()
-            {
-                return Err(crate::dosfile::ERROR_DIRECTORY_NOT_EMPTY);
-            }
+        {
+            return Err(crate::dosfile::ERROR_DIRECTORY_NOT_EMPTY);
+        }
+        self.check_not_held(&host_path, None)?;
+        if self.protection_of(&host_path) & dosmeta::FIBF_DELETE != 0 {
+            return Err(crate::dosfile::ERROR_DELETE_PROTECTED);
+        }
+        if meta.is_dir() {
             std::fs::remove_dir(&host_path).map_err(|e| map_io_error(&e))?;
         } else {
             // A Windows directory symlink needs `remove_dir`, not `remove_file`.
@@ -554,6 +639,10 @@ impl DosState {
         vfs.check_writable(&new_path)
             .map_err(|e| map_vfs_error(&e))?;
         std::fs::rename(&old_path, &new_path).map_err(|e| map_io_error(&e))?;
+        let renamed = vfs
+            .resolve_with_amiga_path(new_name, ResolveMode::ParentMustExist)
+            .ok()
+            .map(|resolved| resolved.amiga_path);
         // The sidecar goes with the file where both places keep them. Moved
         // to one that does not, it is removed (the metadata is dropped, as
         // there is nowhere to keep it, and a later file of the old name must
@@ -566,6 +655,9 @@ impl DosState {
             } else {
                 let _ = std::fs::remove_file(old_sidecar);
             }
+        }
+        if let Some(name) = renamed {
+            self.move_holders(&old_path, &new_path, &name);
         }
         Ok(())
     }
@@ -664,7 +756,31 @@ impl DosState {
             return dup;
         }
         let entry = self.locks.get(&addr).ok_or(ERROR_INVALID_LOCK)?.clone();
+        if entry.access == EXCLUSIVE_LOCK {
+            return Err(ERROR_OBJECT_IN_USE);
+        }
         self.new_lock(heap, mem, entry.host_path, entry.amiga_path, SHARED_LOCK)
+    }
+
+    /// [`Self::dup_lock`] for what the runtime itself hands on, such as the
+    /// current directory of a new process, which an exclusive lock on it
+    /// doesn't keep from starting.
+    pub(crate) fn dup_any_lock(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+        addr: u32,
+    ) -> Result<u32, i32> {
+        if let Some(copy) = self.dev_dup_any_lock(heap, mem, addr) {
+            return copy;
+        }
+        match self.locks.get(&addr) {
+            Some(entry) if entry.access == EXCLUSIVE_LOCK => {
+                let entry = entry.clone();
+                self.new_lock(heap, mem, entry.host_path, entry.amiga_path, SHARED_LOCK)
+            }
+            _ => self.dup_lock(heap, mem, addr),
+        }
     }
 
     /// `DupLockFromFH(fh)`: a [`SHARED_LOCK`] on the object the open
@@ -749,6 +865,7 @@ impl DosState {
         resolved
             .map_err(|e| map_vfs_error(&e))
             .and_then(|resolved| {
+                self.check_not_in_use(&resolved.host_path)?;
                 self.new_lock(
                     heap,
                     mem,
@@ -837,44 +954,55 @@ impl DosState {
     /// unconditionally -- even a real filesystem doesn't guarantee this
     /// succeeds.
     ///
-    /// For `CHANGE_LOCK`, `newmode` is also written into the
-    /// [`LockEntry::access`] field, mirroring that field's own existing
-    /// "recorded for debuggability only" convention (see
-    /// [`LockEntry::access`]'s doc) -- not because anything in this
-    /// runtime reads it back to change behavior, but because a lock
-    /// whose `ChangeMode` silently no-oped would show stale, misleading
-    /// data to a debugger inspecting it, which `access`'s whole purpose
-    /// is to avoid. For `CHANGE_FH`, it decides whether `Lock` is denied
-    /// on the file (see the module docs' "Lock model" section).
+    /// The new mode counts for others from then on (see the module docs' "Lock
+    /// model" section). Changing to exclusive fails with
+    /// [`ERROR_OBJECT_IN_USE`] while something else holds the object.
     ///
     /// Like FFS on Kickstart 3.1 (tested under Copperline), it accepts any
     /// `newmode`, and treats all but [`EXCLUSIVE_LOCK`] as shared.
     ///
-    /// Returns `false` for an unknown lock/filehandle (per `type`) or an
-    /// invalid `type` value -- real `ChangeMode`'s own warning is that
+    /// Fails with [`ERROR_INVALID_LOCK`] for an unknown lock/filehandle (per
+    /// `type`) and [`ERROR_OBJECT_WRONG_TYPE`] for an invalid `type` value -- real `ChangeMode`'s own warning is that
     /// passing the *wrong* type for `object` "may crash the system", a
     /// risk that doesn't apply here since this is a plain lookup rather
     /// than a real handler dereferencing the object by its assumed
     /// type.
-    pub fn change_mode(&mut self, change_type: i32, object_addr: u32, newmode: i32) -> bool {
-        match change_type {
-            CHANGE_LOCK => match self.locks.get_mut(&object_addr) {
-                Some(entry) => {
-                    entry.access = newmode;
-                    true
-                }
-                None => false,
-            },
-            CHANGE_FH => match self.handles.get_mut(&object_addr) {
-                Some(HostHandle::HostFile { exclusive, .. }) => {
-                    *exclusive = newmode == EXCLUSIVE_LOCK;
-                    true
-                }
-                Some(_) => true,
-                None => false,
-            },
-            _ => false,
+    pub fn change_mode(
+        &mut self,
+        change_type: i32,
+        object_addr: u32,
+        newmode: i32,
+    ) -> Result<(), i32> {
+        let wants_all = newmode == EXCLUSIVE_LOCK;
+        if let Some(done) = self.dev_change_mode(change_type, object_addr, wants_all) {
+            done?;
         }
+        match change_type {
+            CHANGE_LOCK => {
+                let entry = self.locks.get(&object_addr).ok_or(ERROR_INVALID_LOCK)?;
+                if wants_all && !self.dev.locks.contains_key(&object_addr) {
+                    self.check_not_held(&entry.host_path, Some(object_addr))?;
+                }
+                if let Some(entry) = self.locks.get_mut(&object_addr) {
+                    entry.access = newmode;
+                }
+            }
+            CHANGE_FH => {
+                let handle = self.handles.get(&object_addr).ok_or(ERROR_INVALID_LOCK)?;
+                if let HostHandle::HostFile { host_path, .. } = handle
+                    && wants_all
+                {
+                    self.check_not_held(host_path, Some(object_addr))?;
+                }
+                if let Some(HostHandle::HostFile { exclusive, .. }) =
+                    self.handles.get_mut(&object_addr)
+                {
+                    *exclusive = wants_all;
+                }
+            }
+            _ => return Err(ERROR_OBJECT_WRONG_TYPE),
+        }
+        Ok(())
     }
 
     /// `MakeLink(name, dest, FALSE)`'s hard-link half: `dest` is a
@@ -1003,8 +1131,8 @@ impl DosState {
     /// to retry with, which is a name the guest can open.
     ///
     /// Fails with [`ERROR_INVALID_LOCK`] for an unknown `lock`,
-    /// [`ERROR_OBJECT_WRONG_TYPE`] if the resolved host object exists
-    /// but isn't a symlink, or a mapped [`std::io::Error`] for anything
+    /// [`crate::dosfile::ERROR_OBJECT_NOT_FOUND`] if the resolved host object
+    /// exists but isn't a symlink, as FFS does, or a mapped [`std::io::Error`] for anything
     /// else (including the object simply not existing).
     pub fn read_link(&self, lock_addr: u32, rel_path: &str) -> Result<Vec<u8>, i32> {
         if let Some(done) = self.dev_read_link(lock_addr, rel_path) {
@@ -1019,6 +1147,8 @@ impl DosState {
         // `/`), which this lookup doesn't support: refuse rather than
         // silently reading the wrong directory.
         let mut target_path = entry.host_path.clone();
+        let mut at = 0;
+        let mut link = None;
         for comp in rel_path.split('/') {
             let found = if crate::vfs::is_safe_component(comp) {
                 crate::vfs::find_case_insensitive(&target_path, comp)
@@ -1027,11 +1157,16 @@ impl DosState {
                 None
             };
             target_path.push(found.ok_or(crate::dosfile::ERROR_OBJECT_NOT_FOUND)?);
+            let meta = std::fs::symlink_metadata(&target_path).map_err(|e| map_io_error(&e))?;
+            if meta.file_type().is_symlink() {
+                link = Some((&rel_path[..at], &rel_path[at + comp.len()..]));
+                break;
+            }
+            at += comp.len() + 1;
         }
-        let meta = std::fs::symlink_metadata(&target_path).map_err(|e| map_io_error(&e))?;
-        if !meta.file_type().is_symlink() {
-            return Err(ERROR_OBJECT_WRONG_TYPE);
-        }
+        // The first link on the way is replaced by what it holds, and the rest
+        // of the path stays (`fixtures/doscalls`).
+        let (before, after) = link.ok_or(crate::dosfile::ERROR_OBJECT_NOT_FOUND)?;
         let target = std::fs::read_link(&target_path).map_err(|e| map_io_error(&e))?;
         // Where the link points, as the guest names places: `SYS:orig.txt`, not
         // the host path `make_link_soft` stored (which the guest could not
@@ -1052,9 +1187,11 @@ impl DosState {
             } else {
                 "/"
             };
-            return Ok(format!("{dir}{sep}{leaf}").into_bytes());
+            return Ok(format!("{dir}{sep}{leaf}{after}").into_bytes());
         }
-        Ok(target.to_string_lossy().into_owned().into_bytes())
+        let target = target.to_string_lossy();
+        let before = if target.contains(':') { "" } else { before };
+        Ok(format!("{before}{target}{after}").into_bytes())
     }
 
     /// The name AmigaDOS gives an object reached as `amiga_path`, for
@@ -1084,6 +1221,25 @@ impl DosState {
         }
         let entry = self.locks.get(&addr).ok_or(ERROR_INVALID_LOCK)?;
         Ok(self.name_on_volume(&entry.amiga_path, &entry.host_path))
+    }
+
+    /// `NameFromLock` finds the name by locking the object and each directory
+    /// above it, so it fails with [`ERROR_OBJECT_IN_USE`] if one of them is
+    /// locked exclusively, even by the lock it is given.
+    fn check_way_up(&self, addr: u32) -> Result<(), i32> {
+        let Some(entry) = self.locks.get(&addr) else {
+            return Ok(());
+        };
+        if entry.access == EXCLUSIVE_LOCK || self.dev_way_up_is_free(addr) == Some(false) {
+            return Err(ERROR_OBJECT_IN_USE);
+        }
+        if self.dev.locks.contains_key(&addr) {
+            return Ok(());
+        }
+        entry
+            .host_path
+            .ancestors()
+            .try_for_each(|dir| self.check_not_in_use(dir))
     }
 
     /// `ParentDir(lock)`: a [`SHARED_LOCK`] on the parent directory of
@@ -1128,13 +1284,16 @@ impl DosState {
                 return match vfs
                     .resolve_with_amiga_path(&format!("{vol}:/"), ResolveMode::MustExist)
                 {
-                    Ok(resolved) => self.new_lock(
-                        heap,
-                        mem,
-                        resolved.host_path,
-                        resolved.amiga_path,
-                        SHARED_LOCK,
-                    ),
+                    Ok(resolved) => {
+                        self.check_not_in_use(&resolved.host_path)?;
+                        self.new_lock(
+                            heap,
+                            mem,
+                            resolved.host_path,
+                            resolved.amiga_path,
+                            SHARED_LOCK,
+                        )
+                    }
                     Err(crate::vfs::VfsError::NotFound { .. }) => Ok(0),
                     Err(e) => Err(map_vfs_error(&e)),
                 };
@@ -1149,6 +1308,7 @@ impl DosState {
         let resolved = vfs
             .resolve_with_amiga_path(&parent_path, ResolveMode::MustExist)
             .map_err(|e| map_vfs_error(&e))?;
+        self.check_not_in_use(&resolved.host_path)?;
         self.new_lock(
             heap,
             mem,
@@ -1646,9 +1806,12 @@ fn same_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     if crate::dosfilepkt::same_lock(ctx)? {
         return Ok(());
     }
-    ctx.dos.set_io_err(0);
     let bptr1 = ctx.cpu.data_register(DataRegister(1));
     let bptr2 = ctx.cpu.data_register(DataRegister(2));
+    if bptr1 != bptr2 {
+        // For the same lock no filesystem is asked.
+        ctx.dos.set_io_err(0);
+    }
     let result = ctx
         .dos
         .same_lock(addr_from_bptr(bptr1), addr_from_bptr(bptr2));
@@ -1874,15 +2037,15 @@ fn change_mode_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
         CHANGE_FH => ctx.dos.not_a_file(object_addr),
         _ => None,
     };
-    let ok = error.is_none() && ctx.dos.change_mode(change_type, object_addr, newmode);
-    ctx.dos.set_io_err(match error {
-        Some(code) => code,
-        None if ok => 0,
-        None if change_type == CHANGE_LOCK => ERROR_INVALID_LOCK,
-        None => crate::dosfile::ERROR_OBJECT_WRONG_TYPE,
-    });
-    ctx.cpu
-        .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
+    let done = match error {
+        Some(code) => Err(code),
+        None => ctx.dos.change_mode(change_type, object_addr, newmode),
+    };
+    ctx.dos.set_io_err(done.err().unwrap_or(0));
+    ctx.cpu.set_data_register(
+        DataRegister(0),
+        if done.is_ok() { DOSTRUE } else { DOSFALSE },
+    );
     Ok(())
 }
 
@@ -1919,7 +2082,7 @@ fn make_link_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
 
 /// `ReadLink` (`D1` = `port` [`struct MsgPort*`], `D2` = `lock` `BPTR`,
 /// `D3` = path `CString*`, `D4` = buffer, `D5` = buffer size). `D0` =
-/// `DOSTRUE`/`DOSFALSE` (+`IoErr()` set on failure).
+/// the length of the path, with `IoErr()` [`ERROR_IS_SOFT_LINK`], or 0.
 ///
 /// `port` is read (so the real register convention is honored) but
 /// never used: real `ReadLink` is normally called by DOS itself, not a
@@ -1958,32 +2121,23 @@ fn read_link_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
         }
     };
 
-    // Same truncation convention as `get_current_dir_name_handler`:
-    // copy what fits, NUL-terminate either way, report
-    // `ERROR_LINE_TOO_LONG` on truncation (real `ReadLink` documents no
-    // specific code for this, so this reuses the sibling call's own
-    // choice rather than inventing a second convention).
-    if size <= 0 {
-        ctx.dos.set_io_err(crate::dospattern::ERROR_LINE_TOO_LONG);
-        ctx.cpu.set_data_register(DataRegister(0), DOSFALSE);
-        return Ok(());
-    }
-    let capacity = (size - 1) as usize;
-    let (copy_len, ok) = if target.len() > capacity {
-        (capacity, false)
-    } else {
-        (target.len(), true)
-    };
-    for (i, &b) in target[..copy_len].iter().enumerate() {
+    // As Kickstart 3.2 (`fixtures/doscalls`): the length with `IoErr()` "is a
+    // soft link", or 0 and as much as fits, without a NUL. 3.1 doesn't look at
+    // the size for that and writes past the buffer.
+    let room = size.max(0) as usize;
+    let fits = target.len() < room;
+    for (i, &b) in target.iter().take(room).enumerate() {
         ctx.mem.write_u8(buf.wrapping_add(i as u32), b);
     }
-    ctx.mem.write_u8(buf.wrapping_add(copy_len as u32), 0);
-
-    if !ok {
+    if fits {
+        ctx.mem.write_u8(buf.wrapping_add(target.len() as u32), 0);
+        ctx.dos.set_io_err(crate::dossteps::ERROR_IS_SOFT_LINK);
+        ctx.cpu
+            .set_data_register(DataRegister(0), target.len() as u32);
+    } else {
         ctx.dos.set_io_err(crate::dospattern::ERROR_LINE_TOO_LONG);
+        ctx.cpu.set_data_register(DataRegister(0), DOSFALSE);
     }
-    ctx.cpu
-        .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
     Ok(())
 }
 
@@ -2055,7 +2209,11 @@ fn name_from_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
         return Ok(());
     }
 
-    match ctx.dos.name_from_lock(addr) {
+    match ctx
+        .dos
+        .check_way_up(addr)
+        .and_then(|()| ctx.dos.name_from_lock(addr))
+    {
         Ok(path) if path.len() < cap => {
             write_c_string(ctx.mem, buf_addr, path.as_bytes());
             ctx.cpu.set_data_register(DataRegister(0), DOSTRUE);
@@ -2484,6 +2642,39 @@ mod tests {
         dos.unlock(&mut heap, 0); // shouldn't panic
     }
 
+    /// What a program does that keeps the last version as a backup while it
+    /// still reads it.
+    #[test]
+    fn what_is_renamed_is_held_under_its_new_name() {
+        let tmp = TempDir::new("rename-held");
+        fs::create_dir(tmp.path().join("d")).unwrap();
+        fs::write(tmp.path().join("d/f"), b"old").unwrap();
+        fs::write(tmp.path().join("d2"), b"beside it").unwrap();
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x4000);
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+        let mut lock = |dos: &mut DosState, name| {
+            addr_from_bptr(dos.lock(&mut heap, &mut mem, name, SHARED_LOCK).unwrap())
+        };
+        let file = lock(&mut dos, "SYS:d/f");
+        let beside = lock(&mut dos, "SYS:d2");
+        let dir = lock(&mut dos, "SYS:d");
+        dos.current_dir(dir).unwrap();
+
+        dos.rename("f", "f.bak").unwrap();
+        assert_eq!(dos.name_from_lock(file).unwrap(), "SYS:d/f.bak");
+        let new = dos.open(&mut heap, &mut mem, "f", MODE_NEWFILE);
+        assert!(new.is_ok(), "nothing has the old name: {new:?}");
+        assert_eq!(dos.delete_file("f.bak"), Err(ERROR_OBJECT_IN_USE));
+
+        // A directory takes what is in it along, and the current directory.
+        dos.rename("SYS:d", "SYS:e").unwrap();
+        assert_eq!(dos.name_from_lock(file).unwrap(), "SYS:e/f.bak");
+        assert_eq!(dos.name_from_lock(beside).unwrap(), "SYS:d2");
+        assert_eq!(dos.vfs.as_ref().unwrap().cwd(), "SYS:e");
+        assert!(dos.lock(&mut heap, &mut mem, "f.bak", SHARED_LOCK).is_ok());
+    }
+
     #[test]
     fn dup_lock_works() {
         let tmp = TempDir::new("duplock");
@@ -2492,7 +2683,7 @@ mod tests {
         let mut mem = FlatMemory::new(0x4000);
         let mut dos = DosState::new(Some(vfs_over(tmp.path())));
         let bptr = dos
-            .lock(&mut heap, &mut mem, "SYS:f.txt", EXCLUSIVE_LOCK)
+            .lock(&mut heap, &mut mem, "SYS:f.txt", SHARED_LOCK)
             .unwrap();
         let addr = addr_from_bptr(bptr);
         let dup_bptr = dos.dup_lock(&mut heap, &mut mem, addr).unwrap();
@@ -2629,6 +2820,8 @@ mod tests {
 
             dos.rename("SYS:f.txt", "SYS:g.txt").unwrap();
             assert!(sidecar.exists(), "{names:?}: rename leaves it where it was");
+            assert_eq!(dos.delete_file("SYS:g.txt"), Err(ERROR_OBJECT_IN_USE));
+            dos.unlock(&mut heap, addr_from_bptr(bptr));
             dos.delete_file("SYS:g.txt").unwrap();
             assert!(sidecar.exists(), "{names:?}: delete leaves it too");
         }
@@ -2695,7 +2888,7 @@ mod tests {
         crate::dosmeta::write_sidecar(
             &path,
             &crate::dosmeta::Meta {
-                prot: 0x11,
+                prot: 0x10,
                 date: (0, 0, 0),
                 comment: Some(b"note".to_vec()),
             },
@@ -3613,14 +3806,17 @@ mod tests {
             .unwrap();
         let addr = addr_from_bptr(bptr);
 
-        assert!(dos.change_mode(CHANGE_LOCK, addr, EXCLUSIVE_LOCK));
+        assert_eq!(dos.change_mode(CHANGE_LOCK, addr, EXCLUSIVE_LOCK), Ok(()));
         assert_eq!(dos.locks.get(&addr).unwrap().access, EXCLUSIVE_LOCK);
     }
 
     #[test]
     fn change_mode_on_an_unknown_lock_is_false() {
         let mut dos = DosState::new(None);
-        assert!(!dos.change_mode(CHANGE_LOCK, 0x1234, EXCLUSIVE_LOCK));
+        assert!(
+            dos.change_mode(CHANGE_LOCK, 0x1234, EXCLUSIVE_LOCK)
+                .is_err()
+        );
     }
 
     #[test]
@@ -3640,7 +3836,7 @@ mod tests {
             .unwrap();
         let fh_addr = addr_from_bptr(fh_bptr);
 
-        assert!(dos.change_mode(CHANGE_FH, fh_addr, SHARED_LOCK));
+        assert_eq!(dos.change_mode(CHANGE_FH, fh_addr, SHARED_LOCK), Ok(()));
     }
 
     #[test]
@@ -3664,7 +3860,7 @@ mod tests {
             (EXCLUSIVE_LOCK, false),
             (0, true),
         ] {
-            assert!(dos.change_mode(CHANGE_FH, fh, mode), "{mode}");
+            assert_eq!(dos.change_mode(CHANGE_FH, fh, mode), Ok(()), "{mode}");
             let lock = dos.lock(&mut heap, &mut mem, "SYS:f.txt", SHARED_LOCK);
             assert_eq!(lock.is_ok(), locks, "{mode}");
             if let Ok(lock) = lock {
@@ -3676,7 +3872,7 @@ mod tests {
     #[test]
     fn change_mode_on_an_unknown_filehandle_is_false() {
         let mut dos = DosState::new(None);
-        assert!(!dos.change_mode(CHANGE_FH, 0x1234, SHARED_LOCK));
+        assert!(dos.change_mode(CHANGE_FH, 0x1234, SHARED_LOCK).is_err());
     }
 
     #[test]
@@ -3691,7 +3887,7 @@ mod tests {
             .unwrap();
         let addr = addr_from_bptr(bptr);
 
-        assert!(!dos.change_mode(2, addr, EXCLUSIVE_LOCK));
+        assert!(dos.change_mode(2, addr, EXCLUSIVE_LOCK).is_err());
     }
 
     // --- MakeLink / ReadLink (issue #160) ---
@@ -3966,7 +4162,7 @@ mod tests {
     }
 
     #[test]
-    fn read_link_on_a_plain_file_is_object_wrong_type() {
+    fn read_link_on_a_plain_file_is_object_not_found() {
         let tmp = TempDir::new("readlink-notlink");
         fs::write(tmp.path().join("f.txt"), b"hi").unwrap();
         let mut heap = GuestHeap::new(0x1000, 0x4000);
@@ -3978,7 +4174,7 @@ mod tests {
         let err = dos
             .read_link(dir_addr, "f.txt")
             .expect_err("a plain file is not a symlink");
-        assert_eq!(err, ERROR_OBJECT_WRONG_TYPE);
+        assert_eq!(err, crate::dosfile::ERROR_OBJECT_NOT_FOUND);
     }
 
     #[test]
@@ -4771,15 +4967,24 @@ mod tests {
         let tmp = TempDir::new("e2e-createdir-samelock");
         let name = b"SYS:newdir\0";
 
-        // CreateDir(name) -> D0 = lock #1, saved in D3. Lock(name,
-        // SHARED_LOCK) -> D0 = lock #2 on the same (now-existing)
-        // directory, moved to D1. D3 -> D2. SameLock(D1, D2) -> D0.
+        // CreateDir(name) -> D0 = an exclusive lock, given up at once.
+        // Lock(name, SHARED_LOCK) twice, the first saved in D3 and the second
+        // moved to D1. D3 -> D2. SameLock(D1, D2) -> D0.
         let mut words = Vec::new();
         let name_idx = words.len();
         words.push(move_imm_to_d(1)); // D1 = name (patched)
         words.push(0);
         words.push(0);
-        push_jsr(&mut words, 6, -120); // CreateDir(a6): D0 = lock #1
+        push_jsr(&mut words, 6, -120); // CreateDir(a6)
+        words.push(0x2200); // move.l d0,d1
+        push_jsr(&mut words, 6, -90); // UnLock(a6)
+
+        let name_idx1 = words.len();
+        words.push(move_imm_to_d(1)); // D1 = name again (patched)
+        words.push(0);
+        words.push(0);
+        push_move_imm_to_d(&mut words, 2, SHARED_LOCK as u32); // D2 = access mode
+        push_jsr(&mut words, 6, -84); // Lock(a6): D0 = lock #1
         words.push(0x2600); // move.l d0,d3 (save lock #1)
 
         let name_idx2 = words.len();
@@ -4795,6 +5000,7 @@ mod tests {
 
         let name_addr = TRAP_TABLE_END + (words.len() as u32) * 2;
         patch_imm32(&mut words, name_idx, name_addr);
+        patch_imm32(&mut words, name_idx1, name_addr);
         patch_imm32(&mut words, name_idx2, name_addr);
 
         let mut rt = runtime_with_program_and_extra(&words, name_addr, name, Some(tmp.path()));
@@ -5006,7 +5212,7 @@ mod tests {
         let mut rt = runtime_with_program_and_extra(&words, dir_addr, &extra, Some(tmp.path()));
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
-        assert_eq!(code, DOSTRUE as i32);
+        assert_eq!(code, 12, "the length");
         let target = crate::guestmem::read_c_string(rt.memory(), buf_addr);
         assert_eq!(target, b"SYS:orig.txt", "the Amiga name, not the host path");
     }
@@ -5042,7 +5248,7 @@ mod tests {
         let mut rt = runtime_with_program_and_extra(&words, dir_addr, &extra, Some(tmp.path()));
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
-        assert_eq!(code, ERROR_OBJECT_WRONG_TYPE);
+        assert_eq!(code, crate::dosfile::ERROR_OBJECT_NOT_FOUND);
     }
 
     #[test]

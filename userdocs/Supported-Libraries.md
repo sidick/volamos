@@ -181,24 +181,39 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   On a host directory, `fib_DiskKey` is the host's inode number folded to
   32 bits, different for each file and directory as the header block is
   on FFS, so the `st_ino` a libc `stat()` returns tells files apart.
-  On a host volume, a file that is open with `MODE_NEWFILE`, or with
-  `OpenFromLock` on an exclusive lock, can't be locked, opened, deleted or
-  renamed, nor its protection bits, comment or date set: these fail with
-  `ERROR_OBJECT_IN_USE`, unless `ChangeMode` made the handle's lock shared.
-  This matches FFS on Kickstart 3.1 (tested under Copperline); on
-  `RAM:`, Kickstart 3.1 lets a program rename the file and set its protection
-  bits, comment and date.
+  Locks keep others off as on FFS on Kickstart 3.1 and 3.2, on a host directory
+  and on a disk image. An object with an exclusive lock on it, which includes the
+  lock `CreateDir` gives and a file open with `MODE_NEWFILE`, can't be locked,
+  opened, deleted or renamed, nor its protection bits, comment or date set: these
+  fail with `ERROR_OBJECT_IN_USE` (202), and so do `DupLock` and `NameFromLock`
+  of the lock itself. One with a shared lock on it or open in another mode can't
+  be deleted, locked exclusively or opened with `MODE_NEWFILE`. `ChangeMode`
+  changes a lock from one to the other. On a host directory, a program doesn't
+  see what the program that started it with `System()` has locked.
+- Protection bits: `DeleteFile` fails with 222 on an object that is protected
+  from deletion, `Write` with 223 on a file protected from writing, `Read` with
+  224 on one protected from reading, and `MODE_NEWFILE` with 223 or 222. As on
+  FFS, the file still opens in the other modes. On a host directory the bits are
+  those in the [sidecar](Volumes-and-Assigns.md#metadata-sidecars-no-sidecars),
+  and a file that is read-only on the host is protected from writing; there
+  `SetFileSize` fails on it too, which FFS allows.
   `ExAll` honours both `eac_MatchString` and `eac_MatchFunc`: a guest
   `struct Hook` is called for each entry once it is filled in (`A0` the hook,
   `A1` the `ExAllData`, `A2` a pointer to the `ED_*` type; `D0.W` the answer),
   on a host directory and on a disk-image volume alike, and may make library
   calls of its own.
-- Filesystem links and record locking: `MakeLink`/`ReadLink` (real host
+- Filesystem links: `MakeLink`/`ReadLink` (real host
   symlinks/hard links — see the Changelog's 0.11 entry for the scope
   this covers; `ReadLink` gives a target inside a volume as the Amiga name,
-  `SYS:orig.txt`, and one outside every volume as the host stored it), `LockRecord`/`LockRecords`/`UnLockRecord`/
-  `UnLockRecords` (always-succeeds stubs — this runtime models no real
-  concurrency).
+  `SYS:orig.txt`, and one outside every volume as the host stored it). As on
+  Kickstart 3.2, `ReadLink` returns the length of the path with `IoErr()` 233,
+  puts the target in the place of a link in the middle of the path, and with a
+  buffer too small returns 0 with 120.
+- Record locks: `LockRecord`, `LockRecords`, `UnLockRecord` and
+  `UnLockRecords` keep a list for the files on host directories and disk images.
+  A lock on bytes that another handle has locked fails with 241 at once, or with
+  242 after its timeout; unlocking what isn't locked fails with 240. Closing a
+  file gives up its locks (on FFS they stay until nothing has the file open).
 - File owners: `SetOwner` on a disk-image volume stores the user and group id,
   and `Examine`, `ExNext` and `ExAll` return them. A host directory has nowhere
   to keep one, so there the owner always reads as 0, `SetOwner` to 0 succeeds,
@@ -252,7 +267,7 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   variables, unless the tag list has `NP_CopyVars, FALSE`. Changes it
   makes to its copy don't reach the caller.
 - Date/time: `StrToDate`/`DateToStr`/`DateStamp`/`CompareDates`/`Delay`.
-- Process/CLI: `Cli`/`GetProgramName`/`SetProgramName`/`MaxCli`/
+- Process/CLI: `Cli`/`GetProgramName`/`SetProgramName`/`MaxCli`/`FindCliProc`/
   `GetArgStr`/`SetArgStr` (`pr_Arguments`, the same buffer startup
   code's `A0` points at)/`AllocDosObject`/`FreeDosObject`
   (`DOS_RDARGS`, `DOS_EXALLCONTROL`, `DOS_FIB`, and `DOS_FILEHANDLE` —
@@ -332,7 +347,11 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   through as written and the handler skips up to the first `:`. A port
   this runtime doesn't recognize still gets `ERROR_ACTION_NOT_KNOWN`
   rather than silent service.
-- Errors: `Fault`/`PrintFault` render the standard AmigaDOS message,
+- CLI numbers: the program is CLI 1, one that it starts with `System()` or
+  `Execute()` is CLI 2, and so on, and a process that `CreateNewProc` makes with
+  `NP_Cli` gets the next free number.
+- Errors: `Fault`/`PrintFault` render the message in the words of Kickstart 3.1
+  and 3.2 ("object not found"), and `Fault` returns the length as they count it,
   and `ErrorReport` always answers `DOSTRUE` — "cancel". There is no
   Intuition screen to put a Retry/Cancel requester on, and the autodoc
   makes cancel the documented answer when the requester can't be put

@@ -8,45 +8,18 @@ use std::process::Command;
 
 /// Where volamos differs: the call with the result there, and what it has here.
 const DIFFERENCES: &[(&str, &str)] = &[
-    // An exclusive lock doesn't keep others off.
-    ("Lock(\"dir\", SHARED_LOCK): no, IoErr 202", "yes, IoErr 0"),
-    (
-        "Lock(\"dir\", EXCLUSIVE_LOCK): no, IoErr 202",
-        "yes, IoErr 0",
-    ),
-    // FFS's own: -1 when it needs no block of the disk, and a bad mode is taken.
+    // FFS's own: -1 when it needs no block of the disk.
     ("Write(file, \"x\", 0): 0, IoErr -1", "0, IoErr 0"),
     ("Read(file, text, 4): 4, IoErr -1", "4, IoErr 0"),
     ("Read(file, text, 0): 0, IoErr -1", "0, IoErr 0"),
-    ("Seek(file, 0, 5): 2, IoErr 0", "-1, IoErr 219"),
     ("IsFileSystem(\"dir\"): -1, IoErr 1027", "-1, IoErr 0"),
-    // Record locks aren't kept, and `SetMode()` of a file does nothing.
-    ("SetMode(file, 0): 0, IoErr 209", "-1, IoErr 0"),
-    ("UnLockRecord(file, 0, 4): 0, IoErr 240", "-1, IoErr 0"),
     // The buffered calls don't tell when a buffer is filled.
     ("Flush(file): -1, IoErr 0", "-1, IoErr 77"),
     ("FGetC(file): 97, IoErr 0", "97, IoErr 77"),
-    ("UnGetC(file, -1): -1, IoErr 77", "1, IoErr 77"),
-    // Left behind by something inside a call that succeeded.
-    (
-        "GetDeviceProc(\"dir\", NULL): yes, IoErr 218",
-        "yes, IoErr 77",
-    ),
-    (
-        "ParsePattern(\"a#?\", pattern, 40): 1, IoErr 114",
-        "1, IoErr 77",
-    ),
-    (
-        "ParsePattern(\"a\", pattern, 40): 0, IoErr 114",
-        "0, IoErr 77",
-    ),
+    // The host has the path of what a link names, not what `MakeLink` was given.
     (
         "ReadLink(proc->dvp_Port, lock, \"soft\", text, 256): 4, IoErr 233",
-        "-1, IoErr 0",
-    ),
-    (
-        "ReadLink(proc->dvp_Port, lock, \"file\", text, 256): 0, IoErr 205",
-        "0, IoErr 212",
+        "16, IoErr 233",
     ),
     // There is no notification.
     ("StartNotify(&notify): -1, IoErr 0", "0, IoErr 209"),
@@ -56,11 +29,6 @@ const DIFFERENCES: &[(&str, &str)] = &[
         "FindDosEntry(list, \"SYS\", LDF_ASSIGNS): yes, IoErr 77",
         "no, IoErr 77",
     ),
-    ("Fault(205, NULL, text, 100): 17, IoErr 77", "16, IoErr 77"),
-    ("MaxCli() > 0: 1, IoErr 77", "0, IoErr 77"),
-    // The host lets a file be deleted that is protected from it, and then it's gone.
-    ("DeleteFile(\"file\"): 0, IoErr 222", "-1, IoErr 0"),
-    ("DeleteFile(\"file\"): -1, IoErr 0", "0, IoErr 205"),
 ];
 
 #[test]

@@ -104,6 +104,8 @@ static void dir(char *name)
     BPTR lock = CreateDir(name);
 
     if (lock) {
+        /* An exclusive lock is in the way of finding its name. */
+        ChangeMode(CHANGE_LOCK, lock, SHARED_LOCK);
         show_lock(lock);
         UnLock(lock);
     } else {

@@ -419,6 +419,9 @@ pub const PR_MSGPORT_OFFSET: u32 = TASK_STRUCT_SIZE;
 /// [`crate::dosfile::cli_handler`] (`dos.library`'s `Cli()`, which
 /// just returns this same field) for the guest-visible read path.
 pub const PR_CLI_OFFSET: u32 = 172;
+/// `pr_TaskNum`: the number of a CLI process, which `FindCliProc` takes; 0 for
+/// any other process.
+pub(crate) const PR_TASK_NUM_OFFSET: u32 = 140;
 /// `pr_CurrentDir`: `BPTR`, offset 152 (`pr_StackBase` 144 +
 /// `pr_Result2` 4 + 4 -- the field immediately before `pr_CIS`). The lock `CurrentDir`
 /// installed, `0` meaning the boot volume's root. Startup code and
@@ -1095,6 +1098,7 @@ pub fn create_current_task<M: AddressSpace>(
         mem.write_u8(cli_addr.wrapping_add(i), 0);
     }
     mem.write_u32(task + PR_CLI_OFFSET, bptr_from_addr(cli_addr));
+    mem.write_u32(task + PR_TASK_NUM_OFFSET, 1);
 
     // cli_CommandName: a real BSTR with the guest program's own name
     // (an empty BSTR if the caller didn't supply one -- see
@@ -1705,6 +1709,12 @@ pub(crate) fn spawn_process<C: Cpu>(
         ctx.mem
             .write_u32(cli + CLI_DEFAULT_STACK_OFFSET, stack_size / 4);
         ctx.mem.write_u32(task + PR_CLI_OFFSET, bptr_from_addr(cli));
+        let first = ctx.mem.read_u32(ctx.tasks.main() + PR_TASK_NUM_OFFSET);
+        let number = (first + 1..)
+            .find(|number| !ctx.dos.cli_processes.contains_key(number))
+            .unwrap_or(first);
+        ctx.dos.cli_processes.insert(number, task);
+        ctx.mem.write_u32(task + PR_TASK_NUM_OFFSET, number);
     }
     if spec.seglist != 0 {
         ctx.dos.process_seglists.insert(task, spec.seglist);
@@ -2053,6 +2063,8 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
         }
         let _ = ctx.heap.free(cli);
     }
+    ctx.dos.cli_processes.retain(|_, process| *process != task);
+    ctx.dos.record_waits.remove(&task);
     // `NP_FreeSeglist`: the seglist is the guest's, so it may already be
     // gone (`UnLoadSeg`'d by the caller, or shared with another child
     // that freed it) -- a guest bug to report, not a host invariant.

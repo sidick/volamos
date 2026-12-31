@@ -51,6 +51,7 @@ pub mod dosprintf;
 pub mod dosproc;
 mod dosprogpkt;
 pub mod dosprotect;
+pub mod dosrecord;
 pub mod dosresident;
 pub mod dosseg;
 pub mod dossetfiledate;

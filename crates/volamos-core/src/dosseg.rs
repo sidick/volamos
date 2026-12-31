@@ -2104,8 +2104,7 @@ fn strip_redirections(line: &[u8]) -> Result<Option<Redirected>, i32> {
 /// a note on stderr, since there is no console of its own for it.
 ///
 /// Not done: `Run` writes `[CLI 3]`, the new process's CLI number, to its own
-/// output when that isn't `NIL:` (seen in the caller's output file); this
-/// runtime numbers no CLIs (`MaxCli` is 0).
+/// output when that isn't `NIL:` (seen in the caller's output file).
 ///
 /// `caller_output` is `SYS_Output` or `Execute()`'s output. The result is that
 /// of `System()`; a redirection that can't be opened is an error.

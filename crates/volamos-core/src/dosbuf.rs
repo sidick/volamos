@@ -31,9 +31,9 @@
 //! only written to the guest's buffer when the call completes.
 //!
 //! The one piece of real, observable state this scope still requires is
-//! `UnGetC`'s one-byte pushback (`DosState::ungetc_buf`/`last_getc`):
-//! `FGetC` consults it before ever touching the host file, so a
-//! `FGetC`/`UnGetC`/`FGetC` sequence round-trips correctly.
+//! what `UnGetC` pushed back (`DosState::ungetc_buf`), which all buffered
+//! reads take before the host file, and the last bytes that were read
+//! (`last_getc`), which say how often it can: it goes back over one each time.
 //!
 //! The other is the command line `RunCommand` stuffs into the buffer of
 //! `Input()` (`crate::dosfile::DosState::input_buf`): buffered reads of
@@ -73,6 +73,37 @@ enum Byte {
 /// read_buffered_byte`] but blocking on an empty `PIPE:` instead of
 /// failing. `call` names the caller in a deadlock error.
 fn read_byte<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    addr: u32,
+    call: &str,
+) -> Result<Byte, DispatchError> {
+    let byte = match ctx.dos.ungetc_buf.get_mut(&addr).and_then(Vec::pop) {
+        Some(pushed) => Byte::Got(Some(pushed)),
+        None => read_new_byte(ctx, addr, call)?,
+    };
+    match byte {
+        Byte::Got(Some(byte)) => {
+            let history = ctx.dos.last_getc.entry(addr).or_default();
+            if history.len() == HISTORY {
+                history.pop_front();
+            }
+            history.push_back(byte);
+        }
+        // The buffer is empty now: there is nothing to go back to.
+        Byte::Got(None) => {
+            ctx.dos.last_getc.remove(&addr);
+        }
+        Byte::Failed(_) | Byte::Switched => {}
+    }
+    Ok(byte)
+}
+
+/// How many bytes `UnGetC` can go back over. Real ones are those still in the
+/// handle's buffer.
+const HISTORY: usize = 256;
+
+/// [`read_byte`] past what was pushed back.
+fn read_new_byte<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     addr: u32,
     call: &str,
@@ -130,9 +161,7 @@ pub(crate) fn read_line<C: Cpu>(
     Ok(Line::Got(line))
 }
 
-/// Core of `FGetC`: consults [`crate::dosfile::DosState::ungetc_buf`]
-/// first, otherwise reads one real byte. Records the result in
-/// `last_getc` either way, for a subsequent `UnGetC(fh, -1)`. `None`
+/// Core of `FGetC`. `None`
 /// means the read blocked and the task was switched away from: the
 /// caller returns at once, and the call runs again later (a pushed-back
 /// byte is never in that case: it needs no read, so it can't block).
@@ -141,24 +170,18 @@ fn fgetc<C: Cpu>(
     addr: u32,
     call: &str,
 ) -> Result<Option<i32>, DispatchError> {
-    let value = if let Some(pushed) = ctx.dos.ungetc_buf.remove(&addr) {
-        pushed
-    } else {
-        match read_byte(ctx, addr, call)? {
-            Byte::Got(Some(byte)) => i32::from(byte),
-            Byte::Got(None) => {
-                ctx.dos.set_io_err(0); // clean EOF, not an error
-                ENDSTREAMCH
-            }
-            Byte::Failed(code) => {
-                ctx.dos.set_io_err(code);
-                ENDSTREAMCH
-            }
-            Byte::Switched => return Ok(None),
+    Ok(Some(match read_byte(ctx, addr, call)? {
+        Byte::Got(Some(byte)) => i32::from(byte),
+        Byte::Got(None) => {
+            ctx.dos.set_io_err(0); // clean EOF, not an error
+            ENDSTREAMCH
         }
-    };
-    ctx.dos.last_getc.insert(addr, value);
-    Ok(Some(value))
+        Byte::Failed(code) => {
+            ctx.dos.set_io_err(code);
+            ENDSTREAMCH
+        }
+        Byte::Switched => return Ok(None),
+    }))
 }
 
 /// How a [`write_bytes`] ended.
@@ -232,26 +255,28 @@ fn fputc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
 }
 
 /// `UnGetC` (`D1` = `BPTR`, `D2` = character, or `-1` for "whatever was
-/// last read"). `D0` = non-zero on success, `0` if a byte was already
-/// pending (at most one pushback is supported between reads, matching
-/// the real function's own documented limit).
+/// last read"). Goes back over the last byte read and puts the character in its
+/// place, as often as bytes were read. `D0` = the character as given, or `0` if
+/// there is nothing to go back over: nothing was read yet, or the last read met
+/// the end of the file (measured on Kickstart 3.1 and 3.2, `fixtures/doscalls`).
 fn ungetc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let ch = ctx.cpu.data_register(DataRegister(2)) as i32;
     let addr = addr_from_bptr(bptr);
-
-    let ok = if ctx.dos.ungetc_buf.contains_key(&addr) {
-        false
-    } else {
-        let value = if ch == ENDSTREAMCH {
-            ctx.dos.last_getc.get(&addr).copied().unwrap_or(ENDSTREAMCH)
-        } else {
+    let last = ctx
+        .dos
+        .last_getc
+        .get_mut(&addr)
+        .and_then(|read| read.pop_back());
+    let result = match last {
+        Some(last) => {
+            let byte = if ch == ENDSTREAMCH { last } else { ch as u8 };
+            ctx.dos.ungetc_buf.entry(addr).or_default().push(byte);
             ch
-        };
-        ctx.dos.ungetc_buf.insert(addr, value);
-        true
+        }
+        None => 0,
     };
-    ctx.cpu.set_data_register(DataRegister(0), u32::from(ok));
+    ctx.cpu.set_data_register(DataRegister(0), result as u32);
     Ok(())
 }
 

@@ -189,6 +189,7 @@ pub(crate) mod err {
     pub const OBJECT_IN_USE: u32 = 202;
     pub const SEEK_ERROR: u32 = 219;
     pub const DELETE_PROTECTED: u32 = 222;
+    pub const READ_PROTECTED: u32 = 224;
     pub const OBJECT_EXISTS: u32 = 203;
     pub const OBJECT_NOT_FOUND: u32 = 205;
     pub const ACTION_NOT_KNOWN: u32 = 209;
@@ -357,8 +358,21 @@ impl std::error::Error for OpenError {}
 enum Handle {
     /// A lock's target: the header block of the directory or file it
     /// names. Never stored for lock 0 -- see this module's doc comment.
-    Lock(u64),
+    Lock(u64, Hold),
     File(OpenFile),
+}
+
+/// What a lock keeps others from. An open file is [`Hold::Exclusive`] or
+/// [`Hold::Shared`] too ([`OpenFile::exclusive`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// Exclusive locks, `MODE_NEWFILE` and `DeleteFile`.
+    Shared,
+    /// Everything that takes the object's name.
+    Exclusive,
+    /// Only `DeleteFile`: a copy of a lock that the runtime keeps, for the
+    /// current directory and `PROGDIR:`, where a real system has the one lock.
+    Runtime,
 }
 
 struct OpenFile {
@@ -371,6 +385,10 @@ struct OpenFile {
     /// `Volume::file_chain`.
     header_lba: u64,
     position: u64,
+    /// Opened with `MODE_NEWFILE` or from an exclusive lock.
+    exclusive: bool,
+    /// Its protection bits when it was opened.
+    protection: u32,
     /// The file's block chain, once a `Read` or `Seek` has walked it, so
     /// that reading a file in small pieces does not walk every extension
     /// block again for each one. Dropped from every handle on the file
@@ -637,7 +655,7 @@ impl FfsVolume {
     /// names on disk spell it (`a/b/c`; empty for the root). `None` for a
     /// handle that is not a lock.
     pub fn lock_path(&mut self, handle: u32) -> Option<Vec<u8>> {
-        let mut lba = self.resolve_lock(handle)?;
+        let mut lba = self.object_of(handle)?;
         let root = self.volume().root_lba();
         let mut parts: Vec<Vec<u8>> = Vec::new();
         while lba != root {
@@ -728,7 +746,7 @@ impl FfsVolume {
             return Some(self.volume().root_lba());
         }
         match self.handles.get(&handle) {
-            Some(Handle::Lock(lba)) => Some(*lba),
+            Some(Handle::Lock(lba, _)) => Some(*lba),
             _ => None,
         }
     }
@@ -737,8 +755,92 @@ impl FfsVolume {
     /// object, so a lock on it is never confused with `0`, which as an
     /// argument means "the root" and as a result means failure (or, for
     /// `ACTION_PARENT`, "no parent").
-    fn dup_lock(&mut self, lba: u64) -> u32 {
-        self.alloc_handle(Handle::Lock(lba))
+    fn new_lock(&mut self, lba: u64, hold: Hold) -> u32 {
+        self.alloc_handle(Handle::Lock(lba, hold))
+    }
+
+    /// A shared lock on `lba` as the answer to a packet, or
+    /// `ERROR_OBJECT_IN_USE`.
+    fn shared_lock(&mut self, lba: u64) -> (u32, u32) {
+        if self.held_exclusively(lba) {
+            return (DOSFALSE, err::OBJECT_IN_USE);
+        }
+        (self.new_lock(lba, Hold::Shared), 0)
+    }
+
+    /// A copy of a lock for the runtime itself (see [`Hold::Runtime`]).
+    pub(crate) fn runtime_lock(&mut self, handle: u32) -> Option<u32> {
+        let lba = self.resolve_lock(handle)?;
+        Some(self.new_lock(lba, Hold::Runtime))
+    }
+
+    /// A shared copy of a lock, even of an exclusive one.
+    pub(crate) fn copy_any_lock(&mut self, handle: u32) -> Option<u32> {
+        let lba = self.resolve_lock(handle)?;
+        Some(self.new_lock(lba, Hold::Shared))
+    }
+
+    /// Whether the object a lock is on and all directories above it can be
+    /// locked, as `NameFromLock` does to find the name.
+    pub(crate) fn way_up_is_free(&mut self, handle: u32) -> bool {
+        let Some(mut lba) = self.resolve_lock(handle) else {
+            return true;
+        };
+        loop {
+            if self.held_exclusively(lba) {
+                return false;
+            }
+            match self.parent_of(lba) {
+                Ok(parent) => lba = parent,
+                Err(_) => return true,
+            }
+        }
+    }
+
+    /// `ChangeMode`: makes a lock or an open file exclusive or shared.
+    pub(crate) fn change_mode(&mut self, handle: u32, exclusive: bool) -> Result<(), u32> {
+        let lba = self.object_of(handle).ok_or(err::OBJECT_NOT_FOUND)?;
+        if exclusive && self.held(lba, Some(handle)) {
+            return Err(err::OBJECT_IN_USE);
+        }
+        match self.handles.get_mut(&handle) {
+            Some(Handle::Lock(_, hold)) if exclusive => *hold = Hold::Exclusive,
+            Some(Handle::Lock(_, hold)) => *hold = Hold::Shared,
+            Some(Handle::File(f)) => f.exclusive = exclusive,
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// `OpenFromLock`: turns a lock into an open file, which is exclusive if
+    /// the lock was. The lock stays as it was if that fails.
+    pub(crate) fn open_from_lock(&mut self, lock: u32) -> Result<u32, u32> {
+        let Some(Handle::Lock(lba, hold)) = self.handles.get(&lock) else {
+            return Err(err::OBJECT_NOT_FOUND);
+        };
+        let (lba, exclusive) = (*lba, *hold == Hold::Exclusive);
+        if lba == self.volume().root_lba() {
+            return Err(err::OBJECT_WRONG_TYPE);
+        }
+        let entry = self
+            .volume()
+            .entry_at(lba)
+            .map_err(|e| map_read_error(&e))?;
+        if entry.kind != EntryKind::File {
+            return Err(err::OBJECT_WRONG_TYPE);
+        }
+        self.free_lock([lock, 0, 0, 0, 0, 0, 0]);
+        let (parent, name) = (u64::from(entry.parent), entry.name.clone());
+        let (_, file) = self.open_file(parent, name, &entry, exclusive);
+        Ok(file)
+    }
+
+    /// The header block of what `handle`, a lock or an open file, is on.
+    pub(crate) fn object_of(&mut self, handle: u32) -> Option<u64> {
+        match self.handles.get(&handle) {
+            Some(Handle::File(f)) => Some(f.header_lba),
+            _ => self.resolve_lock(handle),
+        }
     }
 
     /// Walks `path` from the directory `start` and returns the header block
@@ -869,13 +971,39 @@ impl FfsVolume {
         self.walk_at(dir, &path[colon..], depth)
     }
 
-    /// Whether a lock or an open file holds the object at `lba`: it is then
-    /// neither deleted nor renamed (`ERROR_OBJECT_IN_USE`).
+    /// Whether anything keeps the object at `lba` from being deleted.
     fn in_use(&self, lba: u64) -> bool {
         self.handles.values().any(|h| match h {
-            Handle::Lock(l) => *l == lba,
+            Handle::Lock(l, _) => *l == lba,
             Handle::File(f) => f.header_lba == lba,
         })
+    }
+
+    /// Whether a lock or an open file other than `except` holds the object at
+    /// `lba`: it can't be locked or opened exclusively then.
+    fn held(&self, lba: u64, except: Option<u32>) -> bool {
+        self.handles.iter().any(|(handle, h)| {
+            Some(*handle) != except
+                && match h {
+                    Handle::Lock(l, hold) => *l == lba && *hold != Hold::Runtime,
+                    Handle::File(f) => f.header_lba == lba,
+                }
+        })
+    }
+
+    /// Whether the object at `lba` is locked or open exclusively: nothing else
+    /// can take its name then.
+    fn held_exclusively(&self, lba: u64) -> bool {
+        self.handles.values().any(|h| match h {
+            Handle::Lock(l, hold) => *l == lba && *hold == Hold::Exclusive,
+            Handle::File(f) => f.header_lba == lba && f.exclusive,
+        })
+    }
+
+    /// How many locks and open files there are.
+    #[cfg(test)]
+    pub(crate) fn open_handles(&self) -> usize {
+        self.handles.len()
     }
 
     /// The directory above `lba`; the root has none.
@@ -1272,7 +1400,14 @@ impl FfsVolume {
             None => return (DOSFALSE, err::INVALID_COMPONENT_NAME),
         };
         match self.walk(dir_lba, &name) {
-            Ok(lba) => (self.dup_lock(lba), 0),
+            // EXCLUSIVE_LOCK; anything else is a shared one.
+            Ok(lba) if args[2] == u32::MAX => {
+                if self.held(lba, None) {
+                    return (DOSFALSE, err::OBJECT_IN_USE);
+                }
+                (self.new_lock(lba, Hold::Exclusive), 0)
+            }
+            Ok(lba) => self.shared_lock(lba),
             Err(code) => (DOSFALSE, code),
         }
     }
@@ -1283,7 +1418,7 @@ impl FfsVolume {
             return (DOSTRUE, 0);
         }
         match self.handles.get(&lock) {
-            Some(Handle::Lock(_)) => {
+            Some(Handle::Lock(..)) => {
                 self.handles.remove(&lock);
                 self.dir_snapshots.remove(&lock);
                 (DOSTRUE, 0)
@@ -1294,7 +1429,7 @@ impl FfsVolume {
 
     fn copy_dir(&mut self, args: [u32; 7]) -> (u32, u32) {
         match self.resolve_lock(args[0]) {
-            Some(lba) => (self.dup_lock(lba), 0),
+            Some(lba) => self.shared_lock(lba),
             None => (DOSFALSE, err::OBJECT_NOT_FOUND),
         }
     }
@@ -1308,7 +1443,7 @@ impl FfsVolume {
             return (0, 0);
         }
         match self.parent_of(lba) {
-            Ok(parent) => (self.dup_lock(parent), 0),
+            Ok(parent) => self.shared_lock(parent),
             Err(code) => (DOSFALSE, code),
         }
     }
@@ -1503,14 +1638,22 @@ impl FfsVolume {
             .map_err(|code| (DOSFALSE, code))
     }
 
-    /// Registers an open file on the header block `header_lba` and answers
+    /// Registers an open file on `entry` and answers
     /// the `FIND*` packet that asked for it.
-    fn open_file(&mut self, parent_lba: u64, name: Vec<u8>, header_lba: u64) -> (u32, u32) {
+    fn open_file(
+        &mut self,
+        parent_lba: u64,
+        name: Vec<u8>,
+        entry: &Entry,
+        exclusive: bool,
+    ) -> (u32, u32) {
         let h = self.alloc_handle(Handle::File(OpenFile {
             parent_lba,
             name,
-            header_lba,
+            header_lba: entry.lba,
             position: 0,
+            exclusive,
+            protection: entry.protection,
             chain: None,
         }));
         (DOSTRUE, h)
@@ -1518,12 +1661,15 @@ impl FfsVolume {
 
     /// Creates the empty file `leaf` in `parent_lba` and opens it; a
     /// read-only volume refuses with `ERROR_DISK_WRITE_PROTECTED`.
-    fn create_and_open(&mut self, parent_lba: u64, leaf: Vec<u8>) -> (u32, u32) {
+    fn create_and_open(&mut self, parent_lba: u64, leaf: Vec<u8>, exclusive: bool) -> (u32, u32) {
         let Some(mutator) = self.mutator_mut() else {
             return (DOSFALSE, err::WRITE_PROTECTED);
         };
         match mutator.create_file(parent_lba, &leaf, &Metadata::new().date(now()), &[]) {
-            Ok(lba) => self.open_file(parent_lba, leaf, lba),
+            Ok(lba) => match self.volume().entry_at(lba) {
+                Ok(entry) => self.open_file(parent_lba, leaf, &entry, exclusive),
+                Err(e) => (DOSFALSE, map_read_error(&e)),
+            },
             Err(e) => (DOSFALSE, map_mutate_error(&e)),
         }
     }
@@ -1539,7 +1685,10 @@ impl FfsVolume {
         };
         match self.lookup_followed(parent_lba, leaf) {
             Ok((parent_lba, leaf, Some(entry))) if entry.kind == EntryKind::File => {
-                self.open_file(parent_lba, leaf, entry.lba)
+                if self.held_exclusively(entry.lba) {
+                    return (DOSFALSE, err::OBJECT_IN_USE);
+                }
+                self.open_file(parent_lba, leaf, &entry, false)
             }
             Ok((_, _, Some(_))) => (DOSFALSE, err::OBJECT_WRONG_TYPE),
             Ok((_, _, None)) => (DOSFALSE, err::OBJECT_NOT_FOUND),
@@ -1561,20 +1710,23 @@ impl FfsVolume {
         };
         match existing {
             Some(entry) if entry.kind != EntryKind::File => (DOSFALSE, err::OBJECT_EXISTS),
+            // Truncating a file someone has open would leave their position
+            // beyond its end.
+            Some(entry) if self.held(entry.lba, None) => (DOSFALSE, err::OBJECT_IN_USE),
             Some(entry) if entry.protection & amiga_ffs::meta::FIBF_WRITE != 0 => {
                 (DOSFALSE, err::WRITE_PROTECTED_FILE)
             }
-            // Truncating a file someone has open would leave their position
-            // beyond its end.
-            Some(entry) if self.in_use(entry.lba) => (DOSFALSE, err::OBJECT_IN_USE),
+            Some(entry) if entry.protection & amiga_ffs::meta::FIBF_DELETE != 0 => {
+                (DOSFALSE, err::DELETE_PROTECTED)
+            }
             Some(entry) => {
                 let mutator = self.mutator_mut().expect("writable checked above");
                 match mutator.truncate(parent_lba, &leaf, 0) {
-                    Ok(()) => self.open_file(parent_lba, leaf, entry.lba),
+                    Ok(()) => self.open_file(parent_lba, leaf, &entry, true),
                     Err(e) => (DOSFALSE, map_mutate_error(&e)),
                 }
             }
-            None => self.create_and_open(parent_lba, leaf),
+            None => self.create_and_open(parent_lba, leaf, true),
         }
     }
 
@@ -1598,12 +1750,10 @@ impl FfsVolume {
         };
         match existing {
             Some(entry) if entry.kind != EntryKind::File => (DOSFALSE, err::OBJECT_WRONG_TYPE),
-            Some(entry) if !self.writable => self.open_file(parent_lba, leaf, entry.lba),
-            Some(entry) if entry.protection & amiga_ffs::meta::FIBF_WRITE != 0 => {
-                (DOSFALSE, err::WRITE_PROTECTED_FILE)
-            }
-            Some(entry) => self.open_file(parent_lba, leaf, entry.lba),
-            None => self.create_and_open(parent_lba, leaf),
+            Some(entry) if self.held_exclusively(entry.lba) => (DOSFALSE, err::OBJECT_IN_USE),
+            // Of a write-protected file only the `Write` fails.
+            Some(entry) => self.open_file(parent_lba, leaf, &entry, false),
+            None => self.create_and_open(parent_lba, leaf, false),
         }
     }
 
@@ -1654,6 +1804,9 @@ impl FfsVolume {
 
     fn read_action(&mut self, args: [u32; 7], mem: &mut dyn GuestMemory) -> (u32, u32) {
         let pos = match self.handles.get(&args[0]) {
+            Some(Handle::File(f)) if f.protection & amiga_ffs::meta::FIBF_READ != 0 => {
+                return (READ_WRITE_ERROR, err::READ_PROTECTED);
+            }
             Some(Handle::File(f)) => f.position,
             // Not `DOSFALSE`, which as a count is a clean end of file.
             _ => return (READ_WRITE_ERROR, err::OBJECT_NOT_FOUND),
@@ -1687,6 +1840,11 @@ impl FfsVolume {
         if !self.writable {
             return (READ_WRITE_ERROR, err::WRITE_PROTECTED);
         }
+        if let Some(Handle::File(f)) = self.handles.get(&args[0])
+            && f.protection & amiga_ffs::meta::FIBF_WRITE != 0
+        {
+            return (READ_WRITE_ERROR, err::WRITE_PROTECTED_FILE);
+        }
         let data = match mem.read_bytes(args[1], args[2]) {
             Some(b) => b,
             None => return (READ_WRITE_ERROR, err::BAD_NUMBER),
@@ -1719,13 +1877,7 @@ impl FfsVolume {
             Err(code) => return (READ_WRITE_ERROR, code),
         };
         let offset = args[1] as i32 as i64;
-        let mode = args[2] as i32;
-        let base: i64 = match mode {
-            -1 => 0,             // OFFSET_BEGINNING
-            0 => old_pos as i64, // OFFSET_CURRENT
-            1 => size,           // OFFSET_END
-            _ => return (READ_WRITE_ERROR, err::BAD_NUMBER),
-        };
+        let base = crate::dosfile::offset_base(args[2] as i32, old_pos as i64, size);
         let new_pos = base + offset;
         // A position outside the file is an error, as in dos.library's Seek.
         if !(0..=size).contains(&new_pos) {
@@ -1751,14 +1903,10 @@ impl FfsVolume {
             Err(code) => return (READ_WRITE_ERROR, code),
         };
         let offset = args[1] as i32 as i64;
-        let mode = args[2] as i32;
-        let base: i64 = match mode {
-            -1 => 0,
-            0 => pos as i64,
-            1 => size,
-            _ => return (READ_WRITE_ERROR, err::BAD_NUMBER),
+        let base = crate::dosfile::offset_base(args[2] as i32, pos as i64, size);
+        let Ok(new_size) = u64::try_from(base + offset) else {
+            return (READ_WRITE_ERROR, err::SEEK_ERROR);
         };
-        let new_size = (base + offset).max(0) as u64;
         self.forget_chains(header_lba);
         let mutator = self.mutator_mut().expect("writable checked above");
         match mutator.truncate(parent_lba, &name, new_size) {
@@ -1791,7 +1939,7 @@ impl FfsVolume {
         };
         let mutator = self.mutator_mut().expect("writable checked above");
         match mutator.create_dir(parent_lba, &leaf, &Metadata::new().date(now())) {
-            Ok(lba) => (self.alloc_handle(Handle::Lock(lba)), 0),
+            Ok(lba) => (self.new_lock(lba, Hold::Exclusive), 0),
             Err(e) => (0, map_mutate_error(&e)),
         }
     }
@@ -1833,6 +1981,52 @@ impl FfsVolume {
         }
     }
 
+    /// `path` with the first soft link in it replaced by what that holds, as
+    /// `ACTION_READ_LINK` answers: a relative one goes in its place, and an
+    /// absolute one also replaces what is before it (the AmigaDOS Manual,
+    /// "Resolving a Soft Link"; `fixtures/doscalls` has one in the middle).
+    fn path_past_link(&mut self, start: u64, path: &[u8]) -> Result<Vec<u8>, u32> {
+        let path = path.strip_suffix(b"/").unwrap_or(path);
+        let colon = path.iter().position(|&c| c == b':').map_or(0, |at| at + 1);
+        let mut here = if colon > 0 {
+            self.volume().root_lba()
+        } else {
+            start
+        };
+        let mut at = colon;
+        for part in path[colon..].split(|&c| c == b'/') {
+            let end = at + part.len();
+            let entry = if part.is_empty() {
+                None
+            } else {
+                let found = self.volume().lookup(here, part);
+                let found = found.map_err(|e| map_read_error(&e))?;
+                Some(found.ok_or(err::OBJECT_NOT_FOUND)?)
+            };
+            match entry {
+                None => here = self.parent_of(here)?,
+                Some(link) if link.kind == EntryKind::SoftLink => {
+                    let target = self.volume().read_softlink(link.lba);
+                    let target = target.map_err(|e| map_read_error(&e))?;
+                    let mut out = if target.starts_with(b":") {
+                        self.mount_name.clone().into_bytes()
+                    } else if target.contains(&b':') {
+                        Vec::new()
+                    } else {
+                        path[..at].to_vec()
+                    };
+                    out.extend_from_slice(&target);
+                    out.extend_from_slice(&path[end..]);
+                    return Ok(out);
+                }
+                Some(_) if end == path.len() => break,
+                Some(_) => here = self.walk(here, part)?,
+            }
+            at = end + 1;
+        }
+        Err(err::OBJECT_NOT_FOUND)
+    }
+
     /// `ACTION_READ_LINK`: the path a soft link stores, as it is, into the
     /// guest's buffer (NUL-terminated).
     fn read_link(&mut self, args: [u32; 7], mem: &mut dyn GuestMemory) -> (u32, u32) {
@@ -1845,21 +2039,9 @@ impl FfsVolume {
         let Some(path) = read_cstr(mem, args[1]) else {
             return (FAILED, err::BAD_NUMBER);
         };
-        let (parent, leaf) = match self.split_parent(dir_lba, &path) {
-            Ok(p) => p,
+        let target = match self.path_past_link(dir_lba, &path) {
+            Ok(target) => target,
             Err(code) => return (FAILED, code),
-        };
-        let entry = match self.volume().lookup(parent, &leaf) {
-            Ok(Some(e)) => e,
-            Ok(None) => return (FAILED, err::OBJECT_NOT_FOUND),
-            Err(e) => return (FAILED, map_read_error(&e)),
-        };
-        if entry.kind != EntryKind::SoftLink {
-            return (FAILED, err::OBJECT_WRONG_TYPE);
-        }
-        let target = match self.volume().read_softlink(entry.lba) {
-            Ok(t) => t,
-            Err(e) => return (FAILED, map_read_error(&e)),
         };
         let size = args[3] as usize;
         if target.len() + 1 > size {
@@ -1891,6 +2073,14 @@ impl FfsVolume {
         };
         match self.volume().lookup(parent_lba, &leaf) {
             Ok(Some(entry)) => {
+                // In this order, as FFS (`fixtures/doscalls`).
+                if entry.kind == EntryKind::Directory {
+                    match self.volume().read_dir(entry.lba) {
+                        Ok(inside) if inside.is_empty() => {}
+                        Ok(_) => return (DOSFALSE, err::DIRECTORY_NOT_EMPTY),
+                        Err(e) => return (DOSFALSE, map_read_error(&e)),
+                    }
+                }
                 if self.in_use(entry.lba) {
                     return (DOSFALSE, err::OBJECT_IN_USE);
                 }
@@ -1936,16 +2126,27 @@ impl FfsVolume {
             Ok(p) => p,
             Err(code) => return (DOSFALSE, code),
         };
-        match self.volume().lookup(src_parent, &src_leaf) {
-            Ok(Some(entry)) if self.in_use(entry.lba) => {
+        let moved = match self.volume().lookup(src_parent, &src_leaf) {
+            Ok(Some(entry)) if self.held_exclusively(entry.lba) => {
                 return (DOSFALSE, err::OBJECT_IN_USE);
             }
-            Ok(_) => {}
+            Ok(entry) => entry.map(|e| e.lba),
             Err(e) => return (DOSFALSE, map_read_error(&e)),
-        }
+        };
         let mutator = self.mutator_mut().expect("writable checked above");
         match mutator.rename(src_parent, &src_leaf, dst_parent, &dst_leaf) {
-            Ok(()) => (DOSTRUE, 0),
+            Ok(()) => {
+                // A file that is open is written by its name.
+                for handle in self.handles.values_mut() {
+                    if let Handle::File(f) = handle
+                        && Some(f.header_lba) == moved
+                    {
+                        f.parent_lba = dst_parent;
+                        f.name = dst_leaf.clone();
+                    }
+                }
+                (DOSTRUE, 0)
+            }
             Err(e) => (DOSFALSE, map_mutate_error(&e)),
         }
     }
@@ -1971,7 +2172,11 @@ impl FfsVolume {
                 .lookup(parent, &leaf)
                 .map_err(|e| map_read_error(&e))?
         };
-        entry.map(|e| e.lba).ok_or(err::OBJECT_NOT_FOUND)
+        let lba = entry.map(|e| e.lba).ok_or(err::OBJECT_NOT_FOUND)?;
+        if self.held_exclusively(lba) {
+            return Err(err::OBJECT_IN_USE);
+        }
+        Ok(lba)
     }
 
     fn set_protect(&mut self, args: [u32; 7], mem: &mut dyn GuestMemory) -> (u32, u32) {
@@ -2789,11 +2994,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_object_held_by_a_lock_or_an_open_file_is_not_deleted_or_renamed() {
+    fn an_object_held_by_a_lock_or_an_open_file_is_not_deleted_and_an_open_file_can_be_renamed() {
         let mut vol = open_rw();
         let mut mem = ram();
         let (lock, res2) = locate(&mut vol, &mut mem, 0, b"sub");
         assert_eq!(res2, 0);
+        assert_eq!(
+            delete(&mut vol, &mut mem, b"sub"),
+            (DOSFALSE, err::DIRECTORY_NOT_EMPTY),
+            "that comes first"
+        );
+        assert_eq!(delete(&mut vol, &mut mem, b"sub/nested.txt"), (DOSTRUE, 0));
         assert_eq!(
             delete(&mut vol, &mut mem, b"sub"),
             (DOSFALSE, err::OBJECT_IN_USE)
@@ -2810,11 +3021,18 @@ pub(crate) mod tests {
         let dst = put_bstr(&mut mem, 0x2100, b"moved.txt");
         assert_eq!(
             vol.execute(action::RENAME_OBJECT, args4(0, src, 0, dst), &mut mem),
-            (DOSFALSE, err::OBJECT_IN_USE),
-            "a rename would leave the handle writing to the wrong name"
+            (DOSTRUE, 0)
+        );
+        // What the handle writes goes to the file under its new name.
+        mem.0[0x6000] = b'J';
+        assert_eq!(
+            vol.execute(action::WRITE, args3(handle, 0x6000, 1), &mut mem),
+            (1, 0)
         );
         vol.execute(action::END, args1(handle), &mut mem);
-        assert_eq!(delete(&mut vol, &mut mem, b"readme.txt"), (DOSTRUE, 0));
+        let written = contents(&mut vol, &mut mem, b"moved.txt").unwrap();
+        assert_eq!(written, b"Jello, pktvol");
+        assert_eq!(delete(&mut vol, &mut mem, b"moved.txt"), (DOSTRUE, 0));
     }
 
     #[test]
@@ -2835,7 +3053,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_write_protected_file_is_not_opened_for_output() {
+    fn a_write_protected_file_is_opened_but_not_written() {
         let mut vol = open_rw();
         let mut mem = ram();
         let name = put_bstr(&mut mem, 0x2000, b"readme.txt");
@@ -2845,14 +3063,20 @@ pub(crate) mod tests {
             &mut mem,
         );
         let bptr = put_bstr(&mut mem, 0x2400, b"readme.txt");
-        for which in [action::FINDOUTPUT, action::FINDUPDATE] {
+        assert_eq!(
+            vol.execute(action::FINDOUTPUT, args3(0, 0, bptr), &mut mem),
+            (DOSFALSE, err::WRITE_PROTECTED_FILE)
+        );
+        for which in [action::FINDINPUT, action::FINDUPDATE] {
+            let (ok, file) = vol.execute(which, args3(0, 0, bptr), &mut mem);
+            assert_eq!(ok, DOSTRUE);
             assert_eq!(
-                vol.execute(which, args3(0, 0, bptr), &mut mem),
-                (DOSFALSE, err::WRITE_PROTECTED_FILE)
+                vol.execute(action::WRITE, args3(file, 0x6000, 1), &mut mem),
+                (READ_WRITE_ERROR, err::WRITE_PROTECTED_FILE)
             );
+            let (read, _) = vol.execute(action::READ, args3(file, 0x6000, 5), &mut mem);
+            assert_eq!(read, 5);
         }
-        // Reading it is not affected.
-        assert_eq!(open_input(&mut vol, &mut mem, b"readme.txt").0, DOSTRUE);
     }
 
     #[test]
@@ -3493,7 +3717,7 @@ pub(crate) mod tests {
         // A file isn't a link.
         let f = put_cstr(&mut mem, 0x2500, b"readme.txt");
         let (r1, r2) = vol.execute(action::READ_LINK, [0, f, 0x6000, 64, 0, 0, 0], &mut mem);
-        assert_eq!((r1, r2), (0xFFFF_FFFF, err::OBJECT_WRONG_TYPE));
+        assert_eq!((r1, r2), (0xFFFF_FFFF, err::OBJECT_NOT_FOUND));
     }
 
     #[test]
