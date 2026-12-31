@@ -92,6 +92,9 @@ pub(crate) struct Handlers {
     /// The file handles `Open()` made for files of handlers
     /// ([`crate::dosfilepkt`]).
     pub(crate) files: std::collections::BTreeSet<u32>,
+    /// Where the old name of a `Rename()` is, by the task whose call waits for
+    /// the handler of the new one.
+    pub(crate) renames: BTreeMap<u32, Option<crate::dosfilepkt::Place>>,
     /// The devices of `-D ...,handler=`.
     mounted: Vec<String>,
     /// Those not started yet ([`start_mounted`]).
@@ -123,6 +126,7 @@ impl Handlers {
 
     /// Forgets the start `task` was in, which has ended.
     pub(crate) fn abandon(&mut self, tasks: &mut crate::taskswitch::TaskScheduler, task: u32) {
+        self.renames.remove(&task);
         if let Some(start) = self.starts.remove(&task) {
             tasks.wake_pipe(start.wait_id);
         }
@@ -192,8 +196,12 @@ pub(crate) fn device_proc<C: Cpu>(
     };
     let name = crate::guestmem::guest_name(&path[..colon]);
     let entry = crate::dosdevlist::entry_for_path(ctx.mem, ctx.dos, &name);
-    // The start going on may be for another name of the same call (Rename()).
-    if let Some(start) = start.filter(|start| entry.is_none_or(|entry| entry == start.entry)) {
+    // The start this task is waiting for. The name may be a volume's by now, that
+    // the handler has added, so it is the path that tells.
+    if let Some(start) = start.filter(|start| {
+        entry.is_none_or(|entry| entry == start.entry)
+            || read_bstr(ctx.mem, start.path) == path[..path.len().min(255)]
+    }) {
         return finish_start(ctx, start, what).map(Some);
     }
     let Some(entry) = entry else {
@@ -337,7 +345,8 @@ fn finish_start<C: Cpu>(
         Outcome::Switched => return Ok(Outcome::Switched),
         Outcome::Done(reply) => reply,
     };
-    ctx.dos.handlers.abandon(ctx.tasks, ctx.current_task);
+    ctx.dos.handlers.starts.remove(&ctx.current_task);
+    ctx.tasks.wake_pipe(start.wait_id);
     let _ = ctx.heap.free(start.path);
     let reply = match reply {
         Ok(reply) => reply,

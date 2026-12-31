@@ -266,6 +266,8 @@ static void serve(void)
             /* fall through */
         case ACTION_FH_FROM_LOCK:
             ((struct FileHandle *)BADDR(p->dp_Arg1))->fh_Arg1 = ++file_count;
+            if (p->dp_Type != ACTION_FH_FROM_LOCK && has(p->dp_Arg3, "nil"))
+                ((struct FileHandle *)BADDR(p->dp_Arg1))->fh_Type = NULL;
             break;
         case ACTION_READ:
             res1 = p->dp_Arg3 > 5 ? 5 : p->dp_Arg3;
@@ -326,6 +328,7 @@ static LONG show(const char *call, LONG result, LONG err, LONG as)
     printf(", IoErr %ld\n", err);
     for (i = 0; i < count; i++)
         printf("  %s\n", entries[i].text);
+    fflush(stdout);
     count = 0;
     return result;
 }
@@ -504,6 +507,31 @@ int main(void)
         Delay(1);
     Delay(5);
     show("a process with a directory and Output() of its own", child_done, 0, 0);
+
+    /* One assign in place of another. */
+    a = Lock("HTDEV:three", SHARED_LOCK);
+    b = Lock("HTDEV:four", SHARED_LOCK);
+    count = 0;
+    DO(AssignLock("HtAs", a), 0);
+    DO(AssignLock("HtAs", b), 0);
+    DO(DeleteFile("HTAS:x"), 0);
+    DO(AssignLock("HtAs", 0), 0);
+
+    /* A handler that makes the handle one on NIL:. */
+    f = DO(Open("HTDEV:nil", MODE_NEWFILE), 'p');
+    DO(Write(f, buf, 7), 0);
+    DO(Read(f, buf, 7), 0);
+    /* Not closed: that crashes Kickstart 3.1 and 3.2. */
+
+    /* A process there is no memory for. */
+    a = Lock("HTDEV:five", SHARED_LOCK);
+    old = CurrentDir(a);
+    count = 0;
+    DO(CreateNewProcTags(NP_Entry, (ULONG)child, NP_StackSize, 0x20000000, TAG_DONE), 0);
+    Delay(5);
+    show("later", 0, 0, 0);
+    CurrentDir(old);
+    UnLock(a);
     UnLock(host);
 
     RemDosEntry(dev);

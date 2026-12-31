@@ -183,6 +183,19 @@ a process with a directory and Output() of its own: 19, IoErr 0
   LOCATE_OBJECT lock19 'child' -2
   FREE_LOCK lock19
   END file8
+AssignLock("HtAs", a): -1, IoErr 77
+AssignLock("HtAs", b): -1, IoErr 77
+  FREE_LOCK lock23
+DeleteFile("HTAS:x"): -1, IoErr 0
+  DELETE_OBJECT lock24 'HTAS:x'
+AssignLock("HtAs", 0): -1, IoErr 77
+  FREE_LOCK lock24
+Open("HTDEV:nil", MODE_NEWFILE): yes, IoErr 0
+  FINDOUTPUT handle, port set, nolock 'HTDEV:nil'
+Write(f, buf, 7): 7, IoErr 77
+Read(f, buf, 7): 0, IoErr 77
+CreateNewProcTags(NP_Entry, (ULONG)child, NP_StackSize, 0x20000000, TAG_DONE): 0, IoErr 103
+later: 0, IoErr 0
 "#;
 
 fn packetcalls(options: &[&str]) {

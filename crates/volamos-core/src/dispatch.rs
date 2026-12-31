@@ -3572,6 +3572,9 @@ pub struct Runtime<C: Cpu> {
     /// the longword the prologue stores `OpenLibrary`'s result in, or `0`
     /// when no CPU library was asked for.
     cpu_library_cell: u32,
+    /// Where the program starts, while the handlers that go before it do
+    /// ([`Runtime::start_mounted_handlers`]).
+    start_at: Option<u32>,
     /// The name [`Runtime::prepare_cpu_library`] opens the CPU library by,
     /// which is how its segments are found again
     /// ([`Runtime::exempt_cpu_library_from_sanitizer`]).
@@ -4609,6 +4612,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             wb_message: 0,
             shell_packet: 0,
             cpu_library_cell: 0,
+            start_at: None,
             cpu_library_name: None,
         }
     }
@@ -6986,7 +6990,12 @@ impl<C: Cpu + 'static> Runtime<C> {
         out: &mut dyn Write,
         mut trace: Option<&mut dyn FnMut(&TraceEvent)>,
     ) -> Result<i32, RuntimeError> {
-        self.start_mounted_handlers(out, &mut trace)?;
+        if let Some(stop) = self.start_mounted_handlers(out, &mut trace, None)? {
+            return Err(RuntimeError::UnexpectedStop {
+                reason: format!("the CPU reported a debugger's stop ({stop:?}) to a run with none"),
+                pc: self.cpu.pc(),
+            });
+        }
         match self.run_until_stop(out, trace, None)? {
             DebugStop::Exited(code) => Ok(code),
             stop => Err(RuntimeError::UnexpectedStop {
@@ -7017,7 +7026,9 @@ impl<C: Cpu + 'static> Runtime<C> {
         mut trace: Option<&mut dyn FnMut(&TraceEvent)>,
         limits: &mut DebugLimits<'_>,
     ) -> Result<DebugStop, RuntimeError> {
-        self.start_mounted_handlers(out, &mut trace)?;
+        if let Some(stop) = self.start_mounted_handlers(out, &mut trace, Some(limits))? {
+            return Ok(stop);
+        }
         self.run_until_stop(out, trace, Some(limits))
     }
 
@@ -7028,22 +7039,45 @@ impl<C: Cpu + 'static> Runtime<C> {
     ///
     /// The main task does it, at [`START_STUB_ADDR`], where it waits as in any
     /// call; the program counter is then put back.
+    ///
+    /// `limits` hold here too, so a debugger can stop in a handler's startup:
+    /// that stop is returned, and the next call goes on from it. Only a single
+    /// step from the program's first instruction is one of the program, not of
+    /// the handler that starts before it.
     fn start_mounted_handlers(
         &mut self,
         out: &mut dyn Write,
         trace: &mut Option<&mut dyn FnMut(&TraceEvent)>,
-    ) -> Result<(), RuntimeError> {
-        if !self.dos.handlers.has_any_to_start() {
-            return Ok(());
+        mut limits: Option<&mut DebugLimits<'_>>,
+    ) -> Result<Option<DebugStop>, RuntimeError> {
+        let mut step = false;
+        if self.start_at.is_none() {
+            if !self.dos.handlers.has_any_to_start() {
+                return Ok(None);
+            }
+            self.start_at = Some(self.cpu.pc());
+            self.cpu.set_pc(START_STUB_ADDR);
+            if let Some(limits) = limits.as_deref_mut()
+                && limits.budget == 1
+            {
+                limits.budget = u64::MAX;
+                step = true;
+            }
         }
-        let pc = self.cpu.pc();
-        self.cpu.set_pc(START_STUB_ADDR);
         let trace = trace
             .as_mut()
             .map(|trace| &mut **trace as &mut dyn FnMut(&TraceEvent));
-        self.run_until_stop(out, trace, None)?;
-        self.cpu.set_pc(pc);
-        Ok(())
+        let stop = self.run_until_stop(out, trace, limits.as_deref_mut())?;
+        if step && let Some(limits) = limits {
+            limits.budget = 1;
+        }
+        if !matches!(stop, DebugStop::Breakpoint { pc } if pc == START_STUB_ADDR) {
+            return Ok(Some(stop));
+        }
+        if let Some(pc) = self.start_at.take() {
+            self.cpu.set_pc(pc);
+        }
+        Ok(None)
     }
 
     /// When the running task has to be stopped, if at all, to see whether

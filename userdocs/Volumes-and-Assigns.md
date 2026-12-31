@@ -142,7 +142,9 @@ itself (`MakeDosEntry`, `AddDosEntry`).
   waits up to 10 seconds in all (less if nothing more can happen). One that doesn't answer is reported on stderr.
   A run that ends in an error, with Ctrl-C or at a limit doesn't do this.
 - A program started with `System()` or `Execute()` does not see its parent's
-  handlers.
+  handlers. One that runs beside the caller (`SYS_Asynch`, `Run`, or a command
+  line with redirections) does, but not with a current directory on a handler's
+  volume: a relative name is not found there.
 
 ## Names with accents
 

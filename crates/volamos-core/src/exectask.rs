@@ -1423,11 +1423,15 @@ fn create_new_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
 
     // A copy of the caller's current directory by default, which a handler has
     // to be asked for if it is one of its own.
+    let mut inherited = None;
     let current_dir = match tag_data(ctx.mem, tags, NP_CURRENTDIR) {
         Some(lock) => Some(lock),
-        None => match crate::dosfilepkt::inherited_dir(ctx, "CreateNewProc")? {
+        None => match crate::dosfilepkt::inherited_dir(ctx, "CreateNewProc", stack_size)? {
             crate::dospipe::Outcome::Switched => return Ok(()),
-            crate::dospipe::Outcome::Done(lock) => lock.unwrap_or(None),
+            crate::dospipe::Outcome::Done(lock) => {
+                inherited = lock.unwrap_or(None);
+                inherited
+            }
         },
     };
 
@@ -1452,6 +1456,13 @@ fn create_new_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
         seglist: seglist_to_free,
     };
     let task = spawn_process(ctx, spec).unwrap_or(0);
+    if task == 0 {
+        if let Some(lock) = inherited {
+            crate::dosfilepkt::unlock_later(ctx, lock);
+        }
+        // Measured on Kickstart 3.1 and 3.2 with a stack there is no room for.
+        ctx.dos.set_io_err(crate::dosfile::ERROR_NO_FREE_STORE);
+    }
     // `spawn_process` gave the child its CLI, for the name `cli_command_name`
     // carries: there is one whenever there is a child.
     let child_cli = (task != 0)

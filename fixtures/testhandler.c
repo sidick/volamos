@@ -139,6 +139,11 @@ void handler(ULONG a0, ULONG d0, ULONG d1)
             return;
         }
         node->dn_Task = port;
+        if (env->de_DosType == 0x53414D45) { /* "SAME": a volume with the device's name */
+            struct DosList *v = MakeDosEntry((STRPTR)BADDR(node->dn_Name) + 1, DLT_VOLUME);
+            v->dol_Task = port;
+            AddDosEntry(v);
+        }
     }
     ReplyPkt(pkt, DOSTRUE, 0);
 

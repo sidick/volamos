@@ -109,7 +109,8 @@ enum Answer {
 }
 
 /// Where a name is ([`place`]).
-struct Place {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Place {
     port: u32,
     /// The lock it is relative to, a BPTR.
     lock: u32,
@@ -329,10 +330,23 @@ pub(crate) fn rename<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
     let mut args = [0; 7];
     if !in_flight(ctx) {
         let mut places = [None, None];
-        for (name, at) in [&old, &new].into_iter().zip(&mut places) {
-            *at = match place(ctx, name, "Rename")? {
+        // The old name's is kept while the new one's handler starts: asking for
+        // it again would start another if the handler leaves `dol_Task` alone.
+        let task = ctx.current_task;
+        let known = ctx.dos.handlers.renames.remove(&task);
+        for (i, name) in [&old, &new].into_iter().enumerate() {
+            if let (0, Some(old_place)) = (i, known) {
+                places[0] = old_place;
+                continue;
+            }
+            places[i] = match place(ctx, name, "Rename")? {
                 Placed::Host => None,
-                Placed::Parked => return Ok(true),
+                Placed::Parked => {
+                    if i == 1 {
+                        ctx.dos.handlers.renames.insert(task, places[0]);
+                    }
+                    return Ok(true);
+                }
                 Placed::Failed(code) => return Ok(finish(ctx, &Answer::Failed(code), DOSFALSE)),
                 Placed::At(place) => Some(place),
             };
@@ -445,12 +459,22 @@ fn of_lock<C: Cpu>(ctx: &mut HandlerContext<'_, C>, what: &str, action: u32) -> 
 }
 
 /// The current directory for a process about to be started by `what`: a new lock
-/// on the caller's, if that is a handler's (`Done(None)` if not).
+/// on the caller's, if that is a handler's (`Done(None)` if not). Without room
+/// for its stack the handler is not asked, as on a real system.
 pub(crate) fn inherited_dir<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     what: &str,
+    stack_size: u32,
 ) -> Result<Outcome<Option<u32>>, DispatchError> {
     let lock = current_dir_lock(ctx);
+    if !in_flight(ctx) && lock_port(ctx.dos, ctx.mem, lock).is_some() {
+        match ctx.heap.alloc(&mut *ctx.mem, stack_size) {
+            Ok(probe) => {
+                let _ = ctx.heap.free(probe);
+            }
+            Err(_) => return Ok(Outcome::Done(Ok(None))),
+        }
+    }
     let args = [lock, 0, 0, 0, 0, 0, 0];
     Ok(match on_lock(ctx, what, lock, ACTION_COPY_DIR, args)? {
         Answer::Host | Answer::Failed(_) => Outcome::Done(Ok(None)),
@@ -693,6 +717,11 @@ fn finish_open<C: Cpu>(ctx: &mut HandlerContext<'_, C>, answer: Answer, unsent: 
 /// guest's.
 pub(crate) fn close<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
     let file = reg(ctx, 1);
+    if !in_flight(ctx) && is_nil(ctx, file) {
+        forget_handle(ctx, addr_from_bptr(file));
+        ctx.cpu.set_data_register(DataRegister(0), DOSTRUE);
+        return Ok(true);
+    }
     let answer = on_file(ctx, "Close", file, ACTION_END, [0; 2])?;
     let (closed, error) = match answer {
         Answer::Host => return Ok(false),
@@ -709,15 +738,24 @@ pub(crate) fn close<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
     Ok(true)
 }
 
+/// Whether the handle is one [`open`] made whose handler set `fh_Type` to NULL:
+/// that makes it one on `NIL:` (*AmigaDOS Manual*, `struct FileHandle`), which
+/// reads as empty and takes any data.
+fn is_nil<C: Cpu>(ctx: &HandlerContext<'_, C>, file: u32) -> bool {
+    let addr = addr_from_bptr(file);
+    ctx.dos.handlers.files.contains(&addr) && ctx.mem.read_u32(addr + FH_TYPE) == 0
+}
+
 /// Closes a standard handle of a process that is ending, without waiting for
 /// the answer; whether it is one [`open`] made.
 pub(crate) fn close_later<C: Cpu>(ctx: &mut HandlerContext<'_, C>, addr: u32) -> bool {
     if !ctx.dos.handlers.files.contains(&addr) {
         return false;
     }
-    let port = ctx.mem.read_u32(addr + FH_TYPE);
-    let file = ctx.mem.read_u32(addr + FH_ARG1);
-    post(ctx, port, ACTION_END, file);
+    if let Some(port) = handler_port(ctx, addr) {
+        let file = ctx.mem.read_u32(addr + FH_ARG1);
+        post(ctx, port, ACTION_END, file);
+    }
     forget_handle(ctx, addr);
     true
 }
@@ -755,6 +793,11 @@ pub(crate) fn set_file_size<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled 
 fn file_call<C: Cpu>(ctx: &mut HandlerContext<'_, C>, what: &str, action: u32) -> Handled {
     let file = reg(ctx, 1);
     let args = [reg(ctx, 2), reg(ctx, 3)];
+    if matches!(action, ACTION_READ | ACTION_WRITE) && !in_flight(ctx) && is_nil(ctx, file) {
+        let done = if action == ACTION_READ { 0 } else { args[1] };
+        ctx.cpu.set_data_register(DataRegister(0), done);
+        return Ok(true);
+    }
     let answer = on_file(ctx, what, file, action, args)?;
     let done = finish(ctx, &answer, u32::MAX);
     if done && action == ACTION_SEEK && !matches!(answer, Answer::Parked) {
@@ -790,15 +833,23 @@ pub(crate) fn assign_lock<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
     let (name, lock) = (string(ctx, 1), reg(ctx, 2));
     let name = crate::guestmem::guest_name(&name);
     let port = lock_port(ctx.dos, ctx.mem, lock);
-    let old = crate::dosdevlist::entry_for_path(ctx.mem, ctx.dos, &name)
-        .filter(|&entry| crate::dosdevlist::is_assign(ctx.mem, entry));
-    if let Some(old) = old {
-        let old_lock = crate::dosdevlist::assigned_lock(ctx.mem, old);
+    loop {
+        let mut old_lock = 0;
+        if !in_flight(ctx) {
+            let old = crate::dosdevlist::entry_for_path(ctx.mem, ctx.dos, &name)
+                .filter(|&entry| crate::dosdevlist::is_assign(ctx.mem, entry));
+            let Some(old) = old else {
+                break;
+            };
+            // Off the list before its lock is freed: another task may use the
+            // name while this one waits.
+            old_lock = crate::dosdevlist::assigned_lock(ctx.mem, old);
+            crate::dosdevlist::remove_assign(ctx.heap, ctx.mem, ctx.dos, old);
+        }
         let args = [old_lock, 0, 0, 0, 0, 0, 0];
         if let Answer::Parked = on_lock(ctx, "AssignLock", old_lock, ACTION_FREE_LOCK, args)? {
             return Ok(true);
         }
-        crate::dosdevlist::remove_assign(ctx.heap, ctx.mem, ctx.dos, old);
     }
     let Some(port) = port else {
         return Ok(false);

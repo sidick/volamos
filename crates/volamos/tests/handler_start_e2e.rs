@@ -46,6 +46,8 @@ GetDeviceProc(HTTWO:b): yes\n\
 \x20list free to the handler: yes, starts 2, two ports yes, task set no, path 'HTTWO:b'\n\
 ACTION_DIE: -1, IoErr 0\n\
 ACTION_DIE: -1, IoErr 0\n\
+Rename(HTTEN:a, HTTEN:b): 0, IoErr 215\n\
+\x20starts 2, packets 0\n\
 GetDeviceProc(HTFOUR:): yes\n\
 \x20the port in dp_Arg4 yes, in dol_Task no\n\
 DoPkt to dp_Arg4: 15, IoErr 1234\n\
@@ -157,6 +159,22 @@ fn a_mounted_handler_runs_before_the_program_does() {
         "{output:?}"
     );
     assert_flushed_and_ended(&image);
+}
+
+/// The volume's name then finds the volume, not the device being started.
+#[test]
+fn a_handler_whose_volume_is_named_as_its_device_gets_the_first_call() {
+    let dir = TempDir::new();
+    let mut image = vec![0; 64 * 512];
+    image[..4].copy_from_slice(b"SAME"); // `testhandler` adds such a volume
+    fs::write(dir.0.join("t.hdf"), image).unwrap();
+    let disk = format!("t.hdf,rw,mount=TEST,handler={}", fixture("testhandler"));
+    let output = run(&dir.0, &["-D", &disk], &["lock", "TEST:x"]);
+    assert_eq!(
+        text(&output.stdout),
+        "Lock: 0, IoErr 209\n",
+        "the answer to ACTION_LOCATE_OBJECT, which it doesn't know: {output:?}"
+    );
 }
 
 /// The program runs all the same, and may try again.

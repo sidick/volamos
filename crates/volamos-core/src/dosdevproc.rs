@@ -187,7 +187,16 @@ fn get_device_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
     let found = match crate::doshandler::device_proc(ctx, &name, "GetDeviceProc")? {
         Some(crate::dospipe::Outcome::Switched) => return Ok(()),
         Some(crate::dospipe::Outcome::Done(found)) => found.and_then(|found| {
-            new_devproc(ctx.heap, ctx.mem, found.port, found.lock, found.entry)
+            // `dvp_Lock` stays its owner's, and `FreeDeviceProc()` leaves a
+            // handler's lock alone. It frees one of the runtime's own, which an
+            // assign the program made may have: that gets a copy.
+            let lock = addr_from_bptr(found.lock);
+            let lock = if ctx.dos.locks.contains_key(&lock) || ctx.dos.is_device_lock(lock) {
+                ctx.dos.dup_lock(ctx.heap, ctx.mem, lock)?
+            } else {
+                found.lock
+            };
+            new_devproc(ctx.heap, ctx.mem, found.port, lock, found.entry)
                 .ok_or(crate::dosfile::ERROR_NO_FREE_STORE)
         }),
         None => {
