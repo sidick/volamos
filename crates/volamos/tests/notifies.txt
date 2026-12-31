@@ -1,0 +1,123 @@
+StartNotify dir: -1 0
+StartNotify file: -1 0
+StartNotify none: -1 0
+StartNotify sub: -1 0
+StartNotify sub/deep: -1 0
+StartNotify parent: -1 0
+StartNotify hard: -1 0
+StartNotify soft: -1 0
+StartNotify FILE: -1 0
+started:
+file = Open("file", MODE_OLDFILE):
+Read(file, &i, 1) == 1:
+Close(file):
+file = Open("file", MODE_OLDFILE):
+Write(file, "x", 1) == 1:
+Write(file, "y", 1) == 1:
+Close(file): dir file hard FILE
+file = Open("file", MODE_READWRITE):
+Close(file):
+file = Open("file", MODE_READWRITE):
+SetFileSize(file, 1, OFFSET_BEGINNING) == 1:
+Close(file):
+file = Open("file", MODE_NEWFILE):
+Close(file): dir file hard FILE
+file = Open("hard", MODE_OLDFILE):
+Write(file, "x", 1) == 1:
+Close(file): dir file hard FILE
+SetProtection("file", 0): dir file hard FILE
+SetProtection("hard", 0): dir file hard FILE
+file = Open("none", MODE_NEWFILE):
+Write(file, "x", 1) == 1:
+Close(file): dir none
+SetProtection("none", FIBF_DELETE): dir none
+SetProtection("none", 0): dir none
+SetComment("none", "text"): dir none
+SetFileDate("none", &date): dir none
+SetOwner("none", 0): dir none
+DeleteFile("none"): dir none
+!DeleteFile("none"):
+file = Open("none", MODE_READWRITE):
+Close(file): dir none
+Rename("none", "other"): dir*2 none
+Rename("other", "none"): dir*2 none
+Rename("none", "sub/none"): dir none sub
+Rename("sub/none", "none"): dir none sub
+DeleteFile("none"): dir none
+lock = CreateDir("none"): dir none
+(UnLock(lock), 1):
+file = Open("none/in", MODE_NEWFILE):
+Close(file): none
+DeleteFile("none/in"): none
+DeleteFile("none"): dir none
+lock = Lock("file", SHARED_LOCK):
+MakeLink("none", lock, LINK_HARD): dir none
+(UnLock(lock), 1):
+DeleteFile("none"): dir
+MakeLink("none", (LONG)"file", LINK_SOFT): dir
+DeleteFile("none"): dir
+file = Open("sub/deep", MODE_OLDFILE):
+Write(file, "x", 1) == 1:
+Close(file): sub sub/deep
+SetProtection("sub", 0): dir sub
+SetComment("sub", "text"): dir sub
+SetFileDate("sub", &date): dir sub
+Rename("sub", "moved"): dir*2 sub
+file = Open("moved/deep", MODE_OLDFILE):
+Write(file, "x", 1) == 1:
+Close(file): sub/deep
+Rename("moved", "sub"): dir*2 sub
+Rename("file", "none"): dir*2 file none hard FILE
+file = Open("none", MODE_OLDFILE):
+Write(file, "x", 1) == 1:
+Close(file): dir none hard
+Rename("none", "file"): dir*2 file none hard FILE
+DeleteFile("file"): dir file hard FILE
+file = Open("file", MODE_NEWFILE):
+Close(file): dir file FILE
+DeleteFile("sub/deep"): sub sub/deep
+file = Open("sub/deep", MODE_NEWFILE):
+Close(file): sub sub/deep
+ended:
+initial: yes
+type 5, length 0, class 40000000, code 0, request 1, reply port 1
+not replied: count 1, flags 11
+two more: 2 waiting, count 3
+ended: 2 waiting, flags 11
+wait reply: 1 waiting, count 1, flags 9
+two more: 1 waiting, count 1, flags 80000009
+replied: 1 waiting, count 1, flags 9
+replied: 0 waiting, count 0, flags 9
+another: 1 waiting
+ended: 1 waiting
+signal: 0 1 0, count 0
+initial signal: 1
+StartNotify 'nodir/file': -1 0, full name TEST:notifies/nodir/file, handler set
+StartNotify 'NOSUCH:file': 0 218, full name 0, handler 0
+StartNotify 'NIL:': 0 218, full name 0, handler 0
+StartNotify 'CON:': 0 209, full name 0, handler set
+StartNotify 'soft': -1 0, full name TEST:notifies/soft, handler set
+StartNotify 'softdir/deep': -1 0, full name TEST:notifies/softdir/deep, handler set
+StartNotify 'file/x': -1 0, full name TEST:notifies/file/x, handler set
+StartNotify 'nodir/': -1 0, full name TEST:notifies/nodir/, handler set
+StartNotify 'file/': -1 0, full name TEST:notifies/file/, handler set
+full name of 'file': notifies/file
+after EndNotify: full name 0, handler set
+no flags: -1
+by a command: 1
+woken by a process: yes
+file = Open("soft", MODE_OLDFILE):
+Write(file, "x", 1) == 1:
+Close(file): dir file FILE
+SetProtection("soft", 0): dir file FILE
+file = Open("softdir/deep", MODE_OLDFILE):
+Write(file, "x", 1) == 1:
+Close(file): sub sub/deep
+SetProtection("softdir/deep", 0): sub sub/deep
+file = Open("softdir/new", MODE_NEWFILE):
+Close(file): sub
+DeleteFile("softdir/new"): sub
+Rename("soft", "none"): dir*2
+Rename("none", "soft"): dir*2
+replied after the end: 0 waiting
+woken as a process ends: yes

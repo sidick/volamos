@@ -336,6 +336,7 @@ fn store_icon(
         if !dir.exists() {
             vfs.check_writable(&dir).map_err(|e| map_vfs_error(&e))?;
             std::fs::create_dir(&dir).map_err(|e| crate::dosfile::map_io_error(&e))?;
+            ctx.dos.changed_host(&dir, crate::dosnotify::Links::Ignored);
         }
     }
     let host = vfs
@@ -354,7 +355,9 @@ fn store_icon(
         .map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             crate::dosfile::map_io_error(&e)
-        })
+        })?;
+    ctx.dos.changed_name(path);
+    Ok(())
 }
 
 /// The guest `DiskObject` at `obj`, or the run failing in `handler`: a

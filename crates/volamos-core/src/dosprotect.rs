@@ -99,6 +99,7 @@ pub(crate) fn set_protection(dos: &DosState, name: &str, mask: u32) -> Result<()
     // call when the real host permission change (the primary,
     // always-real effect) already succeeded above.
     let _ = dosmeta::write_sidecar_if(sidecars, &host_path, &sidecar_meta);
+    dos.changed_host_object(&host_path);
     Ok(())
 }
 

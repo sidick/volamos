@@ -726,6 +726,9 @@ fn reply_msg_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
 
 /// Gives `message` back to who sent it.
 pub(crate) fn reply_msg<C: Cpu>(ctx: &mut HandlerContext<'_, C>, message: u32) {
+    if crate::dosnotify::replied(ctx, message) {
+        return;
+    }
     let reply_port = ctx.mem.read_u32(message + MN_REPLYPORT);
     if reply_port != 0 {
         put_msg_impl(ctx.mem, reply_port, message, NT_REPLYMSG);

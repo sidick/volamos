@@ -48,7 +48,7 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `DupLockFromFH` scan and describe it. `Inhibit`, `Format` and `Relabel` act
   on the whole volume (and fail with 209 on a host one). `MakeLink` and
   `ReadLink` work on its hard and soft links, which are followed within the
-  volume. Notification is not routed there yet.
+  volume.
 - Consoles: `Open("*")`, `CONSOLE:`, and `CON:`/`RAW:` (with or without a
   window specification, e.g. libnix's `CON://///AUTO/CLOSE/WAIT`) all
   return the process's own `Output()` handle, which is the host's
@@ -303,11 +303,16 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   owner's call.
 - `StartNotify`/`EndNotify`: on a
   [handler's volume](Volumes-and-Assigns.md#filesystem-handlers) they ask the
-  handler, with `nr_FullName` and `nr_Handler` set as on AmigaOS. Anywhere else
-  `StartNotify` fails cleanly with `ERROR_ACTION_NOT_KNOWN` (volamos doesn't
-  watch its own volumes for changes), or 218 for a name on no volume; real callers that treat a failed
-  `StartNotify` as "no notifications, poll instead" (e.g.
-  `ixemul.library`'s `ENV:` watch) work unaffected.
+  handler, with `nr_FullName` and `nr_Handler` set as on AmigaOS. On host
+  directories and disk images volamos tells the program itself, by message or
+  signal, with `NRF_WAIT_REPLY` and `NRF_NOTIFY_INITIAL`. What counts is what
+  Kickstart 3.2's FFS tells of: a file that was written to, when it is closed, and
+  at once a delete, rename, new directory or link, or a new protection, comment,
+  date or owner. A request may be for a file, a directory (told of what is
+  directly in it) or a name that doesn't exist yet. Changes that the program, its
+  other processes and the commands it starts with `System()` or `Execute()` make
+  are told of; those that another program on the host makes are not. A console
+  has no notification (209), and a name on no volume is error 218.
 - Packet-level file I/O: a program that bypasses the library calls
   above and sends raw `DosPacket`s straight to a handler's message
   port (the real AmigaOS idiom some runtime libraries use, e.g.

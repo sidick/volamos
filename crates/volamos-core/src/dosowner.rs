@@ -61,6 +61,7 @@ fn set_owner(dos: &DosState, name: &str, owner: u32) -> Result<(), i32> {
     vfs.check_writable(&host_path)
         .map_err(|e| map_vfs_error(&e))?;
     if owner == 0 {
+        dos.changed_host_object(&host_path);
         Ok(())
     } else {
         Err(crate::dosfile::ERROR_ACTION_NOT_KNOWN)

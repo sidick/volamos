@@ -84,6 +84,7 @@ pub(crate) fn set_file_date(
     // settable mtime must not fail a call whose documented effect
     // (the date a guest reads back) has already succeeded above.
     set_host_mtime(&host_path, (days, minute, tick));
+    dos.changed_host_object(&host_path);
     Ok(())
 }
 

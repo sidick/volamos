@@ -655,7 +655,12 @@ impl FfsVolume {
     /// names on disk spell it (`a/b/c`; empty for the root). `None` for a
     /// handle that is not a lock.
     pub fn lock_path(&mut self, handle: u32) -> Option<Vec<u8>> {
-        let mut lba = self.object_of(handle)?;
+        let lba = self.object_of(handle)?;
+        self.path_of(lba)
+    }
+
+    /// The path, from the root, of the object with the header block `lba`.
+    fn path_of(&mut self, mut lba: u64) -> Option<Vec<u8>> {
         let root = self.volume().root_lba();
         let mut parts: Vec<Vec<u8>> = Vec::new();
         while lba != root {
@@ -850,6 +855,67 @@ impl FfsVolume {
             Some(Handle::File(f)) => Some(f.header_lba),
             _ => self.resolve_lock(handle),
         }
+    }
+
+    /// The header block of what `path`, from the root, names, through a hard
+    /// link. `None` if it is not there or is a soft link.
+    pub(crate) fn object_named(&mut self, path: &[u8]) -> Option<u64> {
+        if self.inhibited {
+            return None;
+        }
+        let root = self.volume().root_lba();
+        let (dir, leaf) = match path.iter().rposition(|&c| c == b'/') {
+            Some(at) => (self.walk(root, &path[..at]).ok()?, &path[at + 1..]),
+            None => (root, path),
+        };
+        let entry = self.volume().lookup(dir, leaf).ok()??;
+        match entry.kind {
+            EntryKind::SoftLink => None,
+            EntryKind::LinkFile | EntryKind::LinkDir => {
+                Some(self.volume().resolve_link(&entry).ok()?.lba)
+            }
+            _ => Some(entry.lba),
+        }
+    }
+
+    /// `path`, from the root, without the soft links in it: in its directories,
+    /// and with `follow` the object itself too. What isn't there stays as it is.
+    pub(crate) fn without_links(&mut self, path: &[u8], follow: bool) -> Vec<u8> {
+        if self.inhibited {
+            return path.to_vec();
+        }
+        let root = self.volume().root_lba();
+        // A slash at the end is a parent step only after another one.
+        let up = path == b"/" || path.ends_with(b"//");
+        let path = match path.strip_suffix(b"/") {
+            Some(name) if !up => name,
+            _ => path,
+        };
+        let mut slash = path.iter().rposition(|&c| c == b'/');
+        let link = |this: &mut Self| {
+            let (dir, name) = match slash {
+                Some(at) => (this.walk(root, &path[..=at]).ok()?, &path[at + 1..]),
+                None => (root, path),
+            };
+            let entry = this.volume().lookup(dir, name).ok()??;
+            Some(entry.kind == EntryKind::SoftLink)
+        };
+        if (up || follow && link(self) == Some(true))
+            && let Ok(lba) = self.walk(root, path)
+            && let Some(real) = self.path_of(lba)
+        {
+            return real;
+        }
+        while let Some(at) = slash {
+            let real = self.walk(root, &path[..=at]).ok();
+            if let Some(mut real) = real.and_then(|lba| self.path_of(lba)) {
+                let rest = &path[at..];
+                real.extend(if real.is_empty() { &rest[1..] } else { rest });
+                return real;
+            }
+            slash = path[..at].iter().rposition(|&c| c == b'/');
+        }
+        path.to_vec()
     }
 
     /// Walks `path` from the directory `start` and returns the header block

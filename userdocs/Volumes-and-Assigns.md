@@ -105,7 +105,8 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   `MakeLink` creates both kinds on a writable image (a hard link needs both
   ends on the one volume, error 212 otherwise), `ReadLink` gives the stored
   path in the place of the link, and `DeleteFile` and `Rename` act on the link itself.
-- Not here yet: notification (`StartNotify`).
+- `StartNotify` tells of changes made through volamos, as
+  [on a host directory](Supported-Libraries.md#doslibrary).
 
 ### Filesystem handlers
 

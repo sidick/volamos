@@ -75,6 +75,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use crate::cpu::{Cpu, DataRegister};
 use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
 use crate::dosmeta::{FIBF_DELETE, FIBF_READ, FIBF_WRITE};
+use crate::dosnotify::Links;
 use crate::guestmem::{GuestHeap, addr_from_bptr, bptr_from_addr, read_c_string, write_c_string};
 use crate::lvos::dos::DOS_LVOS;
 use crate::memory::AddressSpace;
@@ -562,6 +563,11 @@ pub struct DosState {
     /// Volumes held on disk images, and the locks on them (see
     /// [`crate::dosdev`]).
     pub(crate) dev: crate::dosdev::DeviceState,
+    /// Who is to be told of changes to files ([`crate::dosnotify`]).
+    pub(crate) notify: crate::dosnotify::Notify,
+    /// The open files that were made or written to: a change to tell of when
+    /// they are closed.
+    pub(crate) changed_files: std::collections::HashSet<u32>,
     /// Guest address `CurrentDir` last switched to, or `None` if the
     /// process is still on its initial (no-lock) current directory. Kept
     /// verbatim even after that lock is released: real `CurrentDir`
@@ -842,6 +848,8 @@ impl DosState {
             locks: HashMap::new(),
             exnext: HashMap::new(),
             dev: Default::default(),
+            notify: Default::default(),
+            changed_files: Default::default(),
             current_dir_lock: None,
             released_lock_paths: HashMap::new(),
             initial_cwd: None,
@@ -1123,8 +1131,9 @@ impl DosState {
             return Ok(bptr_from_addr(addr));
         }
 
+        let makes = self.open_makes(name, access_mode);
         if let Some(opened) = self.dev_open(heap, mem, name, access_mode) {
-            return opened;
+            return opened.inspect(|&bptr| self.opened(addr_from_bptr(bptr), makes));
         }
         let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
 
@@ -1143,6 +1152,7 @@ impl DosState {
             resolved.amiga_path,
             access_mode,
         )
+        .inspect(|&bptr| self.opened(addr_from_bptr(bptr), makes))
     }
 
     /// The actual "open a host file per `access_mode` and register a
@@ -1164,6 +1174,36 @@ impl DosState {
         let addr = self.alloc_file_handle(heap, mem, false)?;
         self.handles.insert(addr, handle);
         Ok(bptr_from_addr(addr))
+    }
+
+    /// Whether opening `name` in `access_mode` makes a new file, or empties one.
+    fn open_makes(&self, name: &str, access_mode: i32) -> bool {
+        match access_mode {
+            MODE_NEWFILE => true,
+            MODE_READWRITE => match self.dev_has_first(name) {
+                Some(there) => !there,
+                None => self.vfs.as_ref().is_some_and(|vfs| {
+                    vfs.resolve(name, ResolveMode::ParentMustExist)
+                        .is_ok_and(|path| !path.exists())
+                }),
+            },
+            _ => false,
+        }
+    }
+
+    /// Where the file at `addr` is, if it was changed while it was open: for
+    /// [`Self::changed`] once it is closed.
+    fn take_change(&mut self, addr: u32) -> Option<crate::dosnotify::Place> {
+        let changed = self.changed_files.remove(&addr);
+        changed.then(|| self.place_of_file(addr)).flatten()
+    }
+
+    /// The file at `addr` was opened, and that made it if `made`.
+    fn opened(&mut self, addr: u32, made: bool) {
+        self.changed_files.remove(&addr);
+        if made {
+            self.changed_files.insert(addr);
+        }
     }
 
     /// Opens a host file per `access_mode`, unless it is already open with
@@ -1345,10 +1385,12 @@ impl DosState {
         access_mode: i32,
     ) -> Result<(), i32> {
         let combined = self.combine_lock_path(parent_lock_addr, name)?;
+        let makes = self.open_makes(&combined, access_mode);
         if let Some(opened) = self.dev_open_file(&combined, access_mode) {
             let opened = opened?;
             self.dev_end(fh_addr);
             self.handles.insert(fh_addr, opened);
+            self.opened(fh_addr, makes);
             return Ok(());
         }
         let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
@@ -1363,6 +1405,7 @@ impl DosState {
         let handle = self.open_host_file(resolved.host_path, resolved.amiga_path, access_mode)?;
         self.dev_end(fh_addr);
         self.handles.insert(fh_addr, handle);
+        self.opened(fh_addr, makes);
         Ok(())
     }
 
@@ -1509,7 +1552,9 @@ impl DosState {
         self.ungetc_buf.remove(&addr);
         self.last_getc.remove(&addr);
         self.forget_records(addr);
+        let place = self.take_change(addr);
         if self.dev_close(heap, addr) {
+            self.changed(&place, Links::Told);
             return true;
         }
         if let Some(handle) = self.handles.remove(&addr) {
@@ -1526,6 +1571,7 @@ impl DosState {
             if !self.dos_object_filehandles.contains(&addr) {
                 let _ = heap.free(file_handle_block(addr));
             }
+            self.changed(&place, Links::Told);
             true
         } else {
             false
@@ -1682,6 +1728,14 @@ impl DosState {
     /// [`HandlerContext::out`] rather than here). Returns the number of
     /// bytes actually written, or an `IoErr()` code.
     pub fn write(&mut self, addr: u32, data: &[u8]) -> Result<usize, i32> {
+        let done = self.write_file(addr, data);
+        if !data.is_empty() && done.is_ok() {
+            self.changed_files.insert(addr);
+        }
+        done
+    }
+
+    fn write_file(&mut self, addr: u32, data: &[u8]) -> Result<usize, i32> {
         if let Some(done) = self.dev_write(addr, data) {
             return done;
         }
@@ -1780,7 +1834,9 @@ impl DosState {
     /// [`std::io::Error`] if the host `set_len` call itself fails).
     pub fn set_file_size(&mut self, addr: u32, offset: i32, offset_mode: i32) -> Result<i32, i32> {
         if let Some(done) = self.dev_set_file_size(addr, offset, offset_mode) {
-            return done;
+            return done.inspect(|_| {
+                self.changed_files.insert(addr);
+            });
         }
         match self.handles.get_mut(&addr) {
             Some(HostHandle::HostFile {
@@ -1800,6 +1856,7 @@ impl DosState {
                     f.seek(SeekFrom::Start(target as u64))
                         .map_err(|_| ERROR_SEEK_ERROR)?;
                 }
+                self.changed_files.insert(addr);
                 Ok(target as i32)
             }
             Some(_) => Err(ERROR_SEEK_ERROR),
@@ -2932,8 +2989,10 @@ fn free_dos_object_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
     match object_type {
         DOS_FILEHANDLE => {
             ctx.dos.dos_object_filehandles.remove(&addr);
+            let place = ctx.dos.take_change(addr);
             ctx.dos.dev_end(addr);
             ctx.dos.handles.remove(&addr);
+            ctx.dos.changed(&place, Links::Told);
             free_dos_block_at(ctx, file_handle_block(addr), addr)
         }
         DOS_EXALLCONTROL | DOS_FIB | DOS_RDARGS => free_dos_block(ctx, addr),

@@ -1983,6 +1983,9 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
             }
         }
     }
+    // Which may be a change to tell of, and that may be what the other tasks
+    // are waiting for.
+    crate::dosnotify::deliver(ctx)?;
     // The home directory always: "`dos.library` unlocks it when the process
     // dies" (RKRM *AmigaDOS Manual*, `pr_HomeDir`).
     let home = ctx.mem.read_u32(task + PR_HOMEDIR_OFFSET);
@@ -2564,11 +2567,7 @@ pub(crate) fn wait_for_signals<C: Cpu + 'static>(
 pub(crate) fn signal_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let target = ctx.cpu.address_register(AddressRegister(1));
     let signals = ctx.cpu.data_register(DataRegister(0));
-    if ctx.ppc.signal(ctx.mem, ctx.tasks, target, signals) {
-        return Ok(());
-    }
-
-    if target != ctx.current_task && !ctx.tasks.is_known(target) {
+    if !signal_task(ctx, target, signals) {
         return Err(DispatchError::HandlerFailed {
             library: "exec.library".to_string(),
             lvo: -324,
@@ -2581,13 +2580,27 @@ pub(crate) fn signal_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<
         });
     }
 
-    let recvd = ctx.mem.read_u32(target + TC_SIGRECVD);
-    let recvd = recvd | signals;
+    Ok(())
+}
+
+/// Gives `target` the `signals`; `false` if it is no task there is.
+pub(crate) fn signal_task<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    target: u32,
+    signals: u32,
+) -> bool {
+    if ctx.ppc.signal(ctx.mem, ctx.tasks, target, signals) {
+        return true;
+    }
+    if target != ctx.current_task && !ctx.tasks.is_known(target) {
+        return false;
+    }
+    let recvd = ctx.mem.read_u32(target + TC_SIGRECVD) | signals;
     ctx.mem.write_u32(target + TC_SIGRECVD, recvd);
     if target != ctx.current_task {
         ctx.tasks.wake_if_signal_matches(target, recvd);
     }
-    Ok(())
+    true
 }
 
 /// `dos.library`'s `CheckSignal` (LVO -792): `D1` = mask of signals to
