@@ -893,6 +893,32 @@ impl DosState {
         name: &str,
         access_mode: i32,
     ) -> Option<Result<u32, i32>> {
+        let opened = match self.dev_open_file(name, access_mode)? {
+            Ok(opened) => opened,
+            Err(code) => return Some(Err(code)),
+        };
+        let addr = match self.alloc_file_handle(heap, mem, false) {
+            Ok(a) => a,
+            Err(code) => {
+                if let HostHandle::Device { vol, handle, .. } = opened {
+                    let mut s = Scratch::new(0);
+                    self.dev_call(vol, action::END, [handle, 0, 0, 0, 0, 0, 0], &mut s);
+                }
+                return Some(Err(code));
+            }
+        };
+        self.handles.insert(addr, opened);
+        Some(Ok(crate::guestmem::bptr_from_addr(addr)))
+    }
+
+    /// Opens `name` on the filesystem service, without a guest `FileHandle`:
+    /// [`Self::dev_open`] makes one, and the packet-level open is given the
+    /// caller's. `None` if `name` is not on a device volume.
+    pub(crate) fn dev_open_file(
+        &self,
+        name: &str,
+        access_mode: i32,
+    ) -> Option<Result<HostHandle, i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
         let which = match access_mode {
             MODE_OLDFILE => action::FINDINPUT,
@@ -910,13 +936,6 @@ impl DosState {
             return Some(Err(res2 as i32));
         }
         let handle = res2;
-        let addr = match self.alloc_file_handle(heap, mem, false) {
-            Ok(a) => a,
-            Err(code) => {
-                self.dev_call(vol, action::END, [handle, 0, 0, 0, 0, 0, 0], &mut s);
-                return Some(Err(code));
-            }
-        };
         let path = {
             let dir = self.dev_amiga_path(vol, base);
             let sep = if dir.ends_with(':') || dir.ends_with('/') || rest.is_empty() {
@@ -926,21 +945,28 @@ impl DosState {
             };
             format!("{dir}{sep}{rest}")
         };
-        self.handles
-            .insert(addr, HostHandle::Device { vol, handle, path });
-        Some(Ok(crate::guestmem::bptr_from_addr(addr)))
+        Some(Ok(HostHandle::Device { vol, handle, path }))
+    }
+
+    /// Closes the device file open under `addr`, if there is one, leaving the
+    /// guest's `FileHandle` alone; whether there was. A host file closes when
+    /// its entry in `handles` goes, but the filesystem service has to be
+    /// told, or the file stays in use for the rest of the run.
+    pub(crate) fn dev_end(&mut self, addr: u32) -> bool {
+        let Some((vol, handle)) = self.dev_file(addr) else {
+            return false;
+        };
+        self.handles.remove(&addr);
+        let mut s = Scratch::new(0);
+        self.dev_call(vol, action::END, [handle, 0, 0, 0, 0, 0, 0], &mut s);
+        true
     }
 
     /// `Close` of a device file; whether `addr` was one.
     pub(crate) fn dev_close(&mut self, heap: &mut GuestHeap, addr: u32) -> bool {
-        if !matches!(self.handles.get(&addr), Some(HostHandle::Device { .. })) {
+        if !self.dev_end(addr) {
             return false;
         }
-        let Some(HostHandle::Device { vol, handle, .. }) = self.handles.remove(&addr) else {
-            return false;
-        };
-        let mut s = Scratch::new(0);
-        self.dev_call(vol, action::END, [handle, 0, 0, 0, 0, 0, 0], &mut s);
         // A handle the guest got from AllocDosObject(DOS_FILEHANDLE) is freed
         // by its own FreeDosObject, not by the ACTION_END that closes it.
         if !self.dos_object_filehandles.contains(&addr) {
@@ -1898,6 +1924,56 @@ mod tests {
         assert_eq!(mem.read_u32(FIB + 132), 9000, "fib_Date days");
         assert_eq!(mem.read_u32(FIB + 136), 600);
         assert_eq!(mem.read_u32(FIB + 140), 100);
+    }
+
+    #[test]
+    fn a_handle_opened_again_by_packet_lets_go_of_its_first_file() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        let fh = dos.alloc_file_handle(&mut heap, &mut mem, false).unwrap();
+        dos.open_into_handle(fh, 0, "DH0:readme.txt", MODE_OLDFILE)
+            .unwrap();
+        assert_eq!(dos.delete_file("DH0:readme.txt"), Err(202), "in use");
+        dos.open_into_handle(fh, 0, "DH0:sub/nested.txt", MODE_OLDFILE)
+            .unwrap();
+        dos.delete_file("DH0:readme.txt").unwrap();
+        assert!(dos.dev_end(fh));
+        assert!(!dos.dev_end(fh));
+        dos.delete_file("DH0:sub/nested.txt").unwrap();
+    }
+
+    #[test]
+    fn what_changes_on_a_device_volume_is_dated_now() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        // Allows for the test running over midnight.
+        let dated = |dos: &mut DosState, heap: &mut _, mem: &mut FlatMemory, name: &str| {
+            examined(dos, heap, mem, name);
+            let days = mem.read_u32(FIB + 132) as i32;
+            (0..=1).contains(&(crate::dosdate::now_as_datestamp().0 - days))
+        };
+        assert!(!dated(&mut dos, &mut heap, &mut mem, "DH0:sub/nested.txt"));
+
+        let fh = dos
+            .open(&mut heap, &mut mem, "DH0:sub/new", MODE_NEWFILE)
+            .unwrap();
+        assert!(dos.close(&mut heap, addr_from_bptr(fh)));
+        assert!(dated(&mut dos, &mut heap, &mut mem, "DH0:sub/new"));
+        assert!(
+            dated(&mut dos, &mut heap, &mut mem, "DH0:sub"),
+            "the directory it was created in"
+        );
+
+        let fh = addr_from_bptr(
+            dos.open(&mut heap, &mut mem, "DH0:readme.txt", MODE_OLDFILE)
+                .unwrap(),
+        );
+        assert!(!dated(&mut dos, &mut heap, &mut mem, "DH0:readme.txt"));
+        dos.write(fh, b"x").unwrap();
+        assert!(dos.close(&mut heap, fh));
+        assert!(dated(&mut dos, &mut heap, &mut mem, "DH0:readme.txt"));
+
+        let dir = dos.create_dir(&mut heap, &mut mem, "DH0:made").unwrap();
+        dos.unlock(&mut heap, addr_from_bptr(dir));
+        assert!(dated(&mut dos, &mut heap, &mut mem, "DH0:made"));
     }
 
     #[test]
