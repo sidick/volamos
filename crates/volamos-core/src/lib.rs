@@ -80,6 +80,7 @@ pub mod hostterm;
 pub mod icon;
 pub mod iconfile;
 pub mod iconobj;
+mod inputdev;
 pub mod intuition;
 pub mod keymap;
 pub mod linkmap;

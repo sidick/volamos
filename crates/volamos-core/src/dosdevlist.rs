@@ -41,6 +41,19 @@
 //!
 //! An `UnLockDosList` without a lock does nothing.
 //!
+//! # Without the calls
+//!
+//! The ROM's filesystem (`FastFileSystem` 40.1) puts its volumes on the list
+//! and takes them off by hand, under `Forbid()`: it follows `dl_Root`,
+//! `rn_Info` and `di_DevInfo` (NDK `dos/dosextens.h`), and links a node it
+//! allocated itself in or out there. So those structures are where a real
+//! system has them: the [`DOS_ROOT_NODE`] is at a fixed address, the
+//! `DosInfo` is made with the list, and the handle `LockDosList` gives is the
+//! address of its `di_DevInfo`. The semaphore is `di_DevLock`. Of the rest,
+//! `rn_Time` is the time the run began -- while it is 0, that filesystem sets
+//! the system's clock by the date of the disk -- `rn_CliList` is an empty list,
+//! and the other fields are 0.
+//!
 //! # `struct DosList` layout
 //!
 //! ```text
@@ -64,7 +77,9 @@
 //! give literal struct offsets.
 
 use crate::cpu::{Cpu, DataRegister};
-use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
+use crate::dispatch::{
+    DOS_LIBRARY_BASE, DOS_ROOT_NODE, DispatchError, HandlerContext, LibraryTable,
+};
 use crate::dosfile::{DOSTRUE, DosState};
 use crate::execsem::{Obtained, SIGNAL_SEMAPHORE_SIZE, obtain_or_block, obtain_semaphore_impl};
 use crate::guestmem::{GuestHeap, addr_from_bptr, bptr_from_addr, guest_name, write_bstr};
@@ -129,13 +144,21 @@ pub(crate) fn volume_for_task_id(dos: &DosState, task_id: u32) -> Option<String>
         .map(|(name, _)| name.clone())
 }
 
-/// Where the list's semaphore is, in the same block as the header.
-fn semaphore(header: u32) -> u32 {
-    header + HEADER_SIZE
-}
+/// Where the list's header is in the `struct DosInfo` it is a part of: at
+/// `di_DevInfo`, the `BPTR` to the first entry.
+const DEV_INFO_OFFSET: u32 = 4;
 
-/// The header node, rounded up to a longword.
-const HEADER_SIZE: u32 = (DOSLIST_SIZE + 3) & !3;
+/// `di_DevLock` from the header on: the semaphore of the list.
+const DEV_LOCK_OFFSET: u32 = 16;
+
+/// `struct DosInfo`: five longwords, `di_DevLock`, `di_EntryLock` and
+/// `di_DeleteLock` (NDK `dos/dosextens.h`).
+const DOS_INFO_SIZE: u32 = 20 + 3 * SIGNAL_SEMAPHORE_SIZE;
+
+/// Where the list's semaphore is.
+fn semaphore(header: u32) -> u32 {
+    header + DEV_LOCK_OFFSET
+}
 
 /// The guest address of the device list's header, making the list if there
 /// is none yet and appending a volume mounted since the last call. `None` if
@@ -148,18 +171,15 @@ fn ensure_list(
     let header = if dos.dos_list != 0 {
         dos.dos_list
     } else {
-        let header = heap
-            .alloc(&mut *mem, HEADER_SIZE + SIGNAL_SEMAPHORE_SIZE)
-            .ok()?;
-        for i in 0..HEADER_SIZE + SIGNAL_SEMAPHORE_SIZE {
-            mem.write_u8(header + i, 0);
+        let info = heap.alloc(&mut *mem, DOS_INFO_SIZE).ok()?;
+        for i in 0..DOS_INFO_SIZE {
+            mem.write_u8(info + i, 0);
         }
-        // DLT_PRIVATE, not a real entry type: this node is a scan starting
-        // point only, and must never itself match a NextDosEntry/
-        // FindDosEntry type filter (DLT_DEVICE is 0, i.e. what a zeroed
-        // dol_Type would otherwise read as).
-        mem.write_u32(header + DOL_TYPE_OFFSET, DLT_PRIVATE as u32);
-        crate::execsem::init_semaphore_impl(mem, semaphore(header));
+        let header = info + DEV_INFO_OFFSET;
+        for i in 0..3 {
+            crate::execsem::init_semaphore_impl(mem, semaphore(header) + i * SIGNAL_SEMAPHORE_SIZE);
+        }
+        mem.write_u32(DOS_ROOT_NODE + RN_INFO_OFFSET, bptr_from_addr(info));
         dos.dos_list = header;
         header
     };
@@ -216,6 +236,30 @@ fn new_volume_node(
     mem.write_u32(node + DOL_DISKTYPE_OFFSET, ID_DOS_DISK);
     dos.volume_nodes.insert(name.to_ascii_uppercase(), node);
     Some(node)
+}
+
+/// `rn_Time`, a `struct DateStamp`.
+const RN_TIME_OFFSET: u32 = 8;
+const RN_INFO_OFFSET: u32 = 24;
+const RN_CLI_LIST_OFFSET: u32 = 32;
+/// `struct RootNode`.
+pub(crate) const ROOT_NODE_SIZE: u32 = 56;
+
+/// Fills in the [`DOS_ROOT_NODE`], still without a device list.
+pub(crate) fn init_root_node(mem: &mut dyn AddressSpace, now: [u32; 3]) {
+    for i in 0..ROOT_NODE_SIZE {
+        mem.write_u8(DOS_ROOT_NODE + i, 0);
+    }
+    for (i, part) in (0..).zip(now) {
+        mem.write_u32(DOS_ROOT_NODE + RN_TIME_OFFSET + i * 4, part);
+    }
+    crate::execlist::init_list_header(mem, DOS_ROOT_NODE + RN_CLI_LIST_OFFSET);
+}
+
+/// Makes the list, for a program that looks at it without a call. Without
+/// memory for it there is none, and the calls say so.
+pub(crate) fn make_list(heap: &mut GuestHeap, mem: &mut dyn AddressSpace, dos: &mut DosState) {
+    let _ = ensure_list(heap, mem, dos);
 }
 
 /// The size `AllocVec` keeps in front of a block.
@@ -464,11 +508,20 @@ fn next_dos_entry(mem: &dyn AddressSpace, dlist: u32, flags: u32) -> u32 {
 /// with its own result returns that same entry, as the autodoc's "Starts
 /// with the entry dlist" says (the autodoc's `while (dl = FindDosEntry(dl,
 /// ...))` example would not terminate on a match).
-fn find_dos_entry(mem: &dyn AddressSpace, dlist: u32, name: Option<&str>, flags: u32) -> u32 {
+fn find_dos_entry(
+    mem: &dyn AddressSpace,
+    list: u32,
+    dlist: u32,
+    name: Option<&str>,
+    flags: u32,
+) -> u32 {
     if dlist == 0 {
         return 0;
     }
+    // The header is no entry, though its `dol_Type` (`di_Devices`, 0) reads
+    // as DLT_DEVICE.
     std::iter::once(dlist)
+        .filter(|&addr| addr != list)
         .chain(entries(mem, dlist))
         .find(|&addr| {
             type_matches(mem.read_u32(addr.wrapping_add(DOL_TYPE_OFFSET)), flags)
@@ -709,7 +762,7 @@ fn find_dos_entry_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
             ctx.mem, name_ptr,
         )))
     };
-    let result = find_dos_entry(ctx.mem, dlist, name.as_deref(), flags);
+    let result = find_dos_entry(ctx.mem, ctx.dos.dos_list, dlist, name.as_deref(), flags);
     ctx.cpu.set_data_register(DataRegister(0), result);
     Ok(())
 }
@@ -898,7 +951,7 @@ mod tests {
         let (mut heap, mut mem, mut dos) = setup(&["SYS", "WORK"]);
         let header = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
 
-        let found = find_dos_entry(&mem, header, Some("work"), LDF_VOLUMES);
+        let found = find_dos_entry(&mem, dos.dos_list, header, Some("work"), LDF_VOLUMES);
         assert_ne!(found, 0);
         let name = read_bstr(&mem, addr_from_bptr(mem.read_u32(found + DOL_NAME_OFFSET)));
         assert_eq!(name, b"WORK");
@@ -908,7 +961,7 @@ mod tests {
     fn find_dos_entry_with_no_name_matches_the_first_of_the_type() {
         let (mut heap, mut mem, mut dos) = setup(&["SYS", "WORK"]);
         let header = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
-        let found = find_dos_entry(&mem, header, None, LDF_VOLUMES);
+        let found = find_dos_entry(&mem, dos.dos_list, header, None, LDF_VOLUMES);
         assert_eq!(found, next_dos_entry(&mem, header, LDF_VOLUMES));
     }
 
@@ -916,16 +969,23 @@ mod tests {
     fn find_dos_entry_never_matches_the_private_header_node() {
         let (mut heap, mut mem, mut dos) = setup(&["SYS"]);
         let header = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
-        // Header's dol_Type is DLT_PRIVATE, not DLT_DEVICE -- must not
+        // Where an entry has its dol_Type the header has a 0, as DLT_DEVICE
+        // is, but it must not
         // spuriously match a DEVICES-flagged, name-less search.
-        assert_eq!(find_dos_entry(&mem, header, None, LDF_DEVICES), 0);
+        assert_eq!(
+            find_dos_entry(&mem, dos.dos_list, header, None, LDF_DEVICES),
+            0
+        );
     }
 
     #[test]
     fn find_dos_entry_missing_name_returns_zero() {
         let (mut heap, mut mem, mut dos) = setup(&["SYS"]);
         let header = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
-        assert_eq!(find_dos_entry(&mem, header, Some("NOPE"), LDF_VOLUMES), 0);
+        assert_eq!(
+            find_dos_entry(&mem, dos.dos_list, header, Some("NOPE"), LDF_VOLUMES),
+            0
+        );
     }
 
     #[test]
@@ -937,14 +997,17 @@ mod tests {
         assert_eq!(ensure_list(&mut heap, &mut mem, &mut dos), Some(list));
         assert_eq!(heap.total_free(), free);
         assert_eq!(
-            find_dos_entry(&mem, list, Some("WORK"), LDF_VOLUMES),
+            find_dos_entry(&mem, dos.dos_list, list, Some("WORK"), LDF_VOLUMES),
             node,
             "id_VolumeNode is the entry on the list"
         );
         // A volume the guest took off is not put back.
         assert!(rem_dos_entry(&mut mem, list, node));
         ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
-        assert_eq!(find_dos_entry(&mem, list, Some("WORK"), LDF_VOLUMES), 0);
+        assert_eq!(
+            find_dos_entry(&mem, dos.dos_list, list, Some("WORK"), LDF_VOLUMES),
+            0
+        );
         assert!(!rem_dos_entry(&mut mem, list, node));
         assert!(
             !rem_dos_entry(&mut mem, list, 0),
@@ -959,7 +1022,10 @@ mod tests {
         let latin1 = b"B\xfcro";
         for bytes in ["B\u{fc}ro".as_bytes(), latin1] {
             let name = guest_name(bytes);
-            assert_ne!(find_dos_entry(&mem, list, Some(&name), LDF_VOLUMES), 0);
+            assert_ne!(
+                find_dos_entry(&mem, dos.dos_list, list, Some(&name), LDF_VOLUMES),
+                0
+            );
         }
         let device = new_entry(&mut heap, &mut mem, latin1, DLT_DEVICE as u32).unwrap();
         assert_eq!(
@@ -1146,7 +1212,7 @@ mod tests {
         mem.write_u32(node + DOL_TYPE_OFFSET, DLT_PRIVATE as u32);
         mem.write_u32(node + DOL_NEXT_OFFSET, bptr_from_addr(node));
         assert_eq!(next_dos_entry(&mem, node, LDF_VOLUMES), 0);
-        assert_eq!(find_dos_entry(&mem, node, Some("X"), LDF_VOLUMES), 0);
+        assert_eq!(find_dos_entry(&mem, 0, node, Some("X"), LDF_VOLUMES), 0);
     }
 
     #[test]
@@ -1155,8 +1221,35 @@ mod tests {
         // returns `entry` itself, however many times it is called.
         let (mut heap, mut mem, mut dos) = setup(&["SYS", "WORK"]);
         let header = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
-        let first = find_dos_entry(&mem, header, Some("SYS"), LDF_VOLUMES);
+        let first = find_dos_entry(&mem, dos.dos_list, header, Some("SYS"), LDF_VOLUMES);
         assert_ne!(first, 0);
-        assert_eq!(find_dos_entry(&mem, first, Some("SYS"), LDF_VOLUMES), first);
+        assert_eq!(
+            find_dos_entry(&mem, dos.dos_list, first, Some("SYS"), LDF_VOLUMES),
+            first
+        );
+    }
+
+    #[test]
+    fn the_list_is_where_a_program_that_makes_no_call_looks_for_it_115() {
+        let (mut heap, mut mem, mut dos) = setup(&["SYS", "WORK"]);
+        init_root_node(&mut mem, [17000, 60, 50]);
+        let handle = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
+        assert_eq!(mem.read_u32(DOS_ROOT_NODE + RN_TIME_OFFSET), 17000);
+
+        let info = addr_from_bptr(mem.read_u32(DOS_ROOT_NODE + RN_INFO_OFFSET));
+        let first = addr_from_bptr(mem.read_u32(info + DEV_INFO_OFFSET));
+        assert_eq!(first, next_dos_entry(&mem, handle, LDF_VOLUMES));
+        assert_eq!(entry_name(&mem, first), "SYS");
+
+        // As FastFileSystem does: a node of its own, linked in at the head.
+        let node = new_entry(&mut heap, &mut mem, b"Disk", DLT_VOLUME as u32).unwrap();
+        mem.write_u32(node, bptr_from_addr(first));
+        mem.write_u32(info + DEV_INFO_OFFSET, bptr_from_addr(node));
+        let list = dos.dos_list;
+        assert_eq!(
+            find_dos_entry(&mem, list, handle, Some("disk"), LDF_VOLUMES),
+            node
+        );
+        assert_eq!(entry_for_path(&mem, &dos, "DISK"), Some(node));
     }
 }

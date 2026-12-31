@@ -352,6 +352,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   not). Locking and which names clash are as measured on real Kickstart 3.1
   and 3.2: one lock covers the whole list, and `AttemptLockDosList` fails
   while anyone else has it, even for reading.
+  A program that follows `dl_Root`, `rn_Info` and `di_DevInfo` instead finds
+  the same list there; of the `RootNode`, only `rn_Info` and `rn_Time` (when the
+  run began) are filled in.
 - Handler processes: `GetDeviceProc` and `DeviceProc` start the handler of a
   `DLT_DEVICE` entry (`GlobVec` -1 or -2; a BCPL handler is an error), and
   `DoPkt`, `SendPkt` and `WaitPkt` talk to it. `AbortPkt` does nothing, as on
@@ -856,6 +859,11 @@ gets the bytes it asked for, not the whole struct on top of its stack.
 (which report which button a real user pressed) return a fixed
 default (`TRUE`/`0` respectively) rather than trying to guess, since
 there's no display to show anything on in the first place.
+`BuildEasyRequestArgs` gives 0 ("Cancel") too, as it does when it can't open the
+requester, and `SysReqHandler` and `FreeSysRequest` accept that. The title and
+text of an `EasyRequestArgs` or `BuildEasyRequestArgs` requester are printed on
+stderr (`volamos: requester ...`): a filesystem that finds its disk damaged, for
+one, says so in no other way.
 
 `GetPrefs` gives the 232-byte `Preferences` a freshly booted Kickstart 3.1 and
 3.2 have (the same on both, read back in Copperline), `min(size, 232)` of them
@@ -1246,8 +1254,17 @@ driver.
   a few no-ops. Any other opcode is CHECK CONDITION with ILLEGAL REQUEST,
   and with `SCSIF_AUTOSENSE` the sense data is filled in.
 
-Not yet: mounting an image as a DOS volume with a real filesystem
-handler.
+An image can also be mounted as a DOS volume, with volamos's own OFS/FFS or an
+Amiga filesystem handler: see
+[Disk-image volumes](Volumes-and-Assigns.md#disk-image-volumes).
+
+## input.device
+
+It opens, whatever the unit, so that programs which only announce something
+through it work: Commodore's `FastFileSystem` tells Workbench about disks this
+way. `IND_WRITEEVENT` succeeds and the event goes nowhere, as nothing here takes
+input events, and `PeekQualifier` says that no qualifier key is held. Every
+other command, `IND_ADDHANDLER` included, fails with `IOERR_NOCMD`.
 
 ## console.device
 

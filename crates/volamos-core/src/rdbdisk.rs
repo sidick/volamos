@@ -79,6 +79,10 @@ pub struct Driver {
     pub dos_type: u32,
     /// `fhb_Version`: major and minor halves.
     pub version: (u16, u16),
+    /// What it wants in the `DeviceNode`, where `fhb_PatchFlags` says so.
+    pub stack_size: Option<u32>,
+    pub priority: Option<i32>,
+    pub global_vec: Option<i32>,
     /// The loadable segment list: a hunk executable, as `LoadSeg` reads it.
     pub segments: Vec<u8>,
 }
@@ -130,6 +134,33 @@ impl PartitionTable {
         })
     }
 
+    /// The driver for partitions of `dos_type`, the newest if there are more,
+    /// which is also what a real system ends up with: each goes on
+    /// `FileSystem.resource`'s list if it is newer than what is there. The
+    /// error says what there is instead.
+    pub fn driver_for(
+        &self,
+        dev: &mut (impl BlockDevice + ?Sized),
+        dos_type: u32,
+    ) -> Result<Driver, String> {
+        let (drivers, problems) = self.drivers(dev);
+        let types: Vec<String> = drivers.iter().map(|d| type_name(d.dos_type)).collect();
+        drivers
+            .into_iter()
+            .filter(|d| d.dos_type == dos_type)
+            .max_by_key(|d| d.version)
+            .ok_or_else(|| {
+                let mut why = format!("the disk has no filesystem for {}", type_name(dos_type));
+                if !types.is_empty() {
+                    why += &format!(", only for {}", types.join(", "));
+                }
+                for problem in problems {
+                    why += &format!("; {problem}");
+                }
+                why
+            })
+    }
+
     /// The filesystem drivers the disk carries, each read out of its `LSEG`
     /// chain. The bytes are as `amiga-rdb` 0.4.1 reassembles them, padded
     /// with zeros to a whole number of blocks: what follows the last hunk
@@ -143,6 +174,9 @@ impl PartitionTable {
                 Ok(segments) => drivers.push(Driver {
                     dos_type: fshd.dos_type,
                     version: (fshd.version_major(), fshd.version_minor()),
+                    stack_size: fshd.stack_size,
+                    priority: fshd.priority,
+                    global_vec: fshd.global_vec,
                     segments,
                 }),
                 Err(e) => problems.push(format!(
@@ -152,6 +186,17 @@ impl PartitionTable {
             }
         }
         (drivers, problems)
+    }
+}
+
+/// A DOS type the way partitioning tools write it: `DOS\1`, `PFS\3`.
+fn type_name(dos_type: u32) -> String {
+    let [text @ .., last] = dos_type.to_be_bytes();
+    if text.iter().all(u8::is_ascii_graphic) && !last.is_ascii_graphic() {
+        let text: String = text.into_iter().map(char::from).collect();
+        format!("{text}\\{last}")
+    } else {
+        format!("{dos_type:#010x}")
     }
 }
 
@@ -338,6 +383,30 @@ mod tests {
         assert_eq!(geometry_of(&mut dev), g);
         // On a disk shorter than the geometry says, it is not used.
         assert_eq!(table.geometry(10), None);
+    }
+
+    #[test]
+    fn the_driver_for_a_partition_is_the_newest_of_its_type_115() {
+        let mut dev = disk(vec![
+            FileSystemSpec::new(DOS1, vec![1; 8]).version(39, 27),
+            FileSystemSpec::new(DOS1, vec![2; 8])
+                .version(40, 1)
+                .stack_size(5000)
+                .priority(5),
+            FileSystemSpec::new(0x5046_5303, vec![3; 8]).version(53, 0),
+        ]);
+        let table = PartitionTable::read(&mut dev).unwrap().unwrap();
+        let driver = table.driver_for(&mut dev, DOS1).unwrap();
+        assert_eq!((driver.version, driver.segments[0]), ((40, 1), 2));
+        assert_eq!((driver.stack_size, driver.priority), (Some(5000), Some(5)));
+        assert_eq!(driver.global_vec, Some(-1));
+
+        let none = table.driver_for(&mut dev, 0x5346_5300).unwrap_err();
+        assert_eq!(
+            none,
+            "the disk has no filesystem for SFS\\0, only for DOS\\1, DOS\\1, PFS\\3"
+        );
+        assert_eq!(type_name(0x6D75_4653), "0x6d754653");
     }
 
     #[test]

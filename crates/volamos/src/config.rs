@@ -500,7 +500,7 @@ fn anchor_relative_host_paths(overrides: &mut Overrides, base: &Path) {
         if disk.path.is_relative() {
             disk.path = base.join(&disk.path);
         }
-        if let Some(handler) = &mut disk.handler
+        if let Some(volamos_core::diskimage::HandlerSource::File(handler)) = &mut disk.handler
             && handler.is_relative()
         {
             *handler = base.join(&handler);

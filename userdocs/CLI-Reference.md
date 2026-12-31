@@ -222,7 +222,7 @@ its caller's list, but a `Path ADD` it does is its own: it doesn't reach the
 caller. The `.volamos` key is `PATH`, and a name with a volume in it
 (`SYS:tools/cc`) is never searched for.
 
-## `-D`, `--disk IMAGE[,rw][,unit=N][,removable][,mount=NAME][,part=NAME][,handler=FILE][,mountall]` {#-d-disk}
+## `-D`, `--disk IMAGE[,rw][,unit=N][,removable][,mount=NAME][,part=NAME][,handler[=FILE]][,mountall]` {#-d-disk}
 
 Exposes a raw disk image to the guest as a `scsi.device` unit. `IMAGE`
 is an ADF, HDF or hard-disk image file, or the same compressed with gzip
@@ -283,6 +283,11 @@ volamos -D disk.hdf,rw some-disk-tool 0
   (`GlobVec = -1`). `Lock`, `Open`, `Examine` and the other file calls go to it;
   some calls don't yet. See
   [Filesystem handlers](Volumes-and-Assigns.md#filesystem-handlers).
+- **`,handler`** without a file uses the filesystem the disk itself carries: the
+  one its Rigid Disk Block has for the partition's DOS type (the newest, if
+  there are several), with the stack size and priority given there. A disk
+  that has none for that type is an error (exit `98`) that names the types it
+  does have.
 - **`,mountall`** mounts every OFS/FFS partition of the disk's Rigid Disk Block,
   each under its own drive name (`DH0:`, `DH1:`, ...), as a real Amiga does with
   the partitions on its drive. A partition that is some other filesystem is left
@@ -904,8 +909,9 @@ What it does, and needs:
   device list, and `expansion.library` among the ROM modules
   (`mmu.library` asks where the ROM is), so stand-ins for both are added
   for the run. Neither does anything: `input.device` is a list entry
-  whose functions are empty (the libraries patch one), opening it still
-  fails as it always has, and there is still no ROM.
+  whose functions are empty (the libraries patch one), and not the
+  [`input.device`](Supported-Libraries.md#inputdevice) a program opens, and
+  there is still no ROM.
 - With the MMU on, its page-table walks are memory reads, so
   [`--mem-wait`](#-mem-wait-spec) charges for them. A real CPU does them too,
   but the emulated one probably does more: it has a single 64-entry,

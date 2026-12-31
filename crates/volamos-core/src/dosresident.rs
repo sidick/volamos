@@ -30,7 +30,7 @@
 //!   otherwise it unlinks the entry, unloads its segment list and frees it.
 //!
 //! The head of the list is host state ([`crate::dosfile::DosState::
-//! resident_head`]), as no `RootNode`/`DosInfo` exist in guest memory, so
+//! resident_head`]) and the `DosInfo` in guest memory has 0 for it, so
 //! a guest that walks `dl_Root->rn_Info->di_ResList` itself would not find
 //! it; the Shell uses the calls.
 
