@@ -944,10 +944,8 @@ pub(crate) fn begin_open_loaded<C: Cpu>(
             .set_address_register(AddressRegister(0), seglist_bptr);
         ctx.cpu
             .set_address_register(AddressRegister(6), EXEC_LIBRARY_BASE);
-        if matches!(kind, OpenKind::Library) {
-            ctx.registry
-                .begin_loading(&kind.key(name), ctx.current_task);
-        }
+        ctx.registry
+            .begin_loading(&kind.key(name), ctx.current_task);
         ctx.continuations
             .trampoline(ctx.cpu, ctx.mem, autoinit.init_func, move |ctx| {
                 let init_result = ctx.cpu.data_register(DataRegister(0));
@@ -1015,12 +1013,10 @@ fn after_init<C: Cpu>(
     init_result: u32,
 ) -> Result<(), DispatchError> {
     // The init routine is over, so the load is: a task that waited for it
-    // (issue #552) opens the library as it now stands, or as nothing.
-    if matches!(pending.kind, OpenKind::Library) {
-        ctx.registry
-            .finish_loading(&pending.kind.key(&pending.name));
-        ctx.tasks.wake_load_waiters();
-    }
+    // (issue #552) opens the library or device as it now stands, or as nothing.
+    ctx.registry
+        .finish_loading(&pending.kind.key(&pending.name));
+    ctx.tasks.wake_load_waiters();
     if init_result == 0 {
         // Both unwind steps below are deliberately best-effort (`let _`),
         // an exception to this codebase's usual loud-failure discipline,
@@ -1272,7 +1268,8 @@ pub fn reopen<C: Cpu>(
 /// What [`open_device`] came to.
 pub enum DeviceOpen {
     /// The device is loading or opening, as a state machine of guest calls
-    /// that owns `D0` and `A6` from here on; the caller returns at once.
+    /// that owns `D0` and `A6` from here on, or the task is parked and the call
+    /// will be entered again; the caller returns at once.
     Started,
     /// There is no such device on disk, or what is there will not load: the
     /// caller answers `IOERR_OPENFAIL`.
@@ -1282,8 +1279,9 @@ pub enum DeviceOpen {
 /// `OpenDevice` for a device that is not one of the runtime's own
 /// ([`crate::execio::DeviceRegistry`]), as exec does it: an already loaded
 /// one (on `DeviceList`) has its `Open` called again, and any other is
-/// `LoadSeg`ed from `DEVS:<name>` (a name that is a path is taken as it
-/// is), initialized, put on `DeviceList` and opened. See [`OpenKind`] for how
+/// `LoadSeg`ed from `DEVS:<name>`, or else from `<name>` itself, which a name
+/// with a volume always is (measured on Kickstart 3.1 and 3.2 with
+/// `fixtures/runcalls`), initialized, put on `DeviceList` and opened. See [`OpenKind`] for how
 /// that differs from loading a library. A device found nowhere, and a file
 /// that is not a device, are `NotFound`; the latter says why on stderr, as a
 /// library that will not load does.
@@ -1295,31 +1293,109 @@ pub fn open_device<C: Cpu>(
     flags: u32,
 ) -> Result<DeviceOpen, DispatchError> {
     let key = device_key(leaf_name(name));
+    if wait_for_load(ctx, &key, "OpenDevice", -444)? {
+        return Ok(DeviceOpen::Started);
+    }
     if let Some((base, LibraryKind::Loaded)) = ctx.registry.lookup(&key) {
         let caller_a6 = ctx.cpu.address_register(AddressRegister(6));
         start_device_open(ctx, name, base, unit, ioreq, flags, caller_a6)?;
         return Ok(DeviceOpen::Started);
     }
-    let path = if name.contains(':') || name.contains('/') {
-        name.to_string()
-    } else {
-        format!("DEVS:{name}")
-    };
-    let is_file = ctx
-        .dos
-        .vfs
-        .as_ref()
-        .and_then(|vfs| vfs.resolve(&path, crate::vfs::ResolveMode::MustExist).ok())
-        .is_some_and(|host| host.is_file());
-    if !is_file {
-        return Ok(DeviceOpen::NotFound);
-    }
     let kind = OpenKind::Device { unit, ioreq, flags };
-    match begin_open(ctx, name, &path, 0, kind)? {
-        LoadAttempt::Started => Ok(DeviceOpen::Started),
+    let started = |attempt, path: &str| match attempt {
+        LoadAttempt::Started => DeviceOpen::Started,
         LoadAttempt::StructuralFailure(reason) => {
             eprintln!("volamos: OpenDevice({name:?}): {path} is not a loadable device: {reason}");
-            Ok(DeviceOpen::NotFound)
+            DeviceOpen::NotFound
+        }
+    };
+
+    // On the volume of a handler process: as in `OpenLibrary`, this is entered
+    // again until the file is here.
+    if crate::dosdevlist::has_guest_entries(ctx.mem, ctx.dos) {
+        use crate::dossteps::Stop;
+        ctx.registry.begin_loading(&key, ctx.current_task);
+        let loaded = crate::dossteps::run(ctx, |ctx| {
+            crate::dosprogpkt::load_module(ctx, "DEVS:", name)
+        });
+        if matches!(loaded, Err(Stop::Parked)) {
+            return Ok(DeviceOpen::Started);
+        }
+        ctx.registry.finish_loading(&key);
+        ctx.tasks.wake_load_waiters();
+        match loaded {
+            Ok(Some(seglist)) => {
+                let attempt = begin_open_loaded(ctx, name, seglist, 0, kind)?;
+                return Ok(started(attempt, "the file"));
+            }
+            Err(Stop::Dos(code)) => {
+                let failed = format!("LoadSeg failed (IoErr {code})");
+                return Ok(started(LoadAttempt::StructuralFailure(failed), "the file"));
+            }
+            Err(Stop::Fatal(error)) => return Err(error),
+            _ => {}
+        }
+    }
+
+    let mut paths = vec![name.to_string()];
+    if !name.contains(':') {
+        paths.insert(0, format!("DEVS:{name}"));
+    }
+    let vfs = ctx.dos.vfs.as_ref();
+    let found = paths.iter().find(|path| {
+        vfs.and_then(|vfs| vfs.resolve(path, crate::vfs::ResolveMode::MustExist).ok())
+            .is_some_and(|host| host.is_file())
+    });
+    match found {
+        Some(path) => Ok(started(begin_open(ctx, name, path, 0, kind)?, path)),
+        None => Ok(DeviceOpen::NotFound),
+    }
+}
+
+/// Waits while another task is in the middle of loading the library or device
+/// that is registered as `key`; whether the task was parked for it, and the
+/// call, `what` at `lvo`, will be entered again from the start.
+pub(crate) fn wait_for_load<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    key: &str,
+    what: &str,
+    lvo: i32,
+) -> Result<bool, DispatchError> {
+    loop {
+        if matches!(ctx.registry.lookup(key), Some((_, LibraryKind::Loaded))) {
+            return Ok(false);
+        }
+        let Some(owner) = ctx.registry.loading_task(key) else {
+            return Ok(false);
+        };
+        if owner == ctx.current_task {
+            return Ok(false);
+        }
+        if !ctx.tasks.is_known(owner) {
+            // The task that was loading it is gone (removed in its init):
+            // the load will never finish, so it is not one.
+            ctx.registry.finish_loading(key);
+            return Ok(false);
+        }
+        if ctx
+            .tasks
+            .block_current_on_load(ctx.cpu, ctx.mem, ctx.retry())
+            .is_ok()
+        {
+            return Ok(true);
+        }
+        // Nothing else is runnable: only a timer (a `Delay` in the init
+        // routine) can let the load go on.
+        if !ctx.timers.fire_earliest(ctx.mem, ctx.tasks) {
+            let name = key.strip_prefix(DEVICE_KEY_PREFIX).unwrap_or(key);
+            return Err(handler_failed(
+                lvo,
+                what,
+                format!(
+                    "{what}({name:?}) would deadlock: another task is loading it, but no \
+                     task is runnable and no pending timer could let that load finish"
+                ),
+            ));
         }
     }
 }
@@ -1687,10 +1763,8 @@ fn begin_direct_init<C: Cpu>(
         .set_address_register(AddressRegister(0), seglist_bptr);
     ctx.cpu
         .set_address_register(AddressRegister(6), EXEC_LIBRARY_BASE);
-    if matches!(kind, OpenKind::Library) {
-        ctx.registry
-            .begin_loading(&kind.key(name), ctx.current_task);
-    }
+    ctx.registry
+        .begin_loading(&kind.key(name), ctx.current_task);
     ctx.continuations
         .trampoline(ctx.cpu, ctx.mem, resident.init_ptr, move |ctx| {
             let mut base = ctx.cpu.data_register(DataRegister(0));

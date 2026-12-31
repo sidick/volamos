@@ -12,18 +12,26 @@
 //!   when the timeout, in ticks, is over.
 //! - Unlocking needs the same handle, offset and length, or it fails with
 //!   [`ERROR_RECORD_NOT_LOCKED`].
-//! - `LockRecords` locks all or none.
+//! - `LockRecords` locks one after the other, each with the whole timeout, and
+//!   unlocks those it has if one fails. `UnLockRecords` goes on after one that
+//!   fails.
 //!
 //! One thing differs: there a lock stays when its handle is closed without
 //! unlocking it, until nothing has the file open any more, and a new handle can
 //! come to own it. Here it goes with the handle.
 //!
 //! The locks are kept in [`DosState::record_locks`], for files on a host
-//! directory and on a disk image alike. A handler's files aren't covered.
+//! directory and on a disk image alike. A handler's files are its own business:
+//! it is sent `ACTION_LOCK_RECORD` and `ACTION_FREE_RECORD` for each record, by
+//! the calls on an array too, which may have files of both kinds (measured with
+//! `fixtures/dircalls notify`). `NIL:` has no handler, so a record of it can't be
+//! locked, and `IoErr()` is left alone.
 
 use crate::cpu::{Cpu, DataRegister};
 use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
 use crate::dosfile::{DosState, HostHandle};
+use crate::dosfilepkt::FH_ARG1;
+use crate::dossteps::{Done as Step, Flow, Stop, call, caught, once, packet, step};
 use crate::guestmem::addr_from_bptr;
 use crate::lvos::dos::DOS_LVOS;
 use crate::memory::AddressSpace;
@@ -36,6 +44,10 @@ pub const ERROR_LOCK_COLLISION: i32 = 241;
 /// `ERROR_LOCK_TIMEOUT`, `<dos/dos.h>`.
 pub const ERROR_LOCK_TIMEOUT: i32 = 242;
 
+/// Packet types (`<dos/dosextens.h>`).
+const ACTION_LOCK_RECORD: u32 = 2008;
+const ACTION_FREE_RECORD: u32 = 2009;
+
 const DOSTRUE: u32 = 0xFFFF_FFFF;
 const DOSFALSE: u32 = 0;
 
@@ -46,6 +58,9 @@ const REC_SHARED_BIT: u32 = 2;
 
 /// `struct RecordLock`: `rec_FH`, `rec_Offset`, `rec_Length`, `rec_Mode`.
 const RECORD_LOCK_SIZE: u32 = 16;
+
+/// Its fields, with the address of the `FileHandle` first.
+type Record = [u32; 4];
 
 /// How often a call that waits looks again.
 const RETRY: Duration = Duration::from_millis(20);
@@ -91,15 +106,13 @@ impl DosState {
         }
     }
 
-    /// The first of `wanted` that another handle's lock is in the way of.
-    fn collision<'a>(&self, wanted: &'a [RecordLock]) -> Option<&'a RecordLock> {
-        wanted.iter().find(|new| {
-            self.record_locks.iter().any(|held| {
-                held.owner != new.owner
-                    && (held.exclusive || new.exclusive)
-                    && held.overlaps(new)
-                    && self.same_file(held.owner, new.owner)
-            })
+    /// Whether another handle's lock is in the way of `wanted`.
+    fn collides(&self, wanted: &RecordLock) -> bool {
+        self.record_locks.iter().any(|held| {
+            held.owner != wanted.owner
+                && (held.exclusive || wanted.exclusive)
+                && held.overlaps(wanted)
+                && self.same_file(held.owner, wanted.owner)
         })
     }
 
@@ -119,46 +132,141 @@ impl DosState {
     }
 }
 
-fn finish<C: Cpu>(ctx: &mut HandlerContext<'_, C>, done: Result<(), i32>) {
-    ctx.dos.set_io_err(done.err().unwrap_or(0));
-    let result = if done.is_ok() { DOSTRUE } else { DOSFALSE };
-    ctx.cpu.set_data_register(DataRegister(0), result);
-}
+/// What came of locking or unlocking one record: `IoErr()` either way, `None` for
+/// a call that leaves it alone since the handle has no handler to ask (`NIL:`).
+type Done = Result<i32, Option<i32>>;
 
-/// Locks all of `wanted`, waiting up to `ticks` for it. The call is made again
-/// from its start if the task is switched away from meanwhile.
-fn lock_all<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>, wanted: &[RecordLock], ticks: u32) {
+/// Locks `wanted`, whose file is not a handler's, waiting up to `ticks` for it.
+/// `None` if the task was switched away from meanwhile: the call is made again
+/// from its start.
+fn lock_here<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+    wanted: &RecordLock,
+    ticks: u32,
+) -> Option<Done> {
     let task = ctx.current_task;
-    let end = |ctx: &mut HandlerContext<'_, C>, done| {
-        if ctx.dos.record_waits.remove(&task).is_some() {
-            // Or the task's next `Delay` takes over this one's deadline.
-            ctx.timers.remove_delay(task);
+    let done = loop {
+        if let Some(error) = no_records(ctx.dos, wanted.owner) {
+            break Err(error);
         }
-        finish(ctx, done);
-    };
-    if let Some(error) = wanted
-        .iter()
-        .find_map(|lock| ctx.dos.not_a_file(lock.owner))
-    {
-        return end(ctx, Err(error));
-    }
-    loop {
-        let Some(blocked) = ctx.dos.collision(wanted) else {
-            ctx.dos.record_locks.extend_from_slice(wanted);
-            return end(ctx, Ok(()));
-        };
-        if blocked.immediate || ticks == 0 {
-            return end(ctx, Err(ERROR_LOCK_COLLISION));
+        if !ctx.dos.collides(wanted) {
+            ctx.dos.record_locks.push(*wanted);
+            break Ok(0);
+        }
+        if wanted.immediate || ticks == 0 {
+            break Err(Some(ERROR_LOCK_COLLISION));
         }
         let now = ctx.timers.now();
         let timeout = Duration::from_millis(u64::from(ticks) * 1000 / 50);
         let deadline = *ctx.dos.record_waits.entry(task).or_insert(now + timeout);
         if now >= deadline {
-            return end(ctx, Err(ERROR_LOCK_TIMEOUT));
+            break Err(Some(ERROR_LOCK_TIMEOUT));
         }
         if crate::dosdate::block_current_for(ctx, RETRY.min(deadline - now)) {
-            return;
+            return None;
         }
+    };
+    if ctx.dos.record_waits.remove(&task).is_some() {
+        // Or the task's next `Delay` takes over this one's deadline.
+        ctx.timers.remove_delay(task);
+    }
+    Some(done)
+}
+
+/// Why the handle at `owner`, which is not a handler's, can have no records;
+/// the error is what [`Done`] has.
+fn no_records(dos: &DosState, owner: u32) -> Option<Option<i32>> {
+    match dos.handles.get(&owner) {
+        Some(HostHandle::Null) => Some(None),
+        _ => dos.not_a_file(owner).map(Some),
+    }
+}
+
+/// Sends the handler of the file at `owner` a packet with `args` behind its
+/// `fh_Arg1`, as a step ([`crate::dossteps`]); `None` if it has none.
+fn ask_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    owner: u32,
+    action: u32,
+    args: [u32; 4],
+) -> Flow<Option<Done>> {
+    let (port, file) = once(ctx, |ctx| match crate::dosguest::handler_port(ctx, owner) {
+        Some(port) => (port, ctx.mem.read_u32(owner + FH_ARG1)),
+        None => (0, 0),
+    })?;
+    if port == 0 {
+        return Ok(None);
+    }
+    let args = [file, args[0], args[1], args[2], args[3], 0, 0];
+    let sent = caught(packet(ctx, what, port, action, args, &[]))?;
+    Ok(Some(match sent {
+        Ok((0, error)) => Err(Some(error as i32)),
+        Ok((_, error)) => Ok(error as i32),
+        Err(error) => Err(Some(error)),
+    }))
+}
+
+/// Does `work`, which is about a file that is not a handler's, as a step.
+fn here<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    work: impl FnOnce(&mut HandlerContext<'_, C>) -> Option<Done>,
+) -> Flow<Done> {
+    let done = caught(step(ctx, |ctx| match work(ctx) {
+        None => Err(Stop::Parked),
+        Some(Ok(error)) => Ok(Step::Pair(1, error as u32)),
+        Some(Err(None)) => Ok(Step::Pair(0, 0)),
+        Some(Err(Some(error))) => Err(Stop::Dos(error)),
+    }))?;
+    Ok(match done.map(Step::pair) {
+        Ok((1, error)) => Ok(error as i32),
+        Ok(_) => Err(None),
+        Err(error) => Err(Some(error)),
+    })
+}
+
+/// Locks one record.
+fn lock_one<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    record: Record,
+    ticks: u32,
+) -> Flow<Done> {
+    let [owner, offset, length, mode] = record;
+    let args = [offset, length, mode, ticks];
+    if let Some(done) = ask_handler(ctx, what, owner, ACTION_LOCK_RECORD, args)? {
+        return Ok(done);
+    }
+    let wanted = RecordLock::new(owner, offset, length, mode);
+    here(ctx, |ctx| lock_here(ctx, &wanted, ticks))
+}
+
+/// Unlocks one record.
+fn unlock_one<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    [owner, offset, length, _]: Record,
+) -> Flow<Done> {
+    let args = [offset, length, 0, 0];
+    if let Some(done) = ask_handler(ctx, what, owner, ACTION_FREE_RECORD, args)? {
+        return Ok(done);
+    }
+    here(ctx, |ctx| {
+        Some(match no_records(ctx.dos, owner) {
+            Some(error) => Err(error),
+            None => match ctx.dos.unlock_record(owner, offset, length) {
+                Ok(()) => Ok(0),
+                Err(error) => Err(Some(error)),
+            },
+        })
+    })
+}
+
+/// `D0` and `IoErr()` for the caller.
+fn answer(done: Done) -> (u32, Option<i32>) {
+    match done {
+        Ok(error) => (DOSTRUE, Some(error)),
+        Err(error) => (DOSFALSE, error),
     }
 }
 
@@ -168,62 +276,89 @@ fn lock_record_handler<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
     let reg = |n| ctx.cpu.data_register(DataRegister(n));
-    let wanted = RecordLock::new(addr_from_bptr(reg(1)), reg(2), reg(3), reg(4));
+    let record = [addr_from_bptr(reg(1)), reg(2), reg(3), reg(4)];
     let ticks = reg(5);
-    lock_all(ctx, &[wanted], ticks);
+    call(ctx, DOSFALSE, |ctx| {
+        lock_one(ctx, "LockRecord", record, ticks).map(answer)
+    })?;
     Ok(())
 }
 
-/// The records of the array at `addr`, which ends with one without a file.
-fn record_array<C: Cpu>(ctx: &HandlerContext<'_, C>, mut addr: u32) -> Vec<RecordLock> {
-    let mut records = Vec::new();
-    while addr != 0 && ctx.mem.is_mapped(addr, RECORD_LOCK_SIZE) {
-        let field = |n: u32| ctx.mem.read_u32(addr + n * 4);
-        if field(0) == 0 {
-            break;
+/// The records of the array at `addr`, which ends with one without a file. It is
+/// read once: it may change while the call waits.
+fn record_array<C: Cpu>(ctx: &mut HandlerContext<'_, C>, mut addr: u32) -> Flow<Vec<Record>> {
+    let fields = step(ctx, |ctx| {
+        let mut fields = Vec::new();
+        while addr != 0 && ctx.mem.is_mapped(addr, RECORD_LOCK_SIZE) {
+            let [file, offset, length, mode] = [0, 4, 8, 12].map(|at| ctx.mem.read_u32(addr + at));
+            if file == 0 {
+                break;
+            }
+            let owner = ctx
+                .dos
+                .resolve_copied_handle(&*ctx.mem, addr_from_bptr(file));
+            fields.extend([owner, offset, length, mode]);
+            addr += RECORD_LOCK_SIZE;
         }
-        let owner = ctx
-            .dos
-            .resolve_copied_handle(&*ctx.mem, addr_from_bptr(field(0)));
-        records.push(RecordLock::new(owner, field(1), field(2), field(3)));
-        addr += RECORD_LOCK_SIZE;
-    }
-    records
+        Ok(Step::Locks(fields))
+    })?
+    .locks();
+    Ok(fields.as_chunks::<4>().0.to_vec())
 }
 
 /// `LockRecords` (`D1` = array of `struct RecordLock`, `D2` = timeout in
-/// ticks). `D0` = `DOSTRUE`/`DOSFALSE`, with `IoErr()` set.
+/// ticks, for each of them). `D0` = `DOSTRUE`/`DOSFALSE`, with `IoErr()` that of
+/// the last one tried, or left alone for an empty array.
 fn lock_records_handler<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
-    let wanted = record_array(ctx, ctx.cpu.data_register(DataRegister(1)));
+    let what = "LockRecords";
+    let array = ctx.cpu.data_register(DataRegister(1));
     let ticks = ctx.cpu.data_register(DataRegister(2));
-    lock_all(ctx, &wanted, ticks);
+    call(ctx, DOSFALSE, |ctx| {
+        let records = record_array(ctx, array)?;
+        let mut last = None;
+        for (locked, &record) in records.iter().enumerate() {
+            match lock_one(ctx, what, record, ticks)? {
+                Ok(error) => last = Some(error),
+                Err(error) => {
+                    for &record in records[..locked].iter().rev() {
+                        let _ = unlock_one(ctx, what, record)?;
+                    }
+                    return Ok((DOSFALSE, error.or(last)));
+                }
+            }
+        }
+        Ok((DOSTRUE, last))
+    })?;
     Ok(())
 }
 
 /// `UnLockRecord` (`D1` = file, `D2` = offset, `D3` = length). `D0` =
 /// `DOSTRUE`/`DOSFALSE`, with `IoErr()` set.
 fn unlock_record_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let owner = addr_from_bptr(ctx.cpu.data_register(DataRegister(1)));
-    let offset = ctx.cpu.data_register(DataRegister(2));
-    let length = ctx.cpu.data_register(DataRegister(3));
-    let done = match ctx.dos.not_a_file(owner) {
-        Some(error) => Err(error),
-        None => ctx.dos.unlock_record(owner, offset, length),
-    };
-    finish(ctx, done);
+    let reg = |n| ctx.cpu.data_register(DataRegister(n));
+    let record = [addr_from_bptr(reg(1)), reg(2), reg(3), 0];
+    call(ctx, DOSFALSE, |ctx| {
+        unlock_one(ctx, "UnLockRecord", record).map(answer)
+    })?;
     Ok(())
 }
 
-/// `UnLockRecords` (`D1` = array of `struct RecordLock`). `D0` = `DOSFALSE` with
-/// `IoErr()` set if one of them wasn't locked; the others are unlocked.
+/// `UnLockRecords` (`D1` = array of `struct RecordLock`). `D0` = `DOSFALSE` if
+/// one of them wasn't locked; the others are unlocked, and `IoErr()` is that of
+/// the last.
 fn unlock_records_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let mut done = Ok(());
-    for lock in record_array(ctx, ctx.cpu.data_register(DataRegister(1))) {
-        done = done.and(ctx.dos.unlock_record(lock.owner, lock.offset, lock.length));
-    }
-    finish(ctx, done);
+    let array = ctx.cpu.data_register(DataRegister(1));
+    call(ctx, DOSFALSE, |ctx| {
+        let (mut result, mut last) = (DOSTRUE, None);
+        for record in record_array(ctx, array)? {
+            let (one, error) = answer(unlock_one(ctx, "UnLockRecords", record)?);
+            result &= one;
+            last = error.or(last);
+        }
+        Ok((result, last))
+    })?;
     Ok(())
 }
 

@@ -26,8 +26,8 @@
 //!
 //! # Limits
 //!
-//! `OpenLibrary()` finds a library on a handler's volume, but `OpenDevice()`
-//! loads from the runtime's own only, and so does `--libs-dir`.
+//! `OpenLibrary()` and `OpenDevice()` load from a handler's volume, but
+//! `--libs-dir` can't name a directory there.
 //! `CreateNewProc()` with `NP_Cli` leaves directories of a handler out of the
 //! command path it copies.
 
@@ -76,17 +76,18 @@ pub(crate) fn load_seg<C: Cpu>(ctx: &mut HandlerContext<'_, C>, name: &[u8]) -> 
     })
 }
 
-/// Loads the library `name` if it is on a handler's volume: in `LIBS:`, or else
-/// where the name alone leads. `None` leaves it to the runtime's own volumes,
-/// which may have it in a `LIBS:` of theirs.
-pub(crate) fn load_library<C: Cpu>(
+/// Loads the library or device `name` if it is on a handler's volume: in
+/// `assign`, `LIBS:` or `DEVS:`, or else where the name alone leads. `None` leaves
+/// it to the runtime's own volumes, which may have it in an assign of theirs.
+pub(crate) fn load_module<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
+    assign: &str,
     name: &str,
 ) -> Flow<Option<u32>> {
     let given = crate::dosdev::latin1_bytes(name);
     let mut paths = vec![given.clone()];
     if !name.contains(':') {
-        paths.insert(0, [b"LIBS:", &given[..]].concat());
+        paths.insert(0, [assign.as_bytes(), &given[..]].concat());
     }
     for path in paths {
         match caught(load(ctx, "LoadSeg", &path, None)) {

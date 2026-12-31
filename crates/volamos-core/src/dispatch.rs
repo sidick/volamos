@@ -2168,6 +2168,14 @@ impl LibraryRegistry {
         self.loading.remove(key);
     }
 
+    /// Forgets what `task`, which has ended, was loading; whether there was
+    /// something.
+    pub(crate) fn forget_loads_of(&mut self, task: u32) -> bool {
+        let before = self.loading.len();
+        self.loading.retain(|_, owner| *owner != task);
+        self.loading.len() != before
+    }
+
     /// The task that is in the middle of loading `key`, if there is one.
     pub fn loading_task(&self, key: &str) -> Option<u32> {
         self.loading.get(key).copied()
@@ -2859,43 +2867,12 @@ fn open_library_common<C: Cpu>(
     // finish, and this one waits for it (issue #552): real exec loads one
     // library at a time, in ramlib, and the second opener gets the first's
     // base. It re-enters this call from scratch once the load is over.
-    loop {
-        let leaf = crate::execlib::leaf_name(name);
-        if let Some((base, LibraryKind::Loaded)) = ctx.registry.lookup(leaf) {
-            return crate::execlib::reopen(ctx, name, base, requested_version);
-        }
-        let Some(owner) = ctx.registry.loading_task(leaf) else {
-            break;
-        };
-        if owner == ctx.current_task {
-            break;
-        }
-        if !ctx.tasks.is_known(owner) {
-            // The task that was loading it is gone (removed in its init):
-            // the load will never finish, so it is not one.
-            ctx.registry.finish_loading(leaf);
-            break;
-        }
-        if ctx
-            .tasks
-            .block_current_on_load(ctx.cpu, ctx.mem, ctx.retry())
-            .is_ok()
-        {
-            return Ok(());
-        }
-        // Nothing else is runnable: only a timer (a `Delay` in the init
-        // routine) can let the load go on.
-        if !ctx.timers.fire_earliest(ctx.mem, ctx.tasks) {
-            return Err(DispatchError::HandlerFailed {
-                library: "exec.library".to_string(),
-                lvo: -552,
-                handler_name: "OpenLibrary".to_string(),
-                message: format!(
-                    "OpenLibrary({name:?}) would deadlock: another task is loading it, but \
-                     no task is runnable and no pending timer could let that load finish"
-                ),
-            });
-        }
+    let leaf = crate::execlib::leaf_name(name);
+    if crate::execlib::wait_for_load(ctx, leaf, "OpenLibrary", -552)? {
+        return Ok(());
+    }
+    if let Some((base, LibraryKind::Loaded)) = ctx.registry.lookup(leaf) {
+        return crate::execlib::reopen(ctx, name, base, requested_version);
     }
     let known = ctx.registry.lookup(name);
 
@@ -2990,7 +2967,9 @@ fn open_library_common<C: Cpu>(
         use crate::execlib::{LoadAttempt, OpenKind};
         let leaf = crate::execlib::leaf_name(name).to_string();
         ctx.registry.begin_loading(&leaf, ctx.current_task);
-        let loaded = crate::dossteps::run(ctx, |ctx| crate::dosprogpkt::load_library(ctx, name));
+        let loaded = crate::dossteps::run(ctx, |ctx| {
+            crate::dosprogpkt::load_module(ctx, "LIBS:", name)
+        });
         if matches!(loaded, Err(Stop::Parked)) {
             return Ok(());
         }

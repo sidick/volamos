@@ -6,6 +6,8 @@
 #include <dos/dosextens.h>
 #include <dos/dostags.h>
 #include <dos/filehandler.h>
+#include <dos/notify.h>
+#include <dos/record.h>
 #include <proto/exec.h>
 #include <proto/dos.h>
 
@@ -24,7 +26,7 @@ static struct {
     LONG type;
     const char *name;
     const char *args; /* l lock, h handle, f file number, s name, c C string, n number, b buffer,
-                       * t what a link is to, d date, - not shown */
+                       * t what a link is to, d date, q NotifyRequest, - not shown */
 } kinds[] = {
     {ACTION_LOCATE_OBJECT, "LOCATE_OBJECT", "lsn"},
     {ACTION_FREE_LOCK, "FREE_LOCK", "l"},
@@ -63,6 +65,10 @@ static struct {
     {ACTION_READ_LINK, "READ_LINK", "lc-n"},
     {ACTION_EXAMINE_ALL, "EXAMINE_ALL", "l-nn-"},
     {ACTION_EXAMINE_ALL_END, "EXAMINE_ALL_END", "l-nn-"},
+    {ACTION_LOCK_RECORD, "LOCK_RECORD", "fnnnn"},
+    {ACTION_FREE_RECORD, "FREE_RECORD", "fnn"},
+    {ACTION_ADD_NOTIFY, "ADD_NOTIFY", "q"},
+    {ACTION_REMOVE_NOTIFY, "REMOVE_NOTIFY", "q"},
     {0, NULL, NULL}};
 
 static char *put(char *to, const char *text)
@@ -155,6 +161,13 @@ static void log_packet(struct DosPacket *p)
                          : is_date((const LONG *)BADDR(*arg)) ? "date as a BPTR"
                                                               : "no date");
             break;
+        case 'q': {
+            const struct NotifyRequest *r = (const struct NotifyRequest *)*arg;
+            to = put(put(put(to, "'"), r->nr_FullName ? (const char *)r->nr_FullName : "-"), "'");
+            if (r->nr_Handler == port)
+                to = put(to, ", handler set");
+            break;
+        }
         case 'b':
             to = put(to, (const char *)*arg == buffer ? "the buffer" : "another buffer");
             break;

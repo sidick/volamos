@@ -22,6 +22,9 @@
 ;                and answers before BeginIO returns.
 ; Anything else is IOERR_NOCMD (-3).
 ;
+; With SLOW defined it is testdev_slow, whose InitFunc takes half a second, for
+; fixtures/devrace.
+;
 ; Regenerating: vasmm68k_mot -Fhunkexe -nosym -o fixtures/testdev fixtures/testdev.s
 ; (fixtures/build_testdev.sh)
 
@@ -86,7 +89,28 @@ InitFunc:
         move.l  a0,SEGLIST_MARKER_OFFSET(a1)
         move.l  a6,SYSBASE_OFFSET(a1)
         clr.l   HELD_OFFSET(a1)
+        IFD     SLOW                    ; testdev_slow: Delay(25) before it is done
+        movem.l d2/a2/a6,-(sp)
+        move.l  d0,d2
+        lea     DosName(pc),a1
+        moveq   #0,d0
+        jsr     -552(a6)                ; OpenLibrary
+        move.l  d0,a2
+        exg     a2,a6
+        moveq   #25,d1
+        jsr     -198(a6)                ; Delay
+        exg     a2,a6
+        move.l  a2,a1
+        jsr     -414(a6)                ; CloseLibrary
+        move.l  d2,d0
+        movem.l (sp)+,d2/a2/a6
         rts
+DosName:
+        dc.b    "dos.library",0
+        even
+        ELSE
+        rts
+        ENDC
 
 OpenFunc:
         ; D0 = unit, A1 = IORequest, D1 = flags, A6 = device base

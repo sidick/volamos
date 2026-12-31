@@ -250,6 +250,12 @@ fn expected_runs() -> String {
 
 /// Runs a fixture and gives what it printed.
 fn output_of(options: &[&str], fixture: &str, args: &[&str]) -> String {
+    let (stdout, stderr) = outputs_of(options, fixture, args);
+    assert_eq!(stderr, "");
+    stdout
+}
+
+fn outputs_of(options: &[&str], fixture: &str, args: &[&str]) -> (String, String) {
     let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/");
     let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
         .env("HOME", std::env::temp_dir())
@@ -260,8 +266,8 @@ fn output_of(options: &[&str], fixture: &str, args: &[&str]) -> String {
         .expect("failed to run volamos");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "stderr: {stderr}");
-    assert_eq!(stderr, "");
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    (stdout.into_owned(), stderr.into_owned())
 }
 
 /// `assert_eq!` for long texts: the first line that differs, and where.
@@ -292,21 +298,53 @@ fn they_do_so_without_the_jit_too() {
     assert_same(&output_of(&["--no-jit"], "dircalls", &[]), REAL_DIRS);
 }
 
+/// Record locks and notification: the packets, what is in the request, and the
+/// messages that `EndNotify` gives back.
+#[test]
+fn records_and_notification_take_the_packets_of_a_real_kickstart() {
+    for options in [&[][..], &["--no-jit"], &["--sanitize"]] {
+        let output = output_of(options, "dircalls", &["notify"]);
+        assert_same(&output, include_str!("dircalls-notify.txt"));
+    }
+}
+
+#[test]
+fn end_notify_frees_only_a_name_that_start_notify_made() {
+    let output = output_of(&[], "dircalls", &["failures"]);
+    assert!(
+        output.contains("the program's own name: left alone\n"),
+        "{output}"
+    );
+}
+
 /// The fixtures' directory as the volume it was on the real Kickstart.
 const RUNS_ON: [&str; 2] = [
     "-V",
     concat!("TEST:", env!("CARGO_MANIFEST_DIR"), "/../../fixtures"),
 ];
 
+/// Runs `runcalls`, which tries to open two files that are no device.
+fn check_runs(options: &[&str]) {
+    let (stdout, stderr) = outputs_of(options, "runcalls", &[]);
+    assert_same(&stdout, &expected_runs());
+    for (line, name) in stderr
+        .lines()
+        .zip(["HTDEV:text", "HTDEV:bin/noauto.library"])
+    {
+        let start = format!("volamos: OpenDevice({name:?}): ");
+        assert!(line.starts_with(&start), "{stderr}");
+    }
+    assert_eq!(stderr.lines().count(), 2, "{stderr}");
+}
+
 #[test]
 fn programs_on_the_volume_run_as_on_a_real_kickstart() {
-    assert_same(&output_of(&RUNS_ON, "runcalls", &[]), &expected_runs());
+    check_runs(&RUNS_ON);
 }
 
 #[test]
 fn they_run_without_the_jit() {
-    let options = [&RUNS_ON[..], &["--no-jit"]].concat();
-    assert_same(&output_of(&options, "runcalls", &[]), &expected_runs());
+    check_runs(&[&RUNS_ON[..], &["--no-jit"]].concat());
 }
 
 #[test]

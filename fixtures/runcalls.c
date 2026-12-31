@@ -1,7 +1,7 @@
 /* Runs programs from a volume of a handler process (issue #115). The program is
  * the handler too, a process of its own that serves HtDev: and HtVol:, with the
  * program's own file as `bin/prog` there, and `testlib_noauto`, beside it, as
- * `bin/noauto.library`. It is loaded and started from there in
+ * `bin/noauto.library`, and `testdev` as `bin/test.device`. It is loaded and started from there in
  * every way there is; started with `child` it prints what it was given.
  *
  * Only LoadSeg()'s packets are printed, and of those not how the file is read:
@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include "packetlog.h"
 
-enum { ROOT, BIN, PROG, WORK, WORDS, EMPTY, BAD, LINK, LIB, LIB_LINK, ENDLESS, FIRST_NEW, NODES = 15 };
+enum { ROOT, BIN, PROG, WORK, WORDS, EMPTY, BAD, LINK, LIB, LIB_LINK, ENDLESS, DEV, DEV_LINK, FIRST_NEW, NODES = 17 };
 static struct Object {
     char name[16];
     LONG parent, dir; /* dir is a fib_DirEntryType */
@@ -21,6 +21,8 @@ static struct Object {
     {"empty", ROOT, -3},       {"bad", ROOT, -3},         {"link", ROOT, 3},
     {"noauto.library", BIN, -3},
     {"noauto.library", ROOT, 3}, {"endless", ROOT, -3},
+    {"test.device", BIN, -3},
+    {"test.device", ROOT, 3},
 };
 
 struct OpenFile {
@@ -29,6 +31,7 @@ struct OpenFile {
 static struct OpenFile files[100];
 static struct DosList *volume;
 static char library_file[200]; /* where the link to a library leads */
+static char device_file[200];  /* and to a device */
 static volatile LONG locks, open_files, quiet, slow;
 
 static LONG new_lock(LONG node, LONG access)
@@ -229,7 +232,8 @@ static void serve(void)
             open_files--;
             break;
         case ACTION_READ_LINK:
-            strcpy((char *)p->dp_Arg3, strstr((char *)p->dp_Arg2, "library") ? library_file
+            strcpy((char *)p->dp_Arg3, strstr((char *)p->dp_Arg2, "library")  ? library_file
+                   : strstr((char *)p->dp_Arg2, ".device") ? device_file
                                                                             : "HTDEV:bin/prog");
             res1 = strlen((char *)p->dp_Arg3);
             break;
@@ -381,6 +385,81 @@ static void opens(const char *name)
     fflush(stdout);
 }
 
+/* OpenDevice() of a device that is not in memory, and goes from there again. */
+static void devices(const char *name)
+{
+    struct MsgPort *reply = CreateMsgPort();
+    struct IOStdReq *io = (struct IOStdReq *)CreateIORequest(reply, sizeof(*io));
+    LONG error = OpenDevice((STRPTR)name, 0, (struct IORequest *)io, 0);
+    printf("OpenDevice(\"%s\"): %ld, io_Error %d, device %s\n", name, error, io->io_Error,
+           io->io_Device && (LONG)io->io_Device != -1 ? "set" : "none");
+    if (!error) {
+        struct Device *base = io->io_Device;
+        struct IOStdReq again = *io;
+        error = OpenDevice((STRPTR)name, 0, (struct IORequest *)&again, 0);
+        printf("  '%s', the second time %s, open count %d\n", base->dd_Library.lib_Node.ln_Name,
+               again.io_Device == base ? "the same" : "another", base->dd_Library.lib_OpenCnt);
+        if (!error)
+            CloseDevice((struct IORequest *)&again);
+        /* testdev doesn't do this as it goes. */
+        Forbid();
+        Remove(&base->dd_Library.lib_Node);
+        Permit();
+        CloseDevice((struct IORequest *)io);
+    }
+    DeleteIORequest((struct IORequest *)io);
+    DeleteMsgPort(reply);
+    fflush(stdout);
+}
+
+static struct Device *volatile second;
+static volatile LONG opened, may_close, closed;
+
+/* A process that opens the device while the program does. */
+static void second_opener(void)
+{
+    struct MsgPort *reply = CreateMsgPort();
+    struct IOStdReq *io = (struct IOStdReq *)CreateIORequest(reply, sizeof(*io));
+    LONG error = OpenDevice("HTDEV:bin/test.device", 0, (struct IORequest *)io, 0);
+    second = error ? NULL : io->io_Device;
+    opened = 1;
+    while (!may_close)
+        Delay(1);
+    if (!error)
+        CloseDevice((struct IORequest *)io);
+    DeleteIORequest((struct IORequest *)io);
+    DeleteMsgPort(reply);
+    Forbid();
+    closed = 1;
+}
+
+static void two_openers(void)
+{
+    struct MsgPort *reply = CreateMsgPort();
+    struct IOStdReq *io = (struct IOStdReq *)CreateIORequest(reply, sizeof(*io));
+    LONG error;
+    CreateNewProcTags(NP_Entry, (ULONG)second_opener, NP_StackSize, 8000, NP_WindowPtr, -1,
+                      TAG_DONE);
+    error = OpenDevice("HTDEV:bin/test.device", 0, (struct IORequest *)io, 0);
+    while (!opened)
+        Delay(1);
+    printf("two at once: %ld, %s, open count %d\n", error,
+           second == io->io_Device ? "the same" : "another",
+           error ? 0 : io->io_Device->dd_Library.lib_OpenCnt);
+    if (!error) {
+        Forbid();
+        Remove(&io->io_Device->dd_Library.lib_Node);
+        Permit();
+        CloseDevice((struct IORequest *)io);
+    }
+    may_close = 1;
+    while (!closed)
+        Delay(1);
+    DeleteIORequest((struct IORequest *)io);
+    DeleteMsgPort(reply);
+    fflush(stdout);
+}
+
 /* The file `name` beside the program, whose path is in `path`, as a node. */
 static LONG take(char *path, const char *name, LONG node)
 {
@@ -416,7 +495,10 @@ int main(int argc, char **argv)
     NameFromLock(GetProgramDir(), (STRPTR)name, 200);
     AddPart((STRPTR)name, "testlib_noauto", 200);
     strcpy(library_file, name);
-    if (!take(name, "testlib_noauto", LIB) || !take(name, "runcalls", PROG))
+    strcpy(device_file, name);
+    *PathPart((STRPTR)device_file) = 0;
+    AddPart((STRPTR)device_file, "testdev", 200);
+    if (!take(name, "testlib_noauto", LIB) || !take(name, "testdev", DEV) || !take(name, "runcalls", PROG))
         return 20;
 
     dev = MakeDosEntry("HtDev", DLT_DEVICE);
@@ -516,6 +598,32 @@ int main(int argc, char **argv)
     AssignLock("HTLIBS", Lock("HTDEV:bin", SHARED_LOCK));
     opens("HTLIBS:noauto.library");
     AssignLock("HTLIBS", 0);
+
+    devices("HTDEV:bin/test.device");
+    devices("HTDEV:test.device");
+    devices("HTDEV:bin/none.device");
+    devices("HTDEV:text");
+    devices("HTDEV:bin/noauto.library");
+    devices("test.device");
+    CurrentDir(work);
+    devices("test.device");
+    devices("/bin/test.device");
+    AssignLock("HTDEVS", Lock("HTDEV:bin", SHARED_LOCK));
+    devices("HTDEVS:test.device");
+    AssignLock("HTDEVS", 0);
+    AssignAdd("DEVS", bin);
+    devices("test.device");
+    devices("none.device");
+    RemAssignList("DEVS", bin);
+    bin = Lock("HTDEV:bin", SHARED_LOCK);
+    AssignAdd("DEVS", Lock("HTDEV:", SHARED_LOCK));
+    devices("bin/test.device");
+    file = Lock("HTDEV:", SHARED_LOCK);
+    RemAssignList("DEVS", file);
+    UnLock(file);
+    Delay(20);
+
+    two_openers();
     Delay(20);
 
     CurrentDir(old);

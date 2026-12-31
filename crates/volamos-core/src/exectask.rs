@@ -1955,6 +1955,10 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     };
     let end = (code, ctx.dos.io_err());
     end_dos_waits_on(ctx.dos, ctx.tasks, task, end);
+    if ctx.registry.forget_loads_of(task) {
+        // Whoever waited for one loads it instead.
+        ctx.tasks.wake_load_waiters();
+    }
     let flags = ctx.mem.read_u32(task + PR_FLAGS_OFFSET);
     // DOS unlocks the current directory when `PRF_FREECURRDIR` is set (see
     // there), before it closes the handles (measured on Kickstart 3.1 and 3.2,
@@ -2853,6 +2857,10 @@ fn rem_task_handler<C: Cpu + 'static>(
     // (a `SystemTagList` caller) or whatever it had in flight with a guest
     // handler would wait for ever. It ended abnormally, so `RETURN_FAIL`.
     end_dos_waits_on(ctx.dos, ctx.tasks, task, (20, 0));
+    if ctx.registry.forget_loads_of(task) {
+        // Whoever waited for one loads it instead.
+        ctx.tasks.wake_load_waiters();
+    }
     ctx.tasks.softints.forget_task(task);
     ctx.tasks.remove(task);
     ctx.timers.remove_owned_by(task);

@@ -585,7 +585,7 @@ fn is_complete<M: AddressSpace + ?Sized>(mem: &M, ioreq: u32) -> bool {
 /// unit, `A1` = `struct IORequest*`, `D1` = flags). `D0` = `io_Error`.
 ///
 /// Calls the named device's `Open`; a name that is not one of ours is looked
-/// for on disk, `DEVS:<name>` ([`crate::execlib::open_device`]), and fails
+/// for on disk, `DEVS:<name>` or `<name>` ([`crate::execlib::open_device`]), and fails
 /// with `IOERR_OPENFAIL`, "device/unit failed to open", what real exec
 /// reports for a device it cannot find. `timer.device` and
 /// `console.device`'s library unit open (see their drivers); every other

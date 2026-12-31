@@ -137,7 +137,9 @@ itself (`MakeDosEntry`, `AddDosEntry`).
   `DupLockFromFH`, `ParentOfFH`, `ChangeMode`, `SetProtection`, `SetComment`,
   `SetFileDate`, `SetOwner`, `IsFileSystem`, `NameFromLock`,
   `NameFromFH`, `MatchFirst`/`MatchNext`/`MatchEnd`, `ExAll`/`ExAllEnd`, `Info`,
-  `MakeLink`, `ReadLink`, `Inhibit`, `Format`, `Relabel` and `AddBuffers`, and
+  `MakeLink`, `ReadLink`, `Inhibit`, `Format`, `Relabel`, `AddBuffers`,
+  `LockRecord`, `LockRecords`, `UnLockRecord`, `UnLockRecords`, `StartNotify`
+  and `EndNotify`, and
   the buffered calls (`FGetC`, `FGets`, `FPuts` and so on, slowly: a packet for each byte
   read). `DoPkt` and `SendPkt` reach it too. So `List`, `Dir`, `Copy`, `Delete`,
   `Info` and most other `C:` commands work on `TEST:`.
@@ -152,11 +154,12 @@ itself (`MakeDosEntry`, `AddDosEntry`).
 - Programs run from the volume: `LoadSeg`, `System`, `Execute` and `Run` load
   them from there (overlaid ones too), and the current directory, the command
   path, `PROGDIR:`, `C:` and redirections may all be on it. `OpenLibrary` finds
-  libraries there, with a path, in `LIBS:` or in the current directory. So a
+  libraries there, with a path, in `LIBS:` or in the current directory, and
+  `OpenDevice` devices, with `DEVS:` in place of `LIBS:`. So a
   compiler can be installed on the volume and work there. The program that
   volamos itself is given to run has to be a host file.
-- **Not yet**: record locks, notification, and loading a device
-  (`OpenDevice`) from the volume. They fail.
+- Record locks and notification are up to the filesystem. FFS has both. PFS3 and
+  SFS have notification, and refuse record locks (error 236 and 209).
 - `Rename` between the handler's volume and any other is error 215, as on
   AmigaOS. A name longer than 255 bytes is error 120, where AmigaOS 3.x crashes.
 - When the program ends, volamos sends each handler it started `ACTION_FLUSH`
