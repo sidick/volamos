@@ -340,7 +340,7 @@ pub const LVO_PUTSTR: i32 = -948;
 ///                     DOS_LIBRARY_BASE; 0x0C00 - 1356 = 0x06CC)
 /// 0x0C00             DOS_LIBRARY_BASE
 /// 0x0C00 .. 0x0CD4   dos.library's header, `dl_TimeReq` and its timer
-///                     request, and headroom
+///                     request, DOS_ROOT_NODE, and headroom
 /// 0x0CD4 .. 0x0E60   utility.library's LVOs (the whole table, down to
 ///                     -396 = 0x0CD4)
 /// 0x0E60             UTILITY_LIBRARY_BASE
@@ -489,6 +489,10 @@ pub(crate) const DOS_DL_TIMEREQ_OFFSET: u32 = 58;
 /// real `timerequest` (`io_Command`/`tr_time`/etc.) is never populated.
 pub(crate) const DOS_TIMEREQ_ADDR: u32 = DOS_LIBRARY_BASE + 0x40;
 
+/// `dos.library`'s `struct RootNode`, which `dl_Root` points at, after the
+/// timer request. See [`crate::dosdevlist`]'s "Without the calls".
+pub(crate) const DOS_ROOT_NODE: u32 = DOS_TIMEREQ_ADDR + DOS_TIMEREQ_SIZE;
+
 /// `io_Device`'s byte offset within a `timerequest`/`IORequest` (`struct
 /// Message` is 20 bytes; see `crate::exectask`'s identical offset for
 /// real `OpenDevice`-built requests).
@@ -635,6 +639,12 @@ pub const KEYMAP_LIBRARY_BASE: u32 = 0x39B0;
 /// [`crate::scsidev`], issue #461), which needs more room than a
 /// single chunk leaves above the base.
 pub const SCSI_DEVICE_BASE: u32 = 0x3BB0;
+
+/// `input.device` base address, in the part of [`CONSOLE_DEVICE_BASE`]'s chunk
+/// that its few vectors leave free (`0x3604`..`0x3780`), so that programs load
+/// where they did. The deepest LVO is `PeekQualifier` at `-42`, and the header
+/// takes `0x50` bytes. See [`crate::inputdev`].
+pub const INPUT_DEVICE_BASE: u32 = 0x3650;
 
 /// `exec/nodes.h`'s `NT_DEVICE` -- [`TIMER_DEVICE_BASE`]'s node type
 /// (a device's base is `struct Device`, a `struct Library` whose
@@ -1055,10 +1065,14 @@ const _: () = {
     assert!(LAUNCH_POINT_STUB_ADDR >= TRAP_TABLE_BASE);
     assert!(START_STUB_ADDR + 2 <= VERSION_LIBRARY_BASE);
     assert!(DOS_LIBRARY_BASE >= TRAP_TABLE_BASE);
+    // Below `utility.library`'s vectors.
+    assert!(DOS_ROOT_NODE + crate::dosdevlist::ROOT_NODE_SIZE <= UTILITY_LIBRARY_BASE - 396);
     assert!(VERSION_LIBRARY_BASE >= TRAP_TABLE_BASE);
     // The highest base, plus the room its header and tables need, must
     // end before the exit stub that closes the region.
     assert!(SCSI_DEVICE_BASE + 0x200 <= EXIT_STUB_ADDR);
+    assert!(INPUT_DEVICE_BASE - 42 >= ICON_LIBRARY_BASE + 0x50);
+    assert!(INPUT_DEVICE_BASE + 0x50 <= CONSOLE_DEVICE_BASE - 48);
 };
 
 /// Guest address of the trap entry stubs: one `ILLEGAL` (`0x4AFC`) word
@@ -4139,6 +4153,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         // default-keymap state.
         let keymap = crate::keymap::register_keymap_handlers(&mut table, &mut mem);
         crate::console::register_console_handlers(&mut table, &mut mem, &mut devices, keymap);
+        crate::inputdev::register_input_handlers(&mut table, &mut mem, &mut devices);
         crate::scsidev::register_scsi_handlers(&mut table, &mut mem, &mut devices);
 
         // exec.library list/node primitives and single-threaded message
@@ -4245,7 +4260,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         mem.write_u16(AHISUB_LIBRARY_BASE.wrapping_add(LIB_REVISION_OFFSET), 0);
         // A device's node type is NT_DEVICE, not write_library_node's
         // NT_LIBRARY -- see TIMER_DEVICE_BASE's doc.
-        for device in [TIMER_DEVICE_BASE, CONSOLE_DEVICE_BASE] {
+        for device in [TIMER_DEVICE_BASE, CONSOLE_DEVICE_BASE, INPUT_DEVICE_BASE] {
             write_library_node(&mut mem, device);
             mem.write_u8(device.wrapping_add(LIB_NODE_TYPE_OFFSET), NT_DEVICE);
         }
@@ -4269,6 +4284,10 @@ impl<C: Cpu + 'static> Runtime<C> {
             crate::execlist::NT_REPLYMSG,
         );
         mem.write_u32(DOS_LIBRARY_BASE + DOS_DL_TIMEREQ_OFFSET, DOS_TIMEREQ_ADDR);
+        // dl_Root, right after the `struct Library`.
+        mem.write_u32(DOS_LIBRARY_BASE + LIB_STRUCT_SIZE, DOS_ROOT_NODE);
+        let (days, minutes, ticks) = crate::dosdate::now_as_datestamp();
+        crate::dosdevlist::init_root_node(&mut mem, [days as u32, minutes as u32, ticks as u32]);
 
         // Real struct ExecBase (NDK exec/execbase.h) extends well past
         // struct Library -- SoftVer, ChkBase, the Capture vectors,
@@ -4695,6 +4714,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         let cwd = vfs.cwd().to_string();
         self.dos.vfs = Some(vfs);
         self.dos.dev_sync_vfs();
+        crate::dosdevlist::make_list(&mut self.heap, &mut self.mem, &mut self.dos);
         if cwd.eq_ignore_ascii_case("SYS:") {
             return;
         }
@@ -5522,11 +5542,10 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// ([`Self::cpu_library_open_failed`]).
     ///
     /// Also puts an `input.device` node on `ExecBase.DeviceList`, which the
-    /// real libraries look for (and `Alert` without) and which volamos has
-    /// no device behind. It is only a list node: `OpenDevice` never
-    /// consults that list, so a guest opening `input.device` still fails as
-    /// before. Added only here so nothing else sees a device that is not
-    /// there. It has a jump table all the same, because MMULib's libraries
+    /// real libraries look for (and `Alert` without). volamos keeps none of
+    /// its own devices on that list, and `OpenDevice` never consults it: a
+    /// guest that opens `input.device` gets [`crate::inputdev`]'s, not this
+    /// node. It has a jump table all the same, because MMULib's libraries
     /// `SetFunction` its `BeginIO`: without one the `JMP` landed in whatever
     /// was below the node, the end of the program's BSS (issue #705). The
     /// vectors return 0, as nothing can have an I/O request to pass them, and
@@ -5977,18 +5996,22 @@ impl<C: Cpu + 'static> Runtime<C> {
             self.dos
                 .mount_device_volume(name, std::rc::Rc::new(std::cell::RefCell::new(vol)))?;
         }
+        // Its volumes, for a program that looks at the list without a call.
+        crate::dosdevlist::make_list(&mut self.heap, &mut self.mem, &mut self.dos);
         Ok((unit, warnings))
     }
 
-    /// `,mount=NAME,handler=FILE`: the disk `spec` describes, which is `unit`,
-    /// as a device the handler in `FILE` serves.
+    /// `,mount=NAME,handler[=FILE]`: the disk `spec` describes, which is
+    /// `unit`, as a device that `handler` serves.
     fn mount_with_handler(
         &mut self,
         spec: &crate::diskimage::DiskImageSpec,
         unit: u32,
         name: &str,
-        handler: &std::path::Path,
+        handler: &crate::diskimage::HandlerSource,
     ) -> Result<(), String> {
+        use crate::diskimage::HandlerSource;
+        use crate::doshandler::Handler;
         let fail = |e: String| format!("{}: can't mount it as {name}: {e}", spec.path.display());
         let dev = self
             .disks
@@ -5996,23 +6019,39 @@ impl<C: Cpu + 'static> Runtime<C> {
             .expect("the caller added the unit");
         let table = crate::rdbdisk::PartitionTable::read(&mut *dev.borrow_mut())
             .map_err(|e| fail(format!("can't read the partition table: {e}")))?;
+        if *handler == HandlerSource::Disk && table.is_none() {
+            return Err(fail(
+                "handler without a file needs a disk with a partition table".to_string(),
+            ));
+        }
+        let mut handler = match handler {
+            HandlerSource::File(path) => Some(Handler::File(path)),
+            HandlerSource::Disk => None,
+        };
         let environment = match (table, &spec.partition) {
-            (Some(table), wanted) => table
-                .partitions()
-                .iter()
-                .find(|p| {
-                    wanted
-                        .as_ref()
-                        .is_none_or(|name| p.name.eq_ignore_ascii_case(name))
-                })
-                .ok_or_else(|| {
-                    fail(match wanted {
-                        Some(name) => format!("no partition {name} on the disk"),
-                        None => "the disk has no partitions".to_string(),
+            (Some(table), wanted) => {
+                let partition = table
+                    .partitions()
+                    .iter()
+                    .find(|p| {
+                        wanted
+                            .as_ref()
+                            .is_none_or(|name| p.name.eq_ignore_ascii_case(name))
                     })
-                })?
-                .envec_raw
-                .clone(),
+                    .ok_or_else(|| {
+                        fail(match wanted {
+                            Some(name) => format!("no partition {name} on the disk"),
+                            None => "the disk has no partitions".to_string(),
+                        })
+                    })?;
+                if handler.is_none() {
+                    let driver = table
+                        .driver_for(&mut *dev.borrow_mut(), partition.dos_type)
+                        .map_err(fail)?;
+                    handler = Some(Handler::Driver(driver));
+                }
+                partition.envec_raw.clone()
+            }
             (None, Some(_)) => {
                 return Err(fail(
                     "part= needs a disk with a partition table".to_string(),
@@ -6030,10 +6069,10 @@ impl<C: Cpu + 'static> Runtime<C> {
         let mount = crate::doshandler::Mount {
             unit,
             environment: &environment,
-            handler,
+            handler: handler.expect("a disk without a table was refused above"),
         };
         self.dos
-            .mount_handler(&mut self.heap, &mut self.mem, name, &mount)
+            .mount_handler(&mut self.heap, &mut self.mem, name, mount)
             .map_err(fail)
     }
 
@@ -12634,8 +12673,8 @@ mod tests {
         let partition = &table.partitions()[0];
         spec.unit = Some(3);
         spec.mount = Some("WORK".to_string());
-        spec.handler =
-            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/testhandler"));
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/testhandler");
+        spec.handler = Some(crate::diskimage::HandlerSource::File(file));
 
         let mut rt = bare_runtime();
         spec.partition = Some("nope".to_string());
@@ -12659,6 +12698,76 @@ mod tests {
         // must not reach two disks.
         let taken = rt.dos.check_mount_name("work").unwrap_err();
         assert!(taken.contains("already mounted"), "{taken}");
+    }
+
+    /// The volume of a disk image is on the list in memory at once, with no
+    /// call that would put it there (issue #115).
+    #[test]
+    fn a_mounted_image_is_on_the_device_list_before_any_call() {
+        let dir = DiskDir::new("listed");
+        let path = formatted_rdb_image(&dir, &[]);
+        let spec = format!("{},mountall", path.display());
+        let mut rt = bare_runtime();
+        rt.add_disk_image(&crate::diskimage::DiskImageSpec::parse(&spec).unwrap())
+            .unwrap();
+        let addr = |bptr| crate::guestmem::addr_from_bptr(bptr);
+        let root = rt.mem.read_u32(DOS_LIBRARY_BASE + 34);
+        let info = addr(rt.mem.read_u32(root + 24));
+        let mut names = Vec::new();
+        let mut entry = addr(rt.mem.read_u32(info + 4));
+        while entry != 0 {
+            names.push(crate::dosdevlist::entry_name(&rt.mem, entry));
+            entry = addr(rt.mem.read_u32(entry));
+        }
+        for name in ["DH0", "DH1"] {
+            assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
+        }
+    }
+
+    /// `,handler` alone takes the filesystem the RDB has for the partition's
+    /// type, with the stack and priority it wants there (issue #115).
+    #[test]
+    fn a_handler_comes_from_the_disk_itself() {
+        use crate::dosdevlist::{
+            DOL_GLOBVEC_OFFSET, DOL_PRIORITY_OFFSET, DOL_SEGLIST_OFFSET, DOL_STACKSIZE_OFFSET,
+            entry_for_path,
+        };
+        use crate::rdbdisk::fixtures::DOS1;
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/testhandler");
+        let binary = fs::read(file).unwrap();
+        let driver = |dos_type| amiga_rdb::FileSystemSpec::new(dos_type, binary.clone());
+        let dir = DiskDir::new("rdb-handler");
+        let write = |name: &str, drivers| {
+            let dev = crate::rdbdisk::fixtures::disk(drivers);
+            let path = dir.0.join(name);
+            fs::write(&path, dev.bytes()).unwrap();
+            let spec = format!("{},mount=WORK,handler", path.display());
+            crate::diskimage::DiskImageSpec::parse(&spec).unwrap()
+        };
+
+        let spec = write("a.hdf", vec![driver(DOS1).stack_size(5000).priority(-3)]);
+        let mut rt = bare_runtime();
+        rt.add_disk_image(&spec).unwrap();
+        let entry = entry_for_path(&rt.mem, &rt.dos, "work").expect("on the device list");
+        let long = |offset: u32| rt.mem.read_u32(entry + offset);
+        assert_ne!(long(DOL_SEGLIST_OFFSET), 0);
+        assert_eq!(long(DOL_STACKSIZE_OFFSET), 5000);
+        assert_eq!(long(DOL_PRIORITY_OFFSET) as i32, -3);
+        assert_eq!(long(DOL_GLOBVEC_OFFSET) as i32, -1);
+
+        let spec = write("b.hdf", vec![driver(0x5046_5303)]);
+        let refused = bare_runtime().add_disk_image(&spec).unwrap_err();
+        assert!(
+            refused.ends_with("no filesystem for DOS\\1, only for PFS\\3"),
+            "{refused}"
+        );
+
+        let path = dir.0.join("c.hdf");
+        fs::write(&path, vec![0; 1760 * 512]).unwrap();
+        let spec = format!("{},mount=WORK,handler", path.display());
+        let spec = crate::diskimage::DiskImageSpec::parse(&spec).unwrap();
+        let refused = bare_runtime().add_disk_image(&spec).unwrap_err();
+        assert!(refused.contains("partition table"), "{refused}");
     }
 
     /// An in-memory block device for `amiga-ffs` to format a partition on.

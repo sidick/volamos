@@ -115,6 +115,8 @@ pub(crate) struct Handlers {
     to_start: VecDeque<String>,
     /// What is still to be sent as the run ends: (entry, action).
     ending: Option<VecDeque<(u32, u32)>>,
+    /// Whether the last handler sent `ACTION_FLUSH` said that it did it.
+    flushed: bool,
     /// When the handlers have to be done with that.
     end_by: Option<std::time::Instant>,
     /// The locks `DeviceProc()` gave out, by the name before the colon.
@@ -487,7 +489,12 @@ pub(crate) fn end_handlers<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<bo
                     "would deadlock",
                 ) {
                     Ok(Outcome::Switched) => return Ok(false),
-                    Ok(Outcome::Done(_)) => true,
+                    Ok(Outcome::Done(reply)) => {
+                        if action == ACTION_FLUSH {
+                            ctx.dos.handlers.flushed = reply.is_ok_and(|reply| reply.res1 != 0);
+                        }
+                        true
+                    }
                     // Nothing can run any more: it will not answer.
                     Err(_) => false,
                 };
@@ -498,20 +505,33 @@ pub(crate) fn end_handlers<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<bo
             queue.retain(|&(other, _)| other != entry);
             ctx.dos.guest_io.abandon(ctx.tasks, task);
             let name = entry_name(ctx.mem, entry);
-            ctx.dos.handlers.problems.push(format!(
-                "the handler of {name}: did not answer {} as the program ended; what it had not \
-                 written yet is lost",
-                if action == ACTION_FLUSH {
-                    "ACTION_FLUSH"
-                } else {
-                    "ACTION_DIE"
-                }
-            ));
+            let report = unanswered(&name, action, ctx.dos.handlers.flushed);
+            ctx.dos.handlers.problems.push(report);
         }
     }
     ctx.timers.remove_delay(task);
     ctx.timers.limit = None;
     Ok(true)
+}
+
+/// The report on a handler that did not answer `action` as the program ended;
+/// `flushed` is whether it did `ACTION_FLUSH` before.
+fn unanswered(name: &str, action: u32, flushed: bool) -> String {
+    let what = match (action, flushed) {
+        (ACTION_FLUSH, _) => {
+            "ACTION_FLUSH as the program ended; what it had not written yet is lost"
+        }
+        // PFS3 does not while there is a lock on its volume.
+        (_, true) => {
+            "ACTION_DIE as the program ended, though it did ACTION_FLUSH, so what it had cached \
+             is written"
+        }
+        (_, false) => {
+            "ACTION_DIE as the program ended, and ACTION_FLUSH failed; what it had not written \
+             yet may be lost"
+        }
+    };
+    format!("the handler of {name}: did not answer {what}")
 }
 
 /// `DeviceProc` (`D1` = name `CString*`), the one from before
@@ -580,42 +600,77 @@ pub(crate) struct Mount<'a> {
     pub unit: u32,
     /// The `DosEnvec`'s longwords, `de_TableSize` first.
     pub environment: &'a [u32],
-    pub handler: &'a std::path::Path,
+    pub handler: Handler<'a>,
 }
 
-/// The stack and priority a handler named with `-D ...,handler=` gets: a
-/// mountlist's are not to be had, and these are what hard disk partitions
-/// commonly have or more.
+/// The filesystem to serve it.
+pub(crate) enum Handler<'a> {
+    File(&'a std::path::Path),
+    /// Out of the disk's RDB.
+    Driver(crate::rdbdisk::Driver),
+}
+
+/// The stack and priority a handler of `-D ...,handler` gets, if the RDB it is
+/// from does not say: a mountlist's are not to be had, and these are what hard
+/// disk partitions commonly have or more.
 const MOUNT_STACK: u32 = 16 * 1024;
 const MOUNT_PRIORITY: u32 = 10;
 
 impl DosState {
-    /// Puts the device `name` on the list, to be served by the handler in a
-    /// host file (`-D ...,mount=NAME,handler=FILE`): what the `Mount` command
-    /// makes of a mountlist entry with a `Device`. The file is loaded here, so
-    /// that a bad one is an error before the program starts.
+    /// Puts the device `name` on the list, to be served by a handler in a host
+    /// file (`-D ...,mount=NAME,handler=FILE`) or in the disk's RDB
+    /// (`,handler`): what the `Mount` command makes of a mountlist entry with a
+    /// `Device`, or a real system of a partition when it boots. The handler is
+    /// loaded here, so that a bad one is an error before the program starts.
     pub(crate) fn mount_handler(
         &mut self,
         heap: &mut GuestHeap,
         mem: &mut dyn AddressSpace,
         name: &str,
-        mount: &Mount<'_>,
+        mount: Mount<'_>,
     ) -> Result<(), String> {
         let full = || "the guest heap is full".to_string();
         self.check_mount_name(name)?;
         if crate::dosdevlist::has_entry_named(mem, self, name) {
             return Err(format!("{name}: is already mounted"));
         }
-        let seglist = self
-            .load_seg_from_host_path(heap, mem, mount.handler)
-            .map_err(|code| {
-                let why = match code {
-                    crate::dosfile::ERROR_FILE_NOT_OBJECT => "not an Amiga executable".to_string(),
-                    crate::dosfile::ERROR_OBJECT_NOT_FOUND => "no such file".to_string(),
-                    code => format!("DOS error {code}"),
-                };
-                format!("can't load the handler {}: {why}", mount.handler.display())
-            })?;
+        let mut stack = MOUNT_STACK;
+        let mut priority = MOUNT_PRIORITY;
+        let mut global_vec = -1i32 as u32;
+        let (called, file, seglist) = match mount.handler {
+            Handler::File(path) => (
+                path.display().to_string(),
+                path.file_name()
+                    .map(|f| crate::dosdev::latin1_bytes(&f.to_string_lossy()))
+                    .unwrap_or_default(),
+                self.load_seg_from_host_path(heap, mem, path),
+            ),
+            Handler::Driver(driver) => {
+                stack = driver.stack_size.unwrap_or(stack);
+                priority = driver.priority.map_or(priority, |p| p as u32);
+                global_vec = driver.global_vec.map_or(global_vec, |g| g as u32);
+                let called = format!("in the disk's RDB for {:#010x}", driver.dos_type);
+                // An overlaid one would read on in its file, and has none.
+                let seglist = self
+                    .load_seg_from_bytes(heap, mem, name, driver.segments, 0)
+                    .and_then(|(seglist, overlaid)| {
+                        if overlaid {
+                            Err(crate::dosfile::ERROR_FILE_NOT_OBJECT)
+                        } else {
+                            Ok(seglist)
+                        }
+                    });
+                (called, Vec::new(), seglist)
+            }
+        };
+        let seglist = seglist.map_err(|code| {
+            let why = match code {
+                crate::dosfile::ERROR_FILE_NOT_OBJECT => "not an Amiga executable".to_string(),
+                crate::dosfile::ERROR_OBJECT_NOT_FOUND => "no such file".to_string(),
+                code => format!("DOS error {code}"),
+            };
+            format!("can't load the handler {called}: {why}")
+        })?;
         let mut block = |size: u32| {
             let addr = heap.alloc(&mut *mem, size).map_err(|_| full())?;
             for i in 0..size {
@@ -624,11 +679,6 @@ impl DosState {
             Ok::<u32, String>(addr)
         };
         let device_name = b"scsi.device";
-        let file = mount
-            .handler
-            .file_name()
-            .map(|f| crate::dosdev::latin1_bytes(&f.to_string_lossy()))
-            .unwrap_or_default();
         let file = &file[..file.len().min(255)];
         // `struct FileSysStartupMsg`: fssm_Unit, fssm_Device, fssm_Environ,
         // fssm_Flags. The names have a NUL behind them, as `Mount` gives them:
@@ -648,11 +698,11 @@ impl DosState {
         let entry = crate::dosdevlist::add_device(heap, mem, self, name).ok_or_else(full)?;
         for (offset, value) in [
             (DOL_HANDLER_OFFSET, bptr_from_addr(handler)),
-            (DOL_STACKSIZE_OFFSET, MOUNT_STACK),
-            (DOL_PRIORITY_OFFSET, MOUNT_PRIORITY),
+            (DOL_STACKSIZE_OFFSET, stack),
+            (DOL_PRIORITY_OFFSET, priority),
             (DOL_STARTUP_OFFSET, bptr_from_addr(fssm)),
             (DOL_SEGLIST_OFFSET, seglist),
-            (DOL_GLOBVEC_OFFSET, -1i32 as u32),
+            (DOL_GLOBVEC_OFFSET, global_vec),
         ] {
             mem.write_u32(entry + offset, value);
         }
@@ -717,6 +767,13 @@ mod tests {
             "every block is in the partition, and no other"
         );
         (env[3], env[5], env[10], env[16])
+    }
+
+    #[test]
+    fn only_a_flush_that_worked_is_said_to_have_written_the_cache() {
+        assert!(unanswered("A", ACTION_DIE, true).ends_with("is written"));
+        assert!(unanswered("A", ACTION_DIE, false).ends_with("may be lost"));
+        assert!(unanswered("A", ACTION_FLUSH, false).ends_with("is lost"));
     }
 
     #[test]

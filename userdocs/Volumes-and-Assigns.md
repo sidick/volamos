@@ -112,7 +112,9 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
 ### Filesystem handlers
 
 `-D disk.hdf,rw,mount=TEST,handler=myfs` makes `TEST:` a device that the Amiga
-filesystem in the host file `myfs` serves, for developing or testing one. A
+filesystem in the host file `myfs` serves, for developing or testing one, or to
+use a disk with a filesystem volamos can't read itself. `handler` without a file
+takes the one in the disk's own Rigid Disk Block. A
 program can also put a `DLT_DEVICE` entry with a handler on the device list
 itself (`MakeDosEntry`, `AddDosEntry`).
 
@@ -123,6 +125,13 @@ itself (`MakeDosEntry`, `AddDosEntry`).
   a warning on stderr when the program ends, and the program's first use of
   `TEST:` tries again. The handler of a device that a program put on the list
   is started when it is first used.
+- Commodore's own `FastFileSystem` works, as a Kickstart 2.05, 3.0, 3.1 or 3.2
+  ROM has it (`romtool split` gets `filesystem` out of a ROM image), on OFS, FFS,
+  international and, from 3.0 on, directory cache disks, and with 3.2's on ones
+  with long names. PFS3 (`pfs3aio` 19.2 from Aminet) and SFS (`SFS.lha` there) work
+  too. The 3.1 ROM's, PFS3 and SFS were compared with a real Kickstart 3.1 on the
+  same images, and gave the same answers. The real `Format` command formats a
+  disk with them (it wants a terminal, to press Return).
 - These calls go to the handler, as the packets AmigaOS sends: `Lock`, `UnLock`,
   `DupLock`, `ParentDir`, `SameLock`, `Examine`, `ExNext`, `CreateDir`,
   `DeleteFile`, `Rename`, `CurrentDir` and names relative to it, `Open`,
@@ -152,7 +161,10 @@ itself (`MakeDosEntry`, `AddDosEntry`).
   AmigaOS. A name longer than 255 bytes is error 120, where AmigaOS 3.x crashes.
 - When the program ends, volamos sends each handler it started `ACTION_FLUSH`
   and `ACTION_DIE`, so that what it has cached is written to the image, and
-  waits up to 10 seconds in all (less if nothing more can happen). One that doesn't answer is reported on stderr.
+  waits up to 10 seconds in all (less if nothing more can happen). One that
+  doesn't answer is reported on stderr. (PFS3 doesn't answer `ACTION_DIE` while
+  a lock on its volume is left, an assign's for one. That does no harm, as it has
+  written everything by then.)
   A run that ends in an error, with Ctrl-C or at a limit doesn't do this.
 - While there is such a device, a command that a program starts with `System()`
   or `Execute()` runs in the same memory as the program, as on an Amiga, and not

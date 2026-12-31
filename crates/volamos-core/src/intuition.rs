@@ -314,11 +314,70 @@ fn auto_request_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
     Ok(())
 }
 
+/// `struct EasyStruct`'s `es_Title` and `es_TextFormat`.
+const ES_TITLE: u32 = 8;
+const ES_TEXT_FORMAT: u32 = 12;
+
+/// The title and text of the requester that the `struct EasyStruct` at `easy`
+/// describes, with `args` for the format.
+fn requester_text(mem: &dyn AddressSpace, easy: u32, args: u32) -> (String, String) {
+    let string = |offset: u32| match mem.read_u32(easy.wrapping_add(offset)) {
+        0 => Vec::new(),
+        text => read_c_string(mem, text),
+    };
+    let (text, _) = crate::execfmt::render_format(mem, &string(ES_TEXT_FORMAT), args);
+    (
+        crate::dosdev::latin1_string(&string(ES_TITLE)),
+        crate::dosdev::latin1_string(&text),
+    )
+}
+
+/// Tells the user what a requester (`A1` = `struct EasyStruct*`, `A3` = the
+/// arguments) says, as [`display_alert_handler`] does for
+/// an alert: a filesystem that finds its disk damaged says so in no other way
+/// (SFS, issue #115).
+fn report_requester<C: Cpu>(ctx: &HandlerContext<'_, C>) {
+    let easy = ctx.cpu.address_register(AddressRegister(1));
+    let args = ctx.cpu.address_register(AddressRegister(3));
+    let (title, text) = requester_text(ctx.mem, easy, args);
+    eprintln!("volamos: requester {title:?}: {text:?}");
+}
+
 /// `EasyRequestArgs` (`A0` = window, `A1` = `struct EasyStruct*`, `A2` =
-/// `IDCMP` pointer, `A3` = args -- all ignored). `D0` = `0` (the
-/// documented "leftmost gadget" result) unconditionally.
+/// `IDCMP` pointer, `A3` = args). `D0` = `0`, the rightmost gadget,
+/// "Cancel", unconditionally; the text goes to stderr.
 fn easy_request_args_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    report_requester(ctx);
     ctx.cpu.set_data_register(DataRegister(0), 0);
+    Ok(())
+}
+
+/// `BuildEasyRequestArgs` (`A0` = window, `A1` = `struct EasyStruct*`, `D0` =
+/// IDCMP flags, `A3` = args). `D0` = 0, what it returns when it can't open the
+/// requester: "to be interpreted as the 'FALSE, Cancel' choice" (`intuition.doc`).
+/// "A recoverable alert may be substituted" then, so the text goes to stderr,
+/// as [`display_alert_handler`]'s does. PFS3 shows its title this way when it
+/// formats a disk (issue #115).
+fn build_easy_request_args_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    report_requester(ctx);
+    ctx.cpu.set_data_register(DataRegister(0), 0);
+    Ok(())
+}
+
+/// `SysReqHandler` (`A0` = what `BuildEasyRequestArgs` returned, `A1` = where
+/// the IDCMP class goes, `D0` = whether to wait). There are no requesters, so
+/// only 0 and 1 can come, which it "will immediately return" (`intuition.doc`).
+fn sys_req_handler_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let window = ctx.cpu.address_register(AddressRegister(0));
+    ctx.cpu
+        .set_data_register(DataRegister(0), u32::from(window == 1));
+    Ok(())
+}
+
+/// `FreeSysRequest` (`A0` = as for `SysReqHandler`): nothing to free.
+fn free_sys_request_handler<C: Cpu>(_ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     Ok(())
 }
 
@@ -729,6 +788,9 @@ pub fn register_intuition_handlers<C: Cpu + 'static>(
     reg!("DisplayAlert", display_alert_handler::<C>);
     reg!("AutoRequest", auto_request_handler::<C>);
     reg!("EasyRequestArgs", easy_request_args_handler::<C>);
+    reg!("BuildEasyRequestArgs", build_easy_request_args_handler::<C>);
+    reg!("SysReqHandler", sys_req_handler_handler::<C>);
+    reg!("FreeSysRequest", free_sys_request_handler::<C>);
     reg!("GetScreenData", get_screen_data_handler::<C>);
     reg!("GetPrefs", get_prefs_handler::<C>);
     reg!("AllocRemember", alloc_remember_handler::<C>);
@@ -988,6 +1050,38 @@ mod tests {
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn a_requester_that_cannot_open_is_a_cancel_for_all_three_calls() {
+        // SysReqHandler(BuildEasyRequestArgs(...)), then FreeSysRequest, which
+        // leaves D0.
+        let mut full = movea_intuition_base_to_a6().to_vec();
+        full.extend_from_slice(&jsr_disp16_a6(-594));
+        full.push(0x2040); // movea.l d0,a0
+        full.push(0x7005); // moveq #5,d0
+        full.extend_from_slice(&jsr_disp16_a6(-600));
+        full.extend_from_slice(&jsr_disp16_a6(-372));
+        full.push(RTS);
+        let mut rt = runtime_with_program(&full);
+        assert_eq!(rt.run(&mut Vec::new(), None).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_requesters_text_is_formatted_with_its_arguments() {
+        let mut mem = FlatMemory::new(0x1000);
+        let (easy, args) = (0x100, 0x140);
+        write_c_string(&mut mem, 0x200, b"Smart Filesystem");
+        write_c_string(&mut mem, 0x240, b"key %ld of %s!");
+        write_c_string(&mut mem, 0x280, b"DH0");
+        mem.write_u32(easy + ES_TITLE, 0x200);
+        mem.write_u32(easy + ES_TEXT_FORMAT, 0x240);
+        mem.write_u32(args, 7624);
+        mem.write_u32(args + 4, 0x280);
+        let (title, text) = requester_text(&mem, easy, args);
+        assert_eq!((&*title, &*text), ("Smart Filesystem", "key 7624 of DH0!"));
+        mem.write_u32(easy + ES_TITLE, 0);
+        assert_eq!(requester_text(&mem, easy, args).0, "");
     }
 
     #[test]
