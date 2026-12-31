@@ -720,6 +720,12 @@ pub(crate) fn wait_port<C: Cpu + 'static>(
 
 fn reply_msg_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let message = ctx.cpu.address_register(AddressRegister(1));
+    reply_msg(ctx, message);
+    Ok(())
+}
+
+/// Gives `message` back to who sent it.
+pub(crate) fn reply_msg<C: Cpu>(ctx: &mut HandlerContext<'_, C>, message: u32) {
     let reply_port = ctx.mem.read_u32(message + MN_REPLYPORT);
     if reply_port != 0 {
         put_msg_impl(ctx.mem, reply_port, message, NT_REPLYMSG);
@@ -729,7 +735,6 @@ fn reply_msg_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
         // replied but has nowhere to deliver it -- see the module docs.
         ctx.mem.write_u8(message + LN_TYPE, NT_REPLYMSG);
     }
-    Ok(())
 }
 
 /// `CreateMsgPort` (LVO -666): allocates and initializes a `struct

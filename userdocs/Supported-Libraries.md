@@ -216,6 +216,10 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   A lock on bytes that another handle has locked fails with 241 at once, or with
   242 after its timeout; unlocking what isn't locked fails with 240. Closing a
   file gives up its locks (on FFS they stay until nothing has the file open).
+  `LockRecords` locks one record after the other, each with the whole timeout,
+  and unlocks those it has if one fails. A file on a
+  [handler's volume](Volumes-and-Assigns.md#filesystem-handlers) is locked by
+  its handler, and `NIL:` can't be locked.
 - File owners: `SetOwner` on a disk-image volume stores the user and group id,
   and `Examine`, `ExNext` and `ExAll` return them. A host directory has nowhere
   to keep one, so there the owner always reads as 0, `SetOwner` to 0 succeeds,
@@ -297,13 +301,13 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   handle is still no handle. `Close` is not forwarded: a copy is freed with
   `FreeDosObject`, as `posix_spawn()` does, and closing the original is its
   owner's call.
-- `StartNotify`/`EndNotify`: `StartNotify` always fails cleanly with
-  `ERROR_ACTION_NOT_KNOWN` (no filesystem-change notification
-  machinery exists in this runtime at all) rather than crashing the
-  run as an unhandled call; real callers that treat a failed
+- `StartNotify`/`EndNotify`: on a
+  [handler's volume](Volumes-and-Assigns.md#filesystem-handlers) they ask the
+  handler, with `nr_FullName` and `nr_Handler` set as on AmigaOS. Anywhere else
+  `StartNotify` fails cleanly with `ERROR_ACTION_NOT_KNOWN` (volamos doesn't
+  watch its own volumes for changes), or 218 for a name on no volume; real callers that treat a failed
   `StartNotify` as "no notifications, poll instead" (e.g.
-  `ixemul.library`'s `ENV:` watch) work unaffected. `EndNotify` always
-  succeeds.
+  `ixemul.library`'s `ENV:` watch) work unaffected.
 - Packet-level file I/O: a program that bypasses the library calls
   above and sends raw `DosPacket`s straight to a handler's message
   port (the real AmigaOS idiom some runtime libraries use, e.g.
@@ -535,8 +539,8 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   as there: `TEST.library` is not `test.library` to the library list.
   A second task that opens a library while the first is still loading it
   (its init routine may block) waits for that load and gets the same base,
-  as ramlib's one-at-a-time loading does on a real machine; a library that is
-  a device (`OpenDevice`) does not wait yet.
+  as ramlib's one-at-a-time loading does on a real machine. So does a second
+  `OpenDevice` of a device.
 - `TaggedOpenLibrary` (V39, a private convenience of the ROM's own
   modules; the Kickstart 3.1 Shell opens `dos.library` with it): opens a
   standard library by number, as `OpenLibrary(name, 0)` -- 1 graphics, 2
@@ -719,8 +723,8 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   sent says it is done, and sets `io_Device` to `NULL` if it fails;
   `CloseDevice` sets `io_Device` and `io_Unit` to -1.
 - Disk-based devices: `OpenDevice` of a name volamos does not provide
-  loads `DEVS:<name>` (a name with a `:` or `/` in it is taken as the
-  path), runs its init routine, puts it on `ExecBase.DeviceList` and calls
+  loads `DEVS:<name>`, or else `<name>` from the current directory (a name
+  with a `:` in it is only taken as it is), runs its init routine, puts it on `ExecBase.DeviceList` and calls
   its `Open` with exec's registers (`D0` unit, `A1` request, `D1` flags).
   The answer is the request's `io_Error`, and a failed `Open` leaves
   `io_Device` `NULL`; the device stays loaded. A second `OpenDevice` calls

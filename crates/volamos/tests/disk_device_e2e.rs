@@ -83,6 +83,28 @@ fn io_to_a_loaded_device_runs_its_own_vectors() {
     assert_eq!(stdout.matches(": ok").count(), 18, "{stdout}");
 }
 
+/// A device that is not in `DEVS:` is looked for in the current directory, as on
+/// Kickstart 3.1 and 3.2 (measured with `fixtures/runcalls`).
+#[test]
+fn a_device_missing_from_devs_is_found_in_the_current_directory() {
+    let (dir, devs) = (Scratch::new("cwd"), Scratch::new("cwd-devs"));
+    devs_with_testdev(&dir.0);
+    let fixtures = format!("{}/../../fixtures", env!("CARGO_MANIFEST_DIR"));
+    let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
+        .current_dir(&dir.0)
+        .arg("-V")
+        .arg(format!("DEVS:{}", devs.0.display()))
+        .arg(format!("{fixtures}/devclient"))
+        .output()
+        .expect("failed to run volamos");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // The client goes on to open it as `DEVS:test.device`, which is not there.
+    assert!(
+        stdout.contains("open unit 0 (loads test.device): ok"),
+        "{stdout}"
+    );
+}
+
 /// With nothing in `DEVS:`, even the first open fails, and the client reports it.
 #[test]
 fn a_device_missing_from_devs_fails_to_open() {

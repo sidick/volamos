@@ -1586,7 +1586,8 @@ printed on real Kickstart 3.1 and 3.2, and what
 `crates/volamos/tests/handler_files_e2e.rs` expects. With `assigns` it makes
 assigns to the volume's directories and paths with all of the assign calls, and
 uses them (`dircalls-assigns.txt`, printed on both too; `SYS:` has to hold
-`dircalls` and no `sub`). With any other argument it runs
+`dircalls` and no `sub`). With `notify` it locks records and starts and ends
+notification (`dircalls-notify.txt`, printed on both too). With any other argument it runs
 the few cases in which volamos differs from a real system on purpose. Source of
 truth: `dircalls.c` and `packetlog.h`, built by `fixtures/build_testhandler.sh`.
 
@@ -1929,9 +1930,10 @@ Build with `build_redirect.sh`.
 ## Programs on a handler's volume: `runcalls`
 
 `runcalls` is also its own handler. It serves its own file as `HTDEV:bin/prog` and
-`testlib_noauto` (which has to be beside it) as `HTDEV:bin/noauto.library`, and starts the
+`testlib_noauto` and `testdev` (which have to be beside it) as `HTDEV:bin/noauto.library`
+and `HTDEV:bin/test.device`, and starts the
 program from there with `LoadSeg`, `RunCommand`, `SystemTagList` and `Execute`, with
-relative names, a command path and redirections, and opens the library.
+relative names, a command path and redirections, and opens the library and the device.
 `crates/volamos/tests/runcalls.txt` is what it printed on a real Kickstart 3.1 as
 `TEST:runcalls`; 3.2 printed the same but for the `IoErr()` of an empty file (212)
 and a space at the end of a line. `handler_files_e2e.rs` compares volamos with it,

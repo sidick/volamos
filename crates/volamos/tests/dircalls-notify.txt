@@ -1,0 +1,316 @@
+Lock("HTDEV:", SHARED_LOCK): lock1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+Lock("HTDEV:dir", SHARED_LOCK): lock2, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+Lock("HTDEV:dir/sub", SHARED_LOCK): lock3, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir/sub' -2
+Lock("HTDEV:dir/sub/deep", SHARED_LOCK): lock4, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir/sub/deep' -2
+LockRecord(f, 10, 20, REC_EXCLUSIVE, 50): -1, IoErr 0
+  LOCK_RECORD file2 10 20 0 50
+LockRecord(f, 10, 20, REC_SHARED_IMMED, 0): -1, IoErr 0
+  LOCK_RECORD file2 10 20 3 0
+LockRecord(f, 99, 20, REC_EXCLUSIVE, 50): 0, IoErr 242
+  LOCK_RECORD file2 99 20 0 50
+LockRecord(f, 99, 20, REC_EXCLUSIVE_IMMED, 50): 0, IoErr 241
+  LOCK_RECORD file2 99 20 1 50
+LockRecord(f, 10, 20, 7, 50): -1, IoErr 0
+  LOCK_RECORD file2 10 20 7 50
+UnLockRecord(f, 10, 20): -1, IoErr 0
+  FREE_RECORD file2 10 20
+UnLockRecord(f, 99, 20): 0, IoErr 240
+  FREE_RECORD file2 99 20
+LockRecords(two, 50): -1, IoErr 0
+  LOCK_RECORD file2 1 2 0 50
+  LOCK_RECORD file9 3 4 3 50
+UnLockRecords(two): -1, IoErr 0
+  FREE_RECORD file2 1 2
+  FREE_RECORD file9 3 4
+LockRecords(bad, 50): 0, IoErr 242
+  LOCK_RECORD file2 1 2 0 50
+  LOCK_RECORD file9 3 4 2 50
+  LOCK_RECORD file2 99 4 2 50
+  FREE_RECORD file9 3 4
+  FREE_RECORD file2 1 2
+UnLockRecords(bad): 0, IoErr 0
+  FREE_RECORD file2 1 2
+  FREE_RECORD file9 3 4
+  FREE_RECORD file2 99 4
+  FREE_RECORD file2 5 6
+LockRecords(now, 50): 0, IoErr 241
+  LOCK_RECORD file9 3 4 2 50
+  LOCK_RECORD file2 99 4 3 50
+  FREE_RECORD file9 3 4
+LockRecords(two + 2, 50): -1, IoErr 77
+UnLockRecords(two + 2): -1, IoErr 77
+LockRecord(nil, 10, 20, REC_EXCLUSIVE, 50): 0, IoErr 77
+UnLockRecord(nil, 10, 20): 0, IoErr 77
+LockRecords(mixed, 50): 0, IoErr 0
+  LOCK_RECORD file2 1 2 0 50
+  FREE_RECORD file2 1 2
+UnLockRecords(mixed): 0, IoErr 0
+  FREE_RECORD file2 1 2
+Close(f): -1, IoErr 77
+  END file2
+Close(g): -1, IoErr 77
+  END file9
+notify 'HTDEV:file'
+StartNotify(&request): -1, IoErr 0
+  ADD_NOTIFY 'HTDEV:file', handler set
+    'HTDEV:file', handler ours, 0 messages
+(EndNotify(&request), 0): 0, IoErr 0
+  REMOVE_NOTIFY 'HTDEV:file', handler set
+    name set, handler set
+notify 'HTVOL:dir/a'
+StartNotify(&request): -1, IoErr 0
+  ADD_NOTIFY 'HTVOL:dir/a', handler set
+    'HTVOL:dir/a', handler ours, 0 messages
+(EndNotify(&request), 0): 0, IoErr 0
+  REMOVE_NOTIFY 'HTVOL:dir/a', handler set
+    name set, handler set
+notify 'htdev:DIR/A'
+StartNotify(&request): -1, IoErr 0
+  ADD_NOTIFY 'htdev:DIR/A', handler set
+    'htdev:DIR/A', handler ours, 0 messages
+(EndNotify(&request), 0): 0, IoErr 0
+  REMOVE_NOTIFY 'htdev:DIR/A', handler set
+    name set, handler set
+notify 'HTDEV:'
+StartNotify(&request): -1, IoErr 0
+  ADD_NOTIFY 'HTDEV:', handler set
+    'HTDEV:', handler ours, 0 messages
+(EndNotify(&request), 0): 0, IoErr 0
+  REMOVE_NOTIFY 'HTDEV:', handler set
+    name set, handler set
+notify 'HTDEV:dir/'
+StartNotify(&request): -1, IoErr 0
+  ADD_NOTIFY 'HTDEV:dir/', handler set
+    'HTDEV:dir/', handler ours, 0 messages
+(EndNotify(&request), 0): 0, IoErr 0
+  REMOVE_NOTIFY 'HTDEV:dir/', handler set
+    name set, handler set
+notify 'HTDEV:none'
+StartNotify(&request): 0, IoErr 205
+  ADD_NOTIFY 'HTDEV:none', handler set
+    '-', handler ours, 0 messages
+notify 'HTDEV:none/none'
+StartNotify(&request): 0, IoErr 205
+  ADD_NOTIFY 'HTDEV:none/none', handler set
+    '-', handler ours, 0 messages
+notify 'HTDEV:file'
+StartNotify(&request): -1, IoErr 0
+  ADD_NOTIFY 'HTDEV:file', handler set
+    'HTDEV:file', handler ours, 0 messages
+(EndNotify(&request), 0): 0, IoErr 202
+  REMOVE_NOTIFY 'HTDEV:file', handler set
+    name set, handler set
+notify 'HTDEV:link'
+StartNotify(&request): 0, IoErr 233
+  ADD_NOTIFY 'HTDEV:link', handler set
+    '-', handler ours, 0 messages
+notify 'HTDEV:link/a'
+StartNotify(&request): 0, IoErr 233
+  ADD_NOTIFY 'HTDEV:link/a', handler set
+    '-', handler ours, 0 messages
+notify 'HTDEV:loop'
+StartNotify(&request): 0, IoErr 233
+  ADD_NOTIFY 'HTDEV:loop', handler set
+    '-', handler ours, 0 messages
+notify 'NOWHERE:x'
+StartNotify(&request): 0, IoErr 218
+    '-', handler none, 0 messages
+notify 'NIL:'
+StartNotify(&request): 0, IoErr 218
+    '-', handler none, 0 messages
+notify 'a'
+StartNotify(&request): -1, IoErr 0
+  COPY_DIR lock2
+  PARENT lock5
+  EXAMINE_OBJECT lock5 -
+  FREE_LOCK lock5
+  PARENT lock6
+  FREE_LOCK lock6
+  ADD_NOTIFY 'HtVol:dir/a', handler set
+    'HtVol:dir/a', handler ours, 0 messages
+(EndNotify(&request), 0): 0, IoErr 0
+  REMOVE_NOTIFY 'HtVol:dir/a', handler set
+    name none, handler set
+notify 'sub/deep'
+StartNotify(&request): -1, IoErr 0
+  COPY_DIR lock2
+  PARENT lock7
+  EXAMINE_OBJECT lock7 -
+  FREE_LOCK lock7
+  PARENT lock8
+  FREE_LOCK lock8
+  ADD_NOTIFY 'HtVol:dir/sub/deep', handler set
+    'HtVol:dir/sub/deep', handler ours, 0 messages
+(EndNotify(&request), 0): 0, IoErr 0
+  REMOVE_NOTIFY 'HtVol:dir/sub/deep', handler set
+    name none, handler set
+notify ''
+StartNotify(&request): -1, IoErr 0
+  COPY_DIR lock2
+  PARENT lock9
+  EXAMINE_OBJECT lock9 -
+  FREE_LOCK lock9
+  PARENT lock10
+  FREE_LOCK lock10
+  ADD_NOTIFY 'HtVol:dir/', handler set
+    'HtVol:dir/', handler ours, 0 messages
+(EndNotify(&request), 0): 0, IoErr 0
+  REMOVE_NOTIFY 'HtVol:dir/', handler set
+    name none, handler set
+notify '/file'
+StartNotify(&request): -1, IoErr 0
+  COPY_DIR lock2
+  PARENT lock11
+  EXAMINE_OBJECT lock11 -
+  FREE_LOCK lock11
+  PARENT lock12
+  FREE_LOCK lock12
+  ADD_NOTIFY 'HtVol:dir//file', handler set
+    'HtVol:dir//file', handler ours, 0 messages
+(EndNotify(&request), 0): 0, IoErr 0
+  REMOVE_NOTIFY 'HtVol:dir//file', handler set
+    name none, handler set
+notify ':file'
+StartNotify(&request): -1, IoErr 0
+  ADD_NOTIFY ':file', handler set
+    ':file', handler ours, 0 messages
+(EndNotify(&request), 0): 0, IoErr 0
+  REMOVE_NOTIFY ':file', handler set
+    name set, handler set
+notify 'none'
+StartNotify(&request): 0, IoErr 205
+  COPY_DIR lock2
+  PARENT lock13
+  EXAMINE_OBJECT lock13 -
+  FREE_LOCK lock13
+  PARENT lock14
+  FREE_LOCK lock14
+  ADD_NOTIFY 'HtVol:dir/none', handler set
+    '-', handler ours, 0 messages
+notify 'a'
+StartNotify(&request): 0, IoErr 202
+  COPY_DIR lock2
+  PARENT lock15
+  FREE_LOCK lock15
+    '-', handler ours, 0 messages
+notify 'file'
+StartNotify(&request): -1, IoErr 0
+  COPY_DIR lock1
+  PARENT lock16
+  FREE_LOCK lock16
+  ADD_NOTIFY 'HtVol:file', handler set
+    'HtVol:file', handler ours, 0 messages
+(EndNotify(&request), 0): 0, IoErr 0
+  REMOVE_NOTIFY 'HtVol:file', handler set
+    name none, handler set
+notify ''
+StartNotify(&request): -1, IoErr 0
+  COPY_DIR lock1
+  PARENT lock17
+  FREE_LOCK lock17
+  ADD_NOTIFY 'HtVol:', handler set
+    'HtVol:', handler ours, 0 messages
+(EndNotify(&request), 0): 0, IoErr 0
+  REMOVE_NOTIFY 'HtVol:', handler set
+    name none, handler set
+notify 'HTMANY:file'
+StartNotify(&request): -1, IoErr 0
+  COPY_DIR lock18
+  PARENT lock19
+  FREE_LOCK lock19
+  ADD_NOTIFY 'HtVol:file', handler set
+    'HtVol:file', handler ours, 0 messages
+(EndNotify(&request), 0): 0, IoErr 0
+  REMOVE_NOTIFY 'HtVol:file', handler set
+    name none, handler set
+notify 'HTMANY:a'
+StartNotify(&request): -1, IoErr 0
+  COPY_DIR lock20
+  PARENT lock21
+  EXAMINE_OBJECT lock21 -
+  FREE_LOCK lock21
+  PARENT lock22
+  FREE_LOCK lock22
+  ADD_NOTIFY 'HtVol:dir/a', handler set
+    'HtVol:dir/a', handler ours, 0 messages
+(EndNotify(&request), 0): 0, IoErr 0
+  REMOVE_NOTIFY 'HtVol:dir/a', handler set
+    name none, handler set
+notify 'HTMANY:'
+StartNotify(&request): -1, IoErr 0
+  COPY_DIR lock20
+  PARENT lock23
+  EXAMINE_OBJECT lock23 -
+  FREE_LOCK lock23
+  PARENT lock24
+  FREE_LOCK lock24
+  ADD_NOTIFY 'HtVol:dir/', handler set
+    'HtVol:dir/', handler ours, 0 messages
+(EndNotify(&request), 0): 0, IoErr 0
+  REMOVE_NOTIFY 'HtVol:dir/', handler set
+    name none, handler set
+notify 'HTMANY:a'
+StartNotify(&request): -1, IoErr 0
+  COPY_DIR lock20
+  PARENT lock26
+  EXAMINE_OBJECT lock26 -
+  FREE_LOCK lock26
+  PARENT lock27
+  FREE_LOCK lock27
+  ADD_NOTIFY 'HtVol:dir/a', handler set
+    'HtVol:dir/a', handler ours, 0 messages
+(EndNotify(&request), 0): 0, IoErr 0
+  REMOVE_NOTIFY 'HtVol:dir/a', handler set
+    name none, handler set
+notify 'HTMANY:deep'
+StartNotify(&request): 0, IoErr 205
+  COPY_DIR lock20
+  PARENT lock28
+  EXAMINE_OBJECT lock28 -
+  FREE_LOCK lock28
+  PARENT lock29
+  FREE_LOCK lock29
+  ADD_NOTIFY 'HtVol:dir/deep', handler set
+    '-', handler ours, 0 messages
+notify 'HTMANY:none'
+StartNotify(&request): 0, IoErr 205
+  COPY_DIR lock20
+  PARENT lock30
+  EXAMINE_OBJECT lock30 -
+  FREE_LOCK lock30
+  PARENT lock31
+  FREE_LOCK lock31
+  ADD_NOTIFY 'HtVol:dir/none', handler set
+    '-', handler ours, 0 messages
+notify 'HTMANY:a'
+StartNotify(&request): -1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  COPY_DIR lock32
+  PARENT lock33
+  EXAMINE_OBJECT lock33 -
+  FREE_LOCK lock33
+  PARENT lock34
+  FREE_LOCK lock34
+  ADD_NOTIFY 'HtVol:dir/a', handler set
+  FREE_LOCK lock32
+    'HtVol:dir/a', handler ours, 0 messages
+(EndNotify(&request), 0): 0, IoErr 0
+  REMOVE_NOTIFY 'HtVol:dir/a', handler set
+    name none, handler set
+StartNotify(&a): -1, IoErr 0
+  ADD_NOTIFY 'HTDEV:file', handler set
+StartNotify(&b): -1, IoErr 0
+  ADD_NOTIFY 'HTDEV:file', handler set
+counts 2 and 2
+(EndNotify(&a), 0): 0, IoErr 0
+  REMOVE_NOTIFY 'HTDEV:file', handler set
+counts 0 and 2
+2 replied, 2 left
+(EndNotify(&b), 0): 0, IoErr 0
+  REMOVE_NOTIFY 'HTDEV:file', handler set
+0 replied
+done

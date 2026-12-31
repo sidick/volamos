@@ -198,5 +198,25 @@ OpenLibrary("noauto.library"): opened
   'noauto.library', the second time the same, open count 2
 OpenLibrary("HTLIBS:noauto.library"): opened
   'noauto.library', the second time the same, open count 2
+OpenDevice("HTDEV:bin/test.device"): 0, io_Error 0, device set
+  'test.device', the second time the same, open count 2
+OpenDevice("HTDEV:test.device"): 0, io_Error 0, device set
+  'test.device', the second time the same, open count 2
+OpenDevice("HTDEV:bin/none.device"): -1, io_Error -1, device none
+OpenDevice("HTDEV:text"): -1, io_Error -1, device none
+OpenDevice("HTDEV:bin/noauto.library"): -1, io_Error -1, device none
+OpenDevice("test.device"): 0, io_Error 0, device set
+  'test.device', the second time the same, open count 2
+OpenDevice("test.device"): -1, io_Error -1, device none
+OpenDevice("/bin/test.device"): 0, io_Error 0, device set
+  'test.device', the second time the same, open count 2
+OpenDevice("HTDEVS:test.device"): 0, io_Error 0, device set
+  'test.device', the second time the same, open count 2
+OpenDevice("test.device"): 0, io_Error 0, device set
+  'test.device', the second time the same, open count 2
+OpenDevice("none.device"): -1, io_Error -1, device none
+OpenDevice("bin/test.device"): 0, io_Error 0, device set
+  'test.device', the second time the same, open count 2
+two at once: 0, the same, open count 2
 left: 0 locks, 0 files
 done

@@ -39,9 +39,9 @@
 //!
 //! - The buffered calls (`FGetC`, `FRead`, `FGets`) read a byte at a time, a
 //!   packet each: slow, with the same bytes in the end.
-//! - Calls that are not here (`LockRecord` and others) or in
-//!   [`crate::dosanchorpkt`], [`crate::dosexallpkt`] and [`crate::dosprogpkt`]
-//!   know nothing of handlers, and fail. While the current directory is a
+//! - Calls that are not here or in [`crate::dosanchorpkt`],
+//!   [`crate::dosexallpkt`], [`crate::dosprogpkt`], [`crate::dosrecord`] and
+//!   [`crate::dosnotify`] know nothing of handlers, and fail. While the current directory is a
 //!   handler's, [`HANDLER_CWD`] sees to it that a relative name given to one of
 //!   them is not looked up in the directory before.
 
@@ -715,7 +715,7 @@ fn named<C: Cpu>(
 /// The packets are those of Kickstart 3.1 and 3.2, which also notice that the
 /// name won't fit where this does. If `ACTION_EXAMINE_OBJECT` fails they leave
 /// the last lock behind, and this doesn't.
-fn lock_name<C: Cpu>(
+pub(crate) fn lock_name<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     what: &str,
     lock: u32,

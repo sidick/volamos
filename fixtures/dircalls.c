@@ -10,6 +10,9 @@
  *            link -> dir     loop -> loop     away -> HTDEV:dir
  *            flat -> file    host -> SYS:     lost -> none
  *
+ * With `notify` it does record locks, StartNotify() and EndNotify() instead
+ * (issue #781); a lock at offset 99 always fails.
+ *
  * Built with m68k-amigaos-gcc by build_testhandler.sh. The output on a real
  * Kickstart 3.1 is what tests/handler_files_e2e.rs expects. */
 #include "packetlog.h"
@@ -46,6 +49,21 @@ static volatile LONG no_link;    /* READ_LINK fails: 1 with 0, 2 with -1 */
 static volatile LONG no_system;  /* IS_FILESYSTEM: 1 says no, 2 is not known,
                                   * 3 the same and nothing can be locked,
                                   * 4 fails */
+
+static struct MsgPort *replies;   /* where NotifyMessages come back to */
+
+/* Sends the client of `request` a message. */
+static void notify(struct NotifyRequest *request)
+{
+    struct NotifyMessage *m = AllocMem(sizeof(*m), MEMF_CLEAR);
+    m->nm_ExecMessage.mn_ReplyPort = replies;
+    m->nm_ExecMessage.mn_Length = sizeof(*m);
+    m->nm_Class = NOTIFY_CLASS;
+    m->nm_Code = NOTIFY_CODE;
+    m->nm_NReq = request;
+    request->nr_MsgCount++;
+    PutMsg(request->nr_stuff.nr_Msg.nr_Port, &m->nm_ExecMessage);
+}
 
 static LONG new_lock(LONG node, LONG access)
 {
@@ -330,6 +348,28 @@ static void serve(void)
                 node = -ERROR_OBJECT_IN_USE;
             break;
         }
+        case ACTION_LOCK_RECORD:
+            if (p->dp_Arg2 == 99)
+                node = p->dp_Arg4 & 1 ? -ERROR_LOCK_COLLISION : -ERROR_LOCK_TIMEOUT;
+            break;
+        case ACTION_FREE_RECORD:
+            if (p->dp_Arg2 == 99)
+                node = -ERROR_RECORD_NOT_LOCKED;
+            break;
+        case ACTION_ADD_NOTIFY: {
+            struct NotifyRequest *request = (struct NotifyRequest *)p->dp_Arg1;
+            LONG at, end;
+            node = find(0, (const char *)request->nr_FullName, 1, &at, &end);
+            if (node >= 0 && request->nr_Flags & NRF_NOTIFY_INITIAL) {
+                notify(request);
+                notify(request);
+            }
+            break;
+        }
+        case ACTION_REMOVE_NOTIFY:
+            if (((struct NotifyRequest *)p->dp_Arg1)->nr_UserData == 99)
+                node = -ERROR_OBJECT_IN_USE;
+            break;
         case ACTION_FREE_LOCK:
         case ACTION_END:
             break;
@@ -744,6 +784,142 @@ static void assigns(LONG dir, LONG sub)
     DO(AssignLock("HtMany", 0), 0);
 }
 
+static LONG messages(struct MsgPort *at)
+{
+    struct Message *m;
+    LONG n = 0;
+    while ((m = GetMsg(at)) != NULL)
+        n++;
+    return n;
+}
+
+/* StartNotify and EndNotify of one name. */
+static void watch(const char *name, ULONG data)
+{
+    static struct NotifyRequest request;
+    LONG result, error;
+    memset(&request, 0, sizeof(request));
+    request.nr_Name = (STRPTR)name;
+    request.nr_UserData = data;
+    request.nr_Flags = NRF_SEND_SIGNAL;
+    request.nr_stuff.nr_Signal.nr_Task = FindTask(NULL);
+    request.nr_stuff.nr_Signal.nr_SignalNum = SIGBREAKB_CTRL_F;
+    printf("notify '%s'\n", name);
+    DO(StartNotify(&request), 0);
+    printf("    '%s', handler %s, %ld messages\n",
+           request.nr_FullName ? (char *)request.nr_FullName : "-",
+           request.nr_Handler == port ? "ours" : request.nr_Handler ? "another" : "none",
+           request.nr_MsgCount);
+    if (result) {
+        DO((EndNotify(&request), 0), 0);
+        printf("    name %s, handler %s\n", request.nr_FullName ? "set" : "none",
+               request.nr_Handler ? "set" : "none");
+    }
+}
+
+static void records(void)
+{
+    LONG result, error;
+    BPTR f = Open("HTDEV:file", MODE_OLDFILE), g = Open("HTDEV:dir/a", MODE_OLDFILE);
+    BPTR nil = Open("NIL:", MODE_OLDFILE);
+    struct RecordLock two[] = {{f, 1, 2, REC_EXCLUSIVE}, {g, 3, 4, REC_SHARED_IMMED}, {0}};
+    struct RecordLock bad[] = {{f, 1, 2, REC_EXCLUSIVE}, {g, 3, 4, REC_SHARED},
+                               {f, 99, 4, REC_SHARED}, {f, 5, 6, REC_SHARED}, {0}};
+    struct RecordLock now[] = {{g, 3, 4, REC_SHARED}, {f, 99, 4, REC_SHARED_IMMED}, {0}};
+    struct RecordLock mixed[] = {{f, 1, 2, REC_EXCLUSIVE}, {nil, 3, 4, REC_SHARED_IMMED}, {0}};
+
+    count = 0;
+    DO(LockRecord(f, 10, 20, REC_EXCLUSIVE, 50), 0);
+    DO(LockRecord(f, 10, 20, REC_SHARED_IMMED, 0), 0);
+    DO(LockRecord(f, 99, 20, REC_EXCLUSIVE, 50), 0);
+    DO(LockRecord(f, 99, 20, REC_EXCLUSIVE_IMMED, 50), 0);
+    DO(LockRecord(f, 10, 20, 7, 50), 0);
+    DO(UnLockRecord(f, 10, 20), 0);
+    DO(UnLockRecord(f, 99, 20), 0);
+    DO(LockRecords(two, 50), 0);
+    DO(UnLockRecords(two), 0);
+    DO(LockRecords(bad, 50), 0);
+    DO(UnLockRecords(bad), 0);
+    DO(LockRecords(now, 50), 0);
+    DO(LockRecords(two + 2, 50), 0);
+    DO(UnLockRecords(two + 2), 0);
+    DO(LockRecord(nil, 10, 20, REC_EXCLUSIVE, 50), 0);
+    DO(UnLockRecord(nil, 10, 20), 0);
+    DO(LockRecords(mixed, 50), 0);
+    DO(UnLockRecords(mixed), 0);
+    DO(Close(f), 0);
+    DO(Close(g), 0);
+    Close(nil);
+}
+
+static void notifications(LONG root, LONG dir)
+{
+    static struct NotifyRequest a, b;
+    struct MsgPort *client = CreateMsgPort();
+    BPTR old;
+    LONG result, error;
+
+    replies = CreateMsgPort();
+    watch("HTDEV:file", 0);
+    watch("HTVOL:dir/a", 0);
+    watch("htdev:DIR/A", 0);
+    watch("HTDEV:", 0);
+    watch("HTDEV:dir/", 0);
+    watch("HTDEV:none", 0);
+    watch("HTDEV:none/none", 0);
+    watch("HTDEV:file", 99);
+    watch("HTDEV:link", 0);
+    watch("HTDEV:link/a", 0);
+    watch("HTDEV:loop", 0);
+    watch("NOWHERE:x", 0);
+    watch("NIL:", 0);
+    old = CurrentDir(dir);
+    watch("a", 0);
+    watch("sub/deep", 0);
+    watch("", 0);
+    watch("/file", 0);
+    watch(":file", 0);
+    watch("none", 0);
+    no_parent = 1;
+    watch("a", 0);
+    no_parent = 0;
+    CurrentDir(root);
+    watch("file", 0);
+    watch("", 0);
+    CurrentDir(old);
+    AssignLock("HtMany", Lock("HTDEV:", SHARED_LOCK));
+    count = 0;
+    watch("HTMANY:file", 0);
+    AssignLock("HtMany", Lock("HTDEV:dir", SHARED_LOCK));
+    count = 0;
+    watch("HTMANY:a", 0);
+    watch("HTMANY:", 0);
+    AssignAdd("HtMany", Lock("HTDEV:dir/sub", SHARED_LOCK));
+    count = 0;
+    watch("HTMANY:a", 0);
+    watch("HTMANY:deep", 0);
+    watch("HTMANY:none", 0);
+    AssignPath("HtMany", "HTDEV:dir");
+    count = 0;
+    watch("HTMANY:a", 0);
+    AssignLock("HtMany", 0);
+    count = 0;
+
+    /* Messages that are still there. */
+    a.nr_Name = b.nr_Name = "HTDEV:file";
+    a.nr_Flags = b.nr_Flags = NRF_SEND_MESSAGE | NRF_NOTIFY_INITIAL;
+    a.nr_stuff.nr_Msg.nr_Port = b.nr_stuff.nr_Msg.nr_Port = client;
+    DO(StartNotify(&a), 0);
+    DO(StartNotify(&b), 0);
+    printf("counts %ld and %ld\n", a.nr_MsgCount, b.nr_MsgCount);
+    DO((EndNotify(&a), 0), 0);
+    printf("counts %ld and %ld\n", a.nr_MsgCount, b.nr_MsgCount);
+    printf("%ld replied, ", messages(replies));
+    printf("%ld left\n", messages(client));
+    DO((EndNotify(&b), 0), 0);
+    printf("%ld replied\n", messages(replies));
+}
+
 int main(int argc, char **argv)
 {
     struct Process *me = (struct Process *)FindTask(NULL);
@@ -772,7 +948,10 @@ int main(int argc, char **argv)
     if (argc > 1) {
         if (!strcmp(argv[1], "assigns"))
             assigns(dir, sub);
-        else
+        else if (!strcmp(argv[1], "notify")) {
+            records();
+            notifications(root, dir);
+        } else
             failures(deep);
         goto end;
     }
