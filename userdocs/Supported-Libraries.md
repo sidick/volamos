@@ -321,7 +321,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `ACTION_READ_LINK`, `ACTION_CREATE_DIR`/`ACTION_DELETE_OBJECT`/
   `ACTION_RENAME_OBJECT`/`ACTION_MAKE_LINK` (hard and soft),
   `ACTION_SET_PROTECT`/`ACTION_SET_DATE`/`ACTION_SET_OWNER`/
-  `ACTION_SET_FILE_SIZE`, `ACTION_WAIT_CHAR`, and
+  `ACTION_SET_FILE_SIZE`, `ACTION_LOCK_RECORD`/`ACTION_FREE_RECORD`
+  (`LockRecord`, `UnLockRecord`), `ACTION_FLUSH` (writes disk images through to
+  the host's disk; a host file has nothing held back), `ACTION_WAIT_CHAR`, and
   `ACTION_DISK_INFO`/`ACTION_INFO`/`ACTION_IS_FILESYSTEM` sent to a
   volume's own task. They work on host directories and on
   [disk-image volumes](Volumes-and-Assigns.md#disk-image-volumes) alike. Every open file's `fh_Type`, every lock's `fl_Task`

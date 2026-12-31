@@ -73,6 +73,7 @@ use crate::dosfile::{
     ERROR_ACTION_NOT_KNOWN, ERROR_OBJECT_NOT_FOUND, MODE_NEWFILE, MODE_OLDFILE, MODE_READWRITE,
 };
 use crate::dospipe::Outcome;
+use crate::dosrecord::{ACTION_FREE_RECORD, ACTION_LOCK_RECORD};
 use crate::guestmem::{addr_from_bptr, bptr_from_addr, read_bstr, read_c_string};
 use crate::lvos::dos::DOS_LVOS;
 use crate::memory::AddressSpace;
@@ -129,6 +130,7 @@ const ACTION_SET_OWNER: u32 = 1036;
 const ACTION_MAKE_LINK: u32 = 1021;
 const ACTION_SET_FILE_SIZE: u32 = 1022;
 const ACTION_WAIT_CHAR: u32 = 20;
+const ACTION_FLUSH: u32 = 27;
 /// `ACTION_SCREEN_MODE` (994): `dp_Arg1` = the mode (0 `CON:`, 1 `RAW:`,
 /// 2 medium), what `SetMode` sends.
 const ACTION_SCREEN_MODE: u32 = 994;
@@ -150,8 +152,10 @@ const DP_RES2: u32 = 16;
 const DP_ARG1: u32 = 20;
 const DP_ARG2: u32 = 24;
 const DP_ARG3: u32 = 28;
-/// `dp_Arg4` -- only `ACTION_READ_LINK` (issue #186) uses this one.
+/// `dp_Arg4`, which only some actions have: [`action_reads_arg4`].
 const DP_ARG4: u32 = 32;
+/// Only `ACTION_LOCK_RECORD` has one here: its timeout.
+const DP_ARG5: u32 = 36;
 /// Whether `action` reads `dp_Arg4`.
 ///
 /// Consulted so [`handle_fs_packet`] reads that longword only for the
@@ -173,6 +177,7 @@ fn action_reads_arg4(action: u32) -> bool {
             | ACTION_SET_DATE
             | ACTION_SET_OWNER
             | ACTION_MAKE_LINK
+            | ACTION_LOCK_RECORD
     )
 }
 
@@ -539,7 +544,7 @@ fn host_packet<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     port: u32,
     action: u32,
-    args: [u32; 4],
+    args: [u32; 5],
 ) -> Result<Option<ActionOutcome>, DispatchError> {
     let [arg1, arg2, ..] = args;
     let known_volume = crate::dosdevlist::volume_for_task_id(ctx.dos, port).is_some();
@@ -598,6 +603,8 @@ fn host_packet<C: Cpu>(
                 | ACTION_EXAMINE_NEXT
                 | ACTION_PARENT
                 | ACTION_SAME_LOCK => None,
+                // Their dp_Arg1 is no lock.
+                ACTION_FLUSH | ACTION_LOCK_RECORD | ACTION_FREE_RECORD => None,
                 _ => Some(0),
             };
             if let Some(lock_arg) = lock_arg
@@ -646,9 +653,7 @@ fn do_pkt_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
     for (i, arg) in args.iter_mut().take(5).enumerate() {
         *arg = ctx.cpu.data_register(DataRegister(3 + i as u8));
     }
-    // dp_Arg5 is one no action the host services reads (see
-    // action_reads_arg4), so it is not forwarded there.
-    let host_args = [args[0], args[1], args[2], args[3]];
+    let host_args = [args[0], args[1], args[2], args[3], args[4]];
     let (res1, res2) = match host_packet(ctx, port, action, host_args)? {
         Some(ActionOutcome::Done(res1, res2)) => (res1, res2),
         // The action blocked this task (a PIPE: read with nothing in
@@ -711,13 +716,13 @@ fn service_action<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     port: u32,
     action: u32,
-    args: [u32; 4],
+    args: [u32; 5],
 ) -> Result<ActionOutcome, DispatchError> {
     // Named rather than indexed so each arm reads the argument by its
-    // documented number (`dp_Arg1`..`dp_Arg4`). No action this runtime
-    // services reads past `dp_Arg4`; see [`action_reads_arg4`] for why
-    // even that one is read conditionally.
-    let [arg1, arg2, arg3, arg4] = args;
+    // documented number (`dp_Arg1`..`dp_Arg4`). Only ACTION_LOCK_RECORD
+    // has a `dp_Arg5`; see [`action_reads_arg4`] for why the last two are
+    // read conditionally.
+    let [arg1, arg2, arg3, arg4, _] = args;
 
     let (res1, res2) = match action {
         // RKRM packet-documentation.md, ACTION_READ (82): Arg1 =
@@ -1020,6 +1025,21 @@ fn service_action<C: Cpu>(
             Ok(size) => (size as u32, 0),
             Err(code) => (RESULT_ERROR, code as u32),
         },
+        // ACTION_LOCK_RECORD (2008): Arg1 = fh_Arg1, Arg2 = offset, Arg3 =
+        // length, Arg4 = mode, Arg5 = timeout in ticks. ACTION_FREE_RECORD
+        // (2009): the first three. Res1 = boolean.
+        ACTION_LOCK_RECORD | ACTION_FREE_RECORD => {
+            match crate::dosrecord::record_packet(ctx, action, args) {
+                Some(answer) => answer,
+                None => return Ok(ActionOutcome::Switched),
+            }
+        }
+        // ACTION_FLUSH (27): Res1 = boolean. What is written to a host file
+        // is in it at once, with nothing kept back here, so it is only for
+        // the disk images. Kickstart 3.2's FFS answers DOSTRUE and 0; 3.1's
+        // leaves junk in both (measured with `fixtures/recordpackets`). A console has nothing to flush, and
+        // does not know the packet.
+        ACTION_FLUSH if !ctx.dos.is_console_port(port) => bool_result(ctx.dos.dev_flush()),
         // To the console handler, the same packet asks about the console.
         ACTION_DISK_INFO if ctx.dos.is_console_port(port) => {
             let raw = crate::hostterm::stdin_is_raw();
@@ -1143,26 +1163,52 @@ pub fn handle_fs_packet<C: Cpu>(
         } else {
             0
         },
+        if action == ACTION_LOCK_RECORD {
+            ctx.mem.read_u32(pkt + DP_ARG5)
+        } else {
+            0
+        },
     ];
     let arg1 = args[0];
+    if action == ACTION_LOCK_RECORD && crate::dosrecord::queue_record_packet(ctx, msg, args) {
+        return Ok(());
+    }
     let (res1, res2) = match host_packet(ctx, port, action, args)? {
         Some(ActionOutcome::Done(res1, res2)) => (res1, res2),
         Some(ActionOutcome::Switched) => return Ok(()),
         None => (DOSFALSE, ERROR_ACTION_NOT_KNOWN as u32),
     };
 
-    ctx.mem.write_u32(pkt + DP_RES1, res1);
-    ctx.mem.write_u32(pkt + DP_RES2, res2);
     *ctx.call_detail = Some(format!(
         "DosPacket action {action} (fh_Arg1 {arg1:#x}) -> Res1 {res1:#x}"
     ));
+    reply_packet(ctx.mem, ctx.tasks, msg, res1, res2);
+    Ok(())
+}
 
-    let reply_port = ctx.mem.read_u32(pkt + DP_PORT);
-    crate::execlist::put_msg_impl(ctx.mem, reply_port, msg, crate::execlist::NT_REPLYMSG);
+/// The task that the answer to the packet of `msg` goes to.
+pub(crate) fn reply_task<M: AddressSpace>(mem: &M, msg: u32) -> u32 {
+    let pkt = mem.read_u32(msg + crate::execlist::LN_NAME);
+    let port = mem.read_u32(pkt + DP_PORT);
+    mem.read_u32(port + crate::execlist::MP_SIGTASK)
+}
+
+/// Answers the packet of `msg`, at its `dp_Port`.
+pub(crate) fn reply_packet<M: AddressSpace>(
+    mem: &mut M,
+    tasks: &mut crate::taskswitch::TaskScheduler,
+    msg: u32,
+    res1: u32,
+    res2: u32,
+) {
+    let pkt = mem.read_u32(msg + crate::execlist::LN_NAME);
+    mem.write_u32(pkt + DP_RES1, res1);
+    mem.write_u32(pkt + DP_RES2, res2);
+    let reply_port = mem.read_u32(pkt + DP_PORT);
+    crate::execlist::put_msg_impl(mem, reply_port, msg, crate::execlist::NT_REPLYMSG);
     // A DoPkt/SendPkt client may `Wait(1 << mp_SigBit)` on its reply port
     // instead of `WaitPort`ing it.
-    crate::execlist::signal_port_task(ctx.mem, ctx.tasks, reply_port);
-    Ok(())
+    crate::execlist::signal_port_task(mem, tasks, reply_port);
 }
 
 /// `ReplyPkt` (`D1` = `struct DosPacket*`, `D2` = `dp_Res1`, `D3` =

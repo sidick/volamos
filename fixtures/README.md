@@ -1818,6 +1818,20 @@ it. `crates/volamos/tests/doscalls.txt` is what it printed on a real Kickstart
     -o fixtures/doscalls fixtures/doscalls.c
 ```
 
+## issue #554 fixture: `recordpackets`
+
+Source: `recordpackets.c`. Sends `ACTION_FLUSH`, `ACTION_LOCK_RECORD` and
+`ACTION_FREE_RECORD` to an open file's handler itself, by `DoPkt` and by `PutMsg`:
+`recordpackets TEST:` makes a file on the volume and deletes it.
+`crates/volamos/tests/recordpackets.txt` is what it printed on a real Kickstart
+3.2 on an FFS partition (A1200 under Copperline). 3.1's FFS differs only in
+`ACTION_FLUSH`, whose results it leaves as junk.
+
+```sh
+/opt/m68k-amigaos-gcc-16.2/bin/m68k-amigaos-gcc -O1 -m68000 -mcrt=nix20 -s \
+    -o fixtures/recordpackets fixtures/recordpackets.c
+```
+
 ## issue #775 fixture: `diskcommands`
 
 Source: `diskcommands.c`. Sends one request of each command to a disk device
