@@ -124,6 +124,8 @@ pub const ERROR_OBJECT_WRONG_TYPE: i32 = 212;
 pub const ERROR_ACTION_NOT_KNOWN: i32 = 209;
 /// A path component's syntax is invalid.
 pub const ERROR_INVALID_COMPONENT_NAME: i32 = 210;
+/// `ERROR_RENAME_ACROSS_DEVICES` (`<dos/dos.h>`).
+pub(crate) const ERROR_RENAME_ACROSS_DEVICES: i32 = 215;
 /// The lock/file-handle address the guest passed doesn't refer to a
 /// currently-open object.
 pub const ERROR_INVALID_LOCK: i32 = 211;
@@ -1856,6 +1858,9 @@ impl DosState {
 
 /// `Open` (`D1` = name `CString*`, `D2` = access mode). `D0` = BPTR or 0.
 fn open_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::open(ctx)? {
+        return Ok(());
+    }
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
     let mode = ctx.cpu.data_register(DataRegister(2)) as i32;
@@ -1885,6 +1890,9 @@ fn open_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
 /// or `0` with `IoErr()` set on failure (the lock remains valid and
 /// usable in that case -- see [`DosState::open_from_lock`]'s doc).
 fn open_from_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::open_from_lock(ctx)? {
+        return Ok(());
+    }
     let lock_bptr = ctx.cpu.data_register(DataRegister(1));
     let lock_addr = addr_from_bptr(lock_bptr);
     match ctx.dos.open_from_lock(ctx.heap, ctx.mem, lock_addr) {
@@ -1899,16 +1907,11 @@ fn open_from_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
 
 /// `Close` (`D1` = BPTR). `D0` = `DOSTRUE`/`DOSFALSE`.
 fn close_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let bptr = ctx.cpu.data_register(DataRegister(1));
-    let addr = addr_from_bptr(bptr);
-    // A handle the guest is the handler for gets `ACTION_END` and its answer
-    // (issue #611); the guest made the handle and keeps it.
-    if let Some(port) = crate::dosguest::handler_port(ctx, addr) {
-        ctx.dos.ungetc_buf.remove(&addr);
-        ctx.dos.last_getc.remove(&addr);
-        crate::dosguest::bool_call(ctx, addr, port, crate::dosguest::ACTION_END, None, "Close")?;
+    if crate::dosfilepkt::close(ctx)? {
         return Ok(());
     }
+    let bptr = ctx.cpu.data_register(DataRegister(1));
+    let addr = addr_from_bptr(bptr);
     let ok = crate::dospipe::close(ctx, addr);
     if !ok {
         ctx.dos.set_io_err(ERROR_INVALID_LOCK);
@@ -1959,6 +1962,9 @@ fn name_from_fh_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
 /// `Read` (`D1` = BPTR, `D2` = buffer, `D3` = length). `D0` = bytes read
 /// or -1.
 fn read_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::read(ctx)? {
+        return Ok(());
+    }
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let buf_addr = ctx.cpu.data_register(DataRegister(2));
     let len = ctx.cpu.data_register(DataRegister(3)) as usize;
@@ -1992,6 +1998,9 @@ fn read_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
 /// written or -1. Writing to the `Output()` default handle goes straight
 /// to `ctx.out` (see [`HostHandle::Stdout`]'s docs).
 fn write_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::write(ctx)? {
+        return Ok(());
+    }
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let buf_addr = ctx.cpu.data_register(DataRegister(2));
     let len = ctx.cpu.data_register(DataRegister(3)) as usize;
@@ -2037,6 +2046,9 @@ fn write_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
 /// `Seek` (`D1` = BPTR, `D2` = position, `D3` = offset mode). `D0` = old
 /// position or -1.
 fn seek_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::seek(ctx)? {
+        return Ok(());
+    }
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let position = ctx.cpu.data_register(DataRegister(2)) as i32;
     let offset_mode = ctx.cpu.data_register(DataRegister(3)) as i32;
@@ -2054,6 +2066,9 @@ fn seek_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
 /// `SetFileSize` (`D1` = fh, `D2` = offset, `D3` = mode). `D0` = the
 /// new length, or `-1` with `IoErr()` set.
 fn set_file_size_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::set_file_size(ctx)? {
+        return Ok(());
+    }
     let fh = ctx.cpu.data_register(DataRegister(1));
     let offset = ctx.cpu.data_register(DataRegister(2)) as i32;
     let mode = ctx.cpu.data_register(DataRegister(3)) as i32;

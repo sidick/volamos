@@ -121,6 +121,9 @@ fn set_host_mtime(path: &std::path::Path, date: (i32, i32, i32)) {
 /// `SetFileDate` (`D1` = name `CString*`, `D2` = `struct DateStamp*`).
 /// `D0` = `DOSTRUE`/`DOSFALSE` (+ `IoErr()` set on failure).
 fn set_file_date_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::set_file_date(ctx)? {
+        return Ok(());
+    }
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let date_ptr = ctx.cpu.data_register(DataRegister(2));
     let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));

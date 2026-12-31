@@ -20,6 +20,10 @@
 //! and 3.2 in Copperline, which includes what the process starts with: no CLI,
 //! no current or home directory, and no standard handles.
 //!
+//! Those of `-D ...,handler=` are started before the program is
+//! ([`start_mounted`]), as a real system starts those of a disk's partitions
+//! when it boots: until then the volume is not on the device list.
+//!
 //! # Two at once
 //!
 //! With `dol_GlobVec` -1, a second process that wants the device while its
@@ -85,15 +89,23 @@ pub(crate) struct Handlers {
     starts: BTreeMap<u32, Start>,
     /// The entries whose handler was started here.
     started: Vec<u32>,
+    /// The file handles `Open()` made for files of handlers
+    /// ([`crate::dosfilepkt`]).
+    pub(crate) files: std::collections::BTreeSet<u32>,
+    /// Where the old name of a `Rename()` is, by the task whose call waits for
+    /// the handler of the new one.
+    pub(crate) renames: BTreeMap<u32, Option<crate::dosfilepkt::Place>>,
     /// The devices of `-D ...,handler=`.
     mounted: Vec<String>,
+    /// Those not started yet ([`start_mounted`]).
+    to_start: VecDeque<String>,
     /// What is still to be sent as the run ends: (entry, action).
     ending: Option<VecDeque<(u32, u32)>>,
     /// When the handlers have to be done with that.
     end_by: Option<std::time::Instant>,
     /// The locks `DeviceProc()` gave out, by the name before the colon.
     device_proc_locks: BTreeMap<String, u32>,
-    /// What went wrong while ending.
+    /// What went wrong while starting the mounted ones, or while ending.
     pub(crate) problems: Vec<String>,
 }
 
@@ -103,8 +115,18 @@ impl Handlers {
         self.mounted.iter().any(|m| m.eq_ignore_ascii_case(name))
     }
 
+    pub(crate) fn has_any_to_start(&self) -> bool {
+        !self.to_start.is_empty()
+    }
+
+    /// Whether `task` is starting a handler, and waiting for that.
+    pub(crate) fn is_starting(&self, task: u32) -> bool {
+        self.starts.contains_key(&task)
+    }
+
     /// Forgets the start `task` was in, which has ended.
     pub(crate) fn abandon(&mut self, tasks: &mut crate::taskswitch::TaskScheduler, task: u32) {
+        self.renames.remove(&task);
         if let Some(start) = self.starts.remove(&task) {
             tasks.wake_pipe(start.wait_id);
         }
@@ -120,10 +142,14 @@ impl Handlers {
     }
 }
 
-/// A handler for a path: `GetDeviceProc()`'s `dvp_Port` and `dvp_DevNode`.
+/// A handler for a path: `GetDeviceProc()`'s `dvp_Port`, `dvp_DevNode` and
+/// `dvp_Lock`.
 pub(crate) struct Found {
     pub port: u32,
     pub entry: u32,
+    /// `dvp_Lock`, a BPTR that stays its owner's: the assign's, or the current
+    /// directory's; 0 for a device or volume.
+    pub lock: u32,
 }
 
 /// Waits while another task is starting the handler of `entry`; `false` if the
@@ -154,15 +180,31 @@ pub(crate) fn device_proc<C: Cpu>(
     path: &[u8],
     what: &str,
 ) -> Result<Option<Outcome<Found>>, DispatchError> {
-    let task = ctx.current_task;
-    if let Some(start) = ctx.dos.handlers.starts.get(&task).copied() {
-        return finish_start(ctx, start, what).map(Some);
-    }
-    let Some(colon) = path.iter().position(|&c| c == b':') else {
-        return Ok(None);
+    let start = ctx.dos.handlers.starts.get(&ctx.current_task).copied();
+    let colon = path.iter().position(|&c| c == b':');
+    let Some(colon) = colon.filter(|&colon| colon > 0) else {
+        // Relative to the current directory, or to the root of its volume.
+        let current = crate::dosfilepkt::current_dir_lock(ctx);
+        let port = crate::dosfilepkt::lock_port(ctx.dos, ctx.mem, current);
+        return Ok(port.map(|port| {
+            Outcome::Done(Ok(Found {
+                port,
+                entry: crate::dosfilepkt::lock_volume(ctx.mem, current),
+                lock: if colon.is_some() { 0 } else { current },
+            }))
+        }));
     };
     let name = crate::guestmem::guest_name(&path[..colon]);
-    let Some(entry) = crate::dosdevlist::entry_for_path(ctx.mem, ctx.dos, &name) else {
+    let entry = crate::dosdevlist::entry_for_path(ctx.mem, ctx.dos, &name);
+    // The start this task is waiting for. The name may be a volume's by now, that
+    // the handler has added, so it is the path that tells.
+    if let Some(start) = start.filter(|start| {
+        entry.is_none_or(|entry| entry == start.entry)
+            || read_bstr(ctx.mem, start.path) == path[..path.len().min(255)]
+    }) {
+        return finish_start(ctx, start, what).map(Some);
+    }
+    let Some(entry) = entry else {
         return Ok(None);
     };
     let global_vector = ctx.mem.read_u32(entry + DOL_GLOBVEC_OFFSET) as i32;
@@ -172,7 +214,12 @@ pub(crate) fn device_proc<C: Cpu>(
     }
     let port = ctx.mem.read_u32(entry + DOL_TASK_OFFSET);
     if port != 0 {
-        return Ok(Some(Outcome::Done(Ok(Found { port, entry }))));
+        let lock = if crate::dosdevlist::is_assign(ctx.mem, entry) {
+            crate::dosdevlist::assigned_lock(ctx.mem, entry)
+        } else {
+            0
+        };
+        return Ok(Some(Outcome::Done(Ok(Found { port, entry, lock }))));
     }
     if !is_device {
         // A volume that is not in a drive. A real system asks for it with a
@@ -298,7 +345,8 @@ fn finish_start<C: Cpu>(
         Outcome::Switched => return Ok(Outcome::Switched),
         Outcome::Done(reply) => reply,
     };
-    ctx.dos.handlers.abandon(ctx.tasks, ctx.current_task);
+    ctx.dos.handlers.starts.remove(&ctx.current_task);
+    ctx.tasks.wake_pipe(start.wait_id);
     let _ = ctx.heap.free(start.path);
     let reply = match reply {
         Ok(reply) => reply,
@@ -319,7 +367,31 @@ fn finish_start<C: Cpu>(
             .find(|&port| port != 0)
             .expect("the last is never 0"),
         entry: start.entry,
+        lock: 0,
     })))
+}
+
+/// Starts the handlers of `-D ...,handler=`, for the main task before the
+/// program begins, from a stub that is entered again while one is starting;
+/// `true` when done. One that won't start is reported, and is tried again when
+/// the program uses the device.
+pub(crate) fn start_mounted<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<bool, DispatchError> {
+    while let Some(name) = ctx.dos.handlers.to_start.front().cloned() {
+        let mut path = crate::dosdev::latin1_bytes(&name);
+        path.push(b':');
+        match device_proc(ctx, &path, "GetDeviceProc")? {
+            Some(Outcome::Switched) => return Ok(false),
+            Some(Outcome::Done(Err(code))) => ctx.dos.handlers.problems.push(format!(
+                "the handler of {name}: did not start (DOS error {code})"
+            )),
+            Some(Outcome::Done(Ok(_))) | None => {}
+        }
+        ctx.dos.handlers.to_start.pop_front();
+    }
+    ctx.dos.set_io_err(0);
+    Ok(true)
 }
 
 /// Ends the handlers that are still running, as the program has: see the
@@ -425,7 +497,7 @@ pub(crate) fn device_proc_handler<C: Cpu>(
     let name = crate::guestmem::read_c_string(ctx.mem, ctx.cpu.data_register(DataRegister(1)));
     let found = match device_proc(ctx, &name, "DeviceProc")? {
         Some(Outcome::Switched) => return Ok(()),
-        Some(Outcome::Done(found)) => found.map(|found| (found.port, 0)),
+        Some(Outcome::Done(found)) => found.map(|found| (found.port, found.lock)),
         None => {
             let name = crate::guestmem::guest_name(&name);
             match name.find(':') {
@@ -555,6 +627,7 @@ impl DosState {
             mem.write_u32(entry + offset, value);
         }
         self.handlers.mounted.push(name.to_string());
+        self.handlers.to_start.push_back(name.to_string());
         Ok(())
     }
 }

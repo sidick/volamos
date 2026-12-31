@@ -39,6 +39,8 @@ extra:
 markdown_extensions:
   - toc:
       permalink: true
+  # Fixed ids for headings whose text changes: `{#id}`.
+  - attr_list
   - admonition
   - pymdownx.superfences
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Rebuilds the testhandler and handlerstart fixtures with m68k-amigaos-gcc
+# Rebuilds the testhandler, handlerstart and packetcalls fixtures with m68k-amigaos-gcc
 # (https://github.com/AmigaPorts/m68k-amigaos-gcc), which CC names if it is
 # not on the PATH.
 set -e
@@ -7,3 +7,4 @@ cd "$(dirname "$0")"
 CC="${CC:-m68k-amigaos-gcc}"
 "$CC" -O1 -m68000 -fno-toplevel-reorder -nostdlib -s -o testhandler testhandler.c -lgcc
 "$CC" -O1 -m68000 -mcrt=nix20 -s -o handlerstart handlerstart.c
+"$CC" -O1 -m68000 -mcrt=nix20 -s -o packetcalls packetcalls.c

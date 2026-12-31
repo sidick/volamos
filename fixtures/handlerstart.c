@@ -185,6 +185,19 @@ int main(int argc, char **argv)
     NameFromLock(GetProgramDir(), handler, sizeof(handler));
     AddPart(handler, "testhandler", sizeof(handler));
 
+    if (argc > 2 && strcmp(argv[1], "lock") == 0) {
+        LONG lock = Lock(argv[2], SHARED_LOCK);
+        printf("Lock: %ld, IoErr %ld\n", lock, IoErr());
+        return 0;
+    }
+    if (argc > 2 && strcmp(argv[1], "listed") == 0) {
+        struct DosList *entry = LockDosList(LDF_DEVICES | LDF_READ);
+        entry = FindDosEntry(entry, argv[2], LDF_DEVICES);
+        printf("%s on the list: %s, dol_Task set: %s\n", argv[2], entry ? "yes" : "no",
+               entry && entry->dol_Task ? "yes" : "no");
+        UnLockDosList(LDF_DEVICES | LDF_READ);
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "busy") == 0) {
         /* The deaf one first, and then one that keeps the machine busy. */
         static struct Report busy;
@@ -296,6 +309,11 @@ int main(int argc, char **argv)
     if (dp) { pkt("ACTION_DIE", dp->dvp_Port, ACTION_DIE); FreeDeviceProc(dp); }
     if (dp2) { pkt("ACTION_DIE", dp2->dvp_Port, ACTION_DIE); FreeDeviceProc(dp2); }
     drop(d);
+
+    d = device("HtTen", handler, -2, MODE_PER_OPEN);
+    SetIoErr(77);
+    printf("Rename(HTTEN:a, HTTEN:b): %ld", (LONG)Rename("HTTEN:a", "HTTEN:b"));
+    printf(", IoErr %ld\n starts %ld, packets %ld\n", IoErr(), rep.starts, rep.packets);
 
     d = device("HtFour", handler, -1, MODE_OTHER_PORT);
     dp = proc("HTFOUR:", NULL);

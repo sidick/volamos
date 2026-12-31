@@ -355,7 +355,7 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
 - Handler processes: `GetDeviceProc` and `DeviceProc` start the handler of a
   `DLT_DEVICE` entry (`GlobVec` -1 or -2; a BCPL handler is an error), and
   `DoPkt`, `SendPkt` and `WaitPkt` talk to it. `AbortPkt` does nothing, as on
-  AmigaOS. `Lock`, `Open` and the rest don't go to a handler yet. See
+  AmigaOS. The file and lock calls are sent to it as packets. See
   [Filesystem handlers](Volumes-and-Assigns.md#filesystem-handlers).
 - `Info`.
   `Info` and `ACTION_DISK_INFO`/`ACTION_INFO` report the real size and
@@ -1188,7 +1188,7 @@ back before the emulated counter reaches its target.
 
 ## scsi.device
 
-Always present, with no units until a [`-D`/`--disk`](CLI-Reference.md#-d-disk-imagerwunitnremovablemountnamepartname)
+Always present, with no units until a [`-D`/`--disk`](CLI-Reference.md#-d-disk)
 image gives it some. `OpenDevice("scsi.device", UNIT, ...)` of a unit with
 no image fails as it does on a controller with nothing attached
 (`TDERR_BadUnitNum`, or `HFERR_NoBoard` for a unit of 100 or more). Every

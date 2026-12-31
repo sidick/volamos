@@ -1,0 +1,228 @@
+//! The file calls on a volume of a handler process (issue #115), with
+//! `fixtures/packetcalls`: a program that is also the handler, and prints each
+//! call, its result, `IoErr()` (77 if it was left alone) and the packets it took.
+//! The output expected is what the same binary printed on a real Kickstart 3.1
+//! (40.68, A1200) and 3.2 in Copperline, which printed the same.
+
+use std::process::Command;
+
+const REAL: &str = r#"Lock("HTDEV:", SHARED_LOCK): lock1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+Lock("htdev:dir/a", SHARED_LOCK): lock2, IoErr 0
+  LOCATE_OBJECT nolock 'htdev:dir/a' -2
+Lock("HTVOL:b", EXCLUSIVE_LOCK): lock3, IoErr 0
+  LOCATE_OBJECT nolock 'HTVOL:b' -1
+Lock("HTDEV:none", SHARED_LOCK): 0, IoErr 205
+  LOCATE_OBJECT nolock 'HTDEV:none' -2
+Lock("HTDEV:mode", 0): lock4, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:mode' 0
+DupLock(a): lock5, IoErr 0
+  COPY_DIR lock2
+DupLock(0): 0, IoErr 77
+(UnLock(c), 0): 0, IoErr 77
+  FREE_LOCK lock5
+(UnLock(0), 0): 0, IoErr 77
+ParentDir(a): lock6, IoErr 0
+  PARENT lock2
+ParentDir(root): 0, IoErr 0
+  PARENT lock1
+SameLock(a, a): 0, IoErr 77
+SameLock(a, b): 1, IoErr 0
+  SAME_LOCK lock2 lock3
+SameLock(a, mode): 1, IoErr 209
+  SAME_LOCK lock2 lock4
+SameLock(a, host): -1, IoErr 77
+SameLock(a, 0): -1, IoErr 77
+SameDevice(a, b): -1, IoErr 77
+SameDevice(a, host): 0, IoErr 77
+ChangeMode(CHANGE_LOCK, b, SHARED_LOCK): -1, IoErr 0
+  CHANGE_MODE 0 - -2
+Examine(a, fib): -1, IoErr 0
+  EXAMINE_OBJECT lock2 -
+  'object' 'note' type 2 size 1001 key 1
+ExNext(a, fib): -1, IoErr 0
+  EXAMINE_NEXT lock2 -
+  'first' 'note' type -3 size 1002 key 2
+ExNext(a, fib): -1, IoErr 0
+  EXAMINE_NEXT lock2 -
+  'second' 'note' type -3 size 1003 key 3
+ExNext(a, fib): 0, IoErr 232
+  EXAMINE_NEXT lock2 -
+CreateDir("HTDEV:new"): lock7, IoErr 0
+  CREATE_DIR nolock 'HTDEV:new'
+CreateDir("HTDEV:none"): 0, IoErr 205
+  CREATE_DIR nolock 'HTDEV:none'
+DeleteFile("HTDEV:old"): -1, IoErr 0
+  DELETE_OBJECT nolock 'HTDEV:old'
+DeleteFile("HTDEV:none"): 0, IoErr 205
+  DELETE_OBJECT nolock 'HTDEV:none'
+Rename("HTDEV:x", "HTDEV:y"): -1, IoErr 0
+  RENAME_OBJECT nolock 'HTDEV:x' nolock 'HTDEV:y'
+Rename("HTDEV:x", "HTVOL:y"): -1, IoErr 0
+  RENAME_OBJECT nolock 'HTDEV:x' nolock 'HTVOL:y'
+Rename("HTDEV:none", "HTDEV:y"): 0, IoErr 205
+  RENAME_OBJECT nolock 'HTDEV:none' nolock 'HTDEV:y'
+Rename("HTDEV:x", "SYS:y"): 0, IoErr 215
+Rename("SYS:nothing-here", "HTDEV:y"): 0, IoErr 215
+SetProtection("HTDEV:x", 5): -1, IoErr 0
+  SET_PROTECT 0 nolock 'HTDEV:x' 5
+SetProtection("HTDEV:none", 5): 0, IoErr 205
+  SET_PROTECT 0 nolock 'HTDEV:none' 5
+SetComment("HTDEV:x", "a note"): -1, IoErr 0
+  SET_COMMENT 0 nolock 'HTDEV:x' 'a note'
+SetFileDate("HTDEV:x", &when): -1, IoErr 0
+  SET_DATE 0 nolock 'HTDEV:x' -
+SetOwner("HTDEV:x", 0x10002): -1, IoErr 0
+  SET_OWNER 0 nolock 'HTDEV:x' 65538
+Open("HTDEV:f", MODE_OLDFILE): yes, IoErr 0
+  FINDINPUT handle, port set, nolock 'HTDEV:f'
+  fh_Type is the port yes, fh_Port 0, fh_Arg1 1
+IsInteractive(f): 0, IoErr 77
+Read(f, buf, 5): 5, IoErr 0
+  READ file1 the buffer 5
+Read(f, buf, 80): 5, IoErr 0
+  READ file1 the buffer 80
+  'hello'
+Read(f, buf, 0): 0, IoErr 0
+  READ file1 the buffer 0
+Read(f, buf, 99): -1, IoErr 224
+  READ file1 the buffer 99
+Write(f, buf, 7): 7, IoErr 0
+  WRITE file1 the buffer 7
+Write(f, buf, 99): -1, IoErr 223
+  WRITE file1 the buffer 99
+Seek(f, 10, OFFSET_BEGINNING): 42, IoErr 0
+  SEEK file1 10 -1
+Seek(f, 99, OFFSET_END): -1, IoErr 219
+  SEEK file1 99 1
+SetFileSize(f, 10, OFFSET_CURRENT): 42, IoErr 0
+  SET_FILE_SIZE file1 10 0
+SetFileSize(f, 99, OFFSET_BEGINNING): -1, IoErr 219
+  SET_FILE_SIZE file1 99 -1
+ExamineFH(f, fib): -1, IoErr 0
+  EXAMINE_FH file1 -
+  'open file' 'note' type -3 size 1009 key 9
+DupLockFromFH(f): lock8, IoErr 0
+  COPY_DIR_FH file1
+ParentOfFH(f): lock9, IoErr 0
+  PARENT_FH file1
+ChangeMode(CHANGE_FH, f, MODE_OLDFILE): -1, IoErr 0
+  CHANGE_MODE 1 - 1005
+Close(f): -1, IoErr 77
+  END file1
+Open("HTDEV:f", MODE_NEWFILE): yes, IoErr 0
+  FINDOUTPUT handle, port set, nolock 'HTDEV:f'
+Close(f): -1, IoErr 77
+  END file2
+Open("HTVOL:f", MODE_READWRITE): yes, IoErr 0
+  FINDUPDATE handle, port set, nolock 'HTVOL:f'
+Close(f): -1, IoErr 77
+  END file3
+Open("HTDEV:none", MODE_OLDFILE): 0, IoErr 205
+  FINDINPUT handle, port set, nolock 'HTDEV:none'
+Open("HTDEV:f", MODE_OLDFILE): yes, IoErr 0
+  FINDINPUT handle, port set, nolock 'HTDEV:f'
+Close(f): 0, IoErr 202
+  END file4
+(UnLock(mode), 0): 0, IoErr 77
+  FREE_LOCK lock4
+IsFileSystem("HTDEV:"): -1, IoErr 0
+  IS_FILESYSTEM
+Lock("HTDEV:g", SHARED_LOCK): lock10, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:g' -2
+OpenFromLock(c): yes, IoErr 0
+  FH_FROM_LOCK handle, port set, lock10
+Close(f): -1, IoErr 77
+  END file5
+  pr_CurrentDir is the lock yes
+Lock("rel", SHARED_LOCK): lock11, IoErr 0
+  LOCATE_OBJECT lock2 'rel' -2
+Lock("", SHARED_LOCK): lock12, IoErr 0
+  LOCATE_OBJECT lock2 '' -2
+Lock(":top", SHARED_LOCK): lock13, IoErr 0
+  LOCATE_OBJECT nolock ':top' -2
+Lock("/up", SHARED_LOCK): lock14, IoErr 0
+  LOCATE_OBJECT lock2 '/up' -2
+Open("rel", MODE_OLDFILE): yes, IoErr 0
+  FINDINPUT handle, port set, lock2 'rel'
+Close(f): -1, IoErr 77
+  END file6
+CreateDir("rel"): lock15, IoErr 0
+  CREATE_DIR lock2 'rel'
+DeleteFile("rel"): -1, IoErr 0
+  DELETE_OBJECT lock2 'rel'
+Rename("rel", "other"): -1, IoErr 0
+  RENAME_OBJECT lock2 'rel' lock2 'other'
+Rename("rel", "HTDEV:other"): -1, IoErr 0
+  RENAME_OBJECT lock2 'rel' nolock 'HTDEV:other'
+SetProtection("rel", 5): -1, IoErr 0
+  SET_PROTECT 0 lock2 'rel' 5
+GetDeviceProc: port ours 1, lock is the current yes, flags 0, node yes
+a process started here, its directory: 16, IoErr 0
+  COPY_DIR lock2
+  LOCATE_OBJECT lock16 'child' -2
+  FREE_LOCK lock16
+CurrentDir(old) == a: 1, IoErr 77
+(UnLock(a), 0): 0, IoErr 77
+  FREE_LOCK lock2
+AssignLock("HtAs", a): -1, IoErr 77
+Lock("HTAS:x", SHARED_LOCK): lock20, IoErr 0
+  LOCATE_OBJECT lock18 'HTAS:x' -2
+Lock("HTAS:", SHARED_LOCK): lock21, IoErr 0
+  LOCATE_OBJECT lock18 'HTAS:' -2
+Open("HTAS:x", MODE_OLDFILE): yes, IoErr 0
+  FINDINPUT handle, port set, lock18 'HTAS:x'
+Close(f): -1, IoErr 77
+  END file7
+DeleteFile("HTAS:x"): -1, IoErr 0
+  DELETE_OBJECT lock18 'HTAS:x'
+GetDeviceProc: port ours 1, lock is the assign's yes, flags 0, node yes
+AssignLock("HtAs", 0): -1, IoErr 77
+  FREE_LOCK lock18
+a process with a directory and Output() of its own: 19, IoErr 0
+  LOCATE_OBJECT lock19 'child' -2
+  FREE_LOCK lock19
+  END file8
+AssignLock("HtAs", a): -1, IoErr 77
+AssignLock("HtAs", b): -1, IoErr 77
+  FREE_LOCK lock23
+DeleteFile("HTAS:x"): -1, IoErr 0
+  DELETE_OBJECT lock24 'HTAS:x'
+AssignLock("HtAs", 0): -1, IoErr 77
+  FREE_LOCK lock24
+Open("HTDEV:nil", MODE_NEWFILE): yes, IoErr 0
+  FINDOUTPUT handle, port set, nolock 'HTDEV:nil'
+Write(f, buf, 7): 7, IoErr 77
+Read(f, buf, 7): 0, IoErr 77
+CreateNewProcTags(NP_Entry, (ULONG)child, NP_StackSize, 0x20000000, TAG_DONE): 0, IoErr 103
+later: 0, IoErr 0
+"#;
+
+fn packetcalls(options: &[&str]) {
+    let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
+        .env("HOME", std::env::temp_dir())
+        .args(options)
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/packetcalls"
+        ))
+        .output()
+        .expect("failed to run volamos");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        REAL,
+        "stderr: {stderr}"
+    );
+    assert!(output.status.success(), "stderr: {stderr}");
+}
+
+#[test]
+fn the_file_calls_send_the_packets_of_a_real_kickstart() {
+    packetcalls(&[]);
+}
+
+#[test]
+fn they_do_so_without_the_jit() {
+    packetcalls(&["--no-jit"]);
+}

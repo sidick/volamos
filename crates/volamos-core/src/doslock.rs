@@ -806,7 +806,12 @@ impl DosState {
     pub fn current_dir_name(&self) -> Result<String, i32> {
         self.vfs
             .as_ref()
-            .map(|vfs| vfs.cwd().to_string())
+            .map(|vfs| match vfs.cwd() {
+                // `CurrentDir()` doesn't change the name on a real system; here
+                // it is not known what this directory is called.
+                crate::dosfilepkt::HANDLER_CWD => self.initial_cwd.clone().unwrap_or_default(),
+                cwd => cwd.to_string(),
+            })
             .ok_or(crate::dosfile::ERROR_OBJECT_WRONG_TYPE)
     }
 
@@ -1173,6 +1178,23 @@ impl DosState {
             _ => {}
         }
         result
+    }
+
+    /// `CurrentDir` onto the lock at `addr` of a volume a handler serves
+    /// ([`crate::dosfilepkt`]). The runtime's own idea of the directory is then
+    /// one where nothing is found. The lock before, a BPTR.
+    pub(crate) fn enter_handler_dir(&mut self, addr: u32) -> u32 {
+        self.dev_leave_cwd();
+        if let Some(vfs) = self.vfs.as_mut() {
+            if self.initial_cwd.is_none() {
+                self.initial_cwd = Some(vfs.cwd().to_string());
+            }
+            vfs.restore_cwd(crate::dosfilepkt::HANDLER_CWD);
+        }
+        self.current_dir_lock
+            .replace(addr)
+            .map(bptr_from_addr)
+            .unwrap_or(0)
     }
 
     fn current_dir_host(&mut self, addr: u32) -> Result<u32, i32> {
@@ -1564,6 +1586,9 @@ pub(crate) fn fill_fib(
 /// `Lock` (`D1` = name `CString*`, `D2` = access mode). `D0` = `BPTR` or
 /// `0` (+`IoErr()` set).
 fn lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::lock(ctx)? {
+        return Ok(());
+    }
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
     let access_mode = ctx.cpu.data_register(DataRegister(2)) as i32;
@@ -1580,6 +1605,9 @@ fn lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
 /// `CreateDir` (`D1` = name `CString*`). `D0` = `BPTR` (an
 /// [`EXCLUSIVE_LOCK`] on the new directory) or `0` (+`IoErr()` set).
 fn create_dir_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::create_dir(ctx)? {
+        return Ok(());
+    }
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
     match ctx.dos.create_dir(ctx.heap, ctx.mem, &name) {
@@ -1595,6 +1623,9 @@ fn create_dir_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
 /// `SameLock` (`D1`/`D2` = `BPTR`s). `D0` = `LOCK_SAME`/
 /// `LOCK_SAME_VOLUME`/`LOCK_DIFFERENT`.
 fn same_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::same_lock(ctx)? {
+        return Ok(());
+    }
     let bptr1 = ctx.cpu.data_register(DataRegister(1));
     let bptr2 = ctx.cpu.data_register(DataRegister(2));
     let result = ctx
@@ -1609,6 +1640,9 @@ fn same_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
 /// [`DosState::same_device`]. Found needed by the AROS nightly's `Copy ...
 /// ALL`, which asks it before copying a directory tree.
 fn same_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::same_device(ctx)? {
+        return Ok(());
+    }
     let bptr1 = ctx.cpu.data_register(DataRegister(1));
     let bptr2 = ctx.cpu.data_register(DataRegister(2));
     let same = ctx
@@ -1622,6 +1656,9 @@ fn same_device_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// `DeleteFile` (`D1` = name `CString*`). `D0` = `DOSTRUE`/`DOSFALSE`
 /// (+ `IoErr()` set on failure).
 fn delete_file_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::delete_file(ctx)? {
+        return Ok(());
+    }
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
     match ctx.dos.delete_file(&name) {
@@ -1637,6 +1674,9 @@ fn delete_file_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// `Rename` (`D1` = old name `CString*`, `D2` = new name `CString*`).
 /// `D0` = `DOSTRUE`/`DOSFALSE` (+ `IoErr()` set on failure).
 fn rename_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::rename(ctx)? {
+        return Ok(());
+    }
     let old_ptr = ctx.cpu.data_register(DataRegister(1));
     let new_ptr = ctx.cpu.data_register(DataRegister(2));
     let old_name = crate::guestmem::guest_name(&read_c_string(ctx.mem, old_ptr));
@@ -1653,6 +1693,9 @@ fn rename_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
 
 /// `UnLock` (`D1` = `BPTR`). No return value (real `UnLock` is `void`).
 fn unlock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::unlock(ctx)? {
+        return Ok(());
+    }
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let addr = addr_from_bptr(bptr);
     ctx.dos.unlock(ctx.heap, addr);
@@ -1662,6 +1705,9 @@ fn unlock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
 /// `DupLock` (`D1` = `BPTR`). `D0` = new `BPTR` or `0` (+`IoErr()` set on
 /// failure; `DupLock(0)` is `0` with no error).
 fn dup_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::dup_lock(ctx)? {
+        return Ok(());
+    }
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let addr = addr_from_bptr(bptr);
     match ctx.dos.dup_lock(ctx.heap, ctx.mem, addr) {
@@ -1678,6 +1724,9 @@ fn dup_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
 /// or `0`; no `IoErr()` code is set on failure, matching real
 /// `DupLockFromFH`'s own undocumented-error-code contract.
 fn dup_lock_from_fh_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::dup_lock_from_fh(ctx)? {
+        return Ok(());
+    }
     let fh = ctx.cpu.data_register(DataRegister(1));
     let addr = addr_from_bptr(fh);
     let new_bptr = ctx.dos.dup_lock_from_fh(ctx.heap, ctx.mem, addr);
@@ -1689,6 +1738,9 @@ fn dup_lock_from_fh_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(
 /// or `0`; no `IoErr()` code is set on failure, matching real
 /// `ParentOfFH`'s own undocumented-error-code contract.
 fn parent_of_fh_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::parent_of_fh(ctx)? {
+        return Ok(());
+    }
     let fh = ctx.cpu.data_register(DataRegister(1));
     let addr = addr_from_bptr(fh);
     let parent_bptr = ctx.dos.parent_of_fh(ctx.heap, ctx.mem, addr);
@@ -1699,6 +1751,9 @@ fn parent_of_fh_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
 /// `ExamineFH` (`D1` = `BPTR` filehandle, `D2` = `struct
 /// FileInfoBlock*`). `D0` = `DOSTRUE`/`DOSFALSE`.
 fn examine_fh_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::examine_fh(ctx)? {
+        return Ok(());
+    }
     let fh = ctx.cpu.data_register(DataRegister(1));
     let fib_addr = ctx.cpu.data_register(DataRegister(2));
     let addr = addr_from_bptr(fh);
@@ -1769,6 +1824,9 @@ fn get_current_dir_name_handler<C: Cpu>(
 /// autodoc documents only a boolean `BOOL success` result, no error
 /// code to go with it.
 fn change_mode_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::change_mode(ctx)? {
+        return Ok(());
+    }
     let change_type = ctx.cpu.data_register(DataRegister(1)) as i32;
     let object_bptr = ctx.cpu.data_register(DataRegister(2));
     let newmode = ctx.cpu.data_register(DataRegister(3)) as i32;
@@ -1876,6 +1934,9 @@ fn read_link_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
 /// left untouched -- "no parent" isn't an error -- unless `D1` itself was
 /// an invalid lock, which does set `IoErr()`).
 fn parent_dir_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::parent_dir(ctx)? {
+        return Ok(());
+    }
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let addr = addr_from_bptr(bptr);
     match ctx.dos.parent_dir(ctx.heap, ctx.mem, addr) {
@@ -1896,6 +1957,9 @@ fn parent_dir_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
 /// read it directly agree with relative-path resolution -- same pattern
 /// as `SelectInput`'s `pr_CIS` write.
 fn current_dir_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::current_dir(ctx)? {
+        return Ok(());
+    }
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let addr = addr_from_bptr(bptr);
     match ctx.dos.current_dir(addr) {
@@ -1953,6 +2017,9 @@ fn name_from_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
 /// `Examine` (`D1` = `BPTR` lock, `D2` = `struct FileInfoBlock*`). `D0` =
 /// `DOSTRUE`/`DOSFALSE`.
 fn examine_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::examine(ctx)? {
+        return Ok(());
+    }
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let fib_addr = ctx.cpu.data_register(DataRegister(2));
     let addr = addr_from_bptr(bptr);
@@ -1969,6 +2036,9 @@ fn examine_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
 /// `ExNext` (`D1` = `BPTR` lock, `D2` = `struct FileInfoBlock*`). `D0` =
 /// `DOSTRUE`/`DOSFALSE`.
 fn ex_next_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::ex_next(ctx)? {
+        return Ok(());
+    }
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let fib_addr = ctx.cpu.data_register(DataRegister(2));
     let addr = addr_from_bptr(bptr);
@@ -3438,6 +3508,23 @@ mod tests {
         let tmp = TempDir::new("getcurrentdirname");
         let dos = DosState::new(Some(vfs_over(tmp.path())));
         assert_eq!(dos.current_dir_name().unwrap(), "SYS:");
+    }
+
+    #[test]
+    fn a_handler_directory_hides_the_one_before_from_host_lookups() {
+        let tmp = TempDir::new("handler-cwd");
+        fs::write(tmp.path().join("f.txt"), b"hi").unwrap();
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x4000);
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+        assert_eq!(dos.enter_handler_dir(0x800), 0);
+        assert!(
+            dos.lock(&mut heap, &mut mem, "f.txt", SHARED_LOCK).is_err(),
+            "the file is in the directory before"
+        );
+        assert_eq!(dos.current_dir_name().unwrap(), "SYS:");
+        assert_eq!(dos.current_dir(0), Ok(bptr_from_addr(0x800)));
+        assert!(dos.lock(&mut heap, &mut mem, "f.txt", SHARED_LOCK).is_ok());
     }
 
     #[test]

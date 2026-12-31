@@ -1130,7 +1130,7 @@ impl DosState {
     /// `Rename(old, new)`; `None` if neither name is on a device volume. A
     /// rename from one volume to another is `ERROR_RENAME_ACROSS_DEVICES`.
     pub(crate) fn dev_rename(&self, old: &str, new: &str) -> Option<Result<(), i32>> {
-        const ERROR_RENAME_ACROSS_DEVICES: i32 = 215;
+        use crate::dosfile::ERROR_RENAME_ACROSS_DEVICES;
         let (vol, base, rest, base2, rest2) = match (self.dev_target(old), self.dev_target(new)) {
             (None, None) => return None,
             (Some((vol, base, rest)), Some((vol2, base2, rest2))) if vol == vol2 => {

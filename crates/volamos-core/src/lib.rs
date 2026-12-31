@@ -32,6 +32,7 @@ pub mod dosdevproc;
 pub mod dosexall;
 pub mod dosfault;
 pub mod dosfile;
+pub(crate) mod dosfilepkt;
 pub mod dosfs;
 pub mod dosguest;
 pub(crate) mod doshandler;

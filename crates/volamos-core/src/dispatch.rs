@@ -325,7 +325,10 @@ pub const LVO_PUTSTR: i32 = -948;
 ///                     to LAUNCH_POINT_SLOT -- ex_LaunchPoint, exec's
 ///                     context-restore routine, whose address is at
 ///                     ExecBase +560 (issue #615).
-/// 0x050C .. 0x0600   unused headroom
+/// 0x050C .. 0x050E   START_STUB_ADDR: an A-line opcode word where the main
+///                     task waits for the handlers of -D ...,handler= to
+///                     start (issue #115).
+/// 0x050E .. 0x0600   unused headroom
 /// 0x0600 ..          VERSION_LIBRARY_BASE's header
 /// 0x0680 .. 0x06AE   SETPATCH_SEMAPHORE_ADDR: the `" SetPatch "` marker
 ///                     semaphore on SemaphoreList (see
@@ -1033,6 +1036,11 @@ pub const LAUNCH_RETURN_STUB_ADDR: u32 = 0x0508;
 /// ExecBase +560 holds, and `A4` when `tc_Launch` is entered.
 pub const LAUNCH_POINT_STUB_ADDR: u32 = 0x050A;
 
+/// Guest address of the stub a run starts at if there are handlers to start
+/// before the program ([`Runtime::start_mounted_handlers`], issue #115). Like
+/// [`EXIT_STUB_ADDR`]'s, its trap is told by its address, not by its slot.
+pub const START_STUB_ADDR: u32 = 0x050C;
+
 // None of the runtime's own cells may sit in the exception vector table: a
 // real `68040.library`/`68060.library` writes handler pointers into vectors
 // 48-55 (`0xC0..0xE0`), which once overwrote the continuation stub and the
@@ -1045,7 +1053,7 @@ const _: () = {
     assert!(TASK_EXIT_STUB_ADDR >= TRAP_TABLE_BASE);
     assert!(LAUNCH_RETURN_STUB_ADDR >= TRAP_TABLE_BASE);
     assert!(LAUNCH_POINT_STUB_ADDR >= TRAP_TABLE_BASE);
-    assert!(LAUNCH_POINT_STUB_ADDR + 2 <= VERSION_LIBRARY_BASE);
+    assert!(START_STUB_ADDR + 2 <= VERSION_LIBRARY_BASE);
     assert!(DOS_LIBRARY_BASE >= TRAP_TABLE_BASE);
     assert!(VERSION_LIBRARY_BASE >= TRAP_TABLE_BASE);
     // The highest base, plus the room its header and tables need, must
@@ -3261,6 +3269,7 @@ pub fn is_runtime_stub(pc: u32) -> bool {
             | TASK_EXIT_STUB_ADDR
             | LAUNCH_RETURN_STUB_ADDR
             | LAUNCH_POINT_STUB_ADDR
+            | START_STUB_ADDR
             | DEFAULT_TRAP_CODE_ADDR
     ) || trap_entry_vector(pc).is_some()
 }
@@ -3563,6 +3572,9 @@ pub struct Runtime<C: Cpu> {
     /// the longword the prologue stores `OpenLibrary`'s result in, or `0`
     /// when no CPU library was asked for.
     cpu_library_cell: u32,
+    /// Where the program starts, while the handlers that go before it do
+    /// ([`Runtime::start_mounted_handlers`]).
+    start_at: Option<u32>,
     /// The name [`Runtime::prepare_cpu_library`] opens the CPU library by,
     /// which is how its segments are found again
     /// ([`Runtime::exempt_cpu_library_from_sanitizer`]).
@@ -4319,6 +4331,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         // a real slot number keeps the trap table self-consistent to
         // read/disassemble.
         mem.write_u16(EXIT_STUB_ADDR, 0xA000 | EXIT_SLOT);
+        mem.write_u16(START_STUB_ADDR, 0xA000 | EXIT_SLOT);
 
         // Stack: a region (see `StartConfig::stack_size`, clamped to at
         // least `guestmem::MIN_STACK_SIZE`) at the top of guest memory,
@@ -4599,6 +4612,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             wb_message: 0,
             shell_packet: 0,
             cpu_library_cell: 0,
+            start_at: None,
             cpu_library_name: None,
         }
     }
@@ -6974,8 +6988,14 @@ impl<C: Cpu + 'static> Runtime<C> {
     pub fn run(
         &mut self,
         out: &mut dyn Write,
-        trace: Option<&mut dyn FnMut(&TraceEvent)>,
+        mut trace: Option<&mut dyn FnMut(&TraceEvent)>,
     ) -> Result<i32, RuntimeError> {
+        if let Some(stop) = self.start_mounted_handlers(out, &mut trace, None)? {
+            return Err(RuntimeError::UnexpectedStop {
+                reason: format!("the CPU reported a debugger's stop ({stop:?}) to a run with none"),
+                pc: self.cpu.pc(),
+            });
+        }
         match self.run_until_stop(out, trace, None)? {
             DebugStop::Exited(code) => Ok(code),
             stop => Err(RuntimeError::UnexpectedStop {
@@ -7003,10 +7023,61 @@ impl<C: Cpu + 'static> Runtime<C> {
     pub fn run_debug(
         &mut self,
         out: &mut dyn Write,
-        trace: Option<&mut dyn FnMut(&TraceEvent)>,
+        mut trace: Option<&mut dyn FnMut(&TraceEvent)>,
         limits: &mut DebugLimits<'_>,
     ) -> Result<DebugStop, RuntimeError> {
+        if let Some(stop) = self.start_mounted_handlers(out, &mut trace, Some(limits))? {
+            return Ok(stop);
+        }
         self.run_until_stop(out, trace, Some(limits))
+    }
+
+    /// Starts the handlers of `-D ...,handler=`, before the first instruction
+    /// of the program and only then. A real system does it as it boots, so a
+    /// program finds the volume on the device list, and the handler's port in
+    /// `dol_Task`, without having used the device.
+    ///
+    /// The main task does it, at [`START_STUB_ADDR`], where it waits as in any
+    /// call; the program counter is then put back.
+    ///
+    /// `limits` hold here too, so a debugger can stop in a handler's startup:
+    /// that stop is returned, and the next call goes on from it. Only a single
+    /// step from the program's first instruction is one of the program, not of
+    /// the handler that starts before it.
+    fn start_mounted_handlers(
+        &mut self,
+        out: &mut dyn Write,
+        trace: &mut Option<&mut dyn FnMut(&TraceEvent)>,
+        mut limits: Option<&mut DebugLimits<'_>>,
+    ) -> Result<Option<DebugStop>, RuntimeError> {
+        let mut step = false;
+        if self.start_at.is_none() {
+            if !self.dos.handlers.has_any_to_start() {
+                return Ok(None);
+            }
+            self.start_at = Some(self.cpu.pc());
+            self.cpu.set_pc(START_STUB_ADDR);
+            if let Some(limits) = limits.as_deref_mut()
+                && limits.budget == 1
+            {
+                limits.budget = u64::MAX;
+                step = true;
+            }
+        }
+        let trace = trace
+            .as_mut()
+            .map(|trace| &mut **trace as &mut dyn FnMut(&TraceEvent));
+        let stop = self.run_until_stop(out, trace, limits.as_deref_mut())?;
+        if step && let Some(limits) = limits {
+            limits.budget = 1;
+        }
+        if !matches!(stop, DebugStop::Breakpoint { pc } if pc == START_STUB_ADDR) {
+            return Ok(Some(stop));
+        }
+        if let Some(pc) = self.start_at.take() {
+            self.cpu.set_pc(pc);
+        }
+        Ok(None)
     }
 
     /// When the running task has to be stopped, if at all, to see whether
@@ -7599,6 +7670,16 @@ impl<C: Cpu + 'static> Runtime<C> {
                         && let Some(limits) = debug.as_deref_mut()
                     {
                         limits.budget -= 1;
+                    }
+                    if info.pc == START_STUB_ADDR {
+                        let mut call_detail = None;
+                        self.continuations.set_owner(self.task);
+                        let mut ctx = handler_context!(self, out, info.pc, call_detail);
+                        if !crate::doshandler::start_mounted(&mut ctx)? {
+                            self.apply_pending_task_switch()?;
+                            continue;
+                        }
+                        return Ok(DebugStop::Breakpoint { pc: info.pc });
                     }
                     if info.pc == EXIT_STUB_ADDR {
                         // The program's filesystem handlers write what

@@ -1555,9 +1555,25 @@ same on real Kickstart 3.1 and 3.2 (A1200, Copperline), and is what
 IMAGE,rw,mount=NAME,handler=fixtures/testhandler`) it writes to the partition's
 first block at `ACTION_FLUSH` and to its second at `ACTION_DIE`, which shows
 that volamos sends both as the program ends. The arguments `use NAME:`,
-`deaf`, `busy`, `orphan` and `task` are for volamos only. Source of truth: `handlerstart.c`,
+`listed NAME`, `lock NAME:`, `deaf`, `busy`, `orphan` and `task` are for volamos only, and a disk
+whose first four bytes are `FAIL` is one `testhandler` refuses; with `SAME` there it
+adds a volume that has the device's name. Source of truth: `handlerstart.c`,
 `testhandler.c` and `testhandler.h`, built with m68k-amigaos-gcc by
 `fixtures/build_testhandler.sh`.
+
+## File-packet fixture: `packetcalls`
+
+Which packets `dos.library` sends for the file calls (issue #115). The program is
+also the handler: a process of its own answers at the port of a device `HtDev`
+and a volume `HtVol` that it puts on the device list, and logs each packet.
+`packetcalls` prints every call with its result, `IoErr()` (77 if the call left
+it alone) and the packets it took: locks, files, entries, names relative to a
+current directory and to an assign, and what a process sends as it ends. The
+output was the same on real Kickstart 3.1 and 3.2 (A1200, Copperline), and is
+what `crates/volamos/tests/handler_files_e2e.rs` expects. A name longer than
+255 bytes is not in it, because it crashes both, and neither is `Close` of a
+handle whose handler set `fh_Type` to NULL, for the same reason. Source of truth:
+`packetcalls.c`, built by `fixtures/build_testhandler.sh`.
 
 ## Guest-handler fixture: `guesthandler`
 

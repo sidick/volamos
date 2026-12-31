@@ -50,12 +50,15 @@ const DOSFALSE: u32 = 0;
 /// Real assign names are limited to 30 characters (`dos/dos.h`'s
 /// `MAXFILENAME`-adjacent convention, per the RKRM's own documented
 /// `ERROR_INVALID_COMPONENT_NAME` condition).
-const MAX_ASSIGN_NAME_LEN: usize = 30;
+pub(crate) const MAX_ASSIGN_NAME_LEN: usize = 30;
 
 /// `AssignLock` (`D1` = name `CString*`, `D2` = lock `BPTR`). `D0` =
 /// `DOSTRUE`/`DOSFALSE` (+ `IoErr()` set on failure). See the module
 /// docs for exactly what this does and doesn't model.
 fn assign_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::assign_lock(ctx)? {
+        return Ok(());
+    }
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let lock_bptr = ctx.cpu.data_register(DataRegister(2));
     let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));

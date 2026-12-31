@@ -105,6 +105,9 @@ pub(crate) fn set_protection(dos: &DosState, name: &str, mask: u32) -> Result<()
 /// `SetProtection` (`D1` = name `CString*`, `D2` = protection mask).
 /// `D0` = `DOSTRUE`/`DOSFALSE` (+ `IoErr()` set on failure).
 fn set_protection_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::set_protection(ctx)? {
+        return Ok(());
+    }
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let mask = ctx.cpu.data_register(DataRegister(2));
     let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));

@@ -149,7 +149,16 @@ impl DosState {
         let (lock, cwd) = match np_current_dir.map(addr_from_bptr) {
             // Given: used as is.
             Some(addr) if addr != 0 => {
-                let path = self.lock_amiga_path(addr).or(caller_cwd);
+                let path =
+                    if crate::dosfilepkt::lock_port(self, mem, bptr_from_addr(addr)).is_some() {
+                        // Before the new process can take its own for it.
+                        if self.initial_cwd.is_none() {
+                            self.initial_cwd = caller_cwd;
+                        }
+                        Some(crate::dosfilepkt::HANDLER_CWD.to_string())
+                    } else {
+                        self.lock_amiga_path(addr).or(caller_cwd)
+                    };
                 (Some(addr), path)
             }
             // An explicit 0: no current directory, i.e. where the program
@@ -504,6 +513,24 @@ mod tests {
         assert_eq!((cwd, home), (given_cwd, given_home));
         assert_eq!(state.current_dir_lock, Some(addr_from_bptr(given_cwd)));
         assert_eq!(heap.live_alloc_count(), live_before, "nothing duplicated");
+    }
+
+    #[test]
+    fn a_process_in_a_handlers_directory_does_not_change_where_the_run_started() {
+        let root = TempRoot::new("handler-dir");
+        let (mut dos, mut heap, mut mem) = dos_over(&root);
+        // A handler's lock: no more than an `fl_Task` with a port at it.
+        let port = heap.alloc(&mut mem, crate::execlist::MSGPORT_SIZE).unwrap();
+        crate::execlist::init_msg_port_fields(&mut mem, port, 0);
+        let lock = heap.alloc(&mut mem, 20).unwrap();
+        mem.write_u32(lock + 12, port);
+        let given = Some(bptr_from_addr(lock));
+
+        let (state, ..) = dos.new_process_state(&mut heap, &mut mem, given, None, 0, false);
+
+        assert_eq!(state.cwd.as_deref(), Some(crate::dosfilepkt::HANDLER_CWD));
+        let start = dos.vfs.as_ref().unwrap().cwd().to_string();
+        assert_eq!(dos.initial_cwd, Some(start));
     }
 
     #[test]

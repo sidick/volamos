@@ -1400,3 +1400,44 @@ fn a_program_with_one_code_hunk_has_no_libraries() {
     gdb.send("k");
     gdb.finish();
 }
+
+/// The handler of `-D ...,handler=` starts before the program (issue #115), and
+/// can be debugged there; a single step is still one of the program.
+#[test]
+fn gdb_can_stop_in_a_handler_that_starts_before_the_program() {
+    let dir = TempDir::new("handler-start");
+    let program = dir.write("add", &hunk_file(&ADD_PROGRAM, 0, 0));
+    let image = dir.write("t.hdf", &vec![0; 64 * 512]);
+    let handler = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/testhandler");
+    let disk = format!("{},rw,mount=TEST,handler={handler}", image.display());
+    let flags = ["--gdbserver", "0", "-D", &disk];
+
+    let mut gdb = Session::start_with(&flags, &program, &[]);
+    let start = gdb.register(REG_PC);
+    assert_eq!(stop_signal(&gdb.request("s")), SIGTRAP);
+    assert_eq!(gdb.register(REG_PC), start + 2, "past the program's moveq");
+    assert_eq!(gdb.request("c"), "W07");
+    gdb.finish();
+
+    let mut gdb = Session::start_with(&flags, &program, &[]);
+    let start = gdb.register(REG_PC);
+    // The handler is loaded already: its first instructions, from the file.
+    let code = fs::read(handler).unwrap()[0x24..0x34].to_vec();
+    let code: String = code.iter().map(|b| format!("{b:02x}")).collect();
+    let entry = (start.saturating_sub(0x1_0000)..start + 0x1_0000)
+        .step_by(0x100)
+        .find_map(|at| {
+            let memory = gdb.request(&format!("m{at:x},110"));
+            memory.find(&code).map(|i| at + i as u32 / 2)
+        })
+        .expect("the handler is in memory");
+    assert_eq!(gdb.request(&format!("Z0,{entry:x},2")), "OK");
+    assert_eq!(stop_signal(&gdb.request("c")), SIGTRAP);
+    assert_eq!(gdb.register(REG_PC), entry);
+    assert_eq!(gdb.request(&format!("z0,{entry:x},2")), "OK");
+    assert_eq!(gdb.request(&format!("Z0,{start:x},2")), "OK");
+    assert_eq!(stop_signal(&gdb.request("c")), SIGTRAP);
+    assert_eq!(gdb.register(REG_PC), start, "the program is still to run");
+    assert_eq!(gdb.request("c"), "W07");
+    gdb.finish();
+}
