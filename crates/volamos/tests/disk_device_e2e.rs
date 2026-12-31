@@ -83,6 +83,35 @@ fn io_to_a_loaded_device_runs_its_own_vectors() {
     assert_eq!(stdout.matches(": ok").count(), 18, "{stdout}");
 }
 
+fn race(args: &[&str]) -> String {
+    let dir = Scratch::new(&format!("race{}", args.len()));
+    let fixtures = format!("{}/../../fixtures", env!("CARGO_MANIFEST_DIR"));
+    std::fs::copy(
+        format!("{fixtures}/testdev_slow"),
+        dir.0.join("test.device"),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
+        .arg("-V")
+        .arg(format!("DEVS:{}", dir.0.display()))
+        .arg(format!("{fixtures}/devrace"))
+        .args(args)
+        .output()
+        .expect("failed to run volamos");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    format!("{}{stderr}", String::from_utf8_lossy(&output.stdout))
+}
+
+#[test]
+fn a_second_open_while_the_device_is_in_its_init_gets_the_same_copy() {
+    assert_eq!(race(&[]), "one copy\n");
+}
+
+#[test]
+fn a_task_waiting_for_a_load_goes_on_if_the_loading_task_is_removed() {
+    assert_eq!(race(&["remove"]), "the second opened it\n");
+}
+
 /// A device that is not in `DEVS:` is looked for in the current directory, as on
 /// Kickstart 3.1 and 3.2 (measured with `fixtures/runcalls`).
 #[test]

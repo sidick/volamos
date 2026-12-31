@@ -508,6 +508,8 @@ static void all(BPTR lock, LONG size, LONG type, STRPTR match, LONG stop)
  * NameFromLock() leaves a lock behind. */
 static void failures(LONG deep)
 {
+    static struct NotifyRequest request;
+    char *own = AllocMem(64, 0), *other;
     static struct AnchorPath again __attribute__((aligned(4)));
     static char buf[100];
     LONG result, error;
@@ -527,6 +529,20 @@ static void failures(LONG deep)
     DO(MatchFirst("HTDEV:file", &again), 0);
     DO(MatchNext(&again), 0);
     DO(MatchNext(&again), 0);
+    /* nr_Name is another one by the time of EndNotify(). */
+    strcpy(own, "HTDEV:file");
+    request.nr_Name = own;
+    request.nr_Flags = NRF_SEND_SIGNAL;
+    request.nr_stuff.nr_Signal.nr_Task = FindTask(NULL);
+    request.nr_stuff.nr_Signal.nr_SignalNum = SIGBREAKB_CTRL_F;
+    StartNotify(&request);
+    request.nr_Name = "HTDEV:dir";
+    EndNotify(&request);
+    count = 0;
+    other = AllocMem(64, 0);
+    printf("the program's own name: %s\n", other == own ? "freed" : "left alone");
+    FreeMem(other, 64);
+    FreeMem(own, 64);
 }
 
 /* What the device list has for the assign `name`. */
@@ -904,6 +920,23 @@ static void notifications(LONG root, LONG dir)
     watch("HTMANY:a", 0);
     AssignLock("HtMany", 0);
     count = 0;
+
+    /* A request that is used again, and fails before there is a packet. */
+    a.nr_Name = "HTDEV:file";
+    a.nr_Flags = NRF_SEND_SIGNAL;
+    a.nr_stuff.nr_Signal.nr_Task = FindTask(NULL);
+    a.nr_stuff.nr_Signal.nr_SignalNum = SIGBREAKB_CTRL_F;
+    StartNotify(&a);
+    EndNotify(&a);
+    count = 0;
+    a.nr_Name = "a";
+    old = CurrentDir(dir);
+    no_parent = 1;
+    DO(StartNotify(&a), 0);
+    no_parent = 0;
+    CurrentDir(old);
+    printf("    '%s'\n", a.nr_FullName ? (char *)a.nr_FullName : "-");
+    memset(&a, 0, sizeof(a));
 
     /* Messages that are still there. */
     a.nr_Name = b.nr_Name = "HTDEV:file";

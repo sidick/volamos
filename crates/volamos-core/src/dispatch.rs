@@ -2168,6 +2168,14 @@ impl LibraryRegistry {
         self.loading.remove(key);
     }
 
+    /// Forgets what `task`, which has ended, was loading; whether there was
+    /// something.
+    pub(crate) fn forget_loads_of(&mut self, task: u32) -> bool {
+        let before = self.loading.len();
+        self.loading.retain(|_, owner| *owner != task);
+        self.loading.len() != before
+    }
+
     /// The task that is in the middle of loading `key`, if there is one.
     pub fn loading_task(&self, key: &str) -> Option<u32> {
         self.loading.get(key).copied()

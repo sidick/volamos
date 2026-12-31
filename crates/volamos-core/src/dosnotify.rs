@@ -110,6 +110,8 @@ fn start_notify_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
             };
             once(ctx, |ctx| {
                 ctx.mem.write_u32(request + NR_HANDLER, target.port);
+                // From an earlier use of the request, maybe.
+                ctx.mem.write_u32(request + NR_FULL_NAME, 0);
                 (0, 0)
             })?;
             let asked = add_notify(ctx, what, request, target, &name);
@@ -162,6 +164,7 @@ fn add_notify<C: Cpu>(
         let full = alloc(ctx, path.len() as u32 + 1)?;
         once(ctx, |ctx| {
             write_c_string(ctx.mem, full, &path);
+            ctx.dos.handlers.full_names.insert(full);
             (0, 0)
         })?;
         full
@@ -182,10 +185,10 @@ fn add_notify<C: Cpu>(
     sent.map_err(Stop::Dos)
 }
 
-/// Frees `nr_FullName`, unless it is the caller's own `nr_Name`.
+/// Frees `nr_FullName` if [`add_notify`] made it.
 fn forget_full_name<C: Cpu>(ctx: &mut HandlerContext<'_, C>, request: u32) {
     let full = ctx.mem.read_u32(request + NR_FULL_NAME);
-    if full != 0 && full != ctx.mem.read_u32(request + NR_NAME) {
+    if ctx.dos.handlers.full_names.remove(&full) {
         let _ = ctx.heap.free(full);
         ctx.mem.write_u32(request + NR_FULL_NAME, 0);
     }

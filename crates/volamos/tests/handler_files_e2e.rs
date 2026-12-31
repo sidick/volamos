@@ -308,6 +308,15 @@ fn records_and_notification_take_the_packets_of_a_real_kickstart() {
     }
 }
 
+#[test]
+fn end_notify_frees_only_a_name_that_start_notify_made() {
+    let output = output_of(&[], "dircalls", &["failures"]);
+    assert!(
+        output.contains("the program's own name: left alone\n"),
+        "{output}"
+    );
+}
+
 /// The fixtures' directory as the volume it was on the real Kickstart.
 const RUNS_ON: [&str; 2] = [
     "-V",

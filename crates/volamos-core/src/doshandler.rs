@@ -100,6 +100,9 @@ pub(crate) struct Handlers {
     pub(crate) steps: BTreeMap<u32, crate::dossteps::Steps>,
     /// The names soft links led to, by the task whose call goes on with one.
     pub(crate) link_names: BTreeMap<u32, u32>,
+    /// The names `StartNotify()` made for `nr_FullName`, which `EndNotify()`
+    /// frees; any other there is the caller's own.
+    pub(crate) full_names: std::collections::BTreeSet<u32>,
     /// The scans of `MatchFirst()`, by `AnchorPath` ([`crate::dosanchorpkt`]).
     pub(crate) scans: BTreeMap<u32, crate::dosanchorpkt::Scan>,
     /// Those of `ExAll()`, by `ExAllControl` ([`crate::dosexallpkt`]).

@@ -301,6 +301,11 @@ StartNotify(&request): -1, IoErr 0
 (EndNotify(&request), 0): 0, IoErr 0
   REMOVE_NOTIFY 'HtVol:dir/a', handler set
     name none, handler set
+StartNotify(&a): 0, IoErr 202
+  COPY_DIR lock2
+  PARENT lock35
+  FREE_LOCK lock35
+    '-'
 StartNotify(&a): -1, IoErr 0
   ADD_NOTIFY 'HTDEV:file', handler set
 StartNotify(&b): -1, IoErr 0

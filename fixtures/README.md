@@ -1917,6 +1917,9 @@ request), which `devio` (`devio.c`) drives with `DoIO`, `SendIO`, `WaitIO`, `Che
 checks it left `DeviceList`, loads it again and opens a device that is not there,
 printing `<step>: ok` for each. Build both with `build_testdev.sh`; see
 `crates/volamos/tests/disk_device_e2e.rs`.
+`devrace` (`devrace.c`) opens the device from two processes while it is in its
+InitFunc, which takes half a second in `testdev_slow` (`testdev.s` with `SLOW`),
+and with `remove` ends the first of them with `RemTask()` in the middle of it.
 
 ## Redirection fixtures: `sysredir` and `redirchild`
 
