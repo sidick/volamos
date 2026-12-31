@@ -71,7 +71,7 @@ SetProtection("HTDEV:none", 5): 0, IoErr 205
 SetComment("HTDEV:x", "a note"): -1, IoErr 0
   SET_COMMENT 0 nolock 'HTDEV:x' 'a note'
 SetFileDate("HTDEV:x", &when): -1, IoErr 0
-  SET_DATE 0 nolock 'HTDEV:x' -
+  SET_DATE 0 nolock 'HTDEV:x' date
 SetOwner("HTDEV:x", 0x10002): -1, IoErr 0
   SET_OWNER 0 nolock 'HTDEV:x' 65538
 Open("HTDEV:f", MODE_OLDFILE): yes, IoErr 0
@@ -198,31 +198,80 @@ CreateNewProcTags(NP_Entry, (ULONG)child, NP_StackSize, 0x20000000, TAG_DONE): 0
 later: 0, IoErr 0
 "#;
 
-fn packetcalls(options: &[&str]) {
+/// The same of `fixtures/dircalls`, for names, scans and links.
+const REAL_DIRS: &str = include_str!("dircalls.txt");
+
+/// Runs a fixture and gives what it printed.
+fn output_of(options: &[&str], fixture: &str, args: &[&str]) -> String {
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/");
     let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
         .env("HOME", std::env::temp_dir())
         .args(options)
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../fixtures/packetcalls"
-        ))
+        .arg(format!("{fixtures}{fixture}"))
+        .args(args)
         .output()
         .expect("failed to run volamos");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        REAL,
-        "stderr: {stderr}"
-    );
     assert!(output.status.success(), "stderr: {stderr}");
+    assert_eq!(stderr, "");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// `assert_eq!` for long texts: the first line that differs, and where.
+fn assert_same(actual: &str, expected: &str) {
+    for (i, (a, e)) in actual.lines().zip(expected.lines()).enumerate() {
+        assert_eq!(a, e, "line {}", i + 1);
+    }
+    assert_eq!(actual.lines().count(), expected.lines().count());
 }
 
 #[test]
 fn the_file_calls_send_the_packets_of_a_real_kickstart() {
-    packetcalls(&[]);
+    assert_same(&output_of(&[], "packetcalls", &[]), REAL);
 }
 
 #[test]
 fn they_do_so_without_the_jit() {
-    packetcalls(&["--no-jit"]);
+    assert_same(&output_of(&["--no-jit"], "packetcalls", &[]), REAL);
+}
+
+#[test]
+fn names_scans_and_links_take_the_packets_of_a_real_kickstart() {
+    assert_same(&output_of(&[], "dircalls", &[]), REAL_DIRS);
+}
+
+#[test]
+fn they_do_so_without_the_jit_too() {
+    assert_same(&output_of(&["--no-jit"], "dircalls", &[]), REAL_DIRS);
+}
+
+#[test]
+fn a_second_scan_without_match_end_forgets_the_first() {
+    let sys = concat!("SYS:", env!("CARGO_MANIFEST_DIR"));
+    let output = output_of(&["-V", sys], "dircalls", &["failures"]);
+    let first = output.find("MatchFirst(\"SYS:#?\", &again): 0,");
+    let again = &output[first.unwrap_or_else(|| panic!("{output}"))..];
+    let next = "MatchNext(&again): 232, IoErr 232\n";
+    assert_eq!(again.matches(next).count(), 2, "{again}");
+}
+
+/// Where a real Kickstart 3.1 says 264 or follows an empty name, and where it
+/// leaves a lock behind.
+#[test]
+fn a_link_that_cannot_be_read_is_the_handlers_error_and_no_lock_is_lost() {
+    let output = output_of(&[], "dircalls", &["failures"]);
+    let link = r#"Lock("HTDEV:link", SHARED_LOCK): 0, IoErr 202
+  LOCATE_OBJECT nolock 'HTDEV:link' -2
+  READ_LINK nolock 'HTDEV:link' - 256
+Open("HTDEV:link/a", MODE_OLDFILE): 0, IoErr 202
+"#;
+    assert_eq!(output.matches(link).count(), 2, "{output}");
+    let name = output
+        .split("NameFromLock(")
+        .nth(1)
+        .and_then(|rest| rest.split("Lock(\"").next())
+        .unwrap();
+    assert!(name.contains("): 0, IoErr 202\n"), "{output}");
+    let copies = name.matches("COPY_DIR").count() + name.matches("  PARENT").count();
+    assert_eq!(name.matches("FREE_LOCK").count(), copies, "{output}");
 }

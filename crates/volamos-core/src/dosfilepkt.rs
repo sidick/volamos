@@ -29,16 +29,17 @@
 //!   is a rename to or from a volume of the runtime's own.
 //! - `Examine()` and the like turn the two strings of the `FileInfoBlock` from
 //!   BSTRs, which a handler writes, into the C strings the caller gets.
+//! - A name with a soft link in it is asked for again where the link leads
+//!   ([`crate::dossteps`]), but not by `Rename()`, which fails with 233.
 //! - A failed `Close()` leaves the handle open (*AmigaDOS Manual*, `Close()`).
 //!
 //! # Limits
 //!
 //! - The buffered calls (`FGetC`, `FRead`, `FGets`) read a byte at a time, a
 //!   packet each: slow, with the same bytes in the end.
-//! - A soft link is not followed: the call fails with the handler's
-//!   `ERROR_IS_SOFT_LINK` (233).
-//! - Calls that are not here (`NameFromLock`, `MatchFirst`, `ExAll`, `Info`,
-//!   `LoadSeg` and others) know nothing of handlers, and fail. While the current
+//! - Calls that are not here (`LoadSeg`, `LockRecord` and others) or in
+//!   [`crate::dosanchorpkt`] and [`crate::dosexallpkt`] know nothing of
+//!   handlers, and fail. While the current
 //!   directory is a handler's, [`HANDLER_CWD`] sees to it that a relative name
 //!   given to one of them is not looked up in the directory before.
 
@@ -48,7 +49,10 @@ use crate::dosfile::{DOSFALSE, DOSTRUE, DosState, MODE_NEWFILE, MODE_OLDFILE, MO
 use crate::dosguest::{Reply, Transfer, exchange, handler_port, is_guest_port, post};
 use crate::doslock::{LOCK_DIFFERENT, LOCK_SAME, LOCK_SAME_VOLUME};
 use crate::dospipe::{Outcome, dos_lvo};
-use crate::guestmem::{addr_from_bptr, bptr_from_addr, read_c_string};
+use crate::dossteps::{
+    Done, ERROR_IS_SOFT_LINK, Flow, Stop, Target, alloc, call, find, following, once, packet, step,
+};
+use crate::guestmem::{addr_from_bptr, bptr_from_addr, read_c_string, write_c_string};
 use crate::memory::AddressSpace;
 
 /// The current directory of the runtime's own volumes while the process's is a
@@ -56,31 +60,38 @@ use crate::memory::AddressSpace;
 pub(crate) const HANDLER_CWD: &str = "\u{1}handler:";
 
 /// Packet types (`<dos/dosextens.h>`).
-const ACTION_LOCATE_OBJECT: u32 = 8;
-const ACTION_FREE_LOCK: u32 = 15;
-const ACTION_DELETE_OBJECT: u32 = 16;
-const ACTION_RENAME_OBJECT: u32 = 17;
-const ACTION_COPY_DIR: u32 = 19;
-const ACTION_SET_PROTECT: u32 = 21;
-const ACTION_CREATE_DIR: u32 = 22;
-const ACTION_EXAMINE_OBJECT: u32 = 23;
-const ACTION_EXAMINE_NEXT: u32 = 24;
-const ACTION_SET_COMMENT: u32 = 28;
-const ACTION_PARENT: u32 = 29;
-const ACTION_SET_DATE: u32 = 34;
-const ACTION_SAME_LOCK: u32 = 40;
-const ACTION_READ: u32 = 82;
-const ACTION_WRITE: u32 = 87;
-const ACTION_END: u32 = 1007;
-const ACTION_SEEK: u32 = 1008;
-const ACTION_SET_FILE_SIZE: u32 = 1022;
-const ACTION_FH_FROM_LOCK: u32 = 1026;
-const ACTION_IS_FILESYSTEM: u32 = 1027;
-const ACTION_CHANGE_MODE: u32 = 1028;
-const ACTION_COPY_DIR_FH: u32 = 1030;
-const ACTION_PARENT_FH: u32 = 1031;
-const ACTION_EXAMINE_FH: u32 = 1034;
-const ACTION_SET_OWNER: u32 = 1036;
+pub(crate) const ACTION_LOCATE_OBJECT: u32 = 8;
+pub(crate) const ACTION_RENAME_DISK: u32 = 9;
+pub(crate) const ACTION_FREE_LOCK: u32 = 15;
+pub(crate) const ACTION_DELETE_OBJECT: u32 = 16;
+pub(crate) const ACTION_RENAME_OBJECT: u32 = 17;
+pub(crate) const ACTION_MORE_CACHE: u32 = 18;
+pub(crate) const ACTION_COPY_DIR: u32 = 19;
+pub(crate) const ACTION_SET_PROTECT: u32 = 21;
+pub(crate) const ACTION_CREATE_DIR: u32 = 22;
+pub(crate) const ACTION_EXAMINE_OBJECT: u32 = 23;
+pub(crate) const ACTION_EXAMINE_NEXT: u32 = 24;
+pub(crate) const ACTION_INFO: u32 = 26;
+pub(crate) const ACTION_SET_COMMENT: u32 = 28;
+pub(crate) const ACTION_PARENT: u32 = 29;
+pub(crate) const ACTION_INHIBIT: u32 = 31;
+pub(crate) const ACTION_SET_DATE: u32 = 34;
+pub(crate) const ACTION_SAME_LOCK: u32 = 40;
+pub(crate) const ACTION_READ: u32 = 82;
+pub(crate) const ACTION_WRITE: u32 = 87;
+pub(crate) const ACTION_END: u32 = 1007;
+pub(crate) const ACTION_SEEK: u32 = 1008;
+pub(crate) const ACTION_FORMAT: u32 = 1020;
+pub(crate) const ACTION_MAKE_LINK: u32 = 1021;
+pub(crate) const ACTION_SET_FILE_SIZE: u32 = 1022;
+pub(crate) const ACTION_READ_LINK: u32 = 1024;
+pub(crate) const ACTION_FH_FROM_LOCK: u32 = 1026;
+pub(crate) const ACTION_IS_FILESYSTEM: u32 = 1027;
+pub(crate) const ACTION_CHANGE_MODE: u32 = 1028;
+pub(crate) const ACTION_COPY_DIR_FH: u32 = 1030;
+pub(crate) const ACTION_PARENT_FH: u32 = 1031;
+pub(crate) const ACTION_EXAMINE_FH: u32 = 1034;
+pub(crate) const ACTION_SET_OWNER: u32 = 1036;
 
 /// `struct FileLock` (`<dos/dosextens.h>`).
 const FL_TASK: u32 = 12;
@@ -94,6 +105,12 @@ const FILE_HANDLE_SIZE: u32 = 44;
 
 /// `fib_FileName` and `fib_Comment`, with their sizes.
 const FIB_STRINGS: [(u32, u32); 2] = [(8, 108), (144, 80)];
+
+/// `fib_DirEntryType`.
+const FIB_DIR_ENTRY_TYPE: u32 = 4;
+
+/// `ERROR_TOO_MANY_LEVELS` (`<dos/dos.h>`).
+const ERROR_TOO_MANY_LEVELS: i32 = 217;
 
 /// The longest name a BSTR holds.
 const MAX_NAME: usize = 255;
@@ -111,12 +128,12 @@ enum Answer {
 /// Where a name is ([`place`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Place {
-    port: u32,
+    pub(crate) port: u32,
     /// The lock it is relative to, a BPTR.
-    lock: u32,
+    pub(crate) lock: u32,
 }
 
-enum Placed {
+pub(crate) enum Placed {
     Host,
     Parked,
     Failed(i32),
@@ -150,8 +167,13 @@ fn in_flight<C: Cpu>(ctx: &HandlerContext<'_, C>) -> bool {
     ctx.dos.guest_io.waiting(ctx.current_task) && !ctx.dos.handlers.is_starting(ctx.current_task)
 }
 
+/// Whether the call being entered is one of several steps that has done some.
+fn under_way<C: Cpu>(ctx: &HandlerContext<'_, C>) -> bool {
+    ctx.dos.handlers.steps.contains_key(&ctx.current_task)
+}
+
 /// Finds the handler of `path`, starting it if need be.
-fn place<C: Cpu>(
+pub(crate) fn place<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     path: &[u8],
     what: &str,
@@ -205,32 +227,62 @@ fn send<C: Cpu>(
     )
 }
 
-/// A packet about the object `path` names: the lock goes in argument `at`, the
-/// name in the one behind it, and `more` as for [`send`].
+/// [`send`] for a step of a longer call ([`crate::dossteps`]).
+pub(crate) fn send_names<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    port: u32,
+    action: u32,
+    args: [u32; 7],
+    names: &[(usize, &[u8])],
+) -> Flow<Reply> {
+    match send(ctx, what, port, action, args, names)? {
+        Answer::Reply(reply) => Ok(reply),
+        Answer::Failed(code) => Err(Stop::Dos(code)),
+        Answer::Parked => Err(Stop::Parked),
+        Answer::Host => unreachable!("it was sent"),
+    }
+}
+
+/// A call that is one packet about the object `D1` names, following soft links:
+/// the lock goes in argument `at`, the name in the one behind it, and `more` as
+/// for [`send`].
 fn on_path<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     what: &str,
-    path: &[u8],
     action: u32,
-    mut args: [u32; 7],
+    args: [u32; 7],
     at: usize,
     more: Option<(usize, &[u8])>,
-) -> Result<Answer, DispatchError> {
-    let mut port = 0;
-    if !in_flight(ctx) {
-        match place(ctx, path, what)? {
-            Placed::Host => return Ok(Answer::Host),
-            Placed::Parked => return Ok(Answer::Parked),
-            Placed::Failed(code) => return Ok(Answer::Failed(code)),
-            Placed::At(place) => {
-                port = place.port;
-                args[at] = place.lock;
-            }
-        }
-    }
-    let mut names = vec![(at + 1, path)];
-    names.extend(more);
-    send(ctx, what, port, action, args, &names)
+) -> Handled {
+    let path = string(ctx, 1);
+    call(ctx, 0, |ctx| {
+        let (res1, res2) = following(ctx, what, &path, None, |ctx, target, path| {
+            let mut args = args;
+            args[at] = target.lock;
+            let mut names = vec![(at + 1, path)];
+            names.extend(more);
+            packet(ctx, what, target.port, action, args, &names)
+        })?;
+        Ok((res1, Some(res2 as i32)))
+    })
+}
+
+/// A call that is one packet to the handler behind the name in `D1`, whatever is
+/// after the colon.
+fn on_volume<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    action: u32,
+    args: [u32; 7],
+    names: &[(usize, &[u8])],
+) -> Handled {
+    let path = string(ctx, 1);
+    call(ctx, 0, |ctx| {
+        let target = find(ctx, what, &path)?;
+        let (res1, res2) = packet(ctx, what, target.port, action, args, names)?;
+        Ok((res1, Some(res2 as i32)))
+    })
 }
 
 /// A packet to the handler that made `lock`.
@@ -302,24 +354,70 @@ type Handled = Result<bool, DispatchError>;
 
 /// `Lock(name, mode)`.
 pub(crate) fn lock<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
-    let (name, mode) = (string(ctx, 1), reg(ctx, 2));
-    let args = [0, 0, mode, 0, 0, 0, 0];
-    let answer = on_path(ctx, "Lock", &name, ACTION_LOCATE_OBJECT, args, 0, None)?;
-    Ok(finish(ctx, &answer, 0))
+    let args = [0, 0, reg(ctx, 2), 0, 0, 0, 0];
+    on_path(ctx, "Lock", ACTION_LOCATE_OBJECT, args, 0, None)
 }
 
 /// `CreateDir(name)`.
 pub(crate) fn create_dir<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
-    let name = string(ctx, 1);
-    let answer = on_path(ctx, "CreateDir", &name, ACTION_CREATE_DIR, [0; 7], 0, None)?;
-    Ok(finish(ctx, &answer, 0))
+    on_path(ctx, "CreateDir", ACTION_CREATE_DIR, [0; 7], 0, None)
 }
 
 /// `DeleteFile(name)`.
 pub(crate) fn delete_file<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
-    let name = string(ctx, 1);
-    let action = ACTION_DELETE_OBJECT;
-    let answer = on_path(ctx, "DeleteFile", &name, action, [0; 7], 0, None)?;
+    on_path(ctx, "DeleteFile", ACTION_DELETE_OBJECT, [0; 7], 0, None)
+}
+
+/// `MakeLink(name, dest, soft)`: `dest` is a lock or a C string, and the
+/// handler's to look at.
+pub(crate) fn make_link<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
+    let args = [0, 0, reg(ctx, 2), reg(ctx, 3), 0, 0, 0];
+    on_path(ctx, "MakeLink", ACTION_MAKE_LINK, args, 0, None)
+}
+
+/// `ReadLink(port, lock, path, buffer, size)` for a handler's `port`.
+pub(crate) fn read_link<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
+    let port = reg(ctx, 1);
+    if !in_flight(ctx)
+        && (crate::dospkt::is_host_port(ctx.dos, port) || !is_guest_port(ctx.mem, port))
+    {
+        return Ok(false);
+    }
+    let args = [reg(ctx, 2), reg(ctx, 3), reg(ctx, 4), reg(ctx, 5), 0, 0, 0];
+    let answer = send(ctx, "ReadLink", port, ACTION_READ_LINK, args, &[])?;
+    Ok(finish(ctx, &answer, u32::MAX))
+}
+
+/// `Inhibit(name, flag)`.
+pub(crate) fn inhibit<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
+    let args = [reg(ctx, 2), 0, 0, 0, 0, 0, 0];
+    on_volume(ctx, "Inhibit", ACTION_INHIBIT, args, &[])
+}
+
+/// `Format(name, label, dostype)`.
+pub(crate) fn format<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
+    let label = string(ctx, 2);
+    let args = [0, reg(ctx, 3), 0, 0, 0, 0, 0];
+    on_volume(ctx, "Format", ACTION_FORMAT, args, &[(0, &label)])
+}
+
+/// `Relabel(name, label)`.
+pub(crate) fn relabel<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
+    let label = string(ctx, 2);
+    on_volume(ctx, "Relabel", ACTION_RENAME_DISK, [0; 7], &[(0, &label)])
+}
+
+/// `AddBuffers(name, number)`.
+pub(crate) fn add_buffers<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
+    let args = [reg(ctx, 2), 0, 0, 0, 0, 0, 0];
+    on_volume(ctx, "AddBuffers", ACTION_MORE_CACHE, args, &[])
+}
+
+/// `Info(lock, info)`.
+pub(crate) fn info<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
+    let (lock, info) = (reg(ctx, 1), reg(ctx, 2));
+    let args = [lock, bptr_from_addr(info), 0, 0, 0, 0, 0];
+    let answer = on_lock(ctx, "Info", lock, ACTION_INFO, args)?;
     Ok(finish(ctx, &answer, DOSFALSE))
 }
 
@@ -370,11 +468,12 @@ pub(crate) fn rename<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
 
 /// `SetProtection(name, mask)`, `SetFileDate(name, date)` and `SetOwner(name,
 /// owner)`: `D2` goes in the fourth argument.
+///
+/// The date goes as the address it is: Kickstart 3.1 and 3.2 do that
+/// (`fixtures/packetcalls`), though the *AmigaDOS Manual* has a BPTR there.
 fn set<C: Cpu>(ctx: &mut HandlerContext<'_, C>, what: &str, action: u32) -> Handled {
-    let (name, value) = (string(ctx, 1), reg(ctx, 2));
-    let args = [0, 0, 0, value, 0, 0, 0];
-    let answer = on_path(ctx, what, &name, action, args, 1, None)?;
-    Ok(finish(ctx, &answer, DOSFALSE))
+    let args = [0, 0, 0, reg(ctx, 2), 0, 0, 0];
+    on_path(ctx, what, action, args, 1, None)
 }
 
 pub(crate) fn set_protection<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
@@ -391,36 +490,311 @@ pub(crate) fn set_owner<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
 
 /// `SetComment(name, comment)`.
 pub(crate) fn set_comment<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
-    let (name, mut comment) = (string(ctx, 1), string(ctx, 2));
+    let mut comment = string(ctx, 2);
     // Too long for any handler, which is for the handler to say.
     comment.truncate(MAX_NAME);
     let more = Some((3, &comment[..]));
-    let answer = on_path(
-        ctx,
-        "SetComment",
-        &name,
-        ACTION_SET_COMMENT,
-        [0; 7],
-        1,
-        more,
-    )?;
-    Ok(finish(ctx, &answer, DOSFALSE))
+    on_path(ctx, "SetComment", ACTION_SET_COMMENT, [0; 7], 1, more)
 }
 
 /// `IsFileSystem(name)`.
 pub(crate) fn is_file_system<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
-    let mut port = 0;
-    if !in_flight(ctx) {
-        let name = string(ctx, 1);
-        match place(ctx, &name, "IsFileSystem")? {
-            Placed::Host => return Ok(false),
-            Placed::Parked => return Ok(true),
-            Placed::Failed(code) => return Ok(finish(ctx, &Answer::Failed(code), DOSFALSE)),
-            Placed::At(place) => port = place.port,
+    let path = string(ctx, 1);
+    call(ctx, DOSFALSE, |ctx| {
+        file_system(ctx, "IsFileSystem", &path).map(|(yes, error)| (yes, Some(error as i32)))
+    })
+}
+
+/// Whether the handler behind `path` is a file system: one that does not know
+/// the question is if its root can be locked (measured).
+pub(crate) fn file_system<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    path: &[u8],
+) -> Flow<(u32, u32)> {
+    let Target { port, lock } = find(ctx, what, path)?;
+    let (yes, error) = packet(ctx, what, port, ACTION_IS_FILESYSTEM, [0; 7], &[])?;
+    if yes != 0 || error as i32 != crate::dosfile::ERROR_ACTION_NOT_KNOWN {
+        return Ok((yes, error));
+    }
+    let colon = path.iter().position(|&c| c == b':');
+    let root = &path[..colon.map_or(0, |colon| colon + 1)];
+    let args = [lock, 0, crate::doslock::SHARED_LOCK as u32, 0, 0, 0, 0];
+    let names = [(1, root)];
+    let (root, error) = packet(ctx, what, port, ACTION_LOCATE_OBJECT, args, &names)?;
+    if root == 0 {
+        return Ok((DOSFALSE, error));
+    }
+    free_lock(ctx, what, root)?;
+    Ok((DOSTRUE, 0))
+}
+
+/// Frees a lock, a handler's or one of the runtime's own, as a step.
+pub(crate) fn free_lock<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    lock: u32,
+) -> Flow<()> {
+    let freed = step(ctx, |ctx| {
+        let port = if in_flight(ctx) {
+            0
+        } else {
+            match lock_port(ctx.dos, ctx.mem, lock) {
+                Some(port) => port,
+                None => {
+                    ctx.dos.unlock(ctx.heap, addr_from_bptr(lock));
+                    return Ok(Done::Pair(0, 0));
+                }
+            }
+        };
+        let args = [lock, 0, 0, 0, 0, 0, 0];
+        send_names(ctx, what, port, ACTION_FREE_LOCK, args, &[]).map(|_| Done::Pair(0, 0))
+    });
+    match freed {
+        Err(Stop::Dos(_)) => Ok(()),
+        freed => freed.map(|_| ()),
+    }
+}
+
+/// Fills the `FileInfoBlock` at `fib` by `ACTION_EXAMINE_OBJECT` or
+/// `ACTION_EXAMINE_NEXT`, and gives the name and type. With `wanted`, the packet
+/// is sent until that says yes to an entry.
+pub(crate) fn examine_now<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    lock: u32,
+    fib: u32,
+    next: bool,
+    wanted: impl Fn(&[u8], i32) -> bool,
+) -> Flow<(Vec<u8>, i32)> {
+    let action = if next {
+        ACTION_EXAMINE_NEXT
+    } else {
+        ACTION_EXAMINE_OBJECT
+    };
+    loop {
+        let port = if in_flight(ctx) {
+            Some(0)
+        } else {
+            lock_port(ctx.dos, ctx.mem, lock)
+        };
+        if let Some(port) = port {
+            let args = [lock, bptr_from_addr(fib), 0, 0, 0, 0, 0];
+            let reply = send_names(ctx, what, port, action, args, &[])?;
+            if reply.res1 == 0 {
+                return Err(Stop::Dos(reply.res2 as i32));
+            }
+            fib_strings(ctx, fib);
+        } else {
+            // Where a soft link led to.
+            let addr = addr_from_bptr(lock);
+            let done = if next {
+                ctx.dos.ex_next(ctx.mem, addr, fib)
+            } else {
+                ctx.dos.examine(ctx.mem, addr, fib)
+            };
+            done.map_err(Stop::Dos)?;
+        }
+        let name = read_c_string(ctx.mem, fib + FIB_STRINGS[0].0);
+        let kind = ctx.mem.read_u32(fib + FIB_DIR_ENTRY_TYPE) as i32;
+        if wanted(&name, kind) {
+            return Ok((name, kind));
         }
     }
-    let answer = send(ctx, "IsFileSystem", port, ACTION_IS_FILESYSTEM, [0; 7], &[])?;
-    Ok(finish(ctx, &answer, DOSFALSE))
+}
+
+/// [`examine_now`] as a step.
+pub(crate) fn examine_into<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    lock: u32,
+    fib: u32,
+    next: bool,
+    wanted: impl Fn(&[u8], i32) -> bool,
+) -> Flow<(Vec<u8>, i32)> {
+    step(ctx, |ctx| {
+        examine_now(ctx, what, lock, fib, next, wanted).map(|(name, kind)| Done::Object(name, kind))
+    })
+    .map(Done::object)
+}
+
+/// `NameFromLock(lock, buffer, size)`.
+pub(crate) fn name_from_lock<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
+    let (lock, buffer, size) = (reg(ctx, 1), reg(ctx, 2), reg(ctx, 3));
+    if !under_way(ctx) && lock_port(ctx.dos, ctx.mem, lock).is_none() {
+        return Ok(false);
+    }
+    named(ctx, buffer, size, |ctx, fib| {
+        lock_name(ctx, "NameFromLock", lock, size, fib)
+    })
+}
+
+/// `NameFromFH(file, buffer, size)`.
+pub(crate) fn name_from_fh<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
+    let what = "NameFromFH";
+    let (file, buffer, size) = (reg(ctx, 1), reg(ctx, 2), reg(ctx, 3));
+    let addr = addr_from_bptr(file);
+    if !under_way(ctx) && handler_port(ctx, addr).is_none() {
+        return Ok(false);
+    }
+    named(ctx, buffer, size, |ctx, fib| {
+        let (port, id) = once(ctx, |ctx| {
+            (
+                handler_port(ctx, addr).unwrap_or(0),
+                ctx.mem.read_u32(addr + FH_ARG1),
+            )
+        })?;
+        let args = [id, 0, 0, 0, 0, 0, 0];
+        let (parent, error) = packet(ctx, what, port, ACTION_PARENT_FH, args, &[])?;
+        if parent == 0 {
+            return Err(Stop::Dos(error as i32));
+        }
+        let name = step(ctx, |ctx| {
+            let args = [id, bptr_from_addr(fib), 0, 0, 0, 0, 0];
+            let reply = send_names(ctx, what, port, ACTION_EXAMINE_FH, args, &[])?;
+            if reply.res1 == 0 {
+                return Err(Stop::Dos(reply.res2 as i32));
+            }
+            fib_strings(ctx, fib);
+            let name = read_c_string(ctx.mem, fib + FIB_STRINGS[0].0);
+            Ok(Done::Object(name, 0))
+        });
+        let dir = match name {
+            Err(Stop::Dos(code)) => Err(Stop::Dos(code)),
+            Err(stop) => return Err(stop),
+            Ok(name) => match lock_name(ctx, what, parent, size, fib) {
+                Err(Stop::Dos(code)) => Err(Stop::Dos(code)),
+                dir => Ok((dir?, name.object().0)),
+            },
+        };
+        free_lock(ctx, what, parent)?;
+        let (mut path, name) = dir?;
+        let dir_len = path.len();
+        if !path.ends_with(b":") {
+            path.push(b'/');
+        }
+        path.extend(name);
+        if path.len() >= size as usize {
+            // AddPart() leaves what is there alone if there is no room.
+            path.truncate(dir_len);
+            write_c_string(ctx.mem, buffer, &path);
+            return Err(Stop::Elsewhere(Vec::new()));
+        }
+        Ok(path)
+    })
+}
+
+/// Runs `find`, which gives a name, with a `FileInfoBlock` to use, and puts the
+/// name in the buffer; if there is none, an empty one.
+fn named<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    buffer: u32,
+    size: u32,
+    find: impl FnOnce(&mut HandlerContext<'_, C>, u32) -> Flow<Vec<u8>>,
+) -> Handled {
+    call(ctx, DOSFALSE, |ctx| {
+        let fib = alloc(ctx, crate::doslock::FIB_SIZE)?;
+        let found = find(ctx, fib);
+        if !matches!(found, Err(Stop::Parked)) {
+            let _ = ctx.heap.free(fib);
+        }
+        match found {
+            Ok(name) => {
+                write_c_string(ctx.mem, buffer, &name);
+                Ok((DOSTRUE, Some(0)))
+            }
+            // The buffer has what fits.
+            Err(Stop::Elsewhere(_)) => Err(Stop::Dos(crate::dospattern::ERROR_LINE_TOO_LONG)),
+            Err(Stop::Dos(code)) => {
+                if size > 0 {
+                    ctx.mem.write_u8(buffer, 0);
+                }
+                Err(Stop::Dos(code))
+            }
+            Err(stop) => Err(stop),
+        }
+    })
+}
+
+/// The whole name of what a handler's `lock` is on, if it fits in `size` bytes
+/// with its NUL: up through the parents to the root, whose name is that of the
+/// volume on the device list.
+///
+/// The packets are those of Kickstart 3.1 and 3.2, which also notice that the
+/// name won't fit where this does. If `ACTION_EXAMINE_OBJECT` fails they leave
+/// the last lock behind, and this doesn't.
+fn lock_name<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    lock: u32,
+    size: u32,
+    fib: u32,
+) -> Flow<Vec<u8>> {
+    let (port, _) = once(ctx, |ctx| {
+        (lock_port(ctx.dos, ctx.mem, lock).unwrap_or(0), 0)
+    })?;
+    let args = |lock| [lock, 0, 0, 0, 0, 0, 0];
+    let (mut lock, error) = packet(ctx, what, port, ACTION_COPY_DIR, args(lock), &[])?;
+    if lock == 0 {
+        return Err(Stop::Dos(error as i32));
+    }
+    let mut path = Vec::new();
+    loop {
+        let (parent, error) = packet(ctx, what, port, ACTION_PARENT, args(lock), &[])?;
+        if parent == 0 && error != 0 {
+            free_lock(ctx, what, lock)?;
+            return Err(Stop::Dos(error as i32));
+        }
+        if parent == 0 {
+            break;
+        }
+        let first = path.is_empty();
+        let examined = match examine_into(ctx, what, lock, fib, false, |_, _| true) {
+            Ok((mut name, _)) => {
+                if !first {
+                    name.push(b'/');
+                }
+                name.append(&mut path);
+                path = name;
+                // The first has to leave a byte more.
+                let room = if first { 5 } else { 4 };
+                if path.len() + room > size as usize {
+                    Err(crate::dospattern::ERROR_LINE_TOO_LONG)
+                } else {
+                    Ok(())
+                }
+            }
+            Err(Stop::Dos(code)) => Err(code),
+            Err(stop) => return Err(stop),
+        };
+        if let Err(code) = examined {
+            free_lock(ctx, what, parent)?;
+            free_lock(ctx, what, lock)?;
+            return Err(Stop::Dos(code));
+        }
+        free_lock(ctx, what, lock)?;
+        lock = parent;
+    }
+    let (mut name, _) = step(ctx, |ctx| {
+        let volume = lock_volume(ctx.mem, lock);
+        let name = if volume == 0 {
+            Vec::new()
+        } else {
+            crate::dosdev::latin1_bytes(&crate::dosdevlist::entry_name(ctx.mem, volume))
+        };
+        Ok(Done::Object(name, 0))
+    })?
+    .object();
+    free_lock(ctx, what, lock)?;
+    if name.is_empty() {
+        return Err(Stop::Dos(crate::doshandler::ERROR_DEVICE_NOT_MOUNTED));
+    }
+    name.push(b':');
+    name.append(&mut path);
+    if name.len() >= size as usize {
+        return Err(Stop::Dos(crate::dospattern::ERROR_LINE_TOO_LONG));
+    }
+    Ok(name)
 }
 
 /// `UnLock(lock)`, which has no result.
@@ -563,7 +937,7 @@ fn examine_lock<C: Cpu>(ctx: &mut HandlerContext<'_, C>, what: &str, action: u32
     let (lock, fib) = (reg(ctx, 1), reg(ctx, 2));
     let args = [lock, bptr_from_addr(fib), 0, 0, 0, 0, 0];
     let answer = on_lock(ctx, what, lock, action, args)?;
-    fib_strings(ctx, &answer, fib);
+    filled(ctx, &answer, fib);
     Ok(finish(ctx, &answer, DOSFALSE))
 }
 
@@ -572,15 +946,12 @@ pub(crate) fn examine_fh<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
     let (file, fib) = (reg(ctx, 1), reg(ctx, 2));
     let args = [bptr_from_addr(fib), 0];
     let answer = on_file(ctx, "ExamineFH", file, ACTION_EXAMINE_FH, args)?;
-    fib_strings(ctx, &answer, fib);
+    filled(ctx, &answer, fib);
     Ok(finish(ctx, &answer, DOSFALSE))
 }
 
-/// Makes C strings of the BSTRs a handler put in the `FileInfoBlock`, if it did.
-fn fib_strings<C: Cpu>(ctx: &mut HandlerContext<'_, C>, answer: &Answer, fib: u32) {
-    if !matches!(answer, Answer::Reply(reply) if reply.res1 != 0) {
-        return;
-    }
+/// Makes C strings of the BSTRs a handler put in the `FileInfoBlock`.
+fn fib_strings<C: Cpu>(ctx: &mut HandlerContext<'_, C>, fib: u32) {
     for (at, size) in FIB_STRINGS {
         let text = fib + at;
         let len = u32::from(ctx.mem.read_u8(text)).min(size - 1);
@@ -589,6 +960,13 @@ fn fib_strings<C: Cpu>(ctx: &mut HandlerContext<'_, C>, answer: &Answer, fib: u3
             ctx.mem.write_u8(text + i, byte);
         }
         ctx.mem.write_u8(text + len, 0);
+    }
+}
+
+/// [`fib_strings`] if the handler filled the block.
+fn filled<C: Cpu>(ctx: &mut HandlerContext<'_, C>, answer: &Answer, fib: u32) {
+    if matches!(answer, Answer::Reply(reply) if reply.res1 != 0) {
+        fib_strings(ctx, fib);
     }
 }
 
@@ -625,37 +1003,51 @@ pub(crate) fn open<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
         MODE_NEWFILE | MODE_READWRITE => mode,
         _ => MODE_OLDFILE as u32,
     };
-    let mut port = 0;
-    let mut args = [0; 7];
-    if !in_flight(ctx) {
-        match place(ctx, &name, "Open")? {
-            Placed::Host => return Ok(false),
-            Placed::Parked => return Ok(true),
-            Placed::Failed(code) => return Ok(finish(ctx, &Answer::Failed(code), 0)),
-            Placed::At(place) => match new_handle(ctx, place.port) {
-                None => return Ok(no_memory(ctx)),
-                Some(handle) => {
-                    port = place.port;
-                    args = [bptr_from_addr(handle), place.lock, 0, 0, 0, 0, 0];
+    let handled = call(ctx, 0, |ctx| {
+        // Found first, so that there is no handle to free if it is not a
+        // handler's.
+        let target = find(ctx, "Open", &name)?;
+        let (handle, _) = step(ctx, |ctx| match new_handle(ctx, target.port) {
+            Some(handle) => Ok(Done::Pair(handle, 0)),
+            None => Err(Stop::Dos(crate::dosfile::ERROR_NO_FREE_STORE)),
+        })?
+        .pair();
+        let opened = following(ctx, "Open", &name, Some(target), |ctx, target, path| {
+            once(ctx, |ctx| {
+                ctx.mem.write_u32(handle + FH_TYPE, target.port);
+                (0, 0)
+            })?;
+            let args = [bptr_from_addr(handle), target.lock, 0, 0, 0, 0, 0];
+            packet(ctx, "Open", target.port, action, args, &[(2, path)])
+        });
+        match opened {
+            Err(Stop::Parked) => Err(Stop::Parked),
+            Ok((res1, res2)) if res1 != 0 => {
+                ctx.dos.handlers.files.insert(handle);
+                Ok((bptr_from_addr(handle), Some(res2 as i32)))
+            }
+            failed => {
+                let _ = ctx.heap.free(handle);
+                match failed? {
+                    // Only here: the others leave the handler's error.
+                    (_, code) if code as i32 == ERROR_IS_SOFT_LINK => {
+                        Err(Stop::Dos(ERROR_TOO_MANY_LEVELS))
+                    }
+                    (_, code) => Err(Stop::Dos(code as i32)),
                 }
-            },
+            }
         }
-    }
-    let answer = send(ctx, "Open", port, action, args, &[(2, &name)])?;
-    let opened = finish_open(ctx, answer, args[0]);
-    if !matches!(opened, Answer::Parked) {
-        *ctx.call_detail = Some(match &opened {
-            Answer::Reply(reply) if reply.res1 != 0 => {
-                format!("file {:?} -> ok", String::from_utf8_lossy(&name))
-            }
-            Answer::Reply(Reply { res2, .. }) => {
-                let name = String::from_utf8_lossy(&name);
-                format!("file {name:?} -> FAILED (IoErr {res2})")
-            }
-            _ => format!("file {:?} -> FAILED", String::from_utf8_lossy(&name)),
+    })?;
+    if handled && !under_way(ctx) {
+        let name = String::from_utf8_lossy(&name);
+        *ctx.call_detail = Some(if ctx.cpu.data_register(DataRegister(0)) != 0 {
+            format!("file {name:?} -> ok")
+        } else {
+            let code = ctx.dos.io_err();
+            format!("file {name:?} -> FAILED (IoErr {code})")
         });
     }
-    Ok(finish(ctx, &opened, 0))
+    Ok(handled)
 }
 
 /// `OpenFromLock(lock)`. The lock is the handler's to free once it worked.

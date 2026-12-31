@@ -1,0 +1,1654 @@
+Lock("HTDEV:", SHARED_LOCK): lock1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+Lock("HTDEV:dir", SHARED_LOCK): lock2, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+Lock("HTDEV:dir/sub", SHARED_LOCK): lock3, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir/sub' -2
+Lock("HTDEV:dir/sub/deep", SHARED_LOCK): lock4, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir/sub/deep' -2
+NameFromLock(root, buf, 100): -1, IoErr 0
+  COPY_DIR lock1
+  PARENT lock5
+  FREE_LOCK lock5
+    'HtVol:'
+NameFromLock(dir, buf, 100): -1, IoErr 0
+  COPY_DIR lock2
+  PARENT lock6
+  EXAMINE_OBJECT lock6 -
+  FREE_LOCK lock6
+  PARENT lock7
+  FREE_LOCK lock7
+    'HtVol:dir'
+NameFromLock(deep, buf, 100): -1, IoErr 0
+  COPY_DIR lock4
+  PARENT lock8
+  EXAMINE_OBJECT lock8 -
+  FREE_LOCK lock8
+  PARENT lock9
+  EXAMINE_OBJECT lock9 -
+  FREE_LOCK lock9
+  PARENT lock10
+  EXAMINE_OBJECT lock10 -
+  FREE_LOCK lock10
+  PARENT lock11
+  FREE_LOCK lock11
+    'HtVol:dir/sub/deep'
+NameFromLock(deep, buf, 19): -1, IoErr 0
+  COPY_DIR lock4
+  PARENT lock12
+  EXAMINE_OBJECT lock12 -
+  FREE_LOCK lock12
+  PARENT lock13
+  EXAMINE_OBJECT lock13 -
+  FREE_LOCK lock13
+  PARENT lock14
+  EXAMINE_OBJECT lock14 -
+  FREE_LOCK lock14
+  PARENT lock15
+  FREE_LOCK lock15
+    'HtVol:dir/sub/deep'
+NameFromLock(deep, buf, 18): 0, IoErr 120
+  COPY_DIR lock4
+  PARENT lock16
+  EXAMINE_OBJECT lock16 -
+  FREE_LOCK lock16
+  PARENT lock17
+  EXAMINE_OBJECT lock17 -
+  FREE_LOCK lock17
+  PARENT lock18
+  EXAMINE_OBJECT lock18 -
+  FREE_LOCK lock18
+  PARENT lock19
+  FREE_LOCK lock19
+    ''
+NameFromLock(deep, buf, 7): 0, IoErr 120
+  COPY_DIR lock4
+  PARENT lock20
+  EXAMINE_OBJECT lock20 -
+  FREE_LOCK lock21
+  FREE_LOCK lock20
+    ''
+NameFromLock(root, buf, 7): -1, IoErr 0
+  COPY_DIR lock1
+  PARENT lock22
+  FREE_LOCK lock22
+    'HtVol:'
+NameFromLock(root, buf, 6): 0, IoErr 120
+  COPY_DIR lock1
+  PARENT lock23
+  FREE_LOCK lock23
+    ''
+NameFromLock(deep, buf, 100): 0, IoErr 202
+  COPY_DIR lock4
+  PARENT lock24
+  FREE_LOCK lock24
+    ''
+Open("HTDEV:dir/a", MODE_OLDFILE): yes, IoErr 0
+  FINDINPUT handle, port set, nolock 'HTDEV:dir/a'
+NameFromFH(fh, buf, 100): -1, IoErr 0
+  PARENT_FH file9
+  EXAMINE_FH file9 -
+  COPY_DIR lock25
+  PARENT lock26
+  EXAMINE_OBJECT lock26 -
+  FREE_LOCK lock26
+  PARENT lock27
+  FREE_LOCK lock27
+  FREE_LOCK lock25
+    'HtVol:dir/a'
+NameFromFH(fh, buf, 11): 0, IoErr 120
+  PARENT_FH file9
+  EXAMINE_FH file9 -
+  COPY_DIR lock28
+  PARENT lock29
+  EXAMINE_OBJECT lock29 -
+  FREE_LOCK lock29
+  PARENT lock30
+  FREE_LOCK lock30
+  FREE_LOCK lock28
+    'HtVol:dir'
+Close(fh): -1, IoErr 77
+  END file9
+1: 0, IoErr 120, 5 packets, ''
+2: 0, IoErr 120, 5 packets, ''
+3: 0, IoErr 120, 5 packets, ''
+4: 0, IoErr 120, 5 packets, ''
+5: 0, IoErr 120, 5 packets, ''
+6: 0, IoErr 120, 5 packets, ''
+7: 0, IoErr 120, 5 packets, ''
+8: 0, IoErr 120, 5 packets, ''
+9: 0, IoErr 120, 8 packets, ''
+10: 0, IoErr 120, 8 packets, ''
+11: 0, IoErr 120, 8 packets, ''
+12: 0, IoErr 120, 11 packets, ''
+13: 0, IoErr 120, 11 packets, ''
+14: 0, IoErr 120, 11 packets, ''
+15: 0, IoErr 120, 11 packets, ''
+16: 0, IoErr 120, 12 packets, ''
+17: 0, IoErr 120, 12 packets, ''
+18: 0, IoErr 120, 12 packets, ''
+19: -1, IoErr 0, 12 packets, 'HtVol:dir/sub/deep'
+scan 'HTDEV:file'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock89 -
+  EXAMINE_OBJECT lock89 -
+  LOCATE_OBJECT lock89 'file' -2
+  EXAMINE_OBJECT lock90 -
+  FREE_LOCK lock90
+    'file' in 'HTDEV:file' type -3 size 1002 flags 64 lock89
+MatchNext: 232, IoErr 232
+  FREE_LOCK lock89
+  FREE_LOCK lock88
+    flags 64
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:dir/a'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  LOCATE_OBJECT nolock 'HTDEV:dir/' -2
+  EXAMINE_OBJECT lock92 -
+  EXAMINE_OBJECT lock92 -
+  LOCATE_OBJECT lock92 'a' -2
+  EXAMINE_OBJECT lock93 -
+  FREE_LOCK lock93
+    'a' in 'HTDEV:dir/a' type -3 size 1009 flags 64 lock92
+MatchNext: 232, IoErr 232
+  FREE_LOCK lock92
+  FREE_LOCK lock91
+    flags 64
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:none'
+MatchFirst: 205, IoErr 205
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock95 -
+  EXAMINE_OBJECT lock95 -
+  LOCATE_OBJECT lock95 'none' -2
+  FREE_LOCK lock94
+  FREE_LOCK lock95
+    flags 64
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:none/a'
+MatchFirst: 205, IoErr 205
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:none' -2
+    flags 16
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:none/#?'
+MatchFirst: 205, IoErr 205
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:none' -2
+    flags 16
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:file/#?'
+MatchFirst: 232, IoErr 232
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:file' -2
+  LOCATE_OBJECT nolock 'HTDEV:file/' -2
+  EXAMINE_OBJECT lock97 -
+  FREE_LOCK lock97
+  FREE_LOCK lock96
+    flags 66
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock99 -
+  EXAMINE_OBJECT lock99 -
+  LOCATE_OBJECT lock99 '' -2
+  EXAMINE_OBJECT lock100 -
+  FREE_LOCK lock100
+    '' in 'HTDEV:' type 1 size 0 flags 64 lock99
+MatchNext: 232, IoErr 232
+  FREE_LOCK lock99
+  FREE_LOCK lock98
+    flags 64
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:#?'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock102 -
+  EXAMINE_OBJECT lock102 -
+  EXAMINE_NEXT lock102 -
+    'dir' in 'HTDEV:dir' type 2 size 0 flags 66 lock102
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock102 -
+    'file' in 'HTDEV:file' type -3 size 1002 flags 2 lock102
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock102 -
+    'link' in 'HTDEV:link' type 3 size 0 flags 2 lock102
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock102 -
+    'loop' in 'HTDEV:loop' type 3 size 0 flags 2 lock102
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock102 -
+    'away' in 'HTDEV:away' type 3 size 0 flags 2 lock102
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock102 -
+    'flat' in 'HTDEV:flat' type 3 size 0 flags 2 lock102
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock102 -
+    'host' in 'HTDEV:host' type 3 size 0 flags 2 lock102
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock102 -
+    'lost' in 'HTDEV:lost' type 3 size 0 flags 2 lock102
+MatchNext: 232, IoErr 232
+  EXAMINE_NEXT lock102 -
+  FREE_LOCK lock102
+  FREE_LOCK lock101
+    flags 66
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:dir/#?'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  LOCATE_OBJECT nolock 'HTDEV:dir/' -2
+  EXAMINE_OBJECT lock104 -
+  EXAMINE_OBJECT lock104 -
+  EXAMINE_NEXT lock104 -
+    'a' in 'HTDEV:dir/a' type -3 size 1009 flags 66 lock104
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock104 -
+    'sub' in 'HTDEV:dir/sub' type 2 size 0 flags 2 lock104
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock104 -
+    'b' in 'HTDEV:dir/b' type -3 size 1011 flags 2 lock104
+MatchNext: 232, IoErr 232
+  EXAMINE_NEXT lock104 -
+  FREE_LOCK lock104
+  FREE_LOCK lock103
+    flags 66
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:dir/x#?'
+MatchFirst: 232, IoErr 232
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  LOCATE_OBJECT nolock 'HTDEV:dir/' -2
+  EXAMINE_OBJECT lock106 -
+  EXAMINE_OBJECT lock106 -
+  EXAMINE_NEXT lock106 -
+  EXAMINE_NEXT lock106 -
+  EXAMINE_NEXT lock106 -
+  EXAMINE_NEXT lock106 -
+  FREE_LOCK lock106
+  FREE_LOCK lock105
+    flags 66
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:d#?/#?b'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock108 -
+  EXAMINE_OBJECT lock108 -
+  EXAMINE_NEXT lock108 -
+  LOCATE_OBJECT lock108 'dir' -2
+  EXAMINE_OBJECT lock109 -
+  EXAMINE_NEXT lock109 -
+  EXAMINE_NEXT lock109 -
+    'sub' in 'HTDEV:dir/sub' type 2 size 0 flags 66 lock109
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock109 -
+    'b' in 'HTDEV:dir/b' type -3 size 1011 flags 2 lock109
+MatchNext: 232, IoErr 232
+  EXAMINE_NEXT lock109 -
+  FREE_LOCK lock109
+  EXAMINE_NEXT lock108 -
+  EXAMINE_NEXT lock108 -
+  EXAMINE_NEXT lock108 -
+  EXAMINE_NEXT lock108 -
+  EXAMINE_NEXT lock108 -
+  EXAMINE_NEXT lock108 -
+  EXAMINE_NEXT lock108 -
+  EXAMINE_NEXT lock108 -
+  FREE_LOCK lock108
+  FREE_LOCK lock107
+    flags 66
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:#?/sub/d#?'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock111 -
+  EXAMINE_OBJECT lock111 -
+  EXAMINE_NEXT lock111 -
+  LOCATE_OBJECT lock111 'dir' -2
+  EXAMINE_OBJECT lock112 -
+  LOCATE_OBJECT lock112 'sub/' -2
+  EXAMINE_OBJECT lock113 -
+  EXAMINE_OBJECT lock113 -
+  EXAMINE_NEXT lock113 -
+    'deep' in 'HTDEV:dir/sub/deep' type -3 size 1012 flags 66 lock113
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock113 -
+  EXAMINE_NEXT lock113 -
+  FREE_LOCK lock113
+  FREE_LOCK lock112
+  EXAMINE_NEXT lock111 -
+  EXAMINE_NEXT lock111 -
+  LOCATE_OBJECT lock111 'link' -2
+  READ_LINK lock111 'link' - 256
+  LOCATE_OBJECT lock111 'dir' -2
+  EXAMINE_OBJECT lock114 -
+  LOCATE_OBJECT lock114 'sub/' -2
+  EXAMINE_OBJECT lock115 -
+  EXAMINE_OBJECT lock115 -
+  EXAMINE_NEXT lock115 -
+    'deep' in 'HTDEV:link/sub/deep' type -3 size 1012 flags 66 lock115
+MatchNext: 233, IoErr 233
+  EXAMINE_NEXT lock115 -
+  EXAMINE_NEXT lock115 -
+  FREE_LOCK lock115
+  FREE_LOCK lock114
+  EXAMINE_NEXT lock111 -
+  LOCATE_OBJECT lock111 'loop' -2
+  READ_LINK lock111 'loop' - 256
+  LOCATE_OBJECT lock111 'loop' -2
+  READ_LINK lock111 'loop' - 256
+  LOCATE_OBJECT lock111 'loop' -2
+  READ_LINK lock111 'loop' - 256
+  LOCATE_OBJECT lock111 'loop' -2
+  READ_LINK lock111 'loop' - 256
+  LOCATE_OBJECT lock111 'loop' -2
+  READ_LINK lock111 'loop' - 256
+  LOCATE_OBJECT lock111 'loop' -2
+  READ_LINK lock111 'loop' - 256
+  LOCATE_OBJECT lock111 'loop' -2
+  READ_LINK lock111 'loop' - 256
+  LOCATE_OBJECT lock111 'loop' -2
+  READ_LINK lock111 'loop' - 256
+  LOCATE_OBJECT lock111 'loop' -2
+  READ_LINK lock111 'loop' - 256
+  LOCATE_OBJECT lock111 'loop' -2
+  READ_LINK lock111 'loop' - 256
+  LOCATE_OBJECT lock111 'loop' -2
+  READ_LINK lock111 'loop' - 256
+  LOCATE_OBJECT lock111 'loop' -2
+  READ_LINK lock111 'loop' - 256
+  LOCATE_OBJECT lock111 'loop' -2
+  READ_LINK lock111 'loop' - 256
+  LOCATE_OBJECT lock111 'loop' -2
+  READ_LINK lock111 'loop' - 256
+  LOCATE_OBJECT lock111 'loop' -2
+  READ_LINK lock111 'loop' - 256
+  LOCATE_OBJECT lock111 'loop' -2
+  FREE_LOCK lock110
+  FREE_LOCK lock111
+    flags 66
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:dir', deep
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock117 -
+  EXAMINE_OBJECT lock117 -
+  LOCATE_OBJECT lock117 'dir' -2
+  EXAMINE_OBJECT lock118 -
+  FREE_LOCK lock118
+    'dir' in 'HTDEV:dir' type 2 size 0 flags 64 lock117
+MatchNext: 0, IoErr 0
+  LOCATE_OBJECT lock117 'dir' -2
+  EXAMINE_OBJECT lock119 -
+  EXAMINE_NEXT lock119 -
+    'a' in 'HTDEV:dir/a' type -3 size 1009 flags 64 lock119
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock119 -
+    'sub' in 'HTDEV:dir/sub' type 2 size 0 flags 0 lock119
+MatchNext: 0, IoErr 0
+  LOCATE_OBJECT lock119 'sub' -2
+  EXAMINE_OBJECT lock120 -
+  EXAMINE_NEXT lock120 -
+    'deep' in 'HTDEV:dir/sub/deep' type -3 size 1012 flags 64 lock120
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock120 -
+    'up' in 'HTDEV:dir/sub/up' type 3 size 0 flags 0 lock120
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock120 -
+  FREE_LOCK lock120
+    'sub' in 'HTDEV:dir/sub' type 2 size 0 flags 72 lock119
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock119 -
+    'b' in 'HTDEV:dir/b' type -3 size 1011 flags 0 lock119
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock119 -
+  FREE_LOCK lock119
+    'dir' in 'HTDEV:dir' type 2 size 0 flags 72 lock117
+MatchNext: 232, IoErr 232
+  FREE_LOCK lock117
+  FREE_LOCK lock116
+    flags 64
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:dir', entered
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock122 -
+  EXAMINE_NEXT lock122 -
+    'dir' in 'HTDEV:dir' type 2 size 0 flags 64 lock122
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock122 -
+    'file' in 'HTDEV:file' type -3 size 1002 flags 0 lock122
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock122 -
+    'link' in 'HTDEV:link' type 3 size 0 flags 0 lock122
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock122 -
+    'loop' in 'HTDEV:loop' type 3 size 0 flags 0 lock122
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock122 -
+    'away' in 'HTDEV:away' type 3 size 0 flags 0 lock122
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock122 -
+    'flat' in 'HTDEV:flat' type 3 size 0 flags 0 lock122
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock122 -
+    'host' in 'HTDEV:host' type 3 size 0 flags 0 lock122
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock122 -
+    'lost' in 'HTDEV:lost' type 3 size 0 flags 0 lock122
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock122 -
+  FREE_LOCK lock122
+    '' in 'HTDEV:' type 0 size 0 flags 72 lock121
+MatchNext: 0, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock123 -
+  FREE_LOCK lock123
+    '' in 'HTDEV:' type 1 size 0 flags 0 lock121
+MatchNext: 232, IoErr 232
+  FREE_LOCK lock121
+    flags 0
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:dir/s#?', entered
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  LOCATE_OBJECT nolock 'HTDEV:dir/' -2
+  EXAMINE_OBJECT lock125 -
+  EXAMINE_NEXT lock125 -
+    'a' in 'HTDEV:dir/a' type -3 size 1009 flags 66 lock125
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock125 -
+    'sub' in 'HTDEV:dir/sub' type 2 size 0 flags 2 lock125
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock125 -
+    'b' in 'HTDEV:dir/b' type -3 size 1011 flags 2 lock125
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock125 -
+  FREE_LOCK lock125
+    '' in 'HTDEV:dir/' type 0 size 0 flags 74 lock124
+MatchNext: 0, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir/' -2
+  EXAMINE_OBJECT lock126 -
+  FREE_LOCK lock126
+    '' in 'HTDEV:dir/' type 2 size 0 flags 2 lock124
+MatchNext: 232, IoErr 232
+  FREE_LOCK lock124
+    flags 2
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:d#?', deep
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock128 -
+  EXAMINE_OBJECT lock128 -
+  EXAMINE_NEXT lock128 -
+    'dir' in 'HTDEV:dir' type 2 size 0 flags 66 lock128
+MatchNext: 0, IoErr 0
+  LOCATE_OBJECT lock128 'dir' -2
+  EXAMINE_OBJECT lock129 -
+  EXAMINE_NEXT lock129 -
+    'a' in 'HTDEV:dir/a' type -3 size 1009 flags 66 lock129
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock129 -
+    'sub' in 'HTDEV:dir/sub' type 2 size 0 flags 2 lock129
+MatchNext: 0, IoErr 0
+  LOCATE_OBJECT lock129 'sub' -2
+  EXAMINE_OBJECT lock130 -
+  EXAMINE_NEXT lock130 -
+    'deep' in 'HTDEV:dir/sub/deep' type -3 size 1012 flags 66 lock130
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock130 -
+    'up' in 'HTDEV:dir/sub/up' type 3 size 0 flags 2 lock130
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock130 -
+  FREE_LOCK lock130
+    'sub' in 'HTDEV:dir/sub' type 2 size 0 flags 74 lock129
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock129 -
+    'b' in 'HTDEV:dir/b' type -3 size 1011 flags 2 lock129
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock129 -
+  FREE_LOCK lock129
+    'dir' in 'HTDEV:dir' type 2 size 0 flags 74 lock128
+MatchNext: 232, IoErr 232
+  EXAMINE_NEXT lock128 -
+  EXAMINE_NEXT lock128 -
+  EXAMINE_NEXT lock128 -
+  EXAMINE_NEXT lock128 -
+  EXAMINE_NEXT lock128 -
+  EXAMINE_NEXT lock128 -
+  EXAMINE_NEXT lock128 -
+  EXAMINE_NEXT lock128 -
+  FREE_LOCK lock128
+  FREE_LOCK lock127
+    flags 66
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:dir/#?'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  LOCATE_OBJECT nolock 'HTDEV:dir/' -2
+  EXAMINE_OBJECT lock132 -
+  EXAMINE_OBJECT lock132 -
+  EXAMINE_NEXT lock132 -
+    'a' in 'HTDEV:dir/a' type -3 size 1009 flags 66 lock132
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock132 -
+    'sub' in 'HTDEV:dir/sub' type 2 size 0 flags 2 lock132
+MatchEnd: 0, IoErr 77
+  FREE_LOCK lock131
+  FREE_LOCK lock132
+scan 'HTDEV:dir/a'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  LOCATE_OBJECT nolock 'HTDEV:dir/' -2
+  EXAMINE_OBJECT lock134 -
+  EXAMINE_OBJECT lock134 -
+  LOCATE_OBJECT lock134 'a' -2
+  EXAMINE_OBJECT lock135 -
+  FREE_LOCK lock135
+    'a' in '-' type -3 size 1009 flags 64 lock134
+MatchNext: 232, IoErr 232
+  FREE_LOCK lock134
+  FREE_LOCK lock133
+    flags 64
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:dir/sub/d#?'
+MatchFirst: 303, IoErr 303
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:dir/sub' -2
+  LOCATE_OBJECT nolock 'HTDEV:dir/sub/' -2
+  EXAMINE_OBJECT lock137 -
+  EXAMINE_OBJECT lock137 -
+  EXAMINE_NEXT lock137 -
+    'deep' in 'HTDEV:dir/s' type -3 size 1012 flags 66 lock137
+MatchEnd: 0, IoErr 77
+  FREE_LOCK lock136
+  FREE_LOCK lock137
+scan 'HTDEV:link'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock139 -
+  EXAMINE_OBJECT lock139 -
+  LOCATE_OBJECT lock139 'link' -2
+  READ_LINK lock139 'link' - 256
+  LOCATE_OBJECT lock139 'dir' -2
+  EXAMINE_OBJECT lock140 -
+  FREE_LOCK lock140
+    'link' in 'HTDEV:link' type 2 size 0 flags 64 lock139
+MatchNext: 232, IoErr 232
+  FREE_LOCK lock139
+  FREE_LOCK lock138
+    flags 64
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:link/a'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:link' -2
+  READ_LINK nolock 'HTDEV:link' - 256
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  LOCATE_OBJECT nolock 'HTDEV:link/' -2
+  READ_LINK nolock 'HTDEV:link/' - 256
+  LOCATE_OBJECT nolock 'HTDEV:dir/' -2
+  EXAMINE_OBJECT lock142 -
+  EXAMINE_OBJECT lock142 -
+  LOCATE_OBJECT lock142 'a' -2
+  EXAMINE_OBJECT lock143 -
+  FREE_LOCK lock143
+    'a' in 'HTDEV:link/a' type -3 size 1009 flags 64 lock142
+MatchNext: 232, IoErr 232
+  FREE_LOCK lock142
+  FREE_LOCK lock141
+    flags 64
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:link/#?'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:link' -2
+  READ_LINK nolock 'HTDEV:link' - 256
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  LOCATE_OBJECT nolock 'HTDEV:link/' -2
+  READ_LINK nolock 'HTDEV:link/' - 256
+  LOCATE_OBJECT nolock 'HTDEV:dir/' -2
+  EXAMINE_OBJECT lock145 -
+  EXAMINE_OBJECT lock145 -
+  EXAMINE_NEXT lock145 -
+    'a' in 'HTDEV:link/a' type -3 size 1009 flags 66 lock145
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock145 -
+    'sub' in 'HTDEV:link/sub' type 2 size 0 flags 2 lock145
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock145 -
+    'b' in 'HTDEV:link/b' type -3 size 1011 flags 2 lock145
+MatchNext: 232, IoErr 232
+  EXAMINE_NEXT lock145 -
+  FREE_LOCK lock145
+  FREE_LOCK lock144
+    flags 66
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:lost'
+MatchFirst: 205, IoErr 205
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock147 -
+  EXAMINE_OBJECT lock147 -
+  LOCATE_OBJECT lock147 'lost' -2
+  READ_LINK lock147 'lost' - 256
+  LOCATE_OBJECT lock147 'none' -2
+  FREE_LOCK lock146
+  FREE_LOCK lock147
+    flags 64
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:l#?'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock149 -
+  EXAMINE_OBJECT lock149 -
+  EXAMINE_NEXT lock149 -
+  EXAMINE_NEXT lock149 -
+  EXAMINE_NEXT lock149 -
+    'link' in 'HTDEV:link' type 3 size 0 flags 66 lock149
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock149 -
+    'loop' in 'HTDEV:loop' type 3 size 0 flags 2 lock149
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock149 -
+  EXAMINE_NEXT lock149 -
+  EXAMINE_NEXT lock149 -
+  EXAMINE_NEXT lock149 -
+    'lost' in 'HTDEV:lost' type 3 size 0 flags 2 lock149
+MatchNext: 232, IoErr 232
+  EXAMINE_NEXT lock149 -
+  FREE_LOCK lock149
+  FREE_LOCK lock148
+    flags 66
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:#?/sub'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock151 -
+  EXAMINE_OBJECT lock151 -
+  EXAMINE_NEXT lock151 -
+  LOCATE_OBJECT lock151 'dir' -2
+  EXAMINE_OBJECT lock152 -
+  LOCATE_OBJECT lock152 'sub' -2
+  EXAMINE_OBJECT lock153 -
+  FREE_LOCK lock153
+    'sub' in 'HTDEV:dir/sub' type 2 size 0 flags 66 lock152
+MatchNext: 0, IoErr 0
+  FREE_LOCK lock152
+  EXAMINE_NEXT lock151 -
+  EXAMINE_NEXT lock151 -
+  LOCATE_OBJECT lock151 'link' -2
+  READ_LINK lock151 'link' - 256
+  LOCATE_OBJECT lock151 'dir' -2
+  EXAMINE_OBJECT lock154 -
+  LOCATE_OBJECT lock154 'sub' -2
+  EXAMINE_OBJECT lock155 -
+  FREE_LOCK lock155
+    'sub' in 'HTDEV:link/sub' type 2 size 0 flags 66 lock154
+MatchNext: 233, IoErr 233
+  FREE_LOCK lock154
+  EXAMINE_NEXT lock151 -
+  LOCATE_OBJECT lock151 'loop' -2
+  READ_LINK lock151 'loop' - 256
+  LOCATE_OBJECT lock151 'loop' -2
+  READ_LINK lock151 'loop' - 256
+  LOCATE_OBJECT lock151 'loop' -2
+  READ_LINK lock151 'loop' - 256
+  LOCATE_OBJECT lock151 'loop' -2
+  READ_LINK lock151 'loop' - 256
+  LOCATE_OBJECT lock151 'loop' -2
+  READ_LINK lock151 'loop' - 256
+  LOCATE_OBJECT lock151 'loop' -2
+  READ_LINK lock151 'loop' - 256
+  LOCATE_OBJECT lock151 'loop' -2
+  READ_LINK lock151 'loop' - 256
+  LOCATE_OBJECT lock151 'loop' -2
+  READ_LINK lock151 'loop' - 256
+  LOCATE_OBJECT lock151 'loop' -2
+  READ_LINK lock151 'loop' - 256
+  LOCATE_OBJECT lock151 'loop' -2
+  READ_LINK lock151 'loop' - 256
+  LOCATE_OBJECT lock151 'loop' -2
+  READ_LINK lock151 'loop' - 256
+  LOCATE_OBJECT lock151 'loop' -2
+  READ_LINK lock151 'loop' - 256
+  LOCATE_OBJECT lock151 'loop' -2
+  READ_LINK lock151 'loop' - 256
+  LOCATE_OBJECT lock151 'loop' -2
+  READ_LINK lock151 'loop' - 256
+  LOCATE_OBJECT lock151 'loop' -2
+  READ_LINK lock151 'loop' - 256
+  LOCATE_OBJECT lock151 'loop' -2
+  FREE_LOCK lock150
+  FREE_LOCK lock151
+    flags 66
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:d#?/none'
+MatchFirst: 232, IoErr 232
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock157 -
+  EXAMINE_OBJECT lock157 -
+  EXAMINE_NEXT lock157 -
+  LOCATE_OBJECT lock157 'dir' -2
+  EXAMINE_OBJECT lock158 -
+  LOCATE_OBJECT lock158 'none' -2
+  FREE_LOCK lock158
+  EXAMINE_NEXT lock157 -
+  EXAMINE_NEXT lock157 -
+  EXAMINE_NEXT lock157 -
+  EXAMINE_NEXT lock157 -
+  EXAMINE_NEXT lock157 -
+  EXAMINE_NEXT lock157 -
+  EXAMINE_NEXT lock157 -
+  EXAMINE_NEXT lock157 -
+  FREE_LOCK lock157
+  FREE_LOCK lock156
+    flags 66
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:d#?/none/x#?'
+MatchFirst: 232, IoErr 232
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock160 -
+  EXAMINE_OBJECT lock160 -
+  EXAMINE_NEXT lock160 -
+  LOCATE_OBJECT lock160 'dir' -2
+  EXAMINE_OBJECT lock161 -
+  LOCATE_OBJECT lock161 'none/' -2
+  FREE_LOCK lock161
+  EXAMINE_NEXT lock160 -
+  EXAMINE_NEXT lock160 -
+  EXAMINE_NEXT lock160 -
+  EXAMINE_NEXT lock160 -
+  EXAMINE_NEXT lock160 -
+  EXAMINE_NEXT lock160 -
+  EXAMINE_NEXT lock160 -
+  EXAMINE_NEXT lock160 -
+  FREE_LOCK lock160
+  FREE_LOCK lock159
+    flags 66
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:d#?/a/x#?'
+MatchFirst: 232, IoErr 232
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock163 -
+  EXAMINE_OBJECT lock163 -
+  EXAMINE_NEXT lock163 -
+  LOCATE_OBJECT lock163 'dir' -2
+  EXAMINE_OBJECT lock164 -
+  LOCATE_OBJECT lock164 'a/' -2
+  EXAMINE_OBJECT lock165 -
+  FREE_LOCK lock165
+  FREE_LOCK lock164
+  EXAMINE_NEXT lock163 -
+  EXAMINE_NEXT lock163 -
+  EXAMINE_NEXT lock163 -
+  EXAMINE_NEXT lock163 -
+  EXAMINE_NEXT lock163 -
+  EXAMINE_NEXT lock163 -
+  EXAMINE_NEXT lock163 -
+  EXAMINE_NEXT lock163 -
+  FREE_LOCK lock163
+  FREE_LOCK lock162
+    flags 66
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:lost/#?'
+MatchFirst: 205, IoErr 205
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:lost' -2
+  READ_LINK nolock 'HTDEV:lost' - 256
+  LOCATE_OBJECT nolock 'HTDEV:none' -2
+    flags 16
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:#?t/a'
+MatchFirst: 232, IoErr 232
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock167 -
+  EXAMINE_OBJECT lock167 -
+  EXAMINE_NEXT lock167 -
+  EXAMINE_NEXT lock167 -
+  EXAMINE_NEXT lock167 -
+  EXAMINE_NEXT lock167 -
+  EXAMINE_NEXT lock167 -
+  EXAMINE_NEXT lock167 -
+  LOCATE_OBJECT lock167 'flat' -2
+  READ_LINK lock167 'flat' - 256
+  LOCATE_OBJECT lock167 'file' -2
+  EXAMINE_OBJECT lock168 -
+  LOCATE_OBJECT lock168 'a' -2
+  FREE_LOCK lock168
+  EXAMINE_NEXT lock167 -
+  LOCATE_OBJECT lock167 'host' -2
+  READ_LINK lock167 'host' - 256
+  EXAMINE_NEXT lock167 -
+  LOCATE_OBJECT lock167 'lost' -2
+  READ_LINK lock167 'lost' - 256
+  LOCATE_OBJECT lock167 'none' -2
+  FREE_LOCK lock167
+  FREE_LOCK lock166
+    flags 66
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:f#?/#?'
+MatchFirst: 232, IoErr 232
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock170 -
+  EXAMINE_OBJECT lock170 -
+  EXAMINE_NEXT lock170 -
+  EXAMINE_NEXT lock170 -
+  EXAMINE_NEXT lock170 -
+  EXAMINE_NEXT lock170 -
+  EXAMINE_NEXT lock170 -
+  EXAMINE_NEXT lock170 -
+  LOCATE_OBJECT lock170 'flat' -2
+  READ_LINK lock170 'flat' - 256
+  LOCATE_OBJECT lock170 'file' -2
+  EXAMINE_OBJECT lock171 -
+  EXAMINE_NEXT lock171 -
+  FREE_LOCK lock171
+  EXAMINE_NEXT lock170 -
+  EXAMINE_NEXT lock170 -
+  EXAMINE_NEXT lock170 -
+  FREE_LOCK lock170
+  FREE_LOCK lock169
+    flags 66
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:dir//f#?'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:dir//' -2
+  LOCATE_OBJECT nolock 'HTDEV:dir//' -2
+  EXAMINE_OBJECT lock173 -
+  EXAMINE_OBJECT lock173 -
+  EXAMINE_NEXT lock173 -
+  EXAMINE_NEXT lock173 -
+    'file' in 'HTDEV:dir//file' type -3 size 1002 flags 66 lock173
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock173 -
+  EXAMINE_NEXT lock173 -
+  EXAMINE_NEXT lock173 -
+  EXAMINE_NEXT lock173 -
+    'flat' in 'HTDEV:dir//flat' type 3 size 0 flags 2 lock173
+MatchNext: 232, IoErr 232
+  EXAMINE_NEXT lock173 -
+  EXAMINE_NEXT lock173 -
+  EXAMINE_NEXT lock173 -
+  FREE_LOCK lock173
+  FREE_LOCK lock172
+    flags 66
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:l#?'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock175 -
+  EXAMINE_OBJECT lock175 -
+  EXAMINE_NEXT lock175 -
+  EXAMINE_NEXT lock175 -
+  EXAMINE_NEXT lock175 -
+    'link' in 'HTDEV:link' type 3 size 0 flags 66 lock175
+MatchEnd: 0, IoErr 77
+  FREE_LOCK lock174
+  FREE_LOCK lock175
+scan 'HTDEV:dir/'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock177 -
+  EXAMINE_OBJECT lock177 -
+  LOCATE_OBJECT lock177 'dir' -2
+  EXAMINE_OBJECT lock178 -
+  FREE_LOCK lock178
+    'dir' in 'HTDEV:dir' type 2 size 0 flags 64 lock177
+MatchNext: 232, IoErr 232
+  FREE_LOCK lock177
+  FREE_LOCK lock176
+    flags 64
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:dir/a)'
+MatchFirst: 114, IoErr 114
+  IS_FILESYSTEM
+    flags 0
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:file'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+    'HTDEV:file' in '' type -1 size 0 flags 0
+MatchNext: 232, IoErr 232
+    flags 0
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:file'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  FREE_LOCK lock179
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock181 -
+  EXAMINE_OBJECT lock181 -
+  LOCATE_OBJECT lock181 'file' -2
+  EXAMINE_OBJECT lock182 -
+  FREE_LOCK lock182
+    'file' in 'HTDEV:file' type -3 size 1002 flags 64 lock181
+MatchNext: 232, IoErr 232
+  FREE_LOCK lock181
+  FREE_LOCK lock180
+    flags 64
+MatchEnd: 0, IoErr 77
+IsFileSystem("HTDEV:"): -1, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  FREE_LOCK lock183
+scan 'HTDEV:file'
+MatchFirst: 202, IoErr 202
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+    flags 0
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:#?'
+MatchFirst: 202, IoErr 202
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+    flags 0
+MatchEnd: 0, IoErr 77
+IsFileSystem("HTDEV:"): 0, IoErr 202
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+scan 'HTDEV:file'
+MatchFirst: 202, IoErr 202
+  IS_FILESYSTEM
+    flags 0
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:#?'
+MatchFirst: 202, IoErr 202
+  IS_FILESYSTEM
+    flags 0
+MatchEnd: 0, IoErr 77
+IsFileSystem("HTDEV:"): 0, IoErr 202
+  IS_FILESYSTEM
+scan 'a'
+MatchFirst: 0, IoErr 0
+  LOCATE_OBJECT lock2 '' -2
+  LOCATE_OBJECT lock2 'a' -2
+  EXAMINE_OBJECT lock185 -
+  FREE_LOCK lock185
+    'a' in 'a' type -3 size 1009 flags 64 lock184
+MatchNext: 232, IoErr 232
+  FREE_LOCK lock184
+    flags 0
+MatchEnd: 0, IoErr 77
+scan '#?'
+MatchFirst: 0, IoErr 0
+  LOCATE_OBJECT lock2 '' -2
+  EXAMINE_OBJECT lock186 -
+  EXAMINE_NEXT lock186 -
+    'a' in 'a' type -3 size 1009 flags 66 lock186
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock186 -
+    'sub' in 'sub' type 2 size 0 flags 2 lock186
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock186 -
+    'b' in 'b' type -3 size 1011 flags 2 lock186
+MatchNext: 232, IoErr 232
+  EXAMINE_NEXT lock186 -
+  FREE_LOCK lock186
+    flags 2
+MatchEnd: 0, IoErr 77
+scan 'sub/#?'
+MatchFirst: 0, IoErr 0
+  LOCATE_OBJECT lock2 'sub' -2
+  LOCATE_OBJECT lock2 'sub/' -2
+  EXAMINE_OBJECT lock188 -
+  EXAMINE_OBJECT lock188 -
+  EXAMINE_NEXT lock188 -
+    'deep' in 'sub/deep' type -3 size 1012 flags 66 lock188
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock188 -
+    'up' in 'sub/up' type 3 size 0 flags 2 lock188
+MatchNext: 232, IoErr 232
+  EXAMINE_NEXT lock188 -
+  FREE_LOCK lock188
+  FREE_LOCK lock187
+    flags 66
+MatchEnd: 0, IoErr 77
+scan '/f#?'
+MatchFirst: 0, IoErr 0
+  LOCATE_OBJECT lock2 '/' -2
+  LOCATE_OBJECT lock2 '/' -2
+  EXAMINE_OBJECT lock190 -
+  EXAMINE_OBJECT lock190 -
+  EXAMINE_NEXT lock190 -
+  EXAMINE_NEXT lock190 -
+    'file' in '/file' type -3 size 1002 flags 66 lock190
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock190 -
+  EXAMINE_NEXT lock190 -
+  EXAMINE_NEXT lock190 -
+  EXAMINE_NEXT lock190 -
+    'flat' in '/flat' type 3 size 0 flags 2 lock190
+MatchNext: 232, IoErr 232
+  EXAMINE_NEXT lock190 -
+  EXAMINE_NEXT lock190 -
+  EXAMINE_NEXT lock190 -
+  FREE_LOCK lock190
+  FREE_LOCK lock189
+    flags 66
+MatchEnd: 0, IoErr 77
+scan ':f#?'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock ':' -2
+  LOCATE_OBJECT nolock ':' -2
+  EXAMINE_OBJECT lock192 -
+  EXAMINE_OBJECT lock192 -
+  EXAMINE_NEXT lock192 -
+  EXAMINE_NEXT lock192 -
+    'file' in ':file' type -3 size 1002 flags 66 lock192
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock192 -
+  EXAMINE_NEXT lock192 -
+  EXAMINE_NEXT lock192 -
+  EXAMINE_NEXT lock192 -
+    'flat' in ':flat' type 3 size 0 flags 2 lock192
+MatchNext: 232, IoErr 232
+  EXAMINE_NEXT lock192 -
+  EXAMINE_NEXT lock192 -
+  EXAMINE_NEXT lock192 -
+  FREE_LOCK lock192
+  FREE_LOCK lock191
+    flags 66
+MatchEnd: 0, IoErr 77
+scan ''
+MatchFirst: 0, IoErr 0
+  LOCATE_OBJECT lock2 '' -2
+  LOCATE_OBJECT lock2 '' -2
+  EXAMINE_OBJECT lock194 -
+  FREE_LOCK lock194
+    '' in '' type 2 size 0 flags 64 lock193
+MatchNext: 232, IoErr 232
+  FREE_LOCK lock193
+    flags 0
+MatchEnd: 0, IoErr 77
+scan 'sub', deep
+MatchFirst: 0, IoErr 0
+  LOCATE_OBJECT lock2 '' -2
+  LOCATE_OBJECT lock2 'sub' -2
+  EXAMINE_OBJECT lock196 -
+  FREE_LOCK lock196
+    'sub' in 'sub' type 2 size 0 flags 64 lock195
+MatchNext: 0, IoErr 0
+  LOCATE_OBJECT lock2 'sub' -2
+  EXAMINE_OBJECT lock197 -
+  EXAMINE_NEXT lock197 -
+    'deep' in 'sub/deep' type -3 size 1012 flags 64 lock197
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock197 -
+    'up' in 'sub/up' type 3 size 0 flags 0 lock197
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock197 -
+  FREE_LOCK lock197
+    'sub' in 'sub' type 2 size 0 flags 72 lock195
+MatchNext: 232, IoErr 232
+  FREE_LOCK lock195
+    flags 0
+MatchEnd: 0, IoErr 77
+scan 's#?', deep
+MatchFirst: 0, IoErr 0
+  LOCATE_OBJECT lock2 '' -2
+  EXAMINE_OBJECT lock198 -
+  EXAMINE_NEXT lock198 -
+  EXAMINE_NEXT lock198 -
+    'sub' in 'sub' type 2 size 0 flags 66 lock198
+MatchNext: 0, IoErr 0
+  LOCATE_OBJECT lock198 'sub' -2
+  EXAMINE_OBJECT lock199 -
+  EXAMINE_NEXT lock199 -
+    'deep' in 'sub/deep' type -3 size 1012 flags 66 lock199
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock199 -
+    'up' in 'sub/up' type 3 size 0 flags 2 lock199
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock199 -
+  FREE_LOCK lock199
+    'sub' in 'sub' type 2 size 0 flags 74 lock198
+MatchNext: 232, IoErr 232
+  EXAMINE_NEXT lock198 -
+  EXAMINE_NEXT lock198 -
+  FREE_LOCK lock198
+    flags 2
+MatchEnd: 0, IoErr 77
+scan 'sub', entered
+MatchFirst: 0, IoErr 0
+  LOCATE_OBJECT lock2 '' -2
+  LOCATE_OBJECT lock2 'sub' -2
+  EXAMINE_OBJECT lock201 -
+  EXAMINE_NEXT lock201 -
+    'deep' in 'sub/deep' type -3 size 1012 flags 64 lock201
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock201 -
+    'up' in 'sub/up' type 3 size 0 flags 0 lock201
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock201 -
+  FREE_LOCK lock201
+    'sub' in 'sub' type 0 size 0 flags 72 lock200
+MatchNext: 0, IoErr 0
+  LOCATE_OBJECT lock2 'sub' -2
+  EXAMINE_OBJECT lock202 -
+  FREE_LOCK lock202
+    'sub' in 'sub' type 2 size 0 flags 0 lock200
+MatchNext: 232, IoErr 232
+  FREE_LOCK lock200
+    flags 0
+MatchEnd: 0, IoErr 77
+scan 's#?', entered
+MatchFirst: 0, IoErr 0
+  LOCATE_OBJECT lock2 '' -2
+  LOCATE_OBJECT lock203 '' -2
+  EXAMINE_OBJECT lock204 -
+  EXAMINE_NEXT lock204 -
+    'a' in 'a' type -3 size 1009 flags 66 lock204
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock204 -
+    'sub' in 'sub' type 2 size 0 flags 2 lock204
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock204 -
+    'b' in 'b' type -3 size 1011 flags 2 lock204
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock204 -
+  FREE_LOCK lock204
+    '' in '' type 0 size 0 flags 74 lock203
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock203 -
+  EXAMINE_NEXT lock203 -
+    'sub' in 'sub' type 2 size 0 flags 2 lock203
+MatchNext: 232, IoErr 232
+  EXAMINE_NEXT lock203 -
+  EXAMINE_NEXT lock203 -
+  FREE_LOCK lock203
+    flags 2
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:#?'
+MatchFirst: 232, IoErr 232
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock206 -
+  EXAMINE_OBJECT lock206 -
+  EXAMINE_NEXT lock206 -
+  FREE_LOCK lock206
+  FREE_LOCK lock205
+    flags 66
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:file'
+MatchFirst: 202, IoErr 202
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock208 -
+  FREE_LOCK lock208
+  FREE_LOCK lock207
+    flags 64
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:#?'
+MatchFirst: 202, IoErr 202
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock210 -
+  FREE_LOCK lock210
+  FREE_LOCK lock209
+    flags 66
+MatchEnd: 0, IoErr 77
+ExAll size 500 type 1, handler: no
+ExAll: 0, IoErr 232
+  EXAMINE_ALL lock2 - 500 1 -
+  EXAMINE_OBJECT lock2 -
+  EXAMINE_NEXT lock2 -
+  EXAMINE_NEXT lock2 -
+  EXAMINE_NEXT lock2 -
+  EXAMINE_NEXT lock2 -
+    entries 3
+    'a' at 0, name at 8
+    'sub' at 10, name at 18
+    'b' at 22, name at 30
+ExAll size 500 type 6, handler: no
+ExAll: 0, IoErr 232
+  EXAMINE_ALL lock2 - 500 6 -
+  EXAMINE_OBJECT lock2 -
+  EXAMINE_NEXT lock2 -
+  EXAMINE_NEXT lock2 -
+  EXAMINE_NEXT lock2 -
+  EXAMINE_NEXT lock2 -
+    entries 3
+    'a' at 0, name at 41 type -3 size 1009 prot 5 date 1000 20 30 'note'
+    'sub' at 44, name at 85 type 2 size 0 prot 5 date 1000 20 30 'note'
+    'b' at 90, name at 131 type -3 size 1011 prot 5 date 1000 20 30 'note'
+ExAll size 32 type 3, handler: no
+ExAll: -1, IoErr 0
+  EXAMINE_ALL lock2 - 32 3 -
+  EXAMINE_OBJECT lock2 -
+  EXAMINE_NEXT lock2 -
+  EXAMINE_NEXT lock2 -
+    entries 1, key
+    'a' at 0, name at 16 type -3 size 1009
+ExAll: -1, IoErr 0
+  EXAMINE_ALL lock2 - 32 3 -
+  EXAMINE_NEXT lock2 -
+    entries 1, key
+    'sub' at 0, name at 16 type 2 size 0
+ExAll: 0, IoErr 232
+  EXAMINE_ALL lock2 - 32 3 -
+  EXAMINE_NEXT lock2 -
+    entries 1, key
+    'b' at 0, name at 16 type -3 size 1011
+ExAll size 40 type 1, handler: no
+ExAll: -1, IoErr 0
+  EXAMINE_ALL lock1 - 40 1 -
+  EXAMINE_OBJECT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+    entries 3, key
+    'dir' at 0, name at 8
+    'file' at 12, name at 20
+    'link' at 26, name at 34
+ExAllEnd: 0, IoErr 209
+  EXAMINE_ALL_END lock1 - 40 1 -
+  EXAMINE_ALL lock1 - 40 1 -
+ExAll size 4 type 1, handler: no
+ExAll: -1, IoErr 0
+  EXAMINE_ALL lock2 - 4 1 -
+  EXAMINE_OBJECT lock2 -
+  EXAMINE_NEXT lock2 -
+    entries 0, key
+ExAll: -1, IoErr 209
+  EXAMINE_ALL lock2 - 4 1 -
+    entries 0, key
+ExAllEnd: 0, IoErr 209
+  EXAMINE_ALL_END lock2 - 4 1 -
+  EXAMINE_ALL lock2 - 4 1 -
+ExAll size 500 type 2 matching, handler: no
+ExAll: 0, IoErr 232
+  EXAMINE_ALL lock1 - 500 2 -
+  EXAMINE_OBJECT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+    entries 3
+    'link' at 0, name at 12 type 3
+    'loop' at 18, name at 30 type 3
+    'lost' at 36, name at 48 type 3
+ExAll size 500 type 1, handler: no
+ExAll: 0, IoErr 212
+  EXAMINE_ALL lock4 - 500 1 -
+  EXAMINE_OBJECT lock4 -
+    entries 0
+ExAll size 500 type 7, handler: no
+ExAll: 0, IoErr 232
+  EXAMINE_ALL lock2 - 500 7 -
+  EXAMINE_OBJECT lock2 -
+  EXAMINE_NEXT lock2 -
+  EXAMINE_NEXT lock2 -
+  EXAMINE_NEXT lock2 -
+  EXAMINE_NEXT lock2 -
+    entries 3
+    'a' at 0, name at 45 type -3 size 1009 prot 5 date 1000 20 30 'note'
+    'sub' at 48, name at 93 type 2 size 0 prot 5 date 1000 20 30 'note'
+    'b' at 98, name at 143 type -3 size 1011 prot 5 date 1000 20 30 'note'
+ExAll size 500 type 8, handler: no
+ExAll: 0, IoErr 115
+  EXAMINE_ALL lock2 - 500 8 -
+  EXAMINE_OBJECT lock2 -
+    entries 0
+ExAll size 500 type 0, handler: no
+ExAll: 0, IoErr 115
+  EXAMINE_ALL lock2 - 500 0 -
+  EXAMINE_OBJECT lock2 -
+    entries 0
+ExAll size 500 type 2, handler: no
+ExAll: 0, IoErr 232
+  EXAMINE_ALL lock1 - 500 2 -
+  EXAMINE_OBJECT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+    entries 6, hook asked 8, type 2
+    'dir' at 0, name at 12 type 2
+    'file' at 16, name at 28 type -3
+    'link' at 34, name at 46 type 3
+    'loop' at 52, name at 64 type 3
+    'away' at 70, name at 82 type 3
+    'flat' at 88, name at 100 type 3
+ExAll size 500 type 2 matching, handler: no
+ExAll: 0, IoErr 232
+  EXAMINE_ALL lock1 - 500 2 -
+  EXAMINE_OBJECT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+    entries 2, hook asked 3, type 2
+    'link' at 0, name at 12 type 3
+    'loop' at 18, name at 30 type 3
+ExAll size 40 type 1, handler: no
+ExAll: -1, IoErr 0
+  EXAMINE_ALL lock1 - 40 1 -
+  EXAMINE_OBJECT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+    entries 3, key, hook asked 3, type 1
+    'dir' at 0, name at 8
+    'file' at 12, name at 20
+    'link' at 26, name at 34
+ExAll: -1, IoErr 0
+  EXAMINE_ALL lock1 - 40 1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+    entries 2, key, hook asked 2, type 1
+    'loop' at 0, name at 8
+    'away' at 14, name at 22
+ExAll: 0, IoErr 232
+  EXAMINE_ALL lock1 - 40 1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+  EXAMINE_NEXT lock1 -
+    entries 1, key, hook asked 3, type 1
+    'flat' at 0, name at 8
+ExAll size 500 type 1, handler: no
+ExAll: 0, IoErr 202
+  EXAMINE_ALL lock1 - 500 1 -
+  EXAMINE_OBJECT lock1 -
+  EXAMINE_NEXT lock1 -
+    entries 0
+ExAll size 500 type 1, handler: yes
+ExAll: 0, IoErr 232
+  EXAMINE_ALL lock2 - 500 1 -
+    entries 3, key
+    'a' at 0, name at 8
+    'sub' at 10, name at 18
+    'b' at 22, name at 30
+ExAll size 40 type 1, handler: yes
+ExAll: -1, IoErr 0
+  EXAMINE_ALL lock1 - 40 1 -
+    entries 3, key
+    'dir' at 0, name at 8
+    'file' at 12, name at 20
+    'link' at 26, name at 34
+ExAll: -1, IoErr 0
+  EXAMINE_ALL lock1 - 40 1 -
+    entries 2, key
+    'loop' at 0, name at 8
+    'away' at 14, name at 22
+ExAll: -1, IoErr 0
+  EXAMINE_ALL lock1 - 40 1 -
+    entries 2, key
+    'flat' at 0, name at 8
+    'host' at 14, name at 22
+ExAll: 0, IoErr 232
+  EXAMINE_ALL lock1 - 40 1 -
+    entries 1, key
+    'lost' at 0, name at 8
+ExAll size 40 type 1, handler: yes
+ExAll: -1, IoErr 0
+  EXAMINE_ALL lock1 - 40 1 -
+    entries 3, key
+    'dir' at 0, name at 8
+    'file' at 12, name at 20
+    'link' at 26, name at 34
+ExAllEnd: 0, IoErr 232
+  EXAMINE_ALL_END lock1 - 40 1 -
+  EXAMINE_ALL lock1 - 40 1 -
+ExAll size 40 type 1, handler: yes
+ExAll: -1, IoErr 0
+  EXAMINE_ALL lock1 - 40 1 -
+    entries 3, key
+    'dir' at 0, name at 8
+    'file' at 12, name at 20
+    'link' at 26, name at 34
+ExAllEnd: 0, IoErr 0
+  EXAMINE_ALL_END lock1 - 40 1 -
+Lock("HTDEV:link", SHARED_LOCK): lock211, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:link' -2
+  READ_LINK nolock 'HTDEV:link' - 256
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+Lock("HTDEV:link/a", SHARED_LOCK): lock212, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:link/a' -2
+  READ_LINK nolock 'HTDEV:link/a' - 256
+  LOCATE_OBJECT nolock 'HTDEV:dir/a' -2
+Lock("HTDEV:away/a", SHARED_LOCK): lock213, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:away/a' -2
+  READ_LINK nolock 'HTDEV:away/a' - 256
+  LOCATE_OBJECT nolock 'HTDEV:dir/a' -2
+Lock("HTDEV:dir/sub/up", SHARED_LOCK): lock214, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir/sub/up' -2
+  READ_LINK nolock 'HTDEV:dir/sub/up' - 256
+  LOCATE_OBJECT nolock 'HTDEV:dir/sub//a' -2
+Lock("HTDEV:lost", SHARED_LOCK): 0, IoErr 205
+  LOCATE_OBJECT nolock 'HTDEV:lost' -2
+  READ_LINK nolock 'HTDEV:lost' - 256
+  LOCATE_OBJECT nolock 'HTDEV:none' -2
+Lock("HTDEV:loop", SHARED_LOCK): 0, IoErr 233
+  LOCATE_OBJECT nolock 'HTDEV:loop' -2
+  READ_LINK nolock 'HTDEV:loop' - 256
+  LOCATE_OBJECT nolock 'HTDEV:loop' -2
+  READ_LINK nolock 'HTDEV:loop' - 256
+  LOCATE_OBJECT nolock 'HTDEV:loop' -2
+  READ_LINK nolock 'HTDEV:loop' - 256
+  LOCATE_OBJECT nolock 'HTDEV:loop' -2
+  READ_LINK nolock 'HTDEV:loop' - 256
+  LOCATE_OBJECT nolock 'HTDEV:loop' -2
+  READ_LINK nolock 'HTDEV:loop' - 256
+  LOCATE_OBJECT nolock 'HTDEV:loop' -2
+  READ_LINK nolock 'HTDEV:loop' - 256
+  LOCATE_OBJECT nolock 'HTDEV:loop' -2
+  READ_LINK nolock 'HTDEV:loop' - 256
+  LOCATE_OBJECT nolock 'HTDEV:loop' -2
+  READ_LINK nolock 'HTDEV:loop' - 256
+  LOCATE_OBJECT nolock 'HTDEV:loop' -2
+  READ_LINK nolock 'HTDEV:loop' - 256
+  LOCATE_OBJECT nolock 'HTDEV:loop' -2
+  READ_LINK nolock 'HTDEV:loop' - 256
+  LOCATE_OBJECT nolock 'HTDEV:loop' -2
+  READ_LINK nolock 'HTDEV:loop' - 256
+  LOCATE_OBJECT nolock 'HTDEV:loop' -2
+  READ_LINK nolock 'HTDEV:loop' - 256
+  LOCATE_OBJECT nolock 'HTDEV:loop' -2
+  READ_LINK nolock 'HTDEV:loop' - 256
+  LOCATE_OBJECT nolock 'HTDEV:loop' -2
+  READ_LINK nolock 'HTDEV:loop' - 256
+  LOCATE_OBJECT nolock 'HTDEV:loop' -2
+  READ_LINK nolock 'HTDEV:loop' - 256
+  LOCATE_OBJECT nolock 'HTDEV:loop' -2
+(UnLock(Lock("HTDEV:host", SHARED_LOCK)), 0): 0, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:host' -2
+  READ_LINK nolock 'HTDEV:host' - 256
+Open("HTDEV:link/a", MODE_OLDFILE): yes, IoErr 0
+  FINDINPUT handle, port set, nolock 'HTDEV:link/a'
+  READ_LINK nolock 'HTDEV:link/a' - 256
+  FINDINPUT handle, port set, nolock 'HTDEV:dir/a'
+Close(fh): -1, IoErr 77
+  END file9
+Open("HTDEV:loop", MODE_OLDFILE): 0, IoErr 217
+  FINDINPUT handle, port set, nolock 'HTDEV:loop'
+  READ_LINK nolock 'HTDEV:loop' - 256
+  FINDINPUT handle, port set, nolock 'HTDEV:loop'
+  READ_LINK nolock 'HTDEV:loop' - 256
+  FINDINPUT handle, port set, nolock 'HTDEV:loop'
+  READ_LINK nolock 'HTDEV:loop' - 256
+  FINDINPUT handle, port set, nolock 'HTDEV:loop'
+  READ_LINK nolock 'HTDEV:loop' - 256
+  FINDINPUT handle, port set, nolock 'HTDEV:loop'
+  READ_LINK nolock 'HTDEV:loop' - 256
+  FINDINPUT handle, port set, nolock 'HTDEV:loop'
+  READ_LINK nolock 'HTDEV:loop' - 256
+  FINDINPUT handle, port set, nolock 'HTDEV:loop'
+  READ_LINK nolock 'HTDEV:loop' - 256
+  FINDINPUT handle, port set, nolock 'HTDEV:loop'
+  READ_LINK nolock 'HTDEV:loop' - 256
+  FINDINPUT handle, port set, nolock 'HTDEV:loop'
+  READ_LINK nolock 'HTDEV:loop' - 256
+  FINDINPUT handle, port set, nolock 'HTDEV:loop'
+  READ_LINK nolock 'HTDEV:loop' - 256
+  FINDINPUT handle, port set, nolock 'HTDEV:loop'
+  READ_LINK nolock 'HTDEV:loop' - 256
+  FINDINPUT handle, port set, nolock 'HTDEV:loop'
+  READ_LINK nolock 'HTDEV:loop' - 256
+  FINDINPUT handle, port set, nolock 'HTDEV:loop'
+  READ_LINK nolock 'HTDEV:loop' - 256
+  FINDINPUT handle, port set, nolock 'HTDEV:loop'
+  READ_LINK nolock 'HTDEV:loop' - 256
+  FINDINPUT handle, port set, nolock 'HTDEV:loop'
+  READ_LINK nolock 'HTDEV:loop' - 256
+  FINDINPUT handle, port set, nolock 'HTDEV:loop'
+CreateDir("HTDEV:link/sub"): lock215, IoErr 0
+  CREATE_DIR nolock 'HTDEV:link/sub'
+  READ_LINK nolock 'HTDEV:link/sub' - 256
+  CREATE_DIR nolock 'HTDEV:dir/sub'
+In a loop:
+CreateDir("HTDEV:loop/x"): 0, IoErr 233, 31 packets
+DeleteFile("HTDEV:loop/x"): 0, IoErr 233, 31 packets
+SetProtection("HTDEV:loop/x", 5): 0, IoErr 233, 31 packets
+SetComment("HTDEV:loop/x", "text"): 0, IoErr 233, 31 packets
+SetFileDate("HTDEV:loop/x", &when): 0, IoErr 233, 31 packets
+SetOwner("HTDEV:loop/x", 7): 0, IoErr 233, 31 packets
+MakeLink("HTDEV:loop/x", (LONG)"text", LINK_SOFT): 0, IoErr 233, 31 packets
+DeleteFile("HTDEV:link"): -1, IoErr 0
+  DELETE_OBJECT nolock 'HTDEV:link'
+DeleteFile("HTDEV:link/a"): -1, IoErr 0
+  DELETE_OBJECT nolock 'HTDEV:link/a'
+  READ_LINK nolock 'HTDEV:link/a' - 256
+  DELETE_OBJECT nolock 'HTDEV:dir/a'
+SetProtection("HTDEV:link/a", 5): -1, IoErr 0
+  SET_PROTECT 0 nolock 'HTDEV:link/a' 5
+  READ_LINK nolock 'HTDEV:link/a' - 256
+  SET_PROTECT 0 nolock 'HTDEV:dir/a' 5
+SetComment("HTDEV:link/a", "text"): -1, IoErr 0
+  SET_COMMENT 0 nolock 'HTDEV:link/a' 'text'
+  READ_LINK nolock 'HTDEV:link/a' - 256
+  SET_COMMENT 0 nolock 'HTDEV:dir/a' 'text'
+SetFileDate("HTDEV:link/a", &when): -1, IoErr 0
+  SET_DATE 0 nolock 'HTDEV:link/a' date
+  READ_LINK nolock 'HTDEV:link/a' - 256
+  SET_DATE 0 nolock 'HTDEV:dir/a' date
+SetOwner("HTDEV:link/a", 7): -1, IoErr 0
+  SET_OWNER 0 nolock 'HTDEV:link/a' 7
+  READ_LINK nolock 'HTDEV:link/a' - 256
+  SET_OWNER 0 nolock 'HTDEV:dir/a' 7
+Rename("HTDEV:link/a", "HTDEV:dir/b"): 0, IoErr 233
+  RENAME_OBJECT nolock 'HTDEV:link/a' nolock 'HTDEV:dir/b'
+Rename("HTDEV:dir/b", "HTDEV:link/a"): 0, IoErr 233
+  RENAME_OBJECT nolock 'HTDEV:dir/b' nolock 'HTDEV:link/a'
+Lock("up", SHARED_LOCK): lock216, IoErr 0
+  LOCATE_OBJECT lock3 'up' -2
+  READ_LINK lock3 'up' - 256
+  LOCATE_OBJECT lock3 '/a' -2
+Lock("HTDEV:link/a", SHARED_LOCK): lock217, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:link/a' -2
+  READ_LINK nolock 'HTDEV:link/a' - 256
+  LOCATE_OBJECT nolock 'HTDEV:dir/a' -2
+Lock(":link/a", SHARED_LOCK): lock218, IoErr 0
+  LOCATE_OBJECT nolock ':link/a' -2
+  READ_LINK nolock ':link/a' - 256
+  LOCATE_OBJECT nolock ':dir/a' -2
+MakeLink("HTDEV:file", (LONG)"any:text", LINK_SOFT): -1, IoErr 0
+  MAKE_LINK nolock 'HTDEV:file' 'any:text' 1
+MakeLink("HTDEV:link/a", (LONG)"text", LINK_SOFT): -1, IoErr 0
+  MAKE_LINK nolock 'HTDEV:link/a' 'text' 1
+  READ_LINK nolock 'HTDEV:link/a' - 256
+  MAKE_LINK nolock 'HTDEV:dir/a' 'text' 1
+MakeLink("HTDEV:file", deep, LINK_HARD): -1, IoErr 0
+  MAKE_LINK nolock 'HTDEV:file' lock4 0
+MakeLink("HTDEV:none", deep, LINK_HARD): 0, IoErr 205
+  MAKE_LINK nolock 'HTDEV:none' lock4 0
+ReadLink((struct MsgPort *)port, root, "link/a", buf, 100): 5, IoErr 0
+  READ_LINK lock1 'link/a' - 100
+    'dir/a'
+ReadLink((struct MsgPort *)port, 0, "HTDEV:link", buf, 4): -2, IoErr 120
+  READ_LINK nolock 'HTDEV:link' - 4
+    '?????????'
+ReadLink((struct MsgPort *)port, root, "file", buf, 100): -1, IoErr 205
+  READ_LINK lock1 'file' - 100
+    '?????????'
+Info(dir, &info): -1, IoErr 0
+  INFO lock2 -
+    blocks 1234, node yes
+Inhibit("HTDEV:", DOSTRUE): -1, IoErr 44
+  INHIBIT -1
+Inhibit("HTVOL:dir", 0): -1, IoErr 44
+  INHIBIT 0
+Format("HTDEV:", "New", 0x444F5303): -1, IoErr 0
+  FORMAT 'New' 1146049283
+Format("HTDEV:", "bad", 0): 0, IoErr 202
+  FORMAT 'bad' 0
+Relabel("HTVOL:", "New"): -1, IoErr 0
+  RENAME_DISK 'New'
+Relabel("HTVOL:", "bad"): 0, IoErr 202
+  RENAME_DISK 'bad'
+AddBuffers("HTDEV:", 5): 42, IoErr 43
+  MORE_CACHE 5
+AddBuffers("HTDEV:", 99): 0, IoErr 103
+  MORE_CACHE 99
+done

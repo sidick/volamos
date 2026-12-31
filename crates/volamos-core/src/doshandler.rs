@@ -95,6 +95,15 @@ pub(crate) struct Handlers {
     /// Where the old name of a `Rename()` is, by the task whose call waits for
     /// the handler of the new one.
     pub(crate) renames: BTreeMap<u32, Option<crate::dosfilepkt::Place>>,
+    /// What the calls of several packets have done, by task
+    /// ([`crate::dossteps`]).
+    pub(crate) steps: BTreeMap<u32, crate::dossteps::Steps>,
+    /// The names soft links led to, by the task whose call goes on with one.
+    pub(crate) link_names: BTreeMap<u32, u32>,
+    /// The scans of `MatchFirst()`, by `AnchorPath` ([`crate::dosanchorpkt`]).
+    pub(crate) scans: BTreeMap<u32, crate::dosanchorpkt::Scan>,
+    /// Those of `ExAll()`, by `ExAllControl` ([`crate::dosexallpkt`]).
+    pub(crate) listings: BTreeMap<u32, crate::dosexallpkt::Listing>,
     /// The devices of `-D ...,handler=`.
     mounted: Vec<String>,
     /// Those not started yet ([`start_mounted`]).
@@ -127,6 +136,8 @@ impl Handlers {
     /// Forgets the start `task` was in, which has ended.
     pub(crate) fn abandon(&mut self, tasks: &mut crate::taskswitch::TaskScheduler, task: u32) {
         self.renames.remove(&task);
+        self.steps.remove(&task);
+        self.listings.retain(|_, listing| !listing.at_work(task));
         if let Some(start) = self.starts.remove(&task) {
             tasks.wake_pipe(start.wait_id);
         }

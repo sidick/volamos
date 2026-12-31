@@ -10,145 +10,13 @@
  *
  * Built with m68k-amigaos-gcc by build_testhandler.sh. The output on a real
  * Kickstart 3.1 is what tests/handler_files_e2e.rs expects. */
-#include <stdio.h>
-#include <string.h>
-#include <exec/memory.h>
-#include <dos/dosextens.h>
-#include <dos/dostags.h>
-#include <dos/filehandler.h>
-#include <proto/exec.h>
-#include <proto/dos.h>
+#include "packetlog.h"
 
-#define ACTION_QUIT 5000
-
-struct Entry {
-    LONG type;
-    char text[120];
-};
-static struct Entry entries[16];
-static volatile LONG count;
-static struct MsgPort *volatile port;
 static struct DosList *volume;
 static struct FileLock locks[64] __attribute__((aligned(4)));
 static LONG lock_count, file_count, next_entry;
 static volatile LONG stuck; /* END and FREE_LOCK fail */
 static volatile LONG child_done;
-static const char *buffer; /* the client's, for Read() and Write() */
-
-static struct {
-    LONG type;
-    const char *name;
-    const char *args; /* l lock, h handle, f file number, s name, n number, b buffer, - not shown */
-} kinds[] = {
-    {ACTION_LOCATE_OBJECT, "LOCATE_OBJECT", "lsn"},
-    {ACTION_FREE_LOCK, "FREE_LOCK", "l"},
-    {ACTION_DELETE_OBJECT, "DELETE_OBJECT", "ls"},
-    {ACTION_RENAME_OBJECT, "RENAME_OBJECT", "lsls"},
-    {ACTION_COPY_DIR, "COPY_DIR", "l"},
-    {ACTION_SET_PROTECT, "SET_PROTECT", "nlsn"},
-    {ACTION_CREATE_DIR, "CREATE_DIR", "ls"},
-    {ACTION_EXAMINE_OBJECT, "EXAMINE_OBJECT", "l-"},
-    {ACTION_EXAMINE_NEXT, "EXAMINE_NEXT", "l-"},
-    {ACTION_SET_COMMENT, "SET_COMMENT", "nlss"},
-    {ACTION_PARENT, "PARENT", "l"},
-    {ACTION_SET_DATE, "SET_DATE", "nls-"},
-    {ACTION_SET_OWNER, "SET_OWNER", "nlsn"},
-    {ACTION_SAME_LOCK, "SAME_LOCK", "ll"},
-    {ACTION_READ, "READ", "fbn"},
-    {ACTION_WRITE, "WRITE", "fbn"},
-    {ACTION_FINDUPDATE, "FINDUPDATE", "hls"},
-    {ACTION_FINDINPUT, "FINDINPUT", "hls"},
-    {ACTION_FINDOUTPUT, "FINDOUTPUT", "hls"},
-    {ACTION_END, "END", "f"},
-    {ACTION_SEEK, "SEEK", "fnn"},
-    {ACTION_SET_FILE_SIZE, "SET_FILE_SIZE", "fnn"},
-    {ACTION_FH_FROM_LOCK, "FH_FROM_LOCK", "hl"},
-    {ACTION_IS_FILESYSTEM, "IS_FILESYSTEM", ""},
-    {ACTION_CHANGE_MODE, "CHANGE_MODE", "n-n"},
-    {ACTION_COPY_DIR_FH, "COPY_DIR_FH", "f"},
-    {ACTION_PARENT_FH, "PARENT_FH", "f"},
-    {ACTION_EXAMINE_FH, "EXAMINE_FH", "f-"},
-    {0, NULL, NULL}};
-
-static char *put(char *to, const char *text)
-{
-    while (*text)
-        *to++ = *text++;
-    *to = 0;
-    return to;
-}
-
-static char *put_number(char *to, LONG n)
-{
-    char digits[12];
-    LONG i = 0;
-    ULONG u = n < 0 ? -n : n;
-    if (n < 0)
-        *to++ = '-';
-    do
-        digits[i++] = '0' + u % 10;
-    while ((u /= 10) != 0);
-    while (i)
-        *to++ = digits[--i];
-    *to = 0;
-    return to;
-}
-
-static void name_of(char *to, LONG bstr)
-{
-    const UBYTE *b = (const UBYTE *)BADDR(bstr);
-    LONG n = b[0] > 40 ? 40 : b[0];
-    memcpy(to, b + 1, n);
-    to[n] = 0;
-}
-
-static void log_packet(struct DosPacket *p)
-{
-    struct Entry *e = &entries[count < 15 ? count : 15];
-    const LONG *arg = &p->dp_Arg1;
-    char name[48], *to = e->text;
-    const char *a;
-    LONG i;
-    for (i = 0; kinds[i].name && kinds[i].type != p->dp_Type; i++)
-        ;
-    if (!kinds[i].name) {
-        to = put_number(put(to, "packet "), p->dp_Type);
-        a = "nnnn";
-    } else {
-        to = put(to, kinds[i].name);
-        a = kinds[i].args;
-    }
-    for (; *a; a++, arg++) {
-        *to++ = ' ';
-        *to = 0;
-        switch (*a) {
-        case 'l':
-            to = *arg ? put_number(put(to, "lock"), ((struct FileLock *)BADDR(*arg))->fl_Key)
-                      : put(to, "nolock");
-            break;
-        case 'h':
-            to = put(to, ((struct FileHandle *)BADDR(*arg))->fh_Type == port ? "handle, port set,"
-                                                                             : "handle");
-            break;
-        case 'f':
-            to = put_number(put(to, "file"), *arg);
-            break;
-        case 's':
-            name_of(name, *arg);
-            to = put(put(put(to, "'"), name), "'");
-            break;
-        case 'n':
-            to = put_number(to, *arg);
-            break;
-        case 'b':
-            to = put(to, (const char *)*arg == buffer ? "the buffer" : "another buffer");
-            break;
-        default:
-            to = put(to, "-");
-        }
-    }
-    count++;
-}
 
 static LONG new_lock(LONG access)
 {
@@ -313,28 +181,6 @@ static void serve(void)
         ReplyPkt(p, res1, res2);
     }
 }
-
-/* Prints a call, then the packets it took. */
-static LONG show(const char *call, LONG result, LONG err, LONG as)
-{
-    LONG i;
-    printf("%s: ", call);
-    if (as == 'l' && result)
-        printf("lock%ld", ((struct FileLock *)BADDR(result))->fl_Key);
-    else if (as == 'p' && result)
-        printf("yes");
-    else
-        printf("%ld", result);
-    printf(", IoErr %ld\n", err);
-    for (i = 0; i < count; i++)
-        printf("  %s\n", entries[i].text);
-    fflush(stdout);
-    count = 0;
-    return result;
-}
-/* `call` with IoErr() 77 before it. */
-#define DO(call, as) \
-    (SetIoErr(77), result = (LONG)(call), error = IoErr(), show(#call, result, error, as))
 
 static void show_fib(struct FileInfoBlock *fib)
 {

@@ -71,6 +71,9 @@ fn finish<C: Cpu>(ctx: &mut HandlerContext<'_, C>, result: Result<(), i32>) {
 /// `Inhibit` (`D1` = filesystem name with the colon, `D2` = flag). `D0` =
 /// `DOSTRUE`/`DOSFALSE` (+ `IoErr()` on failure).
 fn inhibit_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::inhibit(ctx)? {
+        return Ok(());
+    }
     let name = guest_name(&read_c_string(
         ctx.mem,
         ctx.cpu.data_register(DataRegister(1)),
@@ -86,6 +89,9 @@ fn inhibit_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
 /// `Format` (`D1` = filesystem name with the colon, `D2` = volume name,
 /// `D3` = dostype). `D0` = `DOSTRUE`/`DOSFALSE`.
 fn format_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::format(ctx)? {
+        return Ok(());
+    }
     let name = guest_name(&read_c_string(
         ctx.mem,
         ctx.cpu.data_register(DataRegister(1)),
@@ -105,6 +111,9 @@ fn format_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
 /// `Relabel` (`D1` = volume name with the colon, `D2` = new name). `D0` =
 /// `DOSTRUE`/`DOSFALSE`.
 fn relabel_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::relabel(ctx)? {
+        return Ok(());
+    }
     let name = guest_name(&read_c_string(
         ctx.mem,
         ctx.cpu.data_register(DataRegister(1)),

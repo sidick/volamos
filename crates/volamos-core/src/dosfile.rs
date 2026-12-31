@@ -1927,6 +1927,9 @@ fn close_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
 /// doesn't fit) -- same contract and truncation behavior as
 /// `crate::doslock`'s `NameFromLock`.
 fn name_from_fh_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::name_from_fh(ctx)? {
+        return Ok(());
+    }
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let buf_addr = ctx.cpu.data_register(DataRegister(2));
     let cap = ctx.cpu.data_register(DataRegister(3)) as usize;
