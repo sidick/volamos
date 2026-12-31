@@ -769,9 +769,18 @@ impl FfsVolume {
     }
 
     /// A copy of a lock for the runtime itself (see [`Hold::Runtime`]).
+    /// `handle` may be an open file too.
     pub(crate) fn runtime_lock(&mut self, handle: u32) -> Option<u32> {
-        let lba = self.resolve_lock(handle)?;
+        let lba = self.object_of(handle)?;
         Some(self.new_lock(lba, Hold::Runtime))
+    }
+
+    /// [`Self::runtime_lock`] on what `name` leads to from the lock `dir`, even
+    /// if it is locked exclusively.
+    pub(crate) fn runtime_locate(&mut self, dir: u32, name: &[u8]) -> Result<u32, u32> {
+        let dir = self.resolve_lock(dir).ok_or(err::OBJECT_NOT_FOUND)?;
+        let lba = self.walk(dir, name)?;
+        Ok(self.new_lock(lba, Hold::Runtime))
     }
 
     /// A shared copy of a lock, even of an exclusive one.

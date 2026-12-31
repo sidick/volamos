@@ -83,11 +83,7 @@ fn read_byte<C: Cpu>(
     };
     match byte {
         Byte::Got(Some(byte)) => {
-            let history = ctx.dos.last_getc.entry(addr).or_default();
-            if history.len() == HISTORY {
-                history.pop_front();
-            }
-            history.push_back(byte);
+            ctx.dos.remember_read(addr, byte);
         }
         // The buffer is empty now: there is nothing to go back to.
         Byte::Got(None) => {
@@ -101,6 +97,31 @@ fn read_byte<C: Cpu>(
 /// How many bytes `UnGetC` can go back over. Real ones are those still in the
 /// handle's buffer.
 const HISTORY: usize = 256;
+
+impl crate::dosfile::DosState {
+    /// Has `UnGetC` go back over `byte`, which was read from `addr`.
+    pub(crate) fn remember_read(&mut self, addr: u32, byte: u8) {
+        let history = self.last_getc.entry(addr).or_default();
+        if history.len() == HISTORY {
+            history.pop_front();
+        }
+        history.push_back(byte);
+    }
+
+    /// Puts back `bytes`, which were read from `addr` but not used.
+    pub(crate) fn unread(&mut self, addr: u32, bytes: &[u8]) {
+        let pushed = self.ungetc_buf.entry(addr).or_default();
+        if pushed.is_empty() && self.current_input_is(addr) {
+            // Where `ReadArgs` finds them too.
+            self.push_back_input(bytes);
+        } else {
+            self.ungetc_buf
+                .entry(addr)
+                .or_default()
+                .extend(bytes.iter().rev());
+        }
+    }
+}
 
 /// [`read_byte`] past what was pushed back.
 fn read_new_byte<C: Cpu>(

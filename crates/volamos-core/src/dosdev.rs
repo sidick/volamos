@@ -809,7 +809,6 @@ impl DosState {
         addr: u32,
     ) -> Option<Result<u32, i32>> {
         let lock = *self.dev.locks.get(&addr)?;
-        let path = self.dev_amiga_path(lock.vol, lock.handle);
         let fh = match self.alloc_file_handle(heap, mem, false) {
             Ok(fh) => fh,
             Err(code) => return Some(Err(code)),
@@ -833,7 +832,6 @@ impl DosState {
             HostHandle::Device {
                 vol: lock.vol,
                 handle,
-                path,
             },
         );
         Some(Ok(crate::guestmem::bptr_from_addr(fh)))
@@ -850,8 +848,8 @@ impl DosState {
         object(a).is_some_and(|a| Some(a) == object(b))
     }
 
-    /// Gives the locks and open files on `vol` their names again after a
-    /// `Rename` there.
+    /// Gives the locks on `vol`, and the `MatchFirst` scans of the directories
+    /// they are on, their names again after a `Rename` there.
     fn dev_refresh_names(&mut self, vol: usize) {
         let locks: Vec<(u32, u32)> = self
             .dev
@@ -860,27 +858,52 @@ impl DosState {
             .filter(|(_, lock)| lock.vol == vol)
             .map(|(addr, lock)| (*addr, lock.handle))
             .collect();
+        let mut renamed = HashMap::new();
         for (addr, handle) in locks {
             let path = self.dev_amiga_path(vol, handle);
-            if let Some(entry) = self.locks.get_mut(&addr) {
-                entry.amiga_path = path;
+            if let Some(entry) = self.locks.get_mut(&addr)
+                && entry.amiga_path != path
+            {
+                let old = std::mem::replace(&mut entry.amiga_path, path.clone());
+                renamed.insert(old, path);
             }
         }
-        let files: Vec<(u32, u32)> = self
+        if !renamed.is_empty() {
+            for scan in self.anchor_states.values_mut() {
+                scan.rename(&|name| renamed.get(name).cloned(), &|_| None);
+            }
+        }
+    }
+
+    /// Takes in what a command that ran in a runtime of its own renamed on the
+    /// volumes it shares with this one.
+    pub(crate) fn dev_after_command(&mut self) {
+        for vol in 0..self.dev.volumes.len() {
+            self.dev_refresh_names(vol);
+        }
+    }
+
+    /// Frees all locks and files that this runtime has on the volumes, which it
+    /// shares with the one that started it: the program has ended.
+    pub(crate) fn dev_release_all(&mut self) {
+        let files: Vec<u32> = self
             .handles
             .iter()
-            .filter_map(|(addr, open)| match open {
-                HostHandle::Device {
-                    vol: on, handle, ..
-                } if *on == vol => Some((*addr, *handle)),
-                _ => None,
-            })
+            .filter(|(_, open)| matches!(open, HostHandle::Device { .. }))
+            .map(|(addr, _)| *addr)
             .collect();
-        for (addr, handle) in files {
-            let new = self.dev_amiga_path(vol, handle);
-            if let Some(HostHandle::Device { path, .. }) = self.handles.get_mut(&addr) {
-                *path = new;
-            }
+        for addr in files {
+            self.dev_end(addr);
+        }
+        let mut locks: Vec<DevLock> = self.dev.locks.drain().map(|(_, lock)| lock).collect();
+        let (cwd, progdir) = self.dev_take_process_dirs();
+        locks.extend(cwd.into_iter().chain(progdir));
+        for process in self.parked_procs.values_mut() {
+            locks.extend(process.dev_cwd.take());
+            locks.extend(process.dev_progdir.take());
+        }
+        for lock in locks {
+            self.dev_release_lock(lock);
         }
     }
 
@@ -1127,7 +1150,7 @@ impl DosState {
         let addr = match self.alloc_file_handle(heap, mem, false) {
             Ok(a) => a,
             Err(code) => {
-                if let HostHandle::Device { vol, handle, .. } = opened {
+                if let HostHandle::Device { vol, handle } = opened {
                     let mut s = Scratch::new(0);
                     self.dev_call(vol, action::END, [handle, 0, 0, 0, 0, 0, 0], &mut s);
                 }
@@ -1166,17 +1189,7 @@ impl DosState {
         if res1 != DOSTRUE {
             return Some(Err(res2 as i32));
         }
-        let handle = res2;
-        let path = {
-            let dir = self.dev_amiga_path(vol, base);
-            let sep = if dir.ends_with(':') || dir.ends_with('/') || rest.is_empty() {
-                ""
-            } else {
-                "/"
-            };
-            format!("{dir}{sep}{rest}")
-        };
-        Some(Ok(HostHandle::Device { vol, handle, path }))
+        Some(Ok(HostHandle::Device { vol, handle: res2 }))
     }
 
     /// Closes the device file open under `addr`, if there is one, leaving the
@@ -1209,7 +1222,7 @@ impl DosState {
 
     fn dev_file(&self, addr: u32) -> Option<(usize, u32)> {
         match self.handles.get(&addr) {
-            Some(HostHandle::Device { vol, handle, .. }) => Some((*vol, *handle)),
+            Some(HostHandle::Device { vol, handle }) => Some((*vol, *handle)),
             _ => None,
         }
     }
@@ -1615,13 +1628,12 @@ impl DosState {
         self.dev.locks.contains_key(&addr)
     }
 
-    /// The Amiga path an open device file was opened by; `None` if `fh_addr`
-    /// is not one.
-    fn dev_fh_path(&self, fh_addr: u32) -> Option<String> {
-        match self.handles.get(&fh_addr) {
-            Some(HostHandle::Device { path, .. }) => Some(path.clone()),
-            _ => None,
-        }
+    /// The Amiga path of an open device file, as it is now: it, or a directory
+    /// above it, may have been renamed since, by another runtime that shares the
+    /// volume too. `None` if `fh_addr` is not one.
+    pub(crate) fn dev_fh_path(&self, fh_addr: u32) -> Option<String> {
+        let (vol, handle) = self.dev_file(fh_addr)?;
+        Some(self.dev_amiga_path(vol, handle))
     }
 
     /// `DupLockFromFH`; `None` if `fh_addr` is not a device file. `0` on
@@ -1664,30 +1676,19 @@ impl DosState {
         )
     }
 
-    /// `ExamineFH`; `None` if `fh_addr` is not a device file. The object is
-    /// found by the path the file was opened by.
+    /// `ExamineFH`; `None` if `fh_addr` is not a device file. Works on a file
+    /// that is open exclusively, by this handle.
     pub(crate) fn dev_examine_fh(
         &self,
         mem: &mut dyn AddressSpace,
         fh_addr: u32,
         fib_addr: u32,
     ) -> Option<Result<(), i32>> {
-        let path = self.dev_fh_path(fh_addr)?;
-        let (vol, base, rest) = self.dev_target(&path)?;
-        let mut s = Scratch::new(0);
-        let bptr = match s.put_name(&latin1_bytes(&rest)) {
-            Ok(b) => b,
-            Err(code) => return Some(Err(code)),
+        let (vol, handle) = self.dev_file(fh_addr)?;
+        let Some(lock) = self.dev_runtime_lock(vol, handle) else {
+            return Some(Err(crate::dosfile::ERROR_OBJECT_NOT_FOUND));
         };
-        let (lock, res2) = self.dev_call(
-            vol,
-            action::LOCATE_OBJECT,
-            [base, bptr, 0, 0, 0, 0, 0],
-            &mut s,
-        );
-        if res2 != 0 {
-            return Some(Err(res2 as i32));
-        }
+        let mut s = Scratch::new(0);
         let (res1, res2) = self.dev_call(
             vol,
             action::EXAMINE_OBJECT,
@@ -1771,21 +1772,18 @@ impl DosState {
         let mut target = lock.handle;
         let mut found = None;
         if let Some(entry) = entry {
-            let bptr = match s.put_name(&latin1_bytes(entry)) {
-                Ok(b) => b,
-                Err(code) => return Some(Err(code)),
-            };
-            let (res1, res2) = self.dev_call(
-                lock.vol,
-                action::LOCATE_OBJECT,
-                [lock.handle, bptr, 0, 0, 0, 0, 0],
-                &mut s,
-            );
-            if res2 != 0 {
-                return Some(Err(res2 as i32));
+            // An entry that is locked exclusively is listed all the same.
+            let volume = self.dev.volumes[lock.vol].vol.clone();
+            let located = volume
+                .borrow_mut()
+                .runtime_locate(lock.handle, &latin1_bytes(entry));
+            match located {
+                Ok(handle) => {
+                    target = handle;
+                    found = Some(handle);
+                }
+                Err(code) => return Some(Err(code as i32)),
             }
-            target = res1;
-            found = Some(res1);
         }
         let (res1, res2) = self.dev_call(
             lock.vol,

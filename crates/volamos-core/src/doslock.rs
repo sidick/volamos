@@ -147,6 +147,7 @@
 //! machinery -- see issue #160's closing PR for the explicit "deferred"
 //! callout.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::cpu::{Cpu, DataRegister};
@@ -263,6 +264,21 @@ pub struct ExNextState {
     next_index: usize,
 }
 
+/// Whether two host paths lead to one file or directory, by whatever links.
+pub(crate) fn same_object(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    let object = |path: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    };
+    #[cfg(not(unix))]
+    let object = |path: &Path| path.canonicalize().ok();
+    object(a).is_some_and(|a| Some(a) == object(b))
+}
+
 impl DosState {
     /// Allocates a fresh `struct FileLock` on the guest heap for
     /// `(host_path, amiga_path)` at `access`, registers it in
@@ -375,8 +391,32 @@ impl DosState {
         only_exclusive: bool,
         except: Option<u32>,
     ) -> Result<(), i32> {
+        self.check_each_holder(only_exclusive, except, |path| same_object(path, host_path))
+    }
+
+    /// [`Self::check_not_held`], or with `only_exclusive`
+    /// [`Self::check_not_in_use`], for `DeleteFile` and `Rename`, which are for
+    /// the name itself: a link there isn't what a lock through it is on.
+    fn check_name(&self, host_path: &Path, only_exclusive: bool) -> Result<(), i32> {
+        if host_path.is_symlink() {
+            return Ok(());
+        }
+        let real = host_path.canonicalize();
+        self.check_each_holder(only_exclusive, None, |path| {
+            path == host_path
+                || (real.as_ref().ok())
+                    .is_some_and(|real| path.canonicalize().ok().as_ref() == Some(real))
+        })
+    }
+
+    fn check_each_holder(
+        &self,
+        only_exclusive: bool,
+        except: Option<u32>,
+        is_it: impl Fn(&Path) -> bool,
+    ) -> Result<(), i32> {
         let counts = |addr: &u32, path: &Path, exclusive: bool| {
-            (exclusive || !only_exclusive) && Some(*addr) != except && path == host_path
+            (exclusive || !only_exclusive) && Some(*addr) != except && is_it(path)
         };
         let held = self
             .locks
@@ -397,9 +437,39 @@ impl DosState {
         }
     }
 
+    /// The Amiga paths the runtime keeps where a real system has a lock (current
+    /// directories, assigns, the scans of `MatchFirst`) that lead to `host_path`
+    /// or into it, with where each leads.
+    fn names_leading_to(&self, host_path: &Path) -> HashMap<String, PathBuf> {
+        let Some(vfs) = self.vfs.as_ref() else {
+            return HashMap::new();
+        };
+        let parked = self.parked_procs.values();
+        [Some(vfs.cwd()), self.initial_cwd.as_deref()]
+            .into_iter()
+            .chain(parked.flat_map(|p| [p.cwd.as_deref(), p.progdir.as_deref()]))
+            .flatten()
+            .chain(vfs.assigned_directories())
+            .chain(self.anchor_states.values().flat_map(|scan| scan.paths()))
+            .filter_map(|name| {
+                let leads = vfs.resolve(name, ResolveMode::MustExist).ok()?;
+                leads
+                    .starts_with(host_path)
+                    .then(|| (name.to_string(), leads))
+            })
+            .collect()
+    }
+
     /// The locks and open files on `old`, or in it, are on `new` once it has
-    /// been renamed, whose name for the guest is `new_name`.
-    fn move_holders(&mut self, old: &Path, new: &Path, new_name: &str) {
+    /// been renamed, whose name for the guest is `new_name`. `names` are the
+    /// [`Self::names_leading_to`] it from before.
+    fn move_holders(
+        &mut self,
+        old: &Path,
+        new: &Path,
+        new_name: &str,
+        names: &HashMap<String, PathBuf>,
+    ) {
         let moved = |path: &Path| {
             let rest = path.strip_prefix(old).ok()?;
             if rest.as_os_str().is_empty() {
@@ -408,12 +478,8 @@ impl DosState {
             let inside: Vec<_> = rest.iter().map(|part| part.to_string_lossy()).collect();
             Some((new.join(rest), format!("{new_name}/{}", inside.join("/"))))
         };
-        let mut cwd = None;
-        for (addr, lock) in &mut self.locks {
+        for lock in self.locks.values_mut() {
             if let Some((path, name)) = moved(&lock.host_path) {
-                if self.current_dir_lock == Some(*addr) {
-                    cwd = Some(name.clone());
-                }
                 lock.host_path = path;
                 lock.amiga_path = name;
             }
@@ -437,8 +503,25 @@ impl DosState {
                 }
             }
         }
-        if let (Some(vfs), Some(cwd)) = (self.vfs.as_mut(), cwd) {
-            vfs.restore_cwd(&cwd);
+        let renamed = |name: &str| Some(moved(names.get(name)?)?.1);
+        for scan in self.anchor_states.values_mut() {
+            scan.rename(&renamed, &|path| Some(moved(path)?.0));
+        }
+        let parked = self.parked_procs.values_mut();
+        for name in parked
+            .flat_map(|process| [&mut process.cwd, &mut process.progdir])
+            .chain([&mut self.initial_cwd])
+            .flatten()
+        {
+            if let Some(new) = renamed(name) {
+                *name = new;
+            }
+        }
+        if let Some(vfs) = self.vfs.as_mut() {
+            if let Some(cwd) = renamed(vfs.cwd()) {
+                vfs.restore_cwd(&cwd);
+            }
+            vfs.rename_assigned(&renamed);
         }
     }
 
@@ -543,7 +626,7 @@ impl DosState {
         {
             return Err(crate::dosfile::ERROR_DIRECTORY_NOT_EMPTY);
         }
-        self.check_not_held(&host_path, None)?;
+        self.check_name(&host_path, false)?;
         if self.protection_of(&host_path) & dosmeta::FIBF_DELETE != 0 {
             return Err(crate::dosfile::ERROR_DELETE_PROTECTED);
         }
@@ -596,7 +679,7 @@ impl DosState {
         if vfs.is_volume_root(&old_path) {
             return Err(ERROR_OBJECT_WRONG_TYPE);
         }
-        self.check_not_in_use(&old_path)?;
+        self.check_name(&old_path, true)?;
         let new_path = vfs
             .resolve(new_name, ResolveMode::ParentMustExist)
             .map_err(|e| map_vfs_error(&e))?;
@@ -638,6 +721,7 @@ impl DosState {
             .map_err(|e| map_vfs_error(&e))?;
         vfs.check_writable(&new_path)
             .map_err(|e| map_vfs_error(&e))?;
+        let names = self.names_leading_to(&old_path);
         std::fs::rename(&old_path, &new_path).map_err(|e| map_io_error(&e))?;
         let renamed = vfs
             .resolve_with_amiga_path(new_name, ResolveMode::ParentMustExist)
@@ -657,7 +741,7 @@ impl DosState {
             }
         }
         if let Some(name) = renamed {
-            self.move_holders(&old_path, &new_path, &name);
+            self.move_holders(&old_path, &new_path, &name, &names);
         }
         Ok(())
     }
@@ -2673,6 +2757,49 @@ mod tests {
         assert_eq!(dos.name_from_lock(beside).unwrap(), "SYS:d2");
         assert_eq!(dos.vfs.as_ref().unwrap().cwd(), "SYS:e");
         assert!(dos.lock(&mut heap, &mut mem, "f.bak", SHARED_LOCK).is_ok());
+    }
+
+    #[test]
+    fn a_renamed_directory_takes_assigns_and_other_processes_along() {
+        let tmp = TempDir::new("rename-names");
+        fs::create_dir_all(tmp.path().join("d/sub")).unwrap();
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+        let vfs = dos.vfs.as_mut().unwrap();
+        vfs.set_assign("PROGDIR", vec!["SYS:d".to_string()]);
+        vfs.set_assign("FOO", vec!["SYS:d/sub".to_string()]);
+        dos.parked_procs.insert(
+            1,
+            crate::dosproc::ProcessState {
+                cwd: Some("SYS:d/sub".to_string()),
+                progdir: Some("SYS:d".to_string()),
+                ..Default::default()
+            },
+        );
+        dos.rename("SYS:d", "SYS:e").unwrap();
+        let vfs = dos.vfs.as_ref().unwrap();
+        assert_eq!(vfs.assign_target("PROGDIR").unwrap(), "SYS:e");
+        assert_eq!(vfs.assign_target("FOO").unwrap(), "SYS:e/sub");
+        assert_eq!(dos.parked_procs[&1].cwd.as_deref(), Some("SYS:e/sub"));
+        assert_eq!(dos.parked_procs[&1].progdir.as_deref(), Some("SYS:e"));
+    }
+
+    /// The `.uaem` file of a file that was deleted on the host.
+    #[test]
+    fn a_new_file_does_not_get_the_protection_of_an_old_one() {
+        let tmp = TempDir::new("old-sidecar");
+        let meta = dosmeta::Meta {
+            prot: dosmeta::FIBF_WRITE,
+            ..Default::default()
+        };
+        dosmeta::write_sidecar(&tmp.path().join("out"), &meta).unwrap();
+        let mut heap = GuestHeap::new(0x1000, 0x4000);
+        let mut mem = FlatMemory::new(0x4000);
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+        for _ in 0..2 {
+            let file = dos.open(&mut heap, &mut mem, "out", MODE_NEWFILE).unwrap();
+            assert_eq!(dos.write(addr_from_bptr(file), b"x"), Ok(1));
+            dos.close(&mut heap, addr_from_bptr(file));
+        }
     }
 
     #[test]

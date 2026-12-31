@@ -298,6 +298,17 @@ impl<'a> Reader<'a> {
         (ItemKind::Unquoted, out)
     }
 
+    /// [`Self::read_item`] for `ReadItem` itself, which takes the blank that
+    /// ends an unquoted item too but not a newline (measured on Kickstart 3.1
+    /// and 3.2, `fixtures/doscalls`).
+    fn read_item_and_blank(&mut self) -> (ItemKind, Vec<u8>) {
+        let item = self.read_item();
+        if item.0 == ItemKind::Unquoted && matches!(self.buf.get(self.pos), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+        item
+    }
+
     /// Skips one immediately-following `=`-kind pseudo-item (if any),
     /// then reads the item after it -- so `FROM=org` and `FROM org` both
     /// deliver `org` as the next value regardless of which separator was
@@ -672,7 +683,8 @@ const ITEM_QUOTED: i32 = 2;
 /// `ITEM_NOTHING` and a lone `=` is `ITEM_EQUAL`. The item is stored
 /// NUL-terminated in the buffer; one that does not fit (with its NUL) is
 /// `ITEM_ERROR`, with `IoErr()` `ERROR_LINE_TOO_LONG` and the buffer
-/// holding what fitted. The character that ends an item is left unread.
+/// holding what fitted. A blank that ends an unquoted item is read too; any
+/// other character that ends one is left unread.
 ///
 /// With a `CSource` the text is `CS_Buffer[CS_CurChr..CS_Length]` and
 /// `CS_CurChr` is advanced past what was read (`<dos/rdargs.h>`'s
@@ -701,7 +713,7 @@ fn read_item_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
         }
         let bytes: Vec<u8> = (cur..length).map(|i| ctx.mem.read_u8(base + i)).collect();
         let mut reader = Reader::new(&bytes, 0);
-        let item = reader.read_item();
+        let item = reader.read_item_and_blank();
         ctx.mem
             .write_u32(csource + CS_CUR_CHR, cur + reader.pos as u32);
         item
@@ -736,8 +748,8 @@ fn read_item_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
                 Err(code) => {
                     // What was read is not lost, but the item cannot be
                     // trusted to be whole.
-                    if !line.is_empty() && ctx.dos.current_input_is(input) {
-                        ctx.dos.push_back_input(&line);
+                    if !line.is_empty() {
+                        ctx.dos.unread(input, &line);
                     }
                     ctx.dos.set_io_err(code);
                     ctx.cpu
@@ -747,10 +759,17 @@ fn read_item_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
             }
         }
         let mut reader = Reader::new(&line, 0);
-        let item = reader.read_item();
-        let rest = line[reader.pos..].to_vec();
-        if !rest.is_empty() && ctx.dos.current_input_is(input) {
-            ctx.dos.push_back_input(&rest);
+        let item = reader.read_item_and_blank();
+        let (used, rest) = line.split_at(reader.pos);
+        // `UnGetC` goes back over what the item used.
+        for &byte in used {
+            ctx.dos.remember_read(input, byte);
+        }
+        if line.is_empty() {
+            ctx.dos.last_getc.remove(&input);
+        }
+        if !rest.is_empty() {
+            ctx.dos.unread(input, rest);
         }
         item
     };

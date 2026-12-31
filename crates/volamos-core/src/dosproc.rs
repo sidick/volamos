@@ -282,7 +282,7 @@ mod tests {
         );
         let vol = crate::ffsvol::FfsVolume::open(
             std::rc::Rc::new(std::cell::RefCell::new(disk)),
-            false,
+            true,
             None,
         )
         .unwrap();
@@ -343,6 +343,51 @@ mod tests {
             "its own lock, not the caller's"
         );
         assert!(state.dev_progdir.is_some());
+    }
+
+    /// A command that `System()` starts has a runtime of its own.
+    #[test]
+    fn a_command_renames_and_leaves_files_on_its_callers_volume() {
+        let (mut dos, mut heap, mut mem) = with_device_volume();
+        let volume = dos.device_volumes()[0].vol.clone();
+        let file = dos
+            .open(&mut heap, &mut mem, "DH0:readme.txt", 1005)
+            .unwrap();
+        let sub = dos
+            .lock(&mut heap, &mut mem, "DH0:sub", crate::doslock::SHARED_LOCK)
+            .unwrap();
+        let open = volume.borrow().open_handles();
+
+        let mut command = DosState::new(None);
+        command.mount_device_volume("DH0", volume.clone()).unwrap();
+        for (old, new) in [("DH0:readme.txt", "DH0:new.txt"), ("DH0:sub", "DH0:moved")] {
+            command.rename(old, new).unwrap();
+        }
+        command
+            .open(&mut heap, &mut mem, "DH0:new.txt", 1005)
+            .unwrap();
+        let left = command
+            .lock(
+                &mut heap,
+                &mut mem,
+                "DH0:moved",
+                crate::doslock::SHARED_LOCK,
+            )
+            .unwrap();
+        assert!(command.dev_set_progdir(addr_from_bptr(left)));
+        command.dev_adopt_cwd_of(addr_from_bptr(left));
+        command.dev_release_all();
+        assert_eq!(volume.borrow().open_handles(), open);
+
+        dos.dev_after_command();
+        assert_eq!(
+            dos.name_from_fh(addr_from_bptr(file)).unwrap(),
+            "DH0:new.txt"
+        );
+        assert_eq!(
+            dos.name_from_lock(addr_from_bptr(sub)).unwrap(),
+            "DH0:moved"
+        );
     }
 
     #[test]

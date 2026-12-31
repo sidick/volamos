@@ -73,6 +73,7 @@ const DIFFERENCES: &[(&str, &str)] = &[
     ),
     // The buffered calls don't tell when a buffer is filled.
     ("FGetC(file): 99, IoErr 0", "99, IoErr 77"),
+    ("ReadItem(text, 200, NULL): 1, IoErr 0", "1, IoErr 77"),
     ("FGetC(file): -1, IoErr 77", "-1, IoErr 0"),
     // The real result doesn't count what is before the link, or the slash.
     (

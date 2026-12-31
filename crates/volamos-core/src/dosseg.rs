@@ -1717,6 +1717,7 @@ impl DosState {
             self.command_paths = std::mem::take(&mut assigns.listed);
             vfs.adopt_assigns(assigns);
         }
+        self.dev_after_command();
         Ok(code)
     }
 

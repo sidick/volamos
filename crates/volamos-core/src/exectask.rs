@@ -2858,6 +2858,8 @@ fn rem_task_handler<C: Cpu + 'static>(
     ctx.timers.remove_owned_by(task);
     ctx.bsdsocket.forget_task(task);
     ctx.dos.parked_procs.remove(&task);
+    ctx.dos.cli_processes.retain(|_, process| *process != task);
+    ctx.dos.record_waits.remove(&task);
     ctx.continuations.drop_owned_by(task);
     crate::ppcrun::end_task(ctx, task);
     for list in mem_lists {
@@ -5004,6 +5006,11 @@ mod tests {
             "the tail hardcodes the TCB address"
         );
         let free_before = attach_create_task_mem_entry(&mut rt, layout.tcb);
+        // As for a process that has a CLI and waits in `LockRecord`.
+        rt.dos_mut().cli_processes.insert(2, layout.tcb);
+        rt.dos_mut()
+            .record_waits
+            .insert(layout.tcb, std::time::Instant::now());
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code, 0);
@@ -5011,6 +5018,8 @@ mod tests {
             !rt.tasks().is_known(layout.tcb),
             "RemTask(other) removed the waiting task"
         );
+        assert!(rt.dos_mut().cli_processes.is_empty());
+        assert!(rt.dos_mut().record_waits.is_empty());
         assert_eq!(
             rt.heap_mut().free_bytes(),
             free_before,

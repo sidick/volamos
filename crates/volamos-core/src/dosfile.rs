@@ -464,13 +464,9 @@ pub(crate) enum HostHandle {
     /// destination when a real console/window isn't available.
     Null,
     /// A file on a volume held on a disk image: the volume's index in
-    /// [`crate::dosdev::DeviceState`], the filesystem service's own handle
-    /// for it, and the Amiga path it was opened by.
-    Device {
-        vol: usize,
-        handle: u32,
-        path: String,
-    },
+    /// [`crate::dosdev::DeviceState`], and the filesystem service's own handle
+    /// for it, which knows its path.
+    Device { vol: usize, handle: u32 },
 }
 
 /// A synchronous `SystemTagList` whose command runs as a process of this
@@ -1191,7 +1187,13 @@ impl DosState {
         amiga_path: String,
         access_mode: i32,
     ) -> Result<HostHandle, i32> {
-        let protection = self.protection_of(&host_path);
+        // A sidecar that is there without its file says nothing about the new one.
+        let new = !host_path.exists();
+        let protection = if new {
+            0
+        } else {
+            self.protection_of(&host_path)
+        };
         // In this order, as FFS (`fixtures/doscalls`).
         if access_mode == MODE_NEWFILE && !vfs.is_read_only(&host_path) && host_path.is_file() {
             if protection & FIBF_WRITE != 0 {
@@ -1201,8 +1203,12 @@ impl DosState {
                 return Err(ERROR_DELETE_PROTECTED);
             }
         }
+        let file = open_host_file_for_mode(vfs, &host_path, access_mode)?;
+        if new && self.sidecars_on(&host_path) {
+            let _ = std::fs::remove_file(crate::dosmeta::sidecar_path(&host_path));
+        }
         Ok(HostHandle::HostFile {
-            file: open_host_file_for_mode(vfs, &host_path, access_mode)?,
+            file,
             protection,
             amiga_path,
             host_path,
@@ -1523,10 +1529,13 @@ impl DosState {
     }
 
     /// One byte of buffered input from the handle at `addr`, `None` at
-    /// EOF: the rest of [`Self::input_buf`] first when `addr` is the
+    /// EOF: what was pushed back, then the rest of [`Self::input_buf`] when `addr` is the
     /// current `Input()`, then the handle itself. Plain `Read` bypasses
     /// the buffer, as it does on AmigaOS, so it uses [`Self::read`].
     pub fn read_buffered_byte(&mut self, addr: u32) -> Result<Option<u8>, i32> {
+        if let Some(byte) = self.ungetc_buf.get_mut(&addr).and_then(Vec::pop) {
+            return Ok(Some(byte));
+        }
         if let Some(byte) = self.buffered_input_byte(addr) {
             return Ok(Some(byte));
         }
@@ -1828,7 +1837,7 @@ impl DosState {
                 host_path,
                 ..
             }) => Ok(self.name_on_volume(amiga_path, host_path)),
-            Some(HostHandle::Device { path, .. }) => Ok(path.clone()),
+            Some(HostHandle::Device { .. }) => Ok(self.dev_fh_path(addr).expect("a device file")),
             Some(HostHandle::Stdin)
             | Some(HostHandle::Stdout)
             | Some(HostHandle::Null)
@@ -3113,6 +3122,8 @@ fn select_input_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
     }
     match ctx.dos.select_input(ctx.heap, ctx.mem, new_addr) {
         Ok(old) => {
+            // What is left of the command line is the old handle's.
+            ctx.dos.input_buf_owner.get_or_insert(old);
             ctx.mem.write_u32(pr_cis, bptr);
             ctx.cpu
                 .set_data_register(DataRegister(0), bptr_from_addr(old))

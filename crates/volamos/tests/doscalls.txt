@@ -272,6 +272,36 @@ links
     ""
   ReadLink(proc->dvp_Port, lock, "none", text, 200): 0, IoErr 205
     ""
+other ways to a file
+  MakeLink("hard", other, LINK_HARD): -1, IoErr 0
+  ExamineFH(held, fib): -1, IoErr 0
+    file
+  Lock("soft", SHARED_LOCK): no, IoErr 202
+  Open("soft", MODE_OLDFILE): no, IoErr 202
+  Open("soft", MODE_NEWFILE): no, IoErr 202
+  Open("hard", MODE_OLDFILE): no, IoErr 202
+  Open("hard", MODE_NEWFILE): no, IoErr 202
+  found: 5, IoErr 77
+  code: 232, IoErr 77
+  Rename("soft", "soft2"): -1, IoErr 0
+  DeleteFile("soft2"): -1, IoErr 0
+  DeleteFile("hard"): -1, IoErr 0
+a renamed current directory
+  Rename("/dir", "/dir9"): -1, IoErr 0
+  Open("inside", MODE_OLDFILE): yes, IoErr 0
+  NameFromLock(other, text, 200) != 0: 1, IoErr 0
+    dir9
+  Rename("/dir9", "/dir"): -1, IoErr 0
+ReadItem
+  ReadItem(text, 200, NULL): 1, IoErr 0
+    "word"
+  UnGetC(held, -1): -1, IoErr 77
+  FGetC(held): 32, IoErr 77
+  FGetC(held): 110, IoErr 77
+  UnGetC(held, 'N'): 78, IoErr 77
+  ReadItem(text, 200, NULL): 1, IoErr 77
+    "Next"
+  FGetC(held): 10, IoErr 77
 texts
   Fault(205, 0, text, 100): 17
     "object not found"
@@ -373,6 +403,7 @@ two processes
   FindCliProc(number) == other: 1, IoErr 77
   LockRecord(mine, 0, 4, REC_EXCLUSIVE, 2): 0, IoErr 242
   LockRecord(mine, 0, 4, REC_EXCLUSIVE, 200): -1, IoErr 0
+  (after.ds_Minute - before.ds_Minute) * 3000 + after.ds_Tick - before.ds_Tick >= 20: 1, IoErr 77
   UnLockRecord(mine, 0, 4) != 0: 1, IoErr 242
   FindCliProc(number): no, IoErr 77
 the end

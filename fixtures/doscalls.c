@@ -408,6 +408,77 @@ static void links(void)
     FreeDeviceProc(proc);
 }
 
+/* A file that is open exclusively, by its other names and in a listing. */
+static void other_ways(void)
+{
+    static struct FileInfoBlock *fib;
+    static struct AnchorPath *anchor;
+    BPTR held, other, old;
+    LONG found = 0, code;
+
+    fib = AllocDosObject(DOS_FIB, NULL);
+    anchor = AllocVec(sizeof *anchor + 200, MEMF_CLEAR);
+    printf("other ways to a file\n");
+    MakeLink("soft", (LONG)"file", LINK_SOFT);
+    other = Lock("file", SHARED_LOCK);
+    NUMBER(MakeLink("hard", other, LINK_HARD));
+    UnLock(other);
+    held = Open("file", MODE_NEWFILE);
+    NUMBER(ExamineFH(held, fib));
+    printf("    %s\n", fib->fib_FileName);
+    if ((other = POINTER(Lock("soft", SHARED_LOCK))))
+        UnLock(other);
+    if ((other = POINTER(Open("soft", MODE_OLDFILE))))
+        Close(other);
+    if ((other = POINTER(Open("soft", MODE_NEWFILE))))
+        Close(other);
+    if ((other = POINTER(Open("hard", MODE_OLDFILE))))
+        Close(other);
+    if ((other = POINTER(Open("hard", MODE_NEWFILE))))
+        Close(other);
+    anchor->ap_Strlen = 200;
+    for (code = MatchFirst("#?", anchor); code == 0; code = MatchNext(anchor))
+        found++;
+    MatchEnd(anchor);
+    NUMBER(found);
+    NUMBER(code);
+    NUMBER(Rename("soft", "soft2"));
+    NUMBER(DeleteFile("soft2"));
+    NUMBER(DeleteFile("hard"));
+    Write(held, "content", 7);
+    Close(held);
+    DeleteFile("hard");
+
+    printf("a renamed current directory\n");
+    old = CurrentDir(other = Lock("dir", SHARED_LOCK));
+    NUMBER(Rename("/dir", "/dir9"));
+    if ((held = POINTER(Open("inside", MODE_OLDFILE))))
+        Close(held);
+    NUMBER(NameFromLock(other, text, 200) != 0);
+    printf("    %s\n", FilePart(text));
+    NUMBER(Rename("/dir9", "/dir"));
+    UnLock(CurrentDir(old));
+
+    printf("ReadItem\n");
+    make("items", "word next\nmore\n");
+    held = Open("items", MODE_OLDFILE);
+    old = SelectInput(held);
+    NUMBER(ReadItem(text, 200, NULL));
+    printf("    \"%s\"\n", text);
+    NUMBER(UnGetC(held, -1));
+    NUMBER(FGetC(held));
+    NUMBER(FGetC(held));
+    NUMBER(UnGetC(held, 'N'));
+    NUMBER(ReadItem(text, 200, NULL));
+    printf("    \"%s\"\n", text);
+    NUMBER(FGetC(held));
+    SelectInput(old);
+    Close(held);
+    DeleteFile("items");
+    FreeVec(anchor);
+    FreeDosObject(DOS_FIB, fib);
+}
+
 static void others(void)
 {
     struct Process *me = (struct Process *)FindTask(NULL);
@@ -482,6 +553,7 @@ static void two_processes(struct Process *me)
 {
     BPTR mine;
     struct Process *other;
+    struct DateStamp before, after;
 
     printf("two processes\n");
     make("record", "content");
@@ -498,6 +570,11 @@ static void two_processes(struct Process *me)
         NUMBER(FindCliProc(number) == other);
         NUMBER(LockRecord(mine, 0, 4, REC_EXCLUSIVE, 2));
         NUMBER(LockRecord(mine, 0, 4, REC_EXCLUSIVE, 200));
+        DateStamp(&before);
+        Delay(25);
+        DateStamp(&after);
+        NUMBER((after.ds_Minute - before.ds_Minute) * 3000
+            + after.ds_Tick - before.ds_Tick >= 20);
         NUMBER(UnLockRecord(mine, 0, 4) != 0);
         Signal(&other->pr_Task, SIGBREAKF_CTRL_F);
         Wait(SIGBREAKF_CTRL_F);
@@ -545,6 +622,7 @@ int main(int argc, char **argv)
     records();
     positions();
     links();
+    other_ways();
     others();
     two_processes(me);
     SetProtection("file", 0);

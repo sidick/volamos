@@ -188,7 +188,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   fail with `ERROR_OBJECT_IN_USE` (202), and so do `DupLock` and `NameFromLock`
   of the lock itself. One with a shared lock on it or open in another mode can't
   be deleted, locked exclusively or opened with `MODE_NEWFILE`. `ChangeMode`
-  changes a lock from one to the other. On a host directory, a program doesn't
+  changes a lock from one to the other. A file is the same one through a link.
+  `Rename` works on what is locked or open in a shared way, and the locks, open
+  files, current directories and assigns there follow it. On a host directory, a program doesn't
   see what the program that started it with `System()` has locked.
 - Protection bits: `DeleteFile` fails with 222 on an object that is protected
   from deletion, `Write` with 223 on a file protected from writing, `Read` with

@@ -86,7 +86,7 @@ impl DosState {
             (
                 Some(HostHandle::HostFile { host_path: a, .. }),
                 Some(HostHandle::HostFile { host_path: b, .. }),
-            ) => a == b,
+            ) => crate::doslock::same_object(a, b),
             _ => self.dev_same_file(a, b),
         }
     }
@@ -130,7 +130,10 @@ fn finish<C: Cpu>(ctx: &mut HandlerContext<'_, C>, done: Result<(), i32>) {
 fn lock_all<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>, wanted: &[RecordLock], ticks: u32) {
     let task = ctx.current_task;
     let end = |ctx: &mut HandlerContext<'_, C>, done| {
-        ctx.dos.record_waits.remove(&task);
+        if ctx.dos.record_waits.remove(&task).is_some() {
+            // Or the task's next `Delay` takes over this one's deadline.
+            ctx.timers.remove_delay(task);
+        }
         finish(ctx, done);
     };
     if let Some(error) = wanted

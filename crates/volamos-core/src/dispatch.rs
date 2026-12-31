@@ -6186,14 +6186,16 @@ impl<C: Cpu + 'static> Runtime<C> {
 
     /// Puts the assigns and `IoErr()` as this program leaves them where its
     /// caller takes them from ([`SharedMounts::assigns`],
-    /// [`SharedMounts::io_err`]).
-    pub fn give_back(&self, mounts: &SharedMounts) {
+    /// [`SharedMounts::io_err`]), and gives up what it still has locked or open
+    /// on the caller's volumes. The program has ended.
+    pub fn give_back(&mut self, mounts: &SharedMounts) {
         mounts.io_err.set(self.dos.io_err());
         if let (Some(shared), Some(vfs)) = (&mounts.assigns, &self.dos.vfs) {
             let mut assigns = vfs.assigns();
             assigns.listed = crate::dosdevlist::listed_paths(&self.mem, &self.dos);
             *shared.borrow_mut() = assigns;
         }
+        self.dos.dev_release_all();
     }
 
     /// Gives this runtime what another has mounted: the same disks, and the
@@ -6232,6 +6234,12 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// guest-visible structures directly.
     pub fn heap_mut(&mut self) -> &mut GuestHeap {
         &mut self.heap
+    }
+
+    /// The state of `dos.library`, for a test.
+    #[cfg(test)]
+    pub(crate) fn dos_mut(&mut self) -> &mut crate::dosfile::DosState {
+        &mut self.dos
     }
 
     /// The guest heap and memory together, for a test that has to allocate

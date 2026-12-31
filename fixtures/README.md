@@ -1806,7 +1806,7 @@ host volumes are not a reference for this, as the values are the filesystem's.
 
 Source: `doscalls.c`. What `dos.library` calls do to a file or directory that
 something else has locked or open and to one that is protected, record locks,
-`UnGetC`, `ReadLink`, `Fault`, CLI numbers and a few others, with `IoErr()` after
+`UnGetC`, `ReadItem`, `ReadLink`, `Fault`, CLI numbers and a few others, with `IoErr()` after
 each call: `doscalls TEST:` works in a new directory on the volume and removes
 it. `crates/volamos/tests/doscalls.txt` is what it printed on a real Kickstart
 3.2 on an FFS partition (A1200 under Copperline).
