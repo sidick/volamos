@@ -1,0 +1,175 @@
+LoadSeg("HTDEV:bin/prog"): loaded: 1, IoErr 0
+  FINDINPUT handle, port set, nolock 'HTDEV:bin/prog'
+  END file1
+LoadSeg("HTDEV:none"): failed: 0, IoErr 205
+  FINDINPUT handle, port set, nolock 'HTDEV:none'
+LoadSeg("HTDEV:bin"): failed: 0, IoErr 212
+  FINDINPUT handle, port set, nolock 'HTDEV:bin'
+LoadSeg("HTDEV:text"): failed: 0, IoErr 212
+  FINDINPUT handle, port set, nolock 'HTDEV:text'
+  END file1
+LoadSeg("HTDEV:empty"): failed: 0, IoErr 0
+  FINDINPUT handle, port set, nolock 'HTDEV:empty'
+  END file1
+LoadSeg("HTDEV:bad"): failed: 0, IoErr 219
+  FINDINPUT handle, port set, nolock 'HTDEV:bad'
+  END file1
+LoadSeg("HTDEV:link"): loaded: 1, IoErr 0
+  FINDINPUT handle, port set, nolock 'HTDEV:link'
+  READ_LINK nolock 'HTDEV:link' - 256
+  FINDINPUT handle, port set, nolock 'HTDEV:bin/prog'
+  END file1
+LoadSeg("HTVOL:bin/prog"): failed: 0, IoErr 0
+  FINDINPUT handle, port set, nolock 'HTVOL:bin/prog'
+  END file1
+LoadSeg("prog"): loaded: 1, IoErr 0
+  FINDINPUT handle, port set, lock1 'prog'
+  END file1
+RunCommand
+  argument 'one'
+  current directory HtVol:bin
+  home directory elsewhere
+  PROGDIR:prog none
+  Lock("") HtVol:bin
+  name 'TEST:runcalls'
+  -> 5
+System "HTDEV:bin/prog child one "two three""
+  argument 'one'
+  argument 'two three'
+  current directory HtVol:bin
+  home directory HtVol:bin
+  PROGDIR:prog HtVol:bin/prog
+  Lock("") HtVol:bin
+  name 'HTDEV:bin/prog'
+  -> 5
+System "prog child"
+  current directory HtVol:bin
+  home directory HtVol:bin
+  PROGDIR:prog HtVol:bin/prog
+  Lock("") HtVol:bin
+  name 'prog'
+  -> 5
+System "/bin/prog child"
+  current directory HtVol:work
+  home directory HtVol:bin
+  PROGDIR:prog HtVol:bin/prog
+  Lock("") HtVol:work
+  name '/bin/prog'
+  -> 5
+System "prog child"
+prog: Unknown command
+prog failed returncode 10
+  -> 10, IoErr 205
+System "HTDEV:link child"
+  current directory HtVol:work
+  home directory HtVol:bin
+  PROGDIR:prog HtVol:bin/prog
+  Lock("") HtVol:work
+  name 'HTDEV:link'
+  -> 5
+System "HTDEV:none child"
+HTDEV:none: Unknown command
+HTDEV:none failed returncode 10
+  -> 10, IoErr 205
+System "HTDEV:text"
+HTDEV:text: file is not executable
+HTDEV:text failed returncode 10
+  -> 10, IoErr 121
+System "HTDEV:bin"
+  -> 0
+System "HTDEV:bin/prog child read <HTDEV:text"
+  argument 'read'
+  current directory HtVol:work
+  home directory HtVol:bin
+  PROGDIR:prog HtVol:bin/prog
+  Lock("") HtVol:work
+  name 'HTDEV:bin/prog'
+  read 'child read 
+'
+  read 'some words
+'
+  -> 5
+System "HTDEV:bin/prog >out child"
+  -> 5
+the file 'out' has:
+|  current directory HtVol:work
+|  home directory HtVol:bin
+|  PROGDIR:prog HtVol:bin/prog
+|  Lock("") HtVol:work
+|  name 'HTDEV:bin/prog'
+System "HTDEV:bin/prog >>HTDEV:work/out child more"
+  -> 5
+the file 'out' has:
+|  current directory HtVol:work
+|  home directory HtVol:bin
+|  PROGDIR:prog HtVol:bin/prog
+|  Lock("") HtVol:work
+|  name 'HTDEV:bin/prog'
+|  argument 'more'
+|  current directory HtVol:work
+|  home directory HtVol:bin
+|  PROGDIR:prog HtVol:bin/prog
+|  Lock("") HtVol:work
+|  name 'HTDEV:bin/prog'
+System "HTDEV:bin/prog >HTDEV:none/out child"
+HTDEV:bin/prog: unable to open redirection file
+HTDEV:bin/prog failed returncode 10
+  -> 10, IoErr 0
+System "HTDEV:bin/prog child tagged"
+  -> 5
+the file 'tagged' has:
+|  argument 'tagged'
+|  current directory HtVol:work
+|  home directory HtVol:bin
+|  PROGDIR:prog HtVol:bin/prog
+|  Lock("") HtVol:work
+|  name 'HTDEV:bin/prog'
+System of a program elsewhere
+  current directory HtVol:work
+  home directory elsewhere
+  PROGDIR:prog none
+  Lock("") HtVol:work
+  name 'TEST:runcalls'
+  -> 5
+  -> 5
+the file 'elsewhere' has:
+|  current directory HtVol:work
+|  home directory elsewhere
+|  PROGDIR:prog none
+|  Lock("") HtVol:work
+|  name 'TEST:runcalls'
+System "prog child path"
+  argument 'path'
+  current directory HtVol:work
+  home directory HtVol:bin
+  PROGDIR:prog HtVol:bin/prog
+  Lock("") HtVol:work
+  name 'prog'
+  -> 5
+Execute
+  current directory HtVol:work
+  home directory HtVol:bin
+  PROGDIR:prog HtVol:bin/prog
+  Lock("") HtVol:work
+  name 'HTDEV:bin/prog'
+  -> -1
+asynchronous
+  -> 0
+the file 'later' has:
+|  argument 'later'
+|  current directory HtVol:work
+|  home directory HtVol:bin
+|  PROGDIR:prog HtVol:bin/prog
+|  Lock("") HtVol:work
+|  name 'HTDEV:bin/prog'
+OpenLibrary("HTDEV:bin/noauto.library"): opened
+  'noauto.library', the second time the same, open count 2
+OpenLibrary("HTDEV:bin/none.library"): failed
+OpenLibrary("HTDEV:text"): failed
+OpenLibrary("noauto.library"): failed
+OpenLibrary("noauto.library"): opened
+  'noauto.library', the second time the same, open count 2
+OpenLibrary("HTLIBS:noauto.library"): opened
+  'noauto.library', the second time the same, open count 2
+left: 0 locks, 0 files
+done

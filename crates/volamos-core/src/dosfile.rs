@@ -627,6 +627,10 @@ pub struct DosState {
     /// code splits that into argv in place (vbcc's writes a NUL over the
     /// `'\n'`), which real `ReadArgs` never sees.
     pub(crate) input_buf: Vec<u8>,
+    /// The handle `input_buf` is the buffer of in a process a program started:
+    /// the one it was given as its input, by address. `None` in the main
+    /// program, where it is that of the current `Input()`.
+    pub(crate) input_buf_owner: Option<u32>,
     /// How much of `input_buf` has been read.
     pub(crate) input_pos: usize,
     /// Live `ReadArgs` results, keyed by the `struct RDArgs*` anchor
@@ -816,6 +820,7 @@ impl DosState {
             overlay_root_tables: HashMap::new(),
             system_runner: None,
             input_buf: Vec::new(),
+            input_buf_owner: None,
             input_pos: 0,
             rdargs: HashMap::new(),
             local_vars: HashMap::new(),
@@ -1441,6 +1446,9 @@ impl DosState {
     /// Whether `addr` is the current `Input()` handle (the one
     /// [`Self::input_buf`] belongs to).
     pub(crate) fn current_input_is(&self, addr: u32) -> bool {
+        if let Some(owner) = self.input_buf_owner {
+            return owner == addr;
+        }
         // A `*` that `SelectInput` got may stand for the `Output()` handle,
         // which `addr` is by now.
         let current = match self.current_input {

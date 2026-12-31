@@ -37,11 +37,11 @@
 //!
 //! - The buffered calls (`FGetC`, `FRead`, `FGets`) read a byte at a time, a
 //!   packet each: slow, with the same bytes in the end.
-//! - Calls that are not here (`LoadSeg`, `LockRecord` and others) or in
-//!   [`crate::dosanchorpkt`] and [`crate::dosexallpkt`] know nothing of
-//!   handlers, and fail. While the current
-//!   directory is a handler's, [`HANDLER_CWD`] sees to it that a relative name
-//!   given to one of them is not looked up in the directory before.
+//! - Calls that are not here (`LockRecord` and others) or in
+//!   [`crate::dosanchorpkt`], [`crate::dosexallpkt`] and [`crate::dosprogpkt`]
+//!   know nothing of handlers, and fail. While the current directory is a
+//!   handler's, [`HANDLER_CWD`] sees to it that a relative name given to one of
+//!   them is not looked up in the directory before.
 
 use crate::cpu::{Cpu, DataRegister};
 use crate::dispatch::{DispatchError, HandlerContext};
@@ -100,7 +100,7 @@ const FILE_LOCK_SIZE: u32 = 20;
 
 /// `struct FileHandle`.
 const FH_TYPE: u32 = 8;
-const FH_ARG1: u32 = 36;
+pub(crate) const FH_ARG1: u32 = 36;
 const FILE_HANDLE_SIZE: u32 = 44;
 
 /// `fib_FileName` and `fib_Comment`, with their sizes.
@@ -859,12 +859,20 @@ pub(crate) fn inherited_dir<C: Cpu>(
 
 /// `pr_CurrentDir`, 0 for a task that is no process.
 pub(crate) fn current_dir_lock<C: Cpu>(ctx: &HandlerContext<'_, C>) -> u32 {
+    process_field(ctx, crate::exectask::PR_CURRENT_DIR_OFFSET)
+}
+
+/// `pr_HomeDir`, 0 for a task that is no process.
+pub(crate) fn home_dir_lock<C: Cpu>(ctx: &HandlerContext<'_, C>) -> u32 {
+    process_field(ctx, crate::exectask::PR_HOMEDIR_OFFSET)
+}
+
+fn process_field<C: Cpu>(ctx: &HandlerContext<'_, C>, offset: u32) -> u32 {
     let task = ctx.current_task;
     if ctx.mem.read_u8(task + crate::execlist::LN_TYPE) != crate::exectask::NT_PROCESS {
         return 0;
     }
-    ctx.mem
-        .read_u32(task + crate::exectask::PR_CURRENT_DIR_OFFSET)
+    ctx.mem.read_u32(task + offset)
 }
 
 /// `CurrentDir(lock)` onto a handler's directory. No packet is sent.
@@ -1004,39 +1012,8 @@ pub(crate) fn open<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
         _ => MODE_OLDFILE as u32,
     };
     let handled = call(ctx, 0, |ctx| {
-        // Found first, so that there is no handle to free if it is not a
-        // handler's.
-        let target = find(ctx, "Open", &name)?;
-        let (handle, _) = step(ctx, |ctx| match new_handle(ctx, target.port) {
-            Some(handle) => Ok(Done::Pair(handle, 0)),
-            None => Err(Stop::Dos(crate::dosfile::ERROR_NO_FREE_STORE)),
-        })?
-        .pair();
-        let opened = following(ctx, "Open", &name, Some(target), |ctx, target, path| {
-            once(ctx, |ctx| {
-                ctx.mem.write_u32(handle + FH_TYPE, target.port);
-                (0, 0)
-            })?;
-            let args = [bptr_from_addr(handle), target.lock, 0, 0, 0, 0, 0];
-            packet(ctx, "Open", target.port, action, args, &[(2, path)])
-        });
-        match opened {
-            Err(Stop::Parked) => Err(Stop::Parked),
-            Ok((res1, res2)) if res1 != 0 => {
-                ctx.dos.handlers.files.insert(handle);
-                Ok((bptr_from_addr(handle), Some(res2 as i32)))
-            }
-            failed => {
-                let _ = ctx.heap.free(handle);
-                match failed? {
-                    // Only here: the others leave the handler's error.
-                    (_, code) if code as i32 == ERROR_IS_SOFT_LINK => {
-                        Err(Stop::Dos(ERROR_TOO_MANY_LEVELS))
-                    }
-                    (_, code) => Err(Stop::Dos(code as i32)),
-                }
-            }
-        }
+        let file = open_file(ctx, "Open", &name, None, action)?;
+        Ok((bptr_from_addr(file.handle), Some(file.error)))
     })?;
     if handled && !under_way(ctx) {
         let name = String::from_utf8_lossy(&name);
@@ -1048,6 +1025,77 @@ pub(crate) fn open<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
         });
     }
     Ok(handled)
+}
+
+/// A file [`open_file`] opened.
+pub(crate) struct OpenedFile {
+    /// The address of its `FileHandle`.
+    pub handle: u32,
+    /// `dp_Res2` of the packet that opened it.
+    pub error: i32,
+    /// Where it is, with any soft links followed.
+    pub target: Target,
+    pub path: Vec<u8>,
+}
+
+/// Opens a file of a handler as part of a longer call; `target` is where `name`
+/// is, or `None` to look for it. `action` is one of the three packets that do.
+pub(crate) fn open_file<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    name: &[u8],
+    target: Option<Target>,
+    action: u32,
+) -> Flow<OpenedFile> {
+    // Found first, so that there is no handle to free if it is not a handler's.
+    let target = match target {
+        Some(target) => target,
+        None => find(ctx, what, name)?,
+    };
+    let (handle, _) = step(ctx, |ctx| match new_handle(ctx, target.port) {
+        Some(handle) => Ok(Done::Pair(handle, 0)),
+        None => Err(Stop::Dos(crate::dosfile::ERROR_NO_FREE_STORE)),
+    })?
+    .pair();
+    let mut place = (target, name.to_vec());
+    let opened = following(ctx, what, name, Some(target), |ctx, target, path| {
+        place = (target, path.to_vec());
+        once(ctx, |ctx| {
+            ctx.mem.write_u32(handle + FH_TYPE, target.port);
+            (0, 0)
+        })?;
+        let args = [bptr_from_addr(handle), target.lock, 0, 0, 0, 0, 0];
+        packet(ctx, what, target.port, action, args, &[(2, path)])
+    });
+    let (target, path) = place;
+    match opened {
+        Err(Stop::Parked) => Err(Stop::Parked),
+        Ok((res1, res2)) if res1 != 0 => {
+            once(ctx, |ctx| {
+                ctx.dos.handlers.files.insert(handle);
+                (0, 0)
+            })?;
+            Ok(OpenedFile {
+                handle,
+                error: res2 as i32,
+                target,
+                path,
+            })
+        }
+        failed => {
+            once(ctx, |ctx| {
+                let _ = ctx.heap.free(handle);
+                (0, 0)
+            })?;
+            match failed? {
+                // Only here: the others leave the handler's error.
+                (_, code) if code as i32 == ERROR_IS_SOFT_LINK => {
+                    Err(Stop::Dos(ERROR_TOO_MANY_LEVELS))
+                }
+                (_, code) => Err(Stop::Dos(code as i32)),
+            }
+        }
+    }
 }
 
 /// `OpenFromLock(lock)`. The lock is the handler's to free once it worked.
@@ -1152,7 +1200,15 @@ pub(crate) fn close_later<C: Cpu>(ctx: &mut HandlerContext<'_, C>, addr: u32) ->
     true
 }
 
-fn forget_handle<C: Cpu>(ctx: &mut HandlerContext<'_, C>, addr: u32) {
+/// Has the handlers close the files that `UnLoadSeg` left to them (see
+/// [`crate::doshandler::Handlers::to_close`]).
+pub(crate) fn close_left<C: Cpu>(ctx: &mut HandlerContext<'_, C>) {
+    for addr in std::mem::take(&mut ctx.dos.handlers.to_close) {
+        close_later(ctx, addr);
+    }
+}
+
+pub(crate) fn forget_handle<C: Cpu>(ctx: &mut HandlerContext<'_, C>, addr: u32) {
     ctx.dos.ungetc_buf.remove(&addr);
     ctx.dos.last_getc.remove(&addr);
     if ctx.dos.handlers.files.remove(&addr) {

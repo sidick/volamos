@@ -183,6 +183,11 @@
 //! directly rather than threading the parent run's `out` sink through
 //! (see the next section for why).
 //!
+//! With a device of a handler process on the device list a command is not
+//! run that way but as a process of the calling runtime, which waits for it: the
+//! handler can't be reached from another address space. See
+//! [`crate::dosprogpkt`] for that.
+//!
 //! In a library-only context (no CLI, e.g. `volamos-core`'s own unit
 //! tests) no runner is ever installed, so `System`/`Execute` always take
 //! the "couldn't run" path below -- this is a deliberate, documented
@@ -294,14 +299,16 @@ use std::path::PathBuf;
 
 use crate::cpu::{AddressRegister, Cpu, DataRegister};
 use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
-use crate::dosfile::ERROR_OBJECT_NOT_FOUND;
 #[cfg(test)]
 use crate::dosfile::OFFSET_BEGINNING;
 use crate::dosfile::{
     DosState, ERROR_FILE_NOT_OBJECT, ERROR_INVALID_COMPONENT_NAME, ERROR_NO_FREE_STORE,
     MODE_OLDFILE, OFFSET_CURRENT, map_io_error, map_vfs_error,
 };
+use crate::dosfile::{ERROR_OBJECT_NOT_FOUND, ERROR_OBJECT_WRONG_TYPE};
 use crate::dospattern::ERROR_LINE_TOO_LONG;
+use crate::dosprogpkt::open_stream;
+use crate::dossteps::{Done, Flow, Stop, caught, step};
 use crate::exectask::{PR_ARGUMENTS_OFFSET, PR_RETURNADDR_OFFSET, TC_SPLOWER, TC_SPUPPER};
 use crate::guestmem::{
     GuestHeap, GuestHeapError, MIN_STACK_SIZE, addr_from_bptr, bptr_from_addr, guest_name,
@@ -685,7 +692,7 @@ fn build_overlay_root_seglist(
     // per hunk must fit a u32 (a plain `as u32 * 4` wrapped to a tiny
     // allocation while the loop below still walked every hunk).
     let total_hunks = overlay.total_hunks;
-    let Ok(segments_bytes) = u32::try_from(total_hunks as u64 * 4) else {
+    let Ok(segments_bytes) = u32::try_from((total_hunks as u64 + 1) * 4) else {
         return Err(OverlayRootError::Heap);
     };
     let seglist = build_seglist(file, heap, mem)?;
@@ -714,8 +721,10 @@ fn build_overlay_root_seglist(
     }
 
     // oh_Segments: one BPTR slot per hunk in the whole tree, zeroed for
-    // not-yet-loaded overlay-node hunks, filled in for the root's own.
-    let segments_addr = match heap.alloc(&mut *mem, segments_bytes.max(4)) {
+    // not-yet-loaded overlay-node hunks, filled in for the root's own. A zero
+    // ends it (AmigaDOS Manual, "Unloading Overlay Nodes"): `SLink`'s overlay
+    // manager frees the segments of a node up to there.
+    let segments_addr = match heap.alloc(&mut *mem, segments_bytes) {
         Ok(a) => a,
         Err(e) => {
             let _ = heap.free(ovtab_addr);
@@ -731,7 +740,7 @@ fn build_overlay_root_seglist(
         mem.write_u32(segments_addr.wrapping_add(i as u32 * 4), seg_bptr);
         payload_addrs[i] = Some(root_payload_addrs[i]);
     }
-    for i in seglist.alloc_addrs.len()..overlay.total_hunks {
+    for i in seglist.alloc_addrs.len()..=overlay.total_hunks {
         mem.write_u32(segments_addr.wrapping_add(i as u32 * 4), 0);
     }
 
@@ -770,6 +779,18 @@ fn build_overlay_root_seglist(
 /// that name, or a directory -- as opposed to a real failure.
 fn is_missing(code: i32) -> bool {
     code == ERROR_OBJECT_NOT_FOUND || code == crate::dosfile::ERROR_OBJECT_WRONG_TYPE
+}
+
+/// Where to look for a command.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Look {
+    Everywhere,
+    /// In the current directory.
+    Here,
+    /// In the directory of this lock, a BPTR.
+    In(u32),
+    /// In `C:`.
+    InC,
 }
 
 /// The program a `System()`/`Execute()` runs: a file on the host, or one read
@@ -893,73 +914,86 @@ impl DosState {
     /// seglist's `BPTR` on success, or an `IoErr()` code on failure:
     /// [`crate::dosfile::ERROR_OBJECT_NOT_FOUND`] (no `Vfs`, or the path
     /// doesn't resolve), a mapped host I/O error, or
-    /// [`crate::dosfile::ERROR_FILE_NOT_OBJECT`] if the file exists but
-    /// doesn't parse as a hunk executable.
+    /// [`crate::dosfile::ERROR_OBJECT_WRONG_TYPE`] if the file does not begin
+    /// with a `HUNK_HEADER` (measured on Kickstart 3.1 and 3.2 with
+    /// `fixtures/runcalls`), or [`crate::dosfile::ERROR_FILE_NOT_OBJECT`] if it
+    /// does and doesn't parse as a hunk executable.
     pub fn load_seg(
         &mut self,
         heap: &mut GuestHeap,
         mem: &mut dyn AddressSpace,
         name: &str,
     ) -> Result<u32, i32> {
-        if let Some(read) = self.dev_read_file(name) {
-            // A program on a volume held in a disk image (issue #461).
-            let bytes = read?;
-            let hunk_file = loader::parse(&bytes).map_err(|_| ERROR_FILE_NOT_OBJECT)?;
-            if let Some(overlay) = &hunk_file.overlay {
-                // The manager `Seek`s and reads a `FileHandle` for the
-                // file, so open one (a device file handle) and keep the
-                // bytes for the nodes it asks for.
-                let file_handle_bptr = self.open(heap, mem, name, MODE_OLDFILE)?;
-                let (seglist, state) = build_overlay_root_seglist(
-                    &hunk_file,
-                    overlay,
-                    file_handle_bptr,
-                    OverlaySource::Image(std::rc::Rc::new(bytes)),
-                    heap,
-                    mem,
-                )
-                .map_err(|e| {
-                    // The root is not coming; don't leave its file open.
-                    self.close(heap, addr_from_bptr(file_handle_bptr));
-                    e.dos_error()
-                })?;
-                let segments_bptr = bptr_from_addr(state.segments_array_addr);
-                self.overlay_roots.insert(segments_bptr, state);
-                self.overlay_root_tables
-                    .insert(seglist.first_bptr, segments_bptr);
-                self.seglists
-                    .insert(seglist.first_bptr, seglist.alloc_addrs);
-                return Ok(seglist.first_bptr);
-            }
-            let seglist = build_seglist(&hunk_file, heap, mem).map_err(|_| ERROR_NO_FREE_STORE)?;
-            self.note_image(name, hunk_file, &seglist);
-            self.seglists
-                .insert(seglist.first_bptr, seglist.alloc_addrs);
-            return Ok(seglist.first_bptr);
+        let (bytes, source) = if let Some(read) = self.dev_read_file(name) {
+            // A program on a volume held in a disk image (issue #461): there
+            // is no host file to read an overlay from again.
+            (read?, None)
+        } else {
+            let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
+            let host_path = vfs
+                .resolve(name, ResolveMode::MustExist)
+                .map_err(|e| map_vfs_error(&e))?;
+            let bytes = std::fs::read(&host_path).map_err(|e| map_io_error(&e))?;
+            (bytes, Some(host_path))
+        };
+        if !loader::is_hunk_file(&bytes) {
+            return Err(ERROR_OBJECT_WRONG_TYPE);
         }
-        let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
-        let host_path = vfs
-            .resolve(name, ResolveMode::MustExist)
-            .map_err(|e| map_vfs_error(&e))?;
-        let bytes = std::fs::read(&host_path).map_err(|e| map_io_error(&e))?;
         let hunk_file = loader::parse(&bytes).map_err(|_| ERROR_FILE_NOT_OBJECT)?;
+        let source = match source {
+            Some(host_path) => OverlaySource::Host(host_path),
+            None => OverlaySource::Image(std::rc::Rc::new(bytes)),
+        };
+        self.place_image(heap, mem, name, hunk_file, source, |dos, heap, mem| {
+            dos.open(heap, mem, name, MODE_OLDFILE)
+        })
+    }
 
+    /// [`Self::load_seg`] of a file that has been read from a handler's volume
+    /// ([`crate::dosprogpkt`]) and is open as `file`, a BPTR: the seglist, and
+    /// whether the file stays open with it, as an overlaid program's does.
+    pub(crate) fn load_seg_from_bytes(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+        name: &str,
+        bytes: Vec<u8>,
+        file: u32,
+    ) -> Result<(u32, bool), i32> {
+        let hunk_file = loader::parse(&bytes).map_err(|_| ERROR_FILE_NOT_OBJECT)?;
+        let overlaid = hunk_file.overlay.is_some();
+        let source = OverlaySource::Image(std::rc::Rc::new(bytes));
+        self.place_image(heap, mem, name, hunk_file, source, |_, _, _| Ok(file))
+            .map(|seglist| (seglist, overlaid))
+    }
+
+    /// Makes the seglist of a parsed executable and keeps account of it. An
+    /// overlaid one needs a real, `Seek`/`Read`-able guest `FileHandle`, which
+    /// its manager's own `Seek()` calls go to (not just the bytes; see the module
+    /// docs): `open` gives it, and `source` is what its nodes are read from.
+    fn place_image(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+        name: &str,
+        hunk_file: HunkFile,
+        source: OverlaySource,
+        open: impl FnOnce(&mut Self, &mut GuestHeap, &mut dyn AddressSpace) -> Result<u32, i32>,
+    ) -> Result<u32, i32> {
         if let Some(overlay) = &hunk_file.overlay {
-            // Overlay root: needs a real, Seek/Read-able guest FileHandle
-            // the manager's own Seek() calls will resolve through later
-            // (not just the raw bytes we already have) -- see the module
-            // docs.
-            let file_handle_bptr = self.open(heap, mem, name, MODE_OLDFILE)?;
+            let file_handle_bptr = open(self, heap, mem)?;
             let (seglist, state) = build_overlay_root_seglist(
                 &hunk_file,
                 overlay,
                 file_handle_bptr,
-                OverlaySource::Host(host_path),
+                source,
                 heap,
                 mem,
             )
             .map_err(|e| {
-                // The root is not coming; don't leave its file open.
+                // The root is not coming; don't leave its file open. (A
+                // handler's is no handle of this table, and is closed by who
+                // opened it.)
                 self.close(heap, addr_from_bptr(file_handle_bptr));
                 e.dos_error()
             })?;
@@ -971,12 +1005,44 @@ impl DosState {
                 .insert(seglist.first_bptr, seglist.alloc_addrs);
             return Ok(seglist.first_bptr);
         }
-
         let seglist = build_seglist(&hunk_file, heap, mem).map_err(|_| ERROR_NO_FREE_STORE)?;
         self.note_image(name, hunk_file, &seglist);
         self.seglists
             .insert(seglist.first_bptr, seglist.alloc_addrs);
         Ok(seglist.first_bptr)
+    }
+
+    /// Loads the program of a command, and locks the directory it is in, which
+    /// is the home directory of its process: the seglist and the lock, 0 if the
+    /// directory is on none of the volumes.
+    pub(crate) fn load_command(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+        source: &ProgramSource,
+    ) -> Result<(u32, u32), i32> {
+        let (seglist, dir) = match source {
+            ProgramSource::Host(path) => {
+                let dir = path.parent().and_then(|dir| {
+                    let vfs = self.vfs.as_ref()?;
+                    vfs.amiga_path_for_host_dir(dir)
+                });
+                (self.load_seg_from_host_path(heap, mem, path)?, dir)
+            }
+            ProgramSource::Device { name, .. } => {
+                let seglist = self.load_seg(heap, mem, name).map_err(|code| match code {
+                    // The Shell's word for it: "file is not executable".
+                    ERROR_OBJECT_WRONG_TYPE => ERROR_FILE_NOT_OBJECT,
+                    code => code,
+                })?;
+                (seglist, source.device_dir())
+            }
+        };
+        let home = dir.and_then(|dir| {
+            let shared = crate::doslock::SHARED_LOCK;
+            self.lock(heap, mem, &dir, shared).ok()
+        });
+        Ok((seglist, home.unwrap_or(0)))
     }
 
     /// Records a loaded image for [`Self::locate_image_pc`].
@@ -1048,7 +1114,9 @@ impl DosState {
     /// [`crate::dosfile::DosState::open_host_file_direct`]'s doc, and
     /// the module docs' "Overlay executables" section for why an overlay
     /// root specifically needs a real guest `FileHandle` at all). Same
-    /// error/return contract as [`Self::load_seg`].
+    /// error/return contract as [`Self::load_seg`], but
+    /// [`crate::dosfile::ERROR_FILE_NOT_OBJECT`] for any file that is no
+    /// executable, as the Shell says of a command.
     pub fn load_seg_from_host_path(
         &mut self,
         heap: &mut GuestHeap,
@@ -1057,36 +1125,11 @@ impl DosState {
     ) -> Result<u32, i32> {
         let bytes = std::fs::read(host_path).map_err(|e| map_io_error(&e))?;
         let hunk_file = loader::parse(&bytes).map_err(|_| ERROR_FILE_NOT_OBJECT)?;
-
-        if let Some(overlay) = &hunk_file.overlay {
-            let file_handle_bptr = self.open_host_file_direct(heap, mem, host_path)?;
-            let (seglist, state) = build_overlay_root_seglist(
-                &hunk_file,
-                overlay,
-                file_handle_bptr,
-                OverlaySource::Host(host_path.to_path_buf()),
-                heap,
-                mem,
-            )
-            .map_err(|e| {
-                // The root is not coming; don't leave its file open.
-                self.close(heap, addr_from_bptr(file_handle_bptr));
-                e.dos_error()
-            })?;
-            let segments_bptr = bptr_from_addr(state.segments_array_addr);
-            self.overlay_roots.insert(segments_bptr, state);
-            self.overlay_root_tables
-                .insert(seglist.first_bptr, segments_bptr);
-            self.seglists
-                .insert(seglist.first_bptr, seglist.alloc_addrs);
-            return Ok(seglist.first_bptr);
-        }
-
-        let seglist = build_seglist(&hunk_file, heap, mem).map_err(|_| ERROR_NO_FREE_STORE)?;
-        self.note_image(&host_path.to_string_lossy(), hunk_file, &seglist);
-        self.seglists
-            .insert(seglist.first_bptr, seglist.alloc_addrs);
-        Ok(seglist.first_bptr)
+        let name = host_path.to_string_lossy();
+        let source = OverlaySource::Host(host_path.to_path_buf());
+        self.place_image(heap, mem, &name, hunk_file, source, |dos, heap, mem| {
+            dos.open_host_file_direct(heap, mem, host_path)
+        })
     }
 
     /// `LoadSeg(NULL, table, fh)` -- the overlay-continuation form a
@@ -1115,17 +1158,30 @@ impl DosState {
         table_bptr: u32,
         fh_bptr: u32,
     ) -> Result<u32, i32> {
+        // A zero-delta OFFSET_CURRENT Seek reports (without moving) the
+        // position the manager itself just Seek()ed fh to.
+        let position = self
+            .overlay_roots
+            .contains_key(&table_bptr)
+            .then(|| self.seek(addr_from_bptr(fh_bptr), 0, OFFSET_CURRENT))
+            .ok_or(ERROR_OBJECT_NOT_FOUND)??;
+        self.load_overlay_node_at(heap, mem, table_bptr, position as u32)
+    }
+
+    /// [`Self::load_overlay_node`] with the manager's file at `position`.
+    fn load_overlay_node_at(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+        table_bptr: u32,
+        position: u32,
+    ) -> Result<u32, i32> {
         let state = self
             .overlay_roots
             .get(&table_bptr)
             .ok_or(ERROR_OBJECT_NOT_FOUND)?;
         let source = state.source.clone();
         let root_hunks = state.root_hunks;
-
-        let fh_addr = addr_from_bptr(fh_bptr);
-        // A zero-delta OFFSET_CURRENT Seek reports (without moving) the
-        // position the manager itself just Seek()ed fh to.
-        let position = self.seek(fh_addr, 0, OFFSET_CURRENT)?;
 
         let host_bytes;
         let bytes: &[u8] = match &source {
@@ -1361,7 +1417,12 @@ impl DosState {
             if let Some(state) = self.overlay_roots.remove(&table_bptr) {
                 free(heap, state.segments_array_addr, "the oh_Segments array");
                 free(heap, state.ovtab_addr, "the oh_OVTab copy");
-                self.close(heap, addr_from_bptr(state.file_handle_bptr));
+                let file = addr_from_bptr(state.file_handle_bptr);
+                if self.handlers.files.contains(&file) {
+                    self.handlers.to_close.push(file);
+                } else {
+                    self.close(heap, file);
+                }
             }
         }
         for addr in addrs {
@@ -1379,7 +1440,14 @@ impl DosState {
     /// `Path` command edits and `PATH=` in a config file starts), then in
     /// C:. SAS/C, for one, runs its linker as
     /// "slink WITH ...".
-    fn resolve_command(&mut self, program: &str) -> Result<ProgramSource, i32> {
+    ///
+    /// `look` narrows that to one of those places, for a search that has places
+    /// on handlers' volumes among them ([`crate::dosprogpkt::command`]).
+    pub(crate) fn resolve_command(
+        &mut self,
+        program: &str,
+        look: Look,
+    ) -> Result<ProgramSource, i32> {
         // A name with a volume in it is where it says.
         if program.contains(':') {
             if let Some(found) = self.read_device_command(program) {
@@ -1397,10 +1465,12 @@ impl DosState {
         // The current directory: on a volume held in a disk image (issue
         // #461), or the host's. A directory by that name is not a command.
         let mut host_error = None;
-        match self.read_device_command(program) {
+        let here = matches!(look, Look::Everywhere | Look::Here);
+        match here.then(|| self.read_device_command(program)).flatten() {
             Some(Ok(source)) => return Ok(source),
             Some(Err(code)) if !is_missing(code) => return Err(code),
             Some(Err(_)) => {}
+            None if !here => {}
             None => {
                 if let Some(vfs) = self.vfs.as_ref() {
                     match vfs.resolve(program, ResolveMode::MustExist) {
@@ -1415,12 +1485,23 @@ impl DosState {
         // An entry that can't be read is skipped, as a shell does. A name
         // with a `/` in it is a path from the current directory, not a
         // command to look for in the directories.
+        let dirs = match look {
+            Look::Everywhere => self.command_dirs.clone(),
+            Look::In(lock) => self
+                .name_from_lock(addr_from_bptr(lock))
+                .into_iter()
+                .collect(),
+            Look::Here | Look::InC => Vec::new(),
+        };
         if !program.contains('/') {
-            for dir in self.command_dirs.clone() {
+            for dir in dirs {
                 if let Ok(Some(source)) = self.find_in_dir(&dir, program) {
                     return Ok(source);
                 }
             }
+        }
+        if matches!(look, Look::Here | Look::In(_)) {
+            return Err(host_error.unwrap_or(ERROR_OBJECT_NOT_FOUND));
         }
         // C: -- a multi-assign with a directory on a volume held in a disk
         // image among its others has each tried in turn, as the host's are.
@@ -1596,7 +1677,7 @@ impl DosState {
         names: &HashMap<String, Vec<u8>>,
     ) -> Result<i32, i32> {
         let (program, args) = split_command_line(command_line)?;
-        let program_source = self.resolve_command(&program)?;
+        let program_source = self.resolve_command(&program, Look::Everywhere)?;
 
         let device_cwd = self.dev_cwd();
         let runner = self.system_runner.as_mut().ok_or(ERROR_OBJECT_NOT_FOUND)?;
@@ -1696,10 +1777,33 @@ fn loadseg_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
     let result = if name_ptr == 0 {
         let table_bptr = ctx.cpu.data_register(DataRegister(2));
         let fh_bptr = ctx.cpu.data_register(DataRegister(3));
-        ctx.dos
-            .load_overlay_node(ctx.heap, ctx.mem, table_bptr, fh_bptr)
+        let position = match crate::dossteps::run(ctx, |ctx| {
+            crate::dosprogpkt::overlay_position(ctx, fh_bptr)
+        }) {
+            Ok(position) => Ok(Some(position)),
+            Err(Stop::Host | Stop::Elsewhere(_)) => Ok(None),
+            Err(Stop::Parked) => return Ok(()),
+            Err(Stop::Dos(code)) => Err(code),
+            Err(Stop::Fatal(error)) => return Err(error),
+        };
+        position.and_then(|position| match position {
+            Some(position) => ctx
+                .dos
+                .load_overlay_node_at(ctx.heap, ctx.mem, table_bptr, position),
+            None => ctx
+                .dos
+                .load_overlay_node(ctx.heap, ctx.mem, table_bptr, fh_bptr),
+        })
     } else {
-        let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
+        let name = read_c_string(ctx.mem, name_ptr);
+        if crate::dossteps::call(ctx, 0, |ctx| {
+            Ok((crate::dosprogpkt::load_seg(ctx, &name)?, Some(0)))
+        })? {
+            return Ok(());
+        }
+        // Not the same as above if there was a soft link.
+        let name_ptr = ctx.cpu.data_register(DataRegister(1));
+        let name = guest_name(&read_c_string(ctx.mem, name_ptr));
         ctx.dos.load_seg(ctx.heap, ctx.mem, &name)
     };
     match result {
@@ -1721,6 +1825,7 @@ fn unloadseg_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     let bptr = ctx.cpu.data_register(DataRegister(1));
     match ctx.dos.unload_seg(ctx.heap, ctx.mem, bptr) {
         Ok(()) => {
+            crate::dosfilepkt::close_left(ctx);
             ctx.cpu.set_data_register(DataRegister(0), DOSTRUE);
             Ok(())
         }
@@ -1955,16 +2060,6 @@ fn strip_redirections(line: &[u8]) -> Result<Option<Redirected>, i32> {
     }))
 }
 
-/// What a `Run` command line failed at.
-enum RunError {
-    /// A redirection could not be opened: the Shell's command fails, with this
-    /// `IoErr()`.
-    Redirect(i32),
-    /// The command could not be started. `Run` itself succeeded, and the
-    /// failure is the new process's to report (see [`run_builtin`]).
-    Start(i32),
-}
-
 /// The `Run` command, as the Shell has it built in: starts `run.command` as a
 /// process of its own in this runtime and returns at once, so that a program
 /// that keeps a server of its own going (`Run >NIL: <NIL: OPELIM:Master`)
@@ -1984,105 +2079,54 @@ enum RunError {
 /// Not done: `Run` writes `[CLI 3]`, the new process's CLI number, to its own
 /// output when that isn't `NIL:` (seen in the caller's output file); this
 /// runtime numbers no CLIs (`MaxCli` is 0).
+///
+/// `caller_output` is `SYS_Output` or `Execute()`'s output. The result is that
+/// of `System()`; a redirection that can't be opened is an error.
 fn run_builtin<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
+    what: &str,
     run: &RunLine,
     copy_vars: bool,
     caller_output: Option<u32>,
-) -> Result<(), RunError> {
-    use crate::dosfile::{MODE_NEWFILE, MODE_READWRITE, OFFSET_END};
-    let mut opened: Vec<u32> = Vec::new();
-    let mut close = 0;
-    let result = (|| {
-        let mut open = |ctx: &mut HandlerContext<'_, C>, name: &str, mode| {
-            let bptr = ctx
-                .dos
-                .open(ctx.heap, ctx.mem, name, mode)
-                .map_err(RunError::Redirect)?;
-            opened.push(bptr);
-            Ok::<u32, RunError>(bptr)
-        };
-        let input = match &run.input {
-            Redirect::Default | Redirect::Nil => open(ctx, "NIL:", MODE_OLDFILE)?,
-            Redirect::File { name, .. } => open(ctx, name, MODE_OLDFILE)?,
-        };
-        close |= crate::exectask::PRF_CLOSEINPUT;
-        let output = match &run.output {
-            // `Run`'s own output, which is the `SYS_Output` or `Execute` output
-            // it was given (the caller's, which it closes) and otherwise the
-            // console.
-            Redirect::Default => match caller_output {
-                Some(bptr) => bptr,
-                None => {
-                    let addr = ctx
-                        .dos
-                        .console_output_addr(ctx.heap, ctx.mem)
-                        .map_err(RunError::Redirect)?;
-                    bptr_from_addr(addr)
-                }
-            },
-            Redirect::Nil => {
-                close |= crate::exectask::PRF_CLOSEOUTPUT;
-                open(ctx, "NIL:", MODE_OLDFILE)?
-            }
-            Redirect::File {
-                name,
-                append: false,
-            } => {
-                close |= crate::exectask::PRF_CLOSEOUTPUT;
-                open(ctx, name, MODE_NEWFILE)?
-            }
-            Redirect::File { name, append: true } => {
-                close |= crate::exectask::PRF_CLOSEOUTPUT;
-                let bptr = open(ctx, name, MODE_READWRITE)?;
-                ctx.dos
-                    .seek(addr_from_bptr(bptr), 0, OFFSET_END)
-                    .map_err(RunError::Redirect)?;
-                bptr
-            }
-        };
-        // Its error stream is its output, which is closed once.
-        let streams = ChildStreams {
-            input,
-            output,
-            error: output,
-            close,
-        };
-        start_system_child(ctx, &run.command, 0, copy_vars, Some(streams))
-            .map(|_| ())
-            .map_err(RunError::Start)
-    })();
-    if result.is_err() {
-        for bptr in opened {
-            ctx.dos.close(ctx.heap, addr_from_bptr(bptr));
+) -> Flow<i32> {
+    // `Run`'s own output, which is the one it was given (the caller's, which it
+    // closes) and otherwise the console.
+    let output = match (&run.output, caller_output) {
+        (Redirect::Default, Some(output)) => output,
+        (Redirect::Default, None) => {
+            let (output, _) = step(ctx, |ctx| {
+                let addr = ctx
+                    .dos
+                    .console_output_addr(ctx.heap, ctx.mem)
+                    .map_err(Stop::Dos)?;
+                Ok(Done::Pair(bptr_from_addr(addr), 0))
+            })?
+            .pair();
+            output
         }
+        _ => 0,
+    };
+    let line = Redirected {
+        input: match &run.input {
+            Redirect::Default => Redirect::Nil,
+            input => input.clone(),
+        },
+        output: run.output.clone(),
+        command: run.command.clone(),
+    };
+    let streams = ChildStreams {
+        input: 0,
+        output,
+        error: None,
+        close: 0,
+    };
+    if let Err(io_err) = start_redirected(ctx, what, &line, streams, 0, copy_vars)? {
+        eprintln!(
+            "volamos: Run: {}: could not be started (IoErr {io_err})",
+            guest_name(&run.command)
+        );
     }
-    result
-}
-
-/// What `SystemTagList` or `Execute` does for a `Run` command line: `0`
-/// when `Run` did its part, and `-1` with `IoErr()` set if a redirection
-/// could not be opened.
-fn run_builtin_result<C: Cpu>(
-    ctx: &mut HandlerContext<'_, C>,
-    run: &RunLine,
-    copy_vars: bool,
-    caller_output: Option<u32>,
-) -> i32 {
-    match run_builtin(ctx, run, copy_vars, caller_output) {
-        Ok(()) => 0,
-        Err(RunError::Redirect(io_err)) => {
-            ctx.dos.set_io_err(io_err);
-            -1
-        }
-        Err(RunError::Start(io_err)) => {
-            eprintln!(
-                "volamos: Run: {}: could not be started (IoErr {io_err})",
-                guest_name(&run.command)
-            );
-            0
-        }
-    }
+    Ok(0)
 }
 
 /// The standard streams a command started in the background is given, as
@@ -2090,8 +2134,19 @@ fn run_builtin_result<C: Cpu>(
 struct ChildStreams {
     input: u32,
     output: u32,
-    error: u32,
+    /// `None` is the output, which is then closed once.
+    error: Option<u32>,
     close: u32,
+}
+
+/// What came of the command of a `SystemTagList` or `Execute`.
+enum Started {
+    /// The call is over, with this for `SystemTagList`'s result.
+    Ended(i32),
+    /// The caller waits for this process.
+    Wait(u32),
+    /// The command can run in guest memory of its own.
+    Apart,
 }
 
 /// `SystemTagList` (`D1` = command `CString*`, `D2` = `struct TagItem*`
@@ -2107,10 +2162,11 @@ struct ChildStreams {
 /// Everything else still takes the synchronous nested-runtime path the
 /// module docs describe, with the tag list read but not acted on --
 /// including a synchronous `SYS_Input`/`SYS_Output` -- except when one of
-/// those is a handle a guest handler serves ([`crate::dosguest`], issue #611):
-/// that command runs in this runtime like an asynchronous one, with those
-/// streams (left open: DOS closes only an asynchronous command's), and the
-/// caller is parked until it ends ([`crate::dosfile::SystemWait`]). Both paths honor
+/// those is a handle a guest handler serves ([`crate::dosguest`], issue #611),
+/// or there is a device of a handler process on the device list
+/// ([`crate::dosprogpkt`], issue #115): that command runs in this runtime like
+/// an asynchronous one, with those streams (left open: DOS closes only an
+/// asynchronous command's), and the caller is parked until it ends ([`crate::dosfile::SystemWait`]). Both paths honor
 /// `NP_CopyVars`, which real `SystemTagList` passes on to
 /// `CreateNewProc()`: the command gets a copy of the caller's local
 /// variables unless it is FALSE.
@@ -2138,75 +2194,148 @@ fn system_tag_list_handler<C: Cpu + 'static>(
         crate::exectask::tag_data(ctx.mem, tags, SYS_ASYNCH).is_some_and(|value| value != 0);
     let copy_vars = crate::exectask::tag_data(ctx.mem, tags, crate::exectask::NP_COPYVARS)
         .is_none_or(|value| value != 0);
+    let output = crate::exectask::tag_data(ctx.mem, tags, SYS_OUTPUT).filter(|&bptr| bptr != 0);
     ctx.dos.refresh_command_dirs(ctx.mem, ctx.current_task);
-    let run_line = parse_run_line(&command_line);
-    // Any other command line may carry redirections, which the Shell takes off.
-    let redirected = match &run_line {
-        Some(_) => None,
-        None => match strip_redirections(&command_line) {
-            Ok(redirected) => redirected,
-            Err(io_err) => {
-                ctx.dos.set_io_err(io_err);
-                ctx.cpu.set_data_register(DataRegister(0), (-1i32) as u32);
-                return Ok(());
-            }
+    let started = crate::dossteps::run(ctx, |ctx| {
+        start_command(
+            ctx,
+            "SystemTagList",
+            &command_line,
+            tags,
+            output,
+            copy_vars,
+            asynch,
+        )
+    });
+    let code = match started {
+        Ok(Started::Ended(code)) => code,
+        Ok(Started::Wait(child)) => return wait_for_new_child(ctx, child, false),
+        Ok(Started::Apart) => {
+            let names = if copy_vars {
+                ctx.dos.local_var_names(ctx.mem)
+            } else {
+                HashMap::new()
+            };
+            let code = ctx.dos.system(&command_line, copy_vars, &names);
+            ctx.disks.notice_changes(ctx.mem, ctx.tasks);
+            code
+        }
+        Err(stop) => match not_started(ctx, stop)? {
+            None => return Ok(()),
+            Some(code) => code,
         },
     };
-    let code = if let Some(run) = run_line {
+    ctx.cpu.set_data_register(DataRegister(0), code as u32);
+    Ok(())
+}
+
+/// What a command that did not start leaves: -1 with `IoErr()` set, or `None` if
+/// the caller is parked and the call is entered again.
+fn not_started<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    stop: Stop,
+) -> Result<Option<i32>, DispatchError> {
+    let code = match stop {
+        Stop::Parked => return Ok(None),
+        Stop::Fatal(error) => return Err(error),
+        Stop::Dos(code) => code,
+        Stop::Host | Stop::Elsewhere(_) => ERROR_OBJECT_NOT_FOUND,
+    };
+    ctx.dos.set_io_err(code);
+    Ok(Some(-1))
+}
+
+/// Starts the command of a `SystemTagList` or `Execute`, if it is one to run as
+/// a process of this runtime: `Run`'s, an asynchronous one, one with
+/// redirections, which the Shell takes off, or one that has to reach a handler
+/// process ([`crate::dosprogpkt`]). `output` is what the caller gave it to write
+/// to.
+fn start_command<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    command_line: &[u8],
+    tags: u32,
+    output: Option<u32>,
+    copy_vars: bool,
+    asynch: bool,
+) -> Flow<Started> {
+    if let Some(run) = parse_run_line(command_line) {
         // Its output, unless it redirects it: `SYS_Output`, as measured on
         // Kickstart 3.1 (`[CLI 3]` went to the file, and the command's
         // `Output()` was not the console), and the console without one.
-        let output = crate::exectask::tag_data(ctx.mem, tags, SYS_OUTPUT).filter(|&bptr| bptr != 0);
-        run_builtin_result(ctx, &run, copy_vars, output)
-    } else if let Some(redirected) = redirected {
-        match start_redirected(ctx, &redirected, tags, copy_vars, asynch) {
-            Ok(_) if asynch => 0,
-            Ok(child) => {
-                // A synchronous command with files of its own runs here, as
-                // a process, and the caller waits for it.
-                wait_for_new_child(ctx, child, false)?;
-                return Ok(());
-            }
-            Err(io_err) => {
-                ctx.dos.set_io_err(io_err);
-                -1
-            }
-        }
+        return run_builtin(ctx, what, &run, copy_vars, output).map(Started::Ended);
+    }
+    let child = if let Some(line) = strip_redirections(command_line).map_err(Stop::Dos)? {
+        let streams = given_streams(ctx, tags, output, asynch);
+        start_redirected(ctx, what, &line, streams, tags, copy_vars)?.map_err(Stop::Dos)?
     } else if asynch {
-        match start_system_child(ctx, &command_line, tags, copy_vars, None) {
-            Ok(_) => 0,
-            Err(io_err) => {
-                ctx.dos.set_io_err(io_err);
-                -1
-            }
-        }
+        start_system_child(ctx, what, command_line, tags, copy_vars, None)?
     } else if let Some(streams) = guest_handler_streams(ctx, tags) {
         // A synchronous command whose standard streams belong to a handler
         // the program itself runs (`bebbosshd`'s command, issue #611) cannot
         // go to a nested run, which is another address space: it runs here as
         // a process of its own and the caller waits for it, as DOS does.
-        match start_system_child(ctx, &command_line, tags, copy_vars, Some(streams)) {
-            Ok(child) => {
-                wait_for_new_child(ctx, child, false)?;
-                return Ok(());
-            }
-            Err(io_err) => {
-                ctx.dos.set_io_err(io_err);
-                -1
-            }
-        }
+        start_system_child(ctx, what, command_line, tags, copy_vars, Some(streams))?
     } else {
-        let names = if copy_vars {
-            ctx.dos.local_var_names(ctx.mem)
-        } else {
-            HashMap::new()
-        };
-        let code = ctx.dos.system(&command_line, copy_vars, &names);
-        ctx.disks.notice_changes(ctx.mem, ctx.tasks);
-        code
+        let (guests, _) = crate::dossteps::once(ctx, |ctx| {
+            let guests = crate::dosdevlist::has_guest_entries(ctx.mem, ctx.dos);
+            (guests.into(), 0)
+        })?;
+        if guests == 0 {
+            return Ok(Started::Apart);
+        }
+        let streams = given_streams(ctx, tags, output, false);
+        start_system_child(ctx, what, command_line, tags, copy_vars, Some(streams))?
     };
-    ctx.cpu.set_data_register(DataRegister(0), code as u32);
-    Ok(())
+    Ok(if asynch {
+        Started::Ended(0)
+    } else {
+        // It runs here, and the caller waits for it.
+        Started::Wait(child)
+    })
+}
+
+/// The standard streams of a command: what the call gave it, else the caller's
+/// own. Those given are closed with an asynchronous command; a synchronous one's
+/// stay the caller's.
+fn given_streams<C: Cpu>(
+    ctx: &HandlerContext<'_, C>,
+    tags: u32,
+    output: Option<u32>,
+    asynch: bool,
+) -> ChildStreams {
+    let mut close = 0;
+    let mut stream = |given: Option<u32>, own, flag| match given.filter(|&bptr| bptr != 0) {
+        Some(bptr) => {
+            if asynch {
+                close |= flag;
+            }
+            bptr
+        }
+        None => ctx.mem.read_u32(ctx.current_task + own),
+    };
+    let tag = |id| crate::exectask::tag_data(ctx.mem, tags, id);
+    let input = stream(
+        tag(SYS_INPUT),
+        crate::exectask::PR_CIS_OFFSET,
+        crate::exectask::PRF_CLOSEINPUT,
+    );
+    let output = stream(
+        output,
+        crate::exectask::PR_COS_OFFSET,
+        crate::exectask::PRF_CLOSEOUTPUT,
+    );
+    let error = stream(
+        tag(SYS_ERROR),
+        crate::exectask::PR_CES_OFFSET,
+        crate::exectask::PRF_CLOSEERROR,
+    );
+    ChildStreams {
+        input,
+        output,
+        error: Some(error),
+        close,
+    }
 }
 
 /// The standard streams of a synchronous `SystemTagList` when `SYS_Input` or
@@ -2230,111 +2359,64 @@ fn guest_handler_streams<C: Cpu>(ctx: &HandlerContext<'_, C>, tags: u32) -> Opti
     Some(ChildStreams {
         input: input.unwrap_or_else(|| own(crate::exectask::PR_CIS_OFFSET)),
         output,
-        error: tag(SYS_ERROR).unwrap_or(output),
+        error: Some(tag(SYS_ERROR).unwrap_or(output)),
         close: 0,
     })
 }
 
-/// Starts `redirected`'s command as a process of this runtime with its
-/// redirections open as its standard streams: `<file` its input, `>file`
-/// (created or truncated) or `>>file` (added to) or `>NIL:` its output; a
-/// stream not redirected is the call's `SYS_Input`/`SYS_Output`/`SYS_Error`, else
-/// the caller's own. The process closes what was opened for it, and, for an
-/// `asynch` command, what the tags gave it (a synchronous command's tag
-/// streams stay the caller's). On failure nothing is left open.
+/// Starts `line`'s command as a process of this runtime with its redirections
+/// open as its standard streams: `<file` its input, `>file` (created or
+/// truncated) or `>>file` (added to) or `>NIL:` its output; a stream not
+/// redirected is that of `streams`. The process closes what was opened for it. A
+/// redirection that can't be opened is the error; the inner one is a command that
+/// could not be started. Nothing is left open then.
 fn start_redirected<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
-    redirected: &Redirected,
+    what: &str,
+    line: &Redirected,
+    mut streams: ChildStreams,
     tags: u32,
     copy_vars: bool,
-    asynch: bool,
-) -> Result<u32, i32> {
-    use crate::dosfile::{MODE_NEWFILE, MODE_READWRITE, OFFSET_END};
+) -> Flow<Result<u32, i32>> {
+    use crate::dosfile::{MODE_NEWFILE, MODE_READWRITE};
     let mut opened: Vec<u32> = Vec::new();
-    let mut close = 0;
-    let streams = (|| {
-        let mut open = |ctx: &mut HandlerContext<'_, C>, name: &str, mode| {
-            let bptr = ctx.dos.open(ctx.heap, ctx.mem, name, mode)?;
-            opened.push(bptr);
-            Ok::<u32, i32>(bptr)
-        };
-        let tag = |ctx: &HandlerContext<'_, C>, id| {
-            crate::exectask::tag_data(ctx.mem, tags, id).filter(|&bptr| bptr != 0)
-        };
-        let own = |ctx: &HandlerContext<'_, C>, offset| ctx.mem.read_u32(ctx.current_task + offset);
-        let input = match &redirected.input {
-            Redirect::Default => match tag(ctx, SYS_INPUT) {
-                Some(bptr) => {
-                    if asynch {
-                        close |= crate::exectask::PRF_CLOSEINPUT;
-                    }
-                    bptr
+    let result = caught((|| {
+        let mut open = |ctx: &mut HandlerContext<'_, C>, redirect: &Redirect, mode| {
+            let handle = match redirect {
+                Redirect::Default => return Ok(None),
+                Redirect::Nil => open_stream(ctx, what, "NIL:", MODE_OLDFILE, false)?,
+                Redirect::File { name, append: true } => {
+                    open_stream(ctx, what, name, MODE_READWRITE, true)?
                 }
-                None => own(ctx, crate::exectask::PR_CIS_OFFSET),
-            },
-            Redirect::Nil => {
-                close |= crate::exectask::PRF_CLOSEINPUT;
-                open(ctx, "NIL:", MODE_OLDFILE)?
-            }
-            Redirect::File { name, .. } => {
-                close |= crate::exectask::PRF_CLOSEINPUT;
-                open(ctx, name, MODE_OLDFILE)?
-            }
+                Redirect::File { name, .. } => open_stream(ctx, what, name, mode, false)?,
+            };
+            opened.push(handle);
+            Ok::<_, Stop>(Some(handle))
         };
-        let output = match &redirected.output {
-            Redirect::Default => match tag(ctx, SYS_OUTPUT) {
-                Some(bptr) => {
-                    if asynch {
-                        close |= crate::exectask::PRF_CLOSEOUTPUT;
-                    }
-                    bptr
-                }
-                None => own(ctx, crate::exectask::PR_COS_OFFSET),
-            },
-            Redirect::Nil => {
-                close |= crate::exectask::PRF_CLOSEOUTPUT;
-                open(ctx, "NIL:", MODE_OLDFILE)?
-            }
-            Redirect::File {
-                name,
-                append: false,
-            } => {
-                close |= crate::exectask::PRF_CLOSEOUTPUT;
-                open(ctx, name, MODE_NEWFILE)?
-            }
-            Redirect::File { name, append: true } => {
-                close |= crate::exectask::PRF_CLOSEOUTPUT;
-                let bptr = open(ctx, name, MODE_READWRITE)?;
-                ctx.dos.seek(addr_from_bptr(bptr), 0, OFFSET_END)?;
-                bptr
-            }
-        };
+        if let Some(input) = open(ctx, &line.input, MODE_OLDFILE)? {
+            streams.input = input;
+            streams.close |= crate::exectask::PRF_CLOSEINPUT;
+        }
         // A redirection of the output leaves the error stream alone.
-        let error = match tag(ctx, SYS_ERROR) {
-            Some(bptr) => {
-                if asynch {
-                    close |= crate::exectask::PRF_CLOSEERROR;
-                }
-                bptr
-            }
-            None => own(ctx, crate::exectask::PR_CES_OFFSET),
-        };
-        Ok::<ChildStreams, i32>(ChildStreams {
-            input,
-            output,
-            error,
-            close,
-        })
-    })();
-    let started = streams.and_then(|streams| {
-        start_system_child(ctx, &redirected.command, tags, copy_vars, Some(streams))
-    });
-    if started.is_err() {
-        for bptr in opened {
-            ctx.dos.close(ctx.heap, addr_from_bptr(bptr));
+        if let Some(output) = open(ctx, &line.output, MODE_NEWFILE)? {
+            streams.output = output;
+            streams.close |= crate::exectask::PRF_CLOSEOUTPUT;
+        }
+        caught(start_system_child(
+            ctx,
+            what,
+            &line.command,
+            tags,
+            copy_vars,
+            Some(streams),
+        ))
+    })())?;
+    if !matches!(result, Ok(Ok(_))) {
+        for handle in opened {
+            crate::dosprogpkt::close(ctx, handle)?;
         }
     }
-    started
+    result.map_err(Stop::Dos)
 }
 
 /// Records that the caller of a synchronous in-process command waits for
@@ -2416,21 +2498,27 @@ fn finish_wait<C: Cpu>(ctx: &mut HandlerContext<'_, C>, code: i32, execute: bool
 /// handles.
 fn start_system_child<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
+    what: &str,
     command_line: &[u8],
     tags: u32,
     copy_vars: bool,
     streams: Option<ChildStreams>,
-) -> Result<u32, i32> {
-    let (program, args) = split_command_line(command_line)?;
-    let source = ctx.dos.resolve_command(&program)?;
-
-    let seglist = match &source {
-        ProgramSource::Host(host_path) => ctx
-            .dos
-            .load_seg_from_host_path(ctx.heap, ctx.mem, host_path)?,
-        // On a volume held in a disk image (issue #461): by its Amiga path.
-        ProgramSource::Device { name, .. } => ctx.dos.load_seg(ctx.heap, ctx.mem, name)?,
-    };
+) -> Flow<u32> {
+    let (program, args) = split_command_line(command_line).map_err(Stop::Dos)?;
+    // Guest-writable task fields: an inverted pair must not panic the
+    // host (debug) or wrap to a ~4 GiB stack request (release).
+    let stack_size = ctx
+        .mem
+        .read_u32(ctx.current_task + TC_SPUPPER)
+        .saturating_sub(ctx.mem.read_u32(ctx.current_task + TC_SPLOWER))
+        .max(MIN_STACK_SIZE);
+    let command = crate::dosprogpkt::command(ctx, what, &program)?;
+    let seglist = command.seglist;
+    let current_dir = crate::dosprogpkt::inherited_dir(ctx, what, stack_size)?;
+    // The command's CLI starts with its caller's command path, as a shell's
+    // command does.
+    let command_path = crate::dosprogpkt::copy_command_path(ctx, what)?;
+    // From here on nothing waits, so none of it is a step.
     let entry = ctx.dos.seglists[&seglist][0].wrapping_add(SEG_HEADER_SIZE);
 
     let parent = ctx.current_task;
@@ -2439,7 +2527,7 @@ fn start_system_child<C: Cpu>(
         Some(streams) => (
             Some(streams.input),
             Some(streams.output),
-            Some(streams.error),
+            Some(streams.error.unwrap_or(streams.output)),
         ),
         None => (tag(SYS_INPUT), tag(SYS_OUTPUT), tag(SYS_ERROR)),
     };
@@ -2458,13 +2546,7 @@ fn start_system_child<C: Cpu>(
     let inherit = |ctx: &HandlerContext<'_, C>, offset| ctx.mem.read_u32(parent + offset);
     let spec = crate::exectask::SpawnSpec {
         entry,
-        // Guest-writable task fields: an inverted pair must not panic the
-        // host (debug) or wrap to a ~4 GiB stack request (release).
-        stack_size: ctx
-            .mem
-            .read_u32(parent + TC_SPUPPER)
-            .saturating_sub(ctx.mem.read_u32(parent + TC_SPLOWER))
-            .max(MIN_STACK_SIZE),
+        stack_size,
         name: program.clone(),
         priority: ctx.mem.read_u8(parent + crate::execlist::LN_PRI) as i8,
         args: Some(args),
@@ -2476,28 +2558,59 @@ fn start_system_child<C: Cpu>(
         window: None,
         exit_code: tag(crate::exectask::NP_EXITCODE).unwrap_or(0),
         exit_data: tag(crate::exectask::NP_EXITDATA).unwrap_or(0),
-        current_dir: None,
-        home_dir: None,
+        current_dir,
+        // The program's own directory, not the caller's `PROGDIR:` (measured on
+        // Kickstart 3.1 and 3.2, `fixtures/runcalls`).
+        home_dir: Some(command.home),
         copy_vars,
         cli_command_name: Some(program),
         seglist,
     };
-    let Some(child) = crate::exectask::spawn_process(ctx, spec) else {
-        let _ = ctx.dos.unload_seg(ctx.heap, ctx.mem, seglist);
-        return Err(ERROR_NO_FREE_STORE);
-    };
-    // The command's CLI starts with its caller's command path, as a shell's
-    // command does. `seed_command_dirs` leaves the caller's own list as it
-    // was in `command_dirs`.
-    let dirs = ctx.dos.command_dirs.clone();
-    ctx.dos.seed_command_dirs(ctx.heap, ctx.mem, child, &dirs);
-    ctx.dos.command_dirs = dirs;
-    Ok(child)
+    let child = crate::exectask::spawn_process(ctx, spec);
+    let cli = child.map_or(0, |child| crate::exectask::process_cli(ctx.mem, child));
+    let mut next = 0;
+    for lock in command_path.into_iter().rev() {
+        let node = (cli != 0)
+            .then(|| ctx.heap.alloc(&mut *ctx.mem, 8).ok())
+            .flatten();
+        match node {
+            Some(node) => {
+                ctx.mem.write_u32(node, next);
+                ctx.mem.write_u32(node + 4, lock);
+                next = bptr_from_addr(node);
+            }
+            None => unlock_any(ctx, lock),
+        }
+    }
+    match child {
+        Some(child) => {
+            if cli != 0 {
+                ctx.mem
+                    .write_u32(cli + crate::exectask::CLI_COMMAND_DIR_OFFSET, next);
+            }
+            Ok(child)
+        }
+        None => {
+            let _ = ctx.dos.unload_seg(ctx.heap, ctx.mem, seglist);
+            crate::dosfilepkt::close_left(ctx);
+            unlock_any(ctx, command.home);
+            unlock_any(ctx, current_dir.unwrap_or(0));
+            Err(Stop::Dos(ERROR_NO_FREE_STORE))
+        }
+    }
+}
+
+/// Unlocks a lock of a handler or of the runtime's own volumes.
+fn unlock_any<C: Cpu>(ctx: &mut HandlerContext<'_, C>, lock: u32) {
+    if !crate::dosfilepkt::unlock_later(ctx, lock) {
+        ctx.dos.unlock(ctx.heap, addr_from_bptr(lock));
+    }
 }
 
 /// `Execute` (`D1` = command `CString*`, `D2` = input `BPTR`, `D3` =
 /// output `BPTR` -- `D2`/`D3` read but never acted on; see the module
-/// docs' scope cuts). `D0` = `DOSTRUE`/`DOSFALSE` (whether the command was
+/// docs' scope cuts; `D3` only for a command that is a process of this
+/// runtime). `D0` = `DOSTRUE`/`DOSFALSE` (whether the command was
 /// successfully invoked, *not* its exit code -- see the module docs).
 fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     // Back from waiting for a redirected command (below): the call is entered
@@ -2513,36 +2626,26 @@ fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
         return Ok(());
     }
     let cmd_ptr = ctx.cpu.data_register(DataRegister(1));
-    let _input_bptr = ctx.cpu.data_register(DataRegister(2)); // unused: see module docs
-    let _output_bptr = ctx.cpu.data_register(DataRegister(3)); // only a Run line's output
+    // D2, a file with more commands, is not read: see the module docs.
+    let output = Some(ctx.cpu.data_register(DataRegister(3))).filter(|&bptr| bptr != 0);
     let command_line = read_c_string(ctx.mem, cmd_ptr);
     ctx.dos.refresh_command_dirs(ctx.mem, ctx.current_task);
-    if let Some(run) = parse_run_line(&command_line) {
-        let output = Some(_output_bptr).filter(|&bptr| bptr != 0);
-        let ok = run_builtin_result(ctx, &run, true, output) == 0;
-        ctx.cpu
-            .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
+    let started = crate::dossteps::run(ctx, |ctx| {
+        start_command(ctx, "Execute", &command_line, 0, output, true, false)
+    });
+    let started = match started {
+        Ok(Started::Ended(code)) => Some(code),
+        Ok(Started::Wait(child)) => return wait_for_new_child(ctx, child, true),
+        Ok(Started::Apart) => None,
+        Err(stop) => match not_started(ctx, stop)? {
+            None => return Ok(()),
+            started => started,
+        },
+    };
+    if let Some(code) = started {
+        let ok = if code == 0 { DOSTRUE } else { DOSFALSE };
+        ctx.cpu.set_data_register(DataRegister(0), ok);
         return Ok(());
-    }
-    match strip_redirections(&command_line) {
-        Ok(Some(redirected)) => {
-            // A command with redirections runs here, as a process, and the
-            // caller waits for it, as for `SystemTagList`.
-            match start_redirected(ctx, &redirected, 0, true, false) {
-                Ok(child) => return wait_for_new_child(ctx, child, true),
-                Err(io_err) => {
-                    ctx.dos.set_io_err(io_err);
-                    ctx.cpu.set_data_register(DataRegister(0), DOSFALSE);
-                    return Ok(());
-                }
-            }
-        }
-        Ok(None) => {}
-        Err(io_err) => {
-            ctx.dos.set_io_err(io_err);
-            ctx.cpu.set_data_register(DataRegister(0), DOSFALSE);
-            return Ok(());
-        }
     }
     let names = ctx.dos.local_var_names(ctx.mem);
     let ok = ctx.dos.execute(&command_line, &names);
@@ -2655,6 +2758,13 @@ fn run_command_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     let old_pr_arguments = ctx.mem.read_u32(task + PR_ARGUMENTS_OFFSET);
     let old_input_buf = std::mem::take(&mut ctx.dos.input_buf);
     let old_input_pos = ctx.dos.input_pos;
+    // In a process a program started, that buffer goes with a handle: now with
+    // the one that is `Input()`.
+    let old_input_owner = ctx.dos.input_buf_owner.take();
+    if !ctx.tasks.is_main(task) {
+        let input = ctx.mem.read_u32(task + crate::exectask::PR_CIS_OFFSET);
+        ctx.dos.input_buf_owner = Some(addr_from_bptr(input));
+    }
 
     // The invoked command's entry frame, in the same
     // `RunCommand`/`CallEntry` layout `Runtime::new` builds for a
@@ -2724,6 +2834,7 @@ fn run_command_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
             ctx.mem
                 .write_u32(task + PR_ARGUMENTS_OFFSET, old_pr_arguments);
             ctx.dos.input_buf = old_input_buf;
+            ctx.dos.input_buf_owner = old_input_owner;
             ctx.dos.input_pos = old_input_pos;
             if let Some(shadow) = ctx.mem.shadow_mut() {
                 shadow.reset_stack_tracking(old_sp_lower, old_sp_upper, old_a7);
@@ -3165,7 +3276,7 @@ mod tests {
     }
 
     #[test]
-    fn load_seg_non_hunk_file_fails_with_file_not_object() {
+    fn load_seg_non_hunk_file_fails_with_object_wrong_type() {
         let tmp = TempDir::new("loadseg-bad-hunk");
         fs::write(tmp.path().join("junk.bin"), b"not a hunk file at all").unwrap();
         let mut heap = GuestHeap::new(0x1000, 0x4000);
@@ -3174,7 +3285,7 @@ mod tests {
         let err = dos
             .load_seg(&mut heap, &mut mem, "SYS:junk.bin")
             .unwrap_err();
-        assert_eq!(err, ERROR_FILE_NOT_OBJECT);
+        assert_eq!(err, ERROR_OBJECT_WRONG_TYPE);
     }
 
     #[test]
@@ -3321,6 +3432,27 @@ mod tests {
     }
 
     // --- Overlay executables: DosState::load_seg / load_overlay_node ---
+
+    /// `SLink`'s overlay manager frees segments up to the zero; without one it
+    /// went on into what came after, and the run ended with a bad `FreeMem`.
+    #[test]
+    fn the_segment_table_of_an_overlaid_program_ends_with_a_zero() {
+        let tmp = TempDir::new("loadseg-overlay-end");
+        let (bytes, _) = overlay_root_and_one_node_file();
+        fs::write(tmp.path().join("prog"), &bytes).unwrap();
+        let mut heap = GuestHeap::new(0x1000, 0x8000);
+        let mut mem = FlatMemory::new(0x8000);
+        for addr in 0x1000..0x8000 {
+            mem.write_u8(addr, 0xAA);
+        }
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+        let root = dos.load_seg(&mut heap, &mut mem, "SYS:prog").unwrap();
+        let segments = mem.read_u32(addr_from_bptr(root) + 4 + 0x10);
+        let table = addr_from_bptr(segments);
+        assert_eq!(dos.overlay_roots[&segments].payload_addrs.len(), 2);
+        assert_eq!(mem.read_u32(table + 8), 0);
+        assert!(heap.size_of_live_alloc(table).unwrap() >= 12);
+    }
 
     #[test]
     fn load_seg_overlay_root_patches_header_and_loads_node_on_demand() {

@@ -1492,7 +1492,7 @@ fn create_new_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
 /// that is not a `Process` (one made with `AddTask`) has no `pr_CLI` to
 /// read, and the bytes at that offset of its shorter `struct Task` are
 /// someone else's.
-fn process_cli(mem: &dyn AddressSpace, task: u32) -> u32 {
+pub(crate) fn process_cli(mem: &dyn AddressSpace, task: u32) -> u32 {
     if mem.read_u8(task + LN_TYPE) != NT_PROCESS {
         return 0;
     }
@@ -1716,6 +1716,7 @@ pub(crate) fn spawn_process<C: Cpu>(
     // arranges for its command.
     if let Some(bytes) = &spec.args {
         child_state.input_buf = bytes.clone();
+        child_state.input_buf_owner = Some(crate::guestmem::addr_from_bptr(input));
     }
     // The child's `pr_LocalVars`: a node of its own for each variable it
     // got, named as the caller spelled it. If the heap is full, the child's
@@ -2014,7 +2015,7 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
             }
             let at = crate::guestmem::addr_from_bptr(node);
             let (next, lock) = (ctx.mem.read_u32(at), ctx.mem.read_u32(at + 4));
-            if lock != 0 {
+            if lock != 0 && !crate::dosfilepkt::unlock_later(ctx, lock) {
                 ctx.dos
                     .unlock(ctx.heap, crate::guestmem::addr_from_bptr(lock));
             }
@@ -2053,6 +2054,7 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
             message: format!("process ended with NP_FreeSeglist, but its seglist is gone: {e}"),
         });
     }
+    crate::dosfilepkt::close_left(ctx);
     ctx.heap
         .free(task)
         .unwrap_or_else(|e| panic!("exiting task's own struct Process: {e}"));

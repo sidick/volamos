@@ -120,6 +120,32 @@ pub(crate) fn once<C: Cpu>(
     .map(Done::pair)
 }
 
+/// Runs what is made of steps, from the first one that isn't done yet.
+pub(crate) fn run<C: Cpu, T>(
+    ctx: &mut HandlerContext<'_, C>,
+    body: impl FnOnce(&mut HandlerContext<'_, C>) -> Flow<T>,
+) -> Flow<T> {
+    let task = ctx.current_task;
+    if let Some(steps) = ctx.dos.handlers.steps.get_mut(&task) {
+        steps.next = 0;
+    }
+    let result = body(ctx);
+    if !matches!(result, Err(Stop::Parked)) {
+        ctx.dos.handlers.steps.remove(&task);
+    }
+    result
+}
+
+/// Takes a DOS error out of a [`Flow`], for a call that has to clean up or can
+/// go on after one.
+pub(crate) fn caught<T>(flow: Flow<T>) -> Flow<Result<T, i32>> {
+    match flow {
+        Ok(value) => Ok(Ok(value)),
+        Err(Stop::Dos(code)) => Ok(Err(code)),
+        Err(stop) => Err(stop),
+    }
+}
+
 /// Runs a call made of steps; whether it was a handler's. `body` gives `D0` and
 /// `IoErr()`, `None` leaving that alone, and `failure` is `D0` for an error.
 ///
@@ -130,15 +156,7 @@ pub(crate) fn call<C: Cpu>(
     failure: u32,
     body: impl FnOnce(&mut HandlerContext<'_, C>) -> Flow<(u32, Option<i32>)>,
 ) -> Result<bool, DispatchError> {
-    let task = ctx.current_task;
-    if let Some(steps) = ctx.dos.handlers.steps.get_mut(&task) {
-        steps.next = 0;
-    }
-    let result = body(ctx);
-    if !matches!(result, Err(Stop::Parked)) {
-        ctx.dos.handlers.steps.remove(&task);
-    }
-    let (d0, error) = match result {
+    let (d0, error) = match run(ctx, body) {
         Ok(done) => done,
         Err(Stop::Parked) => return Ok(true),
         Err(Stop::Host) => return Ok(false),

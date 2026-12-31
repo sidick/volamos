@@ -201,6 +201,53 @@ later: 0, IoErr 0
 /// The same of `fixtures/dircalls`, for names, scans and links.
 const REAL_DIRS: &str = include_str!("dircalls.txt");
 
+/// And of `fixtures/runcalls`, for programs that are on the volume.
+const REAL_RUNS: &str = include_str!("runcalls.txt");
+
+/// [`REAL_RUNS`] where volamos is known to differ, which is not about handlers:
+/// it has no Shell to say what is wrong and return 10, or to make a directory
+/// that is given as a command the current one, but gives -1 and the `IoErr()`;
+/// and the command name of the program itself has no path. An empty file is as on
+/// 3.2 (3.1 has `IoErr()` 0).
+fn expected_runs() -> String {
+    let mut runs = REAL_RUNS.to_string();
+    for (real, here) in [
+        (
+            "\"HTDEV:empty\"): failed: 0, IoErr 0",
+            "\"HTDEV:empty\"): failed: 0, IoErr 212",
+        ),
+        (
+            "HtVol:bin\n  name 'TEST:runcalls'",
+            "HtVol:bin\n  name 'runcalls'",
+        ),
+        (
+            "prog: Unknown command\nprog failed returncode 10\n  -> 10, IoErr 205",
+            "  -> -1, IoErr 205",
+        ),
+        (
+            "HTDEV:none: Unknown command\nHTDEV:none failed returncode 10\n  -> 10, IoErr 205",
+            "  -> -1, IoErr 205",
+        ),
+        (
+            "HTDEV:text: file is not executable\nHTDEV:text failed returncode 10\n  -> 10, IoErr 121",
+            "  -> -1, IoErr 121",
+        ),
+        (
+            "System \"HTDEV:bin\"\n  -> 0",
+            "System \"HTDEV:bin\"\n  -> -1, IoErr 212",
+        ),
+        (
+            "HTDEV:bin/prog: unable to open redirection file\n\
+             HTDEV:bin/prog failed returncode 10\n  -> 10, IoErr 0",
+            "  -> -1, IoErr 205",
+        ),
+    ] {
+        assert_eq!(runs.matches(real).count(), 1, "{real}");
+        runs = runs.replace(real, here);
+    }
+    runs
+}
+
 /// Runs a fixture and gives what it printed.
 fn output_of(options: &[&str], fixture: &str, args: &[&str]) -> String {
     let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/");
@@ -243,6 +290,23 @@ fn names_scans_and_links_take_the_packets_of_a_real_kickstart() {
 #[test]
 fn they_do_so_without_the_jit_too() {
     assert_same(&output_of(&["--no-jit"], "dircalls", &[]), REAL_DIRS);
+}
+
+/// The fixtures' directory as the volume it was on the real Kickstart.
+const RUNS_ON: [&str; 2] = [
+    "-V",
+    concat!("TEST:", env!("CARGO_MANIFEST_DIR"), "/../../fixtures"),
+];
+
+#[test]
+fn programs_on_the_volume_run_as_on_a_real_kickstart() {
+    assert_same(&output_of(&RUNS_ON, "runcalls", &[]), &expected_runs());
+}
+
+#[test]
+fn they_run_without_the_jit() {
+    let options = [&RUNS_ON[..], &["--no-jit"]].concat();
+    assert_same(&output_of(&options, "runcalls", &[]), &expected_runs());
 }
 
 #[test]
