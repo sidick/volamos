@@ -15,6 +15,8 @@ add volume of the same name and date: no, IoErr 203
 add volume of the same name, another date: yes, IoErr 77
 add another volume: yes, IoErr 77
 add device named as a volume: no, IoErr 203
+assign to a device's name: no, IoErr 203
+assign to a volume's name: no, IoErr 203
 find the device: yes
 find the volume: the second
 find it with a colon: no

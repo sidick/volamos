@@ -51,6 +51,20 @@ static void rem(const char *what, struct DosList *d)
     printf("remove %s: %s, IoErr %ld\n", what, ok ? "yes" : "no", err);
 }
 
+static void assign(const char *what, const char *name)
+{
+    BPTR lock = Lock((STRPTR)"", SHARED_LOCK);
+    LONG ok, err;
+    SetIoErr(77);
+    ok = AssignLock((STRPTR)name, lock);
+    err = IoErr();
+    printf("assign to %s: %s, IoErr %ld\n", what, ok ? "yes" : "no", err);
+    if (ok)
+        AssignLock((STRPTR)name, 0);
+    else
+        UnLock(lock);
+}
+
 /* The child's side of the locking tests. */
 static struct Task *parent;
 static ULONG bit;
@@ -158,6 +172,9 @@ int main(int argc, char **argv)
     dev2 = make("DlOther", DLT_DEVICE);
     add("device named as a volume", dev2);
 
+    assign("a device's name", "DlTest");
+    assign("a volume's name", "DlOther");
+
     l = LockDosList(ALL | LDF_READ);
     f = FindDosEntry(l, (STRPTR)"dltest", LDF_DEVICES);
     printf("find the device: %s\n", f == dev ? "yes" : "no");
@@ -244,6 +261,9 @@ int main(int argc, char **argv)
     UnLockDosList(ALL | LDF_READ);
     FreeDosEntry(vol);
     FreeDosEntry(vol2);
+    /* One whose name was freed and cleared. */
+    FreeVec(BADDR(vol3->dol_Name));
+    vol3->dol_Name = 0;
     FreeDosEntry(vol3);
     FreeDosEntry(dev);
     FreeDosEntry(dev2);

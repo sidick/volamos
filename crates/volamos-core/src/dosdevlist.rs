@@ -66,7 +66,7 @@ use crate::cpu::{Cpu, DataRegister};
 use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
 use crate::dosfile::{DOSTRUE, DosState};
 use crate::execsem::{Obtained, SIGNAL_SEMAPHORE_SIZE, obtain_or_block, obtain_semaphore_impl};
-use crate::guestmem::{GuestHeap, addr_from_bptr, bptr_from_addr, write_bstr};
+use crate::guestmem::{GuestHeap, addr_from_bptr, bptr_from_addr, guest_name, write_bstr};
 use crate::lvos::dos::DOS_LVOS;
 use crate::memory::AddressSpace;
 
@@ -285,10 +285,10 @@ fn add_dos_entry(mem: &mut dyn AddressSpace, dos: &DosState, entry: u32) -> Resu
     });
     // The runtime's own assigns are names on a real list as well.
     let assign = !volume
-        && dos.vfs.as_ref().is_some_and(|vfs| {
-            vfs.assign_target(&crate::guestmem::guest_name(&name))
-                .is_some()
-        });
+        && dos
+            .vfs
+            .as_ref()
+            .is_some_and(|vfs| vfs.assign_target(&name).is_some());
     if taken || assign {
         return Err(crate::dosfile::ERROR_OBJECT_EXISTS);
     }
@@ -314,9 +314,18 @@ fn rem_dos_entry(mem: &mut dyn AddressSpace, list: u32, entry: u32) -> bool {
     true
 }
 
-fn entry_name(mem: &dyn AddressSpace, entry: u32) -> Vec<u8> {
+/// The name of `entry` as text, to compare with another: a volume's own is
+/// UTF-8 like its paths, where a program may well give it in Latin-1
+/// ([`guest_name`] reads both).
+fn entry_name(mem: &dyn AddressSpace, entry: u32) -> String {
     let bptr = mem.read_u32(entry.wrapping_add(DOL_NAME_OFFSET));
-    crate::guestmem::read_bstr(mem, addr_from_bptr(bptr))
+    guest_name(&crate::guestmem::read_bstr(mem, addr_from_bptr(bptr)))
+}
+
+/// Whether anything on the list has this name, which `AssignLock` then refuses
+/// (measured on Kickstart 3.1 and 3.2).
+pub(crate) fn has_entry_named(mem: &dyn AddressSpace, dos: &DosState, name: &str) -> bool {
+    entries(mem, dos.dos_list).any(|addr| entry_name(mem, addr).eq_ignore_ascii_case(name))
 }
 
 /// Whether an entry of `dol_Type` `kind` is one `flags` asks for.
@@ -351,7 +360,7 @@ fn next_dos_entry(mem: &dyn AddressSpace, dlist: u32, flags: u32) -> u32 {
 /// with its own result returns that same entry, as the autodoc's "Starts
 /// with the entry dlist" says (the autodoc's `while (dl = FindDosEntry(dl,
 /// ...))` example would not terminate on a match).
-fn find_dos_entry(mem: &dyn AddressSpace, dlist: u32, name: Option<&[u8]>, flags: u32) -> u32 {
+fn find_dos_entry(mem: &dyn AddressSpace, dlist: u32, name: Option<&str>, flags: u32) -> u32 {
     if dlist == 0 {
         return 0;
     }
@@ -508,14 +517,17 @@ fn free_dos_entry_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
         ));
     }
     let name = addr_from_bptr(ctx.mem.read_u32(entry + DOL_NAME_OFFSET));
-    if ctx
-        .heap
-        .size_of_live_alloc(name.wrapping_sub(VEC_HEADER))
-        .is_none()
+    // A name the guest freed and cleared itself is no matter, as on a real
+    // Kickstart.
+    if name != 0
+        && ctx
+            .heap
+            .size_of_live_alloc(name.wrapping_sub(VEC_HEADER))
+            .is_none()
     {
         return Err(fail("its dol_Name is not an AllocVec block"));
     }
-    for addr in [name, entry] {
+    for addr in [name, entry].into_iter().filter(|&addr| addr != 0) {
         crate::execmem::poison_freed_block(ctx, addr - VEC_HEADER);
         ctx.heap
             .free(addr - VEC_HEADER)
@@ -585,7 +597,9 @@ fn find_dos_entry_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
     let name = if name_ptr == 0 {
         None
     } else {
-        Some(crate::guestmem::read_c_string(ctx.mem, name_ptr))
+        Some(guest_name(&crate::guestmem::read_c_string(
+            ctx.mem, name_ptr,
+        )))
     };
     let result = find_dos_entry(ctx.mem, dlist, name.as_deref(), flags);
     ctx.cpu.set_data_register(DataRegister(0), result);
@@ -773,7 +787,7 @@ mod tests {
         let (mut heap, mut mem, mut dos) = setup(&["SYS", "WORK"]);
         let header = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
 
-        let found = find_dos_entry(&mem, header, Some(b"work"), LDF_VOLUMES);
+        let found = find_dos_entry(&mem, header, Some("work"), LDF_VOLUMES);
         assert_ne!(found, 0);
         let name = read_bstr(&mem, addr_from_bptr(mem.read_u32(found + DOL_NAME_OFFSET)));
         assert_eq!(name, b"WORK");
@@ -800,7 +814,7 @@ mod tests {
     fn find_dos_entry_missing_name_returns_zero() {
         let (mut heap, mut mem, mut dos) = setup(&["SYS"]);
         let header = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
-        assert_eq!(find_dos_entry(&mem, header, Some(b"NOPE"), LDF_VOLUMES), 0);
+        assert_eq!(find_dos_entry(&mem, header, Some("NOPE"), LDF_VOLUMES), 0);
     }
 
     #[test]
@@ -812,18 +826,34 @@ mod tests {
         assert_eq!(ensure_list(&mut heap, &mut mem, &mut dos), Some(list));
         assert_eq!(heap.total_free(), free);
         assert_eq!(
-            find_dos_entry(&mem, list, Some(b"WORK"), LDF_VOLUMES),
+            find_dos_entry(&mem, list, Some("WORK"), LDF_VOLUMES),
             node,
             "id_VolumeNode is the entry on the list"
         );
         // A volume the guest took off is not put back.
         assert!(rem_dos_entry(&mut mem, list, node));
         ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
-        assert_eq!(find_dos_entry(&mem, list, Some(b"WORK"), LDF_VOLUMES), 0);
+        assert_eq!(find_dos_entry(&mem, list, Some("WORK"), LDF_VOLUMES), 0);
         assert!(!rem_dos_entry(&mut mem, list, node));
         assert!(
             !rem_dos_entry(&mut mem, list, 0),
             "NULL is not the end of the list"
+        );
+    }
+
+    #[test]
+    fn an_accented_volume_name_is_found_in_utf8_and_latin1() {
+        let (mut heap, mut mem, mut dos) = setup(&["B\u{fc}ro"]);
+        let list = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
+        let latin1 = b"B\xfcro";
+        for bytes in ["B\u{fc}ro".as_bytes(), latin1] {
+            let name = guest_name(bytes);
+            assert_ne!(find_dos_entry(&mem, list, Some(&name), LDF_VOLUMES), 0);
+        }
+        let device = new_entry(&mut heap, &mut mem, latin1, DLT_DEVICE as u32).unwrap();
+        assert_eq!(
+            add_dos_entry(&mut mem, &dos, device),
+            Err(crate::dosfile::ERROR_OBJECT_EXISTS)
         );
     }
 
@@ -1005,7 +1035,7 @@ mod tests {
         mem.write_u32(node + DOL_TYPE_OFFSET, DLT_PRIVATE as u32);
         mem.write_u32(node + DOL_NEXT_OFFSET, bptr_from_addr(node));
         assert_eq!(next_dos_entry(&mem, node, LDF_VOLUMES), 0);
-        assert_eq!(find_dos_entry(&mem, node, Some(b"X"), LDF_VOLUMES), 0);
+        assert_eq!(find_dos_entry(&mem, node, Some("X"), LDF_VOLUMES), 0);
     }
 
     #[test]
@@ -1014,11 +1044,8 @@ mod tests {
         // returns `entry` itself, however many times it is called.
         let (mut heap, mut mem, mut dos) = setup(&["SYS", "WORK"]);
         let header = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
-        let first = find_dos_entry(&mem, header, Some(b"SYS"), LDF_VOLUMES);
+        let first = find_dos_entry(&mem, header, Some("SYS"), LDF_VOLUMES);
         assert_ne!(first, 0);
-        assert_eq!(
-            find_dos_entry(&mem, first, Some(b"SYS"), LDF_VOLUMES),
-            first
-        );
+        assert_eq!(find_dos_entry(&mem, first, Some("SYS"), LDF_VOLUMES), first);
     }
 }

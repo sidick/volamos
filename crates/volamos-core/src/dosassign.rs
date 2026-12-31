@@ -79,6 +79,9 @@ fn assign_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
             .map(|entry| entry.amiga_path.clone())
             .ok_or(ERROR_INVALID_LOCK)?;
 
+        if crate::dosdevlist::has_entry_named(ctx.mem, ctx.dos, &name) {
+            return Err(ERROR_OBJECT_EXISTS);
+        }
         let vfs = ctx.dos.vfs.as_mut().ok_or(ERROR_OBJECT_NOT_FOUND)?;
         if vfs
             .volumes()
