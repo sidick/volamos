@@ -7490,7 +7490,8 @@ impl<C: Cpu + 'static> Runtime<C> {
         let mut call_detail = None;
         let mut ctx = handler_context!(self, out, stub, call_detail);
         call.call(&mut ctx)?;
-        if ctx.dos.notify.pending() {
+        // As in 68k code.
+        if ctx.dos.notify.pending() && !ctx.tasks.has_pending_switch() {
             crate::dosnotify::deliver(&mut ctx)?;
         }
         if let (Some(info), Some((_, true))) = (&mut ppc, signature)

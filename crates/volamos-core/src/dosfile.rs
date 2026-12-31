@@ -1191,6 +1191,13 @@ impl DosState {
         }
     }
 
+    /// Where the file at `addr` is, if it was changed while it was open: for
+    /// [`Self::changed`] once it is closed.
+    fn take_change(&mut self, addr: u32) -> Option<crate::dosnotify::Place> {
+        let changed = self.changed_files.remove(&addr);
+        changed.then(|| self.place_of_file(addr)).flatten()
+    }
+
     /// The file at `addr` was opened, and that made it if `made`.
     fn opened(&mut self, addr: u32, made: bool) {
         self.changed_files.remove(&addr);
@@ -1545,8 +1552,7 @@ impl DosState {
         self.ungetc_buf.remove(&addr);
         self.last_getc.remove(&addr);
         self.forget_records(addr);
-        let changed = self.changed_files.remove(&addr);
-        let place = changed.then(|| self.place_of_file(addr)).flatten();
+        let place = self.take_change(addr);
         if self.dev_close(heap, addr) {
             self.changed(&place, Links::Told);
             return true;
@@ -2983,8 +2989,10 @@ fn free_dos_object_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
     match object_type {
         DOS_FILEHANDLE => {
             ctx.dos.dos_object_filehandles.remove(&addr);
+            let place = ctx.dos.take_change(addr);
             ctx.dos.dev_end(addr);
             ctx.dos.handles.remove(&addr);
+            ctx.dos.changed(&place, Links::Told);
             free_dos_block_at(ctx, file_handle_block(addr), addr)
         }
         DOS_EXALLCONTROL | DOS_FIB | DOS_RDARGS => free_dos_block(ctx, addr),

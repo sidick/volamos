@@ -885,26 +885,35 @@ impl FfsVolume {
             return path.to_vec();
         }
         let root = self.volume().root_lba();
-        let leaf = path.iter().rposition(|&c| c == b'/');
-        if follow
-            && let Ok(dir) = self.walk(root, &path[..leaf.unwrap_or(0)])
-            && let Ok(Some(entry)) = self
-                .volume()
-                .lookup(dir, &path[leaf.map_or(0, |at| at + 1)..])
-            && entry.kind == EntryKind::SoftLink
-            && let Some(real) = self.walk(root, path).ok().and_then(|lba| self.path_of(lba))
+        // A slash at the end is a parent step only after another one.
+        let up = path == b"/" || path.ends_with(b"//");
+        let path = match path.strip_suffix(b"/") {
+            Some(name) if !up => name,
+            _ => path,
+        };
+        let mut slash = path.iter().rposition(|&c| c == b'/');
+        let link = |this: &mut Self| {
+            let (dir, name) = match slash {
+                Some(at) => (this.walk(root, &path[..=at]).ok()?, &path[at + 1..]),
+                None => (root, path),
+            };
+            let entry = this.volume().lookup(dir, name).ok()??;
+            Some(entry.kind == EntryKind::SoftLink)
+        };
+        if (up || follow && link(self) == Some(true))
+            && let Ok(lba) = self.walk(root, path)
+            && let Some(real) = self.path_of(lba)
         {
             return real;
         }
-        let mut end = leaf;
-        while let Some(at) = end {
-            let real = self.walk(root, &path[..at]).ok();
+        while let Some(at) = slash {
+            let real = self.walk(root, &path[..=at]).ok();
             if let Some(mut real) = real.and_then(|lba| self.path_of(lba)) {
                 let rest = &path[at..];
                 real.extend(if real.is_empty() { &rest[1..] } else { rest });
                 return real;
             }
-            end = path[..at].iter().rposition(|&c| c == b'/');
+            slash = path[..at].iter().rposition(|&c| c == b'/');
         }
         path.to_vec()
     }

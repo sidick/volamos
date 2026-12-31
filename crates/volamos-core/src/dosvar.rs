@@ -127,21 +127,21 @@ fn global_set(vfs: Option<&Vfs>, name: &[u8], content: &[u8]) -> Result<(), i32>
 /// Deletes global variable `name`'s `ENV:name` file on `vfs`. Real
 /// `SetVar(name, NULL, 0, flags)` succeeds silently when the variable
 /// doesn't exist (verified against real Kickstart), so a missing file
-/// is not an error here.
-fn global_delete(vfs: Option<&Vfs>, name: &[u8]) -> Result<(), i32> {
+/// is not an error here. The path of the file that went, if there was one.
+fn global_delete(vfs: Option<&Vfs>, name: &[u8]) -> Result<Option<std::path::PathBuf>, i32> {
     let vfs = vfs.ok_or(ERROR_OBJECT_NOT_FOUND)?;
     let amiga_path = global_path(name);
     let resolved = match vfs.resolve_with_amiga_path(&amiga_path, ResolveMode::MustExist) {
         Ok(resolved) => resolved,
-        Err(_) => return Ok(()),
+        Err(_) => return Ok(None),
     };
     // Only once it exists: deleting a missing variable succeeds silently
     // even on a read-only ENV: (issue #455).
     vfs.check_writable(&resolved.host_path)
         .map_err(|e| file_error(&e))?;
     match std::fs::remove_file(&resolved.host_path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(Some(resolved.host_path)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(map_io_error(&e)),
     }
 }
@@ -190,10 +190,8 @@ pub(crate) fn set_var(
 
     if buffer_ptr == 0 {
         return if global {
-            let there = global_get(dos.vfs.as_ref(), &raw_name).is_ok();
-            global_delete(dos.vfs.as_ref(), &raw_name)?;
-            if there {
-                dos.changed_name(&global_path(&raw_name));
+            if let Some(path) = global_delete(dos.vfs.as_ref(), &raw_name)? {
+                dos.changed_host(&path, crate::dosnotify::Links::Ignored);
             }
             Ok(())
         } else {

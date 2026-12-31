@@ -242,6 +242,9 @@ pub(in crate::ppcrun) fn reply_to<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     message: u32,
 ) -> Result<(), DispatchError> {
+    if crate::dosnotify::replied(ctx, message) {
+        return Ok(());
+    }
     match ctx.mem.read_u32(message.wrapping_add(MN_REPLYPORT)) {
         0 => {
             ctx.mem.write_u8(message + LN_TYPE, NT_FREEMSG);

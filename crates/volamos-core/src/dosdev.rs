@@ -673,6 +673,13 @@ impl DosState {
         Some(self.dev_spelled(vol, base, &rest))
     }
 
+    /// [`Self::dev_canonical_name`] of what isn't searched for: with
+    /// [`Self::dev_first_target`].
+    pub(crate) fn dev_first_name(&self, name: &str) -> Option<String> {
+        let (vol, base, rest) = self.dev_first_target(name)?;
+        Some(self.dev_spelled(vol, base, &rest))
+    }
+
     /// The path (`DH0:sub/x`) of what [`Self::dev_target`] gives.
     fn dev_spelled(&self, vol: usize, base: u32, rest: &str) -> String {
         let dir = if base == 0 {
@@ -1619,12 +1626,11 @@ impl DosState {
     /// The place of `path` (`DH0:dir/file`), without the soft links in it: in
     /// its directories, and with `follow` the object too.
     pub(crate) fn dev_real_place(&self, path: &str, follow: bool) -> Place {
-        let place = Place::on_image(path);
-        let Some((volume, rest)) = place.path().split_once(':') else {
-            return place;
+        let Some((volume, rest)) = path.split_once(':') else {
+            return Place::on_image(path);
         };
         let Some(vol) = self.dev_volume_named(volume) else {
-            return place;
+            return Place::on_image(path);
         };
         let service = self.dev.volumes[vol].vol.clone();
         let real = service
@@ -2750,6 +2756,45 @@ mod tests {
         assert_eq!(dos.notify.take_pending(), [8], "Open");
         dos.create_dir(&mut heap, &mut mem, "A:dir").unwrap();
         assert_eq!(dos.notify.take_pending(), [8], "CreateDir");
+        // A request is for the first directory too.
+        assert_eq!(
+            dos.dev_first_name("A:other").as_deref(),
+            Some("DH0:one/other")
+        );
+    }
+
+    /// The filesystem goes to where the link leads, and then up.
+    #[test]
+    fn the_parent_of_a_soft_link_is_that_of_what_it_leads_to() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        for dir in ["DH0:other", "DH0:other/sub"] {
+            dos.create_dir(&mut heap, &mut mem, dir).unwrap();
+        }
+        dos.dev_make_link_soft("DH0:softdir", "other/sub")
+            .unwrap()
+            .unwrap();
+        for (path, follow, real) in [
+            ("DH0:softdir//x", false, "DH0:other/x"),
+            ("DH0:softdir//", false, "DH0:other"),
+            ("DH0:softdir/x", false, "DH0:other/sub/x"),
+            ("DH0:softdir/none/none//x", false, "DH0:other/sub/none/x"),
+            ("DH0:softdir", false, "DH0:softdir"),
+            ("DH0:softdir/", false, "DH0:softdir"),
+            ("DH0:softdir", true, "DH0:other/sub"),
+            ("DH0:", true, "DH0:"),
+        ] {
+            assert_eq!(
+                dos.dev_real_place(path, follow),
+                Place::on_image(real),
+                "{path}"
+            );
+        }
+        for (request, dir) in [(8, "DH0:other"), (16, "DH0:")] {
+            dos.notify.start(request, Place::on_image(dir), false);
+        }
+        dos.create_dir(&mut heap, &mut mem, "DH0:softdir//x")
+            .unwrap();
+        assert_eq!(dos.notify.take_pending(), [8]);
     }
 
     #[test]

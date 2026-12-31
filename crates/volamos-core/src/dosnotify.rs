@@ -166,13 +166,13 @@ impl Place {
         }
     }
 
-    pub(crate) fn path(&self) -> &str {
-        &self.path
-    }
-
     /// The key of the directory it is in.
     fn parent(&self) -> Option<&str> {
         match self.key.rfind('/') {
+            // The host's own root, `/` or `c:/`.
+            Some(at) if !self.image && matches!(self.key.as_bytes()[..at], [] | [.., b':']) => {
+                (at + 1 < self.key.len()).then(|| &self.key[..=at])
+            }
             Some(at) => Some(&self.key[..at]),
             None => {
                 let root = self.key.find(':')? + 1;
@@ -366,25 +366,36 @@ impl DosState {
     /// Where `name` is or would be, whether or not the directories to it exist;
     /// with `follow`, through a soft link. `None` if it is on no volume.
     fn place_of(&self, name: &str, follow: bool) -> Option<Place> {
-        if let Some(path) = self.dev_canonical_name(name) {
+        if let Some(path) = self.dev_first_name(name) {
             return Some(self.dev_real_place(&path, follow));
         }
-        // A volume, an assign or the current directory is no link itself,
-        // whatever the host has there.
-        let follow = follow || name.is_empty() || name.ends_with(':');
+        // A volume, an assign, the current directory or a parent is no link
+        // itself, whatever the host has there.
+        let up = name.trim_end_matches('/');
+        let follow = follow || up.is_empty() || up.ends_with(':') || name.ends_with("//");
         let vfs = self.vfs.as_ref()?;
         let mut there = name;
         let mut missing = Vec::new();
+        // How many more parts the parent steps (`//`) in what is missing undo.
+        let mut undone = 0;
         loop {
             match vfs.resolve(there, ResolveMode::ParentMustExist) {
                 Ok(mut path) => {
+                    for _ in 0..undone {
+                        path.pop();
+                    }
                     path.extend(missing.iter().rev());
                     return Some(Place::on_host(&path, follow));
                 }
                 Err(VfsError::UnknownVolume { .. } | VfsError::AssignLoop { .. }) => return None,
                 Err(_) => {
                     let (dir, last) = there.rsplit_once('/')?;
-                    if !last.is_empty() {
+                    if last.is_empty() {
+                        // But a slash at the end is none.
+                        undone += u32::from(there.len() < name.len());
+                    } else if undone > 0 {
+                        undone -= 1;
+                    } else {
                         missing.push(last);
                     }
                     there = dir;
@@ -804,6 +815,55 @@ mod tests {
         assert_eq!(
             Place::on_host(Path::new("/a/B"), false).parent(),
             Some("/a")
+        );
+    }
+
+    #[test]
+    fn a_name_need_not_exist() {
+        let top = std::env::temp_dir().join(format!("volamos-notify-none-{}", std::process::id()));
+        std::fs::create_dir_all(top.join("real/sub")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(top.join("real"), top.join("link")).unwrap();
+        let vfs = |cwd: &str| {
+            let config = crate::vfs::VfsConfig {
+                volumes: vec![("DH0".to_string(), top.clone())],
+                cwd: cwd.to_string(),
+                ..Default::default()
+            };
+            DosState::new(Some(crate::vfs::Vfs::new(config).unwrap()))
+        };
+        let dos = vfs("DH0:");
+        for (name, path) in [
+            ("nodir/x", "nodir/x"),
+            ("nodir/x/", "nodir/x"),
+            ("nodir/sub/x", "nodir/sub/x"),
+            ("nodir/sub//x", "nodir/x"),
+            ("nodir/a/b///x", "nodir/x"),
+            ("nodir/sub//", "nodir"),
+            ("real/none//x", "real/x"),
+        ] {
+            assert_eq!(
+                dos.place_of(name, false),
+                Some(Place::on_host(&top.join(path), false)),
+                "{name}"
+            );
+        }
+        // The parent of the current directory is where a link to it leads.
+        #[cfg(unix)]
+        assert_eq!(
+            vfs("DH0:link/sub").place_of("/", false),
+            Some(Place::on_host(&top.join("real"), false))
+        );
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn the_hosts_root_is_a_parent() {
+        let root = Place::on_host(Path::new("/"), false);
+        assert_eq!(root.parent(), None);
+        assert_eq!(
+            Place::on_host(Path::new("/no-such"), false).parent(),
+            Some(root.key.as_str())
         );
     }
 
