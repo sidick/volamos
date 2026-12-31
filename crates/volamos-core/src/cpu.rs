@@ -218,7 +218,10 @@ impl RunLimits {
 /// just enough surface for trap plumbing and process setup to work
 /// against, so a concrete emulator crate can be dropped in behind this
 /// trait later.
-pub trait Cpu {
+///
+/// `'static`, as a backend borrows nothing: a handler that waits may have to
+/// leave a continuation behind, which is kept past the call.
+pub trait Cpu: 'static {
     /// The concrete [`AddressSpace`] this CPU reads/writes guest memory
     /// through.
     type Memory: AddressSpace;

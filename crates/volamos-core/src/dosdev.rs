@@ -1593,6 +1593,15 @@ impl DosState {
         ))
     }
 
+    /// `ACTION_FLUSH`: writes every disk image through to the host's disk. The
+    /// volumes share one handler port, so the packet names none of them.
+    pub(crate) fn dev_flush(&self) {
+        for vol in 0..self.dev.volumes.len() {
+            // An inhibited volume refuses; inhibiting it flushed it.
+            let _ = self.dev_volume_action(vol, action::FLUSH, [0; 7], &mut Scratch::new(0));
+        }
+    }
+
     /// `Format(name, label, dostype)`: an empty filesystem of `dostype`
     /// with the volume name `label`; `None` if `name` isn't a device
     /// volume's. The volume has to be inhibited, as the autodoc says.
@@ -1946,6 +1955,44 @@ mod tests {
     }
 
     const FIB: u32 = 0x1_8000;
+
+    #[test]
+    fn a_flush_syncs_every_mounted_disk() {
+        struct Counted(MemBlockDevice, Rc<std::cell::Cell<u32>>);
+        impl crate::diskimage::BlockDevice for Counted {
+            fn total_blocks(&self) -> u64 {
+                self.0.total_blocks()
+            }
+            fn read_only(&self) -> bool {
+                self.0.read_only()
+            }
+            fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                self.0.read_blocks(lba, buf)
+            }
+            fn write_blocks(&mut self, lba: u64, buf: &[u8]) -> std::io::Result<()> {
+                self.0.write_blocks(lba, buf)
+            }
+            fn sync(&mut self) -> std::io::Result<()> {
+                self.1.set(self.1.get() + 1);
+                Ok(())
+            }
+        }
+        let mut dos = DosState::new(None);
+        let mut syncs = Vec::new();
+        for name in ["DH0", "DH1"] {
+            let count = Rc::new(std::cell::Cell::new(0));
+            let disk = MemBlockDevice::from_bytes(build_test_volume(), false);
+            let disk = Rc::new(RefCell::new(Counted(disk, count.clone())));
+            let vol = FfsVolume::open(disk, true, None).unwrap();
+            dos.mount_device_volume(name, Rc::new(RefCell::new(vol)))
+                .unwrap();
+            count.set(0);
+            syncs.push(count);
+        }
+        dos.dev_flush();
+        assert_eq!(syncs[0].get(), 1);
+        assert_eq!(syncs[1].get(), 1);
+    }
 
     #[test]
     fn a_device_volume_is_locked_examined_and_listed_by_name() {

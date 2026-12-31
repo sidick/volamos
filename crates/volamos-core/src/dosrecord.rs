@@ -45,8 +45,8 @@ pub const ERROR_LOCK_COLLISION: i32 = 241;
 pub const ERROR_LOCK_TIMEOUT: i32 = 242;
 
 /// Packet types (`<dos/dosextens.h>`).
-const ACTION_LOCK_RECORD: u32 = 2008;
-const ACTION_FREE_RECORD: u32 = 2009;
+pub(crate) const ACTION_LOCK_RECORD: u32 = 2008;
+pub(crate) const ACTION_FREE_RECORD: u32 = 2009;
 
 const DOSTRUE: u32 = 0xFFFF_FFFF;
 const DOSFALSE: u32 = 0;
@@ -251,15 +251,37 @@ fn unlock_one<C: Cpu>(
     if let Some(done) = ask_handler(ctx, what, owner, ACTION_FREE_RECORD, args)? {
         return Ok(done);
     }
-    here(ctx, |ctx| {
-        Some(match no_records(ctx.dos, owner) {
-            Some(error) => Err(error),
-            None => match ctx.dos.unlock_record(owner, offset, length) {
-                Ok(()) => Ok(0),
-                Err(error) => Err(Some(error)),
-            },
-        })
-    })
+    here(ctx, |ctx| Some(unlock_here(ctx.dos, owner, offset, length)))
+}
+
+/// Unlocks a record of the file at `owner`, which is not a handler's.
+fn unlock_here(dos: &mut DosState, owner: u32, offset: u32, length: u32) -> Done {
+    match no_records(dos, owner) {
+        Some(error) => Err(error),
+        None => dos
+            .unlock_record(owner, offset, length)
+            .map_err(Some)
+            .map(|()| 0),
+    }
+}
+
+/// `ACTION_LOCK_RECORD` or `ACTION_FREE_RECORD` for one of the runtime's own
+/// files, with the packet's arguments ([`crate::dospkt`]): `dp_Res1` and
+/// `dp_Res2`, or `None` if the task was switched away from and will send the
+/// packet again. They do what the calls do (measured on Kickstart 3.1 and 3.2
+/// with `fixtures/recordpackets`).
+pub(crate) fn record_packet<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    action: u32,
+    [owner, offset, length, mode, ticks]: [u32; 5],
+) -> Option<(u32, u32)> {
+    let done = if action == ACTION_LOCK_RECORD {
+        lock_here(ctx, &RecordLock::new(owner, offset, length, mode), ticks)?
+    } else {
+        unlock_here(ctx.dos, owner, offset, length)
+    };
+    let (result, error) = answer(done);
+    Some((result, error.unwrap_or(0) as u32))
 }
 
 /// `D0` and `IoErr()` for the caller.

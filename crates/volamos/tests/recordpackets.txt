@@ -1,0 +1,15 @@
+ACTION_FLUSH: -1 0
+DoPkt ACTION_LOCK_RECORD(one, 0, 4, REC_EXCLUSIVE, 0): yes
+DoPkt ACTION_LOCK_RECORD(two, 2, 4, REC_SHARED_IMMED, 100): no 241
+DoPkt ACTION_LOCK_RECORD(two, 2, 4, REC_SHARED, 0): no 241
+DoPkt ACTION_LOCK_RECORD(two, 2, 4, REC_SHARED, 25): no 242
+PutMsg ACTION_LOCK_RECORD(two, 2, 4, REC_SHARED, 25): no 242
+waited a second
+LockRecord knows of it: yes
+DoPkt ACTION_LOCK_RECORD(two, 4, 4, REC_EXCLUSIVE, 0): yes
+DoPkt ACTION_FREE_RECORD(two, 0, 4, 0, 0): no 240
+DoPkt ACTION_FREE_RECORD(one, 0, 4, 0, 0): yes
+DoPkt ACTION_FREE_RECORD(one, 0, 4, 0, 0): no 240
+PutMsg ACTION_LOCK_RECORD(two, 0, 2, REC_SHARED_IMMED, 0): yes
+PutMsg ACTION_FREE_RECORD(two, 0, 2, 0, 0): yes
+UnLockRecord of one from a packet: yes

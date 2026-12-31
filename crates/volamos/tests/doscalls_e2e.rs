@@ -3,7 +3,9 @@
 //! image, against what it printed on a real Kickstart 3.2 on an FFS partition
 //! (`doscalls.txt`). 3.1 differs from that only in `ReadLink()`, which looks
 //! neither at the size of the buffer nor at the directory the link is in, and in
-//! the `IoErr()` of a `SetFileSize()` to before the start (219).
+//! the `IoErr()` of a `SetFileSize()` to before the start (219). And the packets
+//! for record locks and `ACTION_FLUSH` (issue #554) in the same way:
+//! `fixtures/recordpackets`, `recordpackets.txt`.
 
 use amiga_ffs::populate::Populator;
 use amiga_ffs::{BlockSink, BlockSource, FormatOptions, Variant};
@@ -120,14 +122,14 @@ fn expected(host: bool) -> Vec<String> {
     lines
 }
 
-fn run(dir: &Path, options: &[&str]) -> Vec<String> {
+fn run(program: &str, dir: &Path, options: &[&str]) -> Vec<String> {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
     let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
         .env("HOME", dir)
         .current_dir(dir)
         .args(["-V", &format!("SYS:{}", fixtures.display())])
         .args(options)
-        .arg(fixtures.join("doscalls"))
+        .arg(fixtures.join(program))
         .arg("TEST:")
         .output()
         .expect("failed to run the volamos binary");
@@ -153,14 +155,34 @@ fn assert_same(actual: &[String], expected: &[String]) {
 #[test]
 fn a_disk_image_has_the_results_of_a_real_kickstart() {
     let dir = temp_dir("image");
+    let mount = mount_image(&dir);
+    let actual = run("doscalls", &dir, &["-D", &mount]);
+    assert_same(&actual, &expected(false));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn flush_and_record_packets_do_what_a_real_ffs_does() {
+    let real: Vec<String> = include_str!("recordpackets.txt")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let dir = temp_dir("packets");
+    let volume = format!("TEST:{}", dir.display());
+    assert_same(&run("recordpackets", &dir, &["-V", &volume]), &real);
+    let mount = mount_image(&dir);
+    assert_same(&run("recordpackets", &dir, &["-D", &mount]), &real);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The `-D` argument for a new, empty FFS disk in `dir`, mounted as `TEST:`.
+fn mount_image(dir: &Path) -> String {
     let image = dir.join("vol.adf");
     let opts = FormatOptions::new(Variant::Ffs, BLOCKS, b"Vol");
     let blank = Mem(vec![0; BLOCKS as usize * 512]);
     let disk = Populator::new(blank, &opts).unwrap().finish().unwrap();
     std::fs::write(&image, disk.0).unwrap();
-    let mount = format!("{},rw,mount=TEST", image.display());
-    assert_same(&run(&dir, &["-D", &mount]), &expected(false));
-    std::fs::remove_dir_all(dir).unwrap();
+    format!("{},rw,mount=TEST", image.display())
 }
 
 /// But for the links: the host has the path of what one names, so `ReadLink`
@@ -169,7 +191,7 @@ fn a_disk_image_has_the_results_of_a_real_kickstart() {
 fn a_host_directory_has_the_results_of_a_real_kickstart() {
     let dir = temp_dir("host");
     let volume = format!("TEST:{}", dir.display());
-    let actual = run(&dir, &["-V", &volume]);
+    let actual = run("doscalls", &dir, &["-V", &volume]);
     let expected = expected(true);
     let links = |lines: &[String]| {
         let start = lines.iter().position(|line| line == "links").unwrap();
