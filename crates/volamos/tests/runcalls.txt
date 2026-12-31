@@ -19,6 +19,9 @@ LoadSeg("HTDEV:link"): loaded: 1, IoErr 0
   READ_LINK nolock 'HTDEV:link' - 256
   FINDINPUT handle, port set, nolock 'HTDEV:bin/prog'
   END file1
+LoadSeg("HTDEV:endless"): failed: 0, IoErr 212
+  FINDINPUT handle, port set, nolock 'HTDEV:endless'
+  END file1
 LoadSeg("HTVOL:bin/prog"): failed: 0, IoErr 0
   FINDINPUT handle, port set, nolock 'HTVOL:bin/prog'
   END file1
@@ -88,6 +91,28 @@ System "HTDEV:bin/prog child read <HTDEV:text"
 '
   read 'some words
 '
+  -> 5
+System "HTDEV:bin/prog child items "a b" <HTDEV:text"
+  argument 'items'
+  argument 'a b'
+  current directory HtVol:work
+  home directory HtVol:bin
+  PROGDIR:prog HtVol:bin/prog
+  Lock("") HtVol:work
+  name 'HTDEV:bin/prog'
+  item 1 'child'
+  item 1 'items'
+  item 2 'a b'
+  item 0
+  -> 5
+System "HTDEV:bin/prog child worker"
+  argument 'worker'
+  current directory HtVol:work
+  home directory HtVol:bin
+  PROGDIR:prog HtVol:bin/prog
+  Lock("") HtVol:work
+  name 'HTDEV:bin/prog'
+  the worker's home directory HtVol:bin, with prog
   -> 5
 System "HTDEV:bin/prog >out child"
   -> 5
@@ -163,6 +188,8 @@ the file 'later' has:
 |  Lock("") HtVol:work
 |  name 'HTDEV:bin/prog'
 OpenLibrary("HTDEV:bin/noauto.library"): opened
+  'noauto.library', the second time the same, open count 2
+OpenLibrary("HTDEV:noauto.library"): opened
   'noauto.library', the second time the same, open count 2
 OpenLibrary("HTDEV:bin/none.library"): failed
 OpenLibrary("HTDEV:text"): failed

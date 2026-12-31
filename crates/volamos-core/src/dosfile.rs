@@ -628,8 +628,9 @@ pub struct DosState {
     /// `'\n'`), which real `ReadArgs` never sees.
     pub(crate) input_buf: Vec<u8>,
     /// The handle `input_buf` is the buffer of in a process a program started:
-    /// the one it was given as its input, by address. `None` in the main
-    /// program, where it is that of the current `Input()`.
+    /// the one it was given as its input, by address, or the one that is a copy
+    /// of ([`Self::resolve_copied_handle`]). `None` in the main program, where
+    /// it is that of the current `Input()`.
     pub(crate) input_buf_owner: Option<u32>,
     /// How much of `input_buf` has been read.
     pub(crate) input_pos: usize,
@@ -1446,16 +1447,14 @@ impl DosState {
     /// Whether `addr` is the current `Input()` handle (the one
     /// [`Self::input_buf`] belongs to).
     pub(crate) fn current_input_is(&self, addr: u32) -> bool {
-        if let Some(owner) = self.input_buf_owner {
-            return owner == addr;
-        }
+        let input = self.input_buf_owner.or(self.current_input);
         // A `*` that `SelectInput` got may stand for the `Output()` handle,
         // which `addr` is by now.
-        let current = match self.current_input {
+        let current = match input {
             Some(input) if self.console_handle == Some(input) => self.output_handle,
             input => input,
         };
-        current == Some(addr) || self.current_input == Some(addr)
+        current == Some(addr) || input == Some(addr)
     }
 
     /// Puts `bytes` back in front of the unread part of [`Self::input_buf`],
@@ -4218,6 +4217,31 @@ mod tests {
         // Repeat calls return the same handle.
         assert_eq!(dos.input_addr(&mut heap, &mut mem).unwrap(), in_addr);
         assert_eq!(dos.output_addr(&mut heap, &mut mem).unwrap(), out_addr);
+    }
+
+    #[test]
+    fn a_started_process_has_its_argument_line_in_the_console_or_a_copied_handle() {
+        let mut heap = GuestHeap::new(0x1000, 0x2000);
+        let mut mem = FlatMemory::new(0x2000);
+        let mut dos = DosState::new(None);
+        let output = dos.output_addr(&mut heap, &mut mem).unwrap();
+        let input = dos.input_addr(&mut heap, &mut mem).unwrap();
+        // libnix's `posix_spawn()` gives its child a copy of the struct.
+        let copy = heap.alloc(&mut mem, FILE_HANDLE_SIZE).unwrap();
+        for i in 0..FILE_HANDLE_SIZE {
+            let byte = mem.read_u8(input + i);
+            mem.write_u8(copy + i, byte);
+        }
+        dos.input_buf = b"ab".to_vec();
+        dos.input_buf_owner = Some(dos.resolve_copied_handle(&mem, copy));
+        let read = dos.resolve_copied_handle(&mem, copy);
+        assert_eq!(dos.buffered_input_byte(read), Some(b'a'));
+
+        dos.set_standard_files(&mut heap, &mut mem, false, true)
+            .unwrap();
+        let console = dos.open(&mut heap, &mut mem, "*", MODE_OLDFILE).unwrap();
+        dos.input_buf_owner = Some(addr_from_bptr(console));
+        assert_eq!(dos.buffered_input_byte(output), Some(b'b'));
     }
 
     #[test]

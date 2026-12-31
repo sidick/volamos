@@ -91,7 +91,20 @@ pub(crate) fn load_library<C: Cpu>(
             Ok(Ok((Err(Bad::Error(code)), _))) => return Err(Stop::Dos(code)),
             // Not there.
             Ok(Err(_)) => {}
-            Err(Stop::Host | Stop::Elsewhere(_)) => {
+            // A link from there to a volume of the runtime's own.
+            Err(Stop::Elsewhere(target)) => {
+                let loaded = caught(step(ctx, |ctx| {
+                    let target = guest_name(&target);
+                    let seglist = ctx.dos.load_seg(ctx.heap, ctx.mem, &target);
+                    Ok(Done::Pair(seglist.map_err(Stop::Dos)?, 0))
+                }))?;
+                match loaded.map(Done::pair) {
+                    Ok((seglist, _)) => return Ok(Some(seglist)),
+                    Err(code) if is_missing(code) => {}
+                    Err(code) => return Err(Stop::Dos(code)),
+                }
+            }
+            Err(Stop::Host) => {
                 let (found, _) = once(ctx, |ctx| {
                     let path = guest_name(&path);
                     let vfs = ctx.dos.vfs.as_ref();
@@ -162,12 +175,14 @@ fn load<C: Cpu>(
     Ok((seglist, file))
 }
 
-/// Reads a file to its end, into [`crate::doshandler::Handlers::loads`].
+/// Reads a file into [`crate::doshandler::Handlers::loads`]: to its end, but no
+/// further than its start if that is not a program's.
 fn read_all<C: Cpu>(ctx: &mut HandlerContext<'_, C>, what: &str, port: u32, file: u32) -> Flow<()> {
     let task = ctx.current_task;
     let buffer = crate::dossteps::alloc(ctx, CHUNK)?;
     let args = [file, buffer, CHUNK, 0, 0, 0, 0];
     let mut short = false;
+    let mut is_program = false;
     let result = loop {
         let read = packet_with(ctx, what, port, ACTION_READ, args, &[], |ctx, reply| {
             // Never more than there is room for, whatever the handler says.
@@ -181,6 +196,18 @@ fn read_all<C: Cpu>(ctx: &mut HandlerContext<'_, C>, what: &str, port: u32, file
             Ok((0, _)) => break Ok(()),
             Ok(_) if short => break Err(0),
             Ok((len, _)) => short = len < CHUNK,
+        }
+        if !is_program {
+            let (enough, program) = once(ctx, |ctx| {
+                let bytes = ctx.dos.handlers.loads.get(&task);
+                let bytes = bytes.map_or(&[][..], |bytes| bytes);
+                let program = crate::loader::is_hunk_file(bytes);
+                ((bytes.len() >= 4).into(), program.into())
+            })?;
+            is_program = program != 0;
+            if enough != 0 && !is_program {
+                break Ok(());
+            }
         }
     };
     crate::dossteps::free(ctx, buffer)?;
@@ -294,8 +321,7 @@ pub(crate) fn command<C: Cpu>(
     // The command path, but not for a path from the current directory.
     if !program.contains('/') {
         for lock in command_path(ctx)? {
-            let port = lock_port(ctx.dos, ctx.mem, lock);
-            let found = match port {
+            let found = match port_of(ctx, lock)? {
                 Some(port) => command_at(ctx, what, &name, Some(Target { port, lock })),
                 None => host_command(ctx, program, Look::In(lock)),
             };
@@ -340,6 +366,14 @@ fn command_path<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Flow<Vec<u32>> {
     Ok(locks)
 }
 
+/// [`lock_port`] as a step: another task may unlock it while this one waits.
+fn port_of<C: Cpu>(ctx: &mut HandlerContext<'_, C>, lock: u32) -> Flow<Option<u32>> {
+    let (port, _) = once(ctx, |ctx| {
+        (lock_port(ctx.dos, ctx.mem, lock).unwrap_or(0), 0)
+    })?;
+    Ok((port != 0).then_some(port))
+}
+
 /// New locks on the directories of the caller's command path, for the command's
 /// own. One that can't be locked is left out.
 pub(crate) fn copy_command_path<C: Cpu>(
@@ -348,7 +382,7 @@ pub(crate) fn copy_command_path<C: Cpu>(
 ) -> Flow<Vec<u32>> {
     let mut copies = Vec::new();
     for lock in command_path(ctx)? {
-        let copy = match lock_port(ctx.dos, ctx.mem, lock) {
+        let copy = match port_of(ctx, lock)? {
             Some(port) => {
                 let args = [lock, 0, 0, 0, 0, 0, 0];
                 caught(packet(ctx, what, port, ACTION_COPY_DIR, args, &[]))?
@@ -383,6 +417,21 @@ pub(crate) fn inherited_dir<C: Cpu>(
     })?
     .pair();
     Ok((lock != 0).then_some(lock))
+}
+
+/// The same on its home directory (`PROGDIR:`), which `CreateNewProc()` copies
+/// too if it is given none (NDK 3.2 `dostags.h`, `NP_HomeDir`).
+pub(crate) fn inherited_home<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+) -> Flow<Option<u32>> {
+    let (lock, _) = once(ctx, |ctx| (crate::dosfilepkt::home_dir_lock(ctx), 0))?;
+    let Some(port) = port_of(ctx, lock)? else {
+        return Ok(None);
+    };
+    let args = [lock, 0, 0, 0, 0, 0, 0];
+    let copy = caught(packet(ctx, what, port, ACTION_COPY_DIR, args, &[]))?;
+    Ok(copy.ok().map(|(copy, _)| copy).filter(|&copy| copy != 0))
 }
 
 /// Opens a file for a redirection, at its end if it is to be `append`ed to: the

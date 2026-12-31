@@ -706,7 +706,13 @@ fn read_item_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
             .write_u32(csource + CS_CUR_CHR, cur + reader.pos as u32);
         item
     } else {
-        let input = match ctx.dos.input_addr(ctx.heap, ctx.mem) {
+        let input = if ctx.tasks.is_main(ctx.current_task) {
+            ctx.dos.input_addr(ctx.heap, ctx.mem)
+        } else {
+            let pr_cis = ctx.current_task + crate::exectask::PR_CIS_OFFSET;
+            Ok(crate::guestmem::addr_from_bptr(ctx.mem.read_u32(pr_cis)))
+        };
+        let input = match input {
             // A `SelectInput` of a copy of a handle reads the handle it copies.
             Ok(addr) => ctx.dos.resolve_copied_handle(&*ctx.mem, addr),
             Err(code) => {

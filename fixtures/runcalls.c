@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include "packetlog.h"
 
-enum { ROOT, BIN, PROG, WORK, WORDS, EMPTY, BAD, LINK, LIB, FIRST_NEW, NODES = 13 };
+enum { ROOT, BIN, PROG, WORK, WORDS, EMPTY, BAD, LINK, LIB, LIB_LINK, ENDLESS, FIRST_NEW, NODES = 15 };
 static struct Object {
     char name[16];
     LONG parent, dir; /* dir is a fib_DirEntryType */
@@ -20,6 +20,7 @@ static struct Object {
     {"work", ROOT, 2},         {"text", ROOT, -3, "some words\n", 11},
     {"empty", ROOT, -3},       {"bad", ROOT, -3},         {"link", ROOT, 3},
     {"noauto.library", BIN, -3},
+    {"noauto.library", ROOT, 3}, {"endless", ROOT, -3},
 };
 
 struct OpenFile {
@@ -27,6 +28,7 @@ struct OpenFile {
 };
 static struct OpenFile files[100];
 static struct DosList *volume;
+static char library_file[200]; /* where the link to a library leads */
 static volatile LONG locks, open_files, quiet, slow;
 
 static LONG new_lock(LONG node, LONG access)
@@ -180,7 +182,10 @@ static void serve(void)
                 res1 = 700;
             if (res1 > n->size - f->at)
                 res1 = n->size - f->at;
-            if (f->node == BAD)
+            if (f->node == ENDLESS) {
+                res1 = p->dp_Arg3;
+                memset((APTR)p->dp_Arg2, 'x', res1);
+            } else if (f->node == BAD)
                 res1 = -1, res2 = ERROR_SEEK_ERROR;
             else
                 CopyMem(n->data + f->at, (APTR)p->dp_Arg2, res1);
@@ -224,8 +229,9 @@ static void serve(void)
             open_files--;
             break;
         case ACTION_READ_LINK:
-            strcpy((char *)p->dp_Arg3, "HTDEV:bin/prog");
-            res1 = 14;
+            strcpy((char *)p->dp_Arg3, strstr((char *)p->dp_Arg2, "library") ? library_file
+                                                                            : "HTDEV:bin/prog");
+            res1 = strlen((char *)p->dp_Arg3);
             break;
         case ACTION_IS_FILESYSTEM:
             break;
@@ -257,6 +263,24 @@ static void where(const char *what, BPTR lock)
     printf("  %s %s\n", what, name);
 }
 
+static volatile LONG worker_done;
+static char worker_home[100];
+
+/* A process of the child's: what it has for a home directory. */
+static void worker(void)
+{
+    BPTR lock = GetProgramDir();
+    if (!lock)
+        strcpy(worker_home, "none");
+    else if (!NameFromLock(lock, (STRPTR)worker_home, 100))
+        strcpy(worker_home, "error");
+    lock = Lock("PROGDIR:prog", SHARED_LOCK);
+    strcat(worker_home, lock ? ", with prog" : ", without prog");
+    UnLock(lock);
+    Forbid();
+    worker_done = 1;
+}
+
 /* The program as it is started from the volume. */
 static int child(int argc, char **argv)
 {
@@ -280,6 +304,18 @@ static int child(int argc, char **argv)
     if (argc > 2 && !strcmp(argv[2], "read")) {
         while (FGets(Input(), (STRPTR)line, 80))
             printf("  read '%s'\n", line);
+    }
+    if (argc > 2 && !strcmp(argv[2], "items")) {
+        while ((i = ReadItem((STRPTR)line, 80, NULL)) > 0)
+            printf("  item %ld '%s'\n", i, line);
+        printf("  item %ld\n", i);
+    }
+    if (argc > 2 && !strcmp(argv[2], "worker")) {
+        CreateNewProcTags(NP_Entry, (ULONG)worker, NP_StackSize, 8000, TAG_DONE);
+        while (!worker_done)
+            Delay(1);
+        Delay(5);
+        printf("  the worker's home directory %s\n", worker_home);
     }
     fflush(stdout);
     return 5;
@@ -379,6 +415,7 @@ int main(int argc, char **argv)
     me->pr_WindowPtr = (APTR)-1;
     NameFromLock(GetProgramDir(), (STRPTR)name, 200);
     AddPart((STRPTR)name, "testlib_noauto", 200);
+    strcpy(library_file, name);
     if (!take(name, "testlib_noauto", LIB) || !take(name, "runcalls", PROG))
         return 20;
 
@@ -403,6 +440,7 @@ int main(int argc, char **argv)
     loads("HTDEV:empty");
     loads("HTDEV:bad");
     loads("HTDEV:link");
+    loads("HTDEV:endless");
     slow = 1;
     loads("HTVOL:bin/prog");
     slow = 0;
@@ -424,6 +462,8 @@ int main(int argc, char **argv)
     system_("HTDEV:text", TAG_IGNORE, 0);
     system_("HTDEV:bin", TAG_IGNORE, 0);
     system_("HTDEV:bin/prog child read <HTDEV:text", TAG_IGNORE, 0);
+    system_("HTDEV:bin/prog child items \"a b\" <HTDEV:text", TAG_IGNORE, 0);
+    system_("HTDEV:bin/prog child worker", TAG_IGNORE, 0);
     system_("HTDEV:bin/prog >out child", TAG_IGNORE, 0);
     content(FIRST_NEW);
     system_("HTDEV:bin/prog >>HTDEV:work/out child more", TAG_IGNORE, 0);
@@ -467,6 +507,7 @@ int main(int argc, char **argv)
     content(FIRST_NEW + 3);
 
     opens("HTDEV:bin/noauto.library");
+    opens("HTDEV:noauto.library");
     opens("HTDEV:bin/none.library");
     opens("HTDEV:text");
     opens("noauto.library");

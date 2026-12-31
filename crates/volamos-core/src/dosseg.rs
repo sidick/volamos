@@ -2763,7 +2763,8 @@ fn run_command_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     let old_input_owner = ctx.dos.input_buf_owner.take();
     if !ctx.tasks.is_main(task) {
         let input = ctx.mem.read_u32(task + crate::exectask::PR_CIS_OFFSET);
-        ctx.dos.input_buf_owner = Some(addr_from_bptr(input));
+        let input = addr_from_bptr(input);
+        ctx.dos.input_buf_owner = Some(ctx.dos.resolve_copied_handle(&*ctx.mem, input));
     }
 
     // The invoked command's entry frame, in the same

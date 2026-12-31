@@ -1421,18 +1421,28 @@ fn create_new_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
     });
     let command_path = tag_data(ctx.mem, tags, NP_PATH);
 
-    // A copy of the caller's current directory by default, which a handler has
-    // to be asked for if it is one of its own.
-    let mut inherited = None;
-    let current_dir = match tag_data(ctx.mem, tags, NP_CURRENTDIR) {
-        Some(lock) => Some(lock),
-        None => match crate::dosfilepkt::inherited_dir(ctx, "CreateNewProc", stack_size)? {
-            crate::dospipe::Outcome::Switched => return Ok(()),
-            crate::dospipe::Outcome::Done(lock) => {
-                inherited = lock.unwrap_or(None);
-                inherited
-            }
-        },
+    // Copies of the caller's current and home directories by default, which a
+    // handler has to be asked for if they are its own.
+    let given_dir = tag_data(ctx.mem, tags, NP_CURRENTDIR);
+    let given_home = tag_data(ctx.mem, tags, NP_HOMEDIR);
+    let copies = crate::dossteps::run(ctx, |ctx| {
+        let what = "CreateNewProc";
+        let dir = match given_dir {
+            Some(_) => None,
+            None => crate::dosprogpkt::inherited_dir(ctx, what, stack_size)?,
+        };
+        let home = match given_home {
+            Some(_) => None,
+            None => crate::dosprogpkt::inherited_home(ctx, what)?,
+        };
+        Ok([dir, home])
+    });
+    let inherited = match copies {
+        Ok(copies) => copies,
+        Err(crate::dossteps::Stop::Parked) => return Ok(()),
+        Err(crate::dossteps::Stop::Fatal(error)) => return Err(error),
+        // Without one, then: the process starts all the same.
+        Err(_) => [None, None],
     };
 
     let spec = SpawnSpec {
@@ -1449,15 +1459,15 @@ fn create_new_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
         window: tag_data(ctx.mem, tags, NP_WINDOWPTR),
         exit_code: tag_data(ctx.mem, tags, NP_EXITCODE).unwrap_or(0),
         exit_data: tag_data(ctx.mem, tags, NP_EXITDATA).unwrap_or(0),
-        current_dir,
-        home_dir: tag_data(ctx.mem, tags, NP_HOMEDIR),
+        current_dir: given_dir.or(inherited[0]),
+        home_dir: given_home.or(inherited[1]),
         copy_vars: tag_data(ctx.mem, tags, NP_COPYVARS).is_none_or(|v| v != 0),
         cli_command_name,
         seglist: seglist_to_free,
     };
     let task = spawn_process(ctx, spec).unwrap_or(0);
     if task == 0 {
-        if let Some(lock) = inherited {
+        for lock in inherited.into_iter().flatten() {
             crate::dosfilepkt::unlock_later(ctx, lock);
         }
         // Measured on Kickstart 3.1 and 3.2 with a stack there is no room for.
@@ -1716,7 +1726,8 @@ pub(crate) fn spawn_process<C: Cpu>(
     // arranges for its command.
     if let Some(bytes) = &spec.args {
         child_state.input_buf = bytes.clone();
-        child_state.input_buf_owner = Some(crate::guestmem::addr_from_bptr(input));
+        let input = crate::guestmem::addr_from_bptr(input);
+        child_state.input_buf_owner = Some(ctx.dos.resolve_copied_handle(&*ctx.mem, input));
     }
     // The child's `pr_LocalVars`: a node of its own for each variable it
     // got, named as the caller spelled it. If the heap is full, the child's
