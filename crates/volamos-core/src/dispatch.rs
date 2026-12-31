@@ -12530,6 +12530,10 @@ mod tests {
         for (i, &value) in partition.envec_raw.iter().enumerate() {
             assert_eq!(long(environment + i as u32 * 4), value, "longword {i}");
         }
+        // The check every other mount makes: file calls and packets to one name
+        // must not reach two disks.
+        let taken = rt.dos.check_mount_name("work").unwrap_err();
+        assert!(taken.contains("already mounted"), "{taken}");
     }
 
     /// An in-memory block device for `amiga-ffs` to format a partition on.

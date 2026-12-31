@@ -375,6 +375,9 @@ impl DosState {
         {
             return Err(format!("{name}: is already mounted"));
         }
+        if self.handlers.has_mounted(name) {
+            return Err(format!("{name}: is already mounted, with a handler"));
+        }
         if self.vfs.as_ref().is_some_and(|vfs| vfs.claims_name(name)) {
             return Err(format!(
                 "{name}: is already a volume or assign; mount the disk under another name"

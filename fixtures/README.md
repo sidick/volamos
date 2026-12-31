@@ -1554,8 +1554,8 @@ same on real Kickstart 3.1 and 3.2 (A1200, Copperline), and is what
 `testhandler` has no C startup. Given a real `FileSysStartupMsg` (`-D
 IMAGE,rw,mount=NAME,handler=fixtures/testhandler`) it writes to the partition's
 first block at `ACTION_FLUSH` and to its second at `ACTION_DIE`, which shows
-that volamos sends both as the program ends. The arguments `use NAME:`, `deaf`
-and `task` are for volamos only. Source of truth: `handlerstart.c`,
+that volamos sends both as the program ends. The arguments `use NAME:`,
+`deaf`, `busy`, `orphan` and `task` are for volamos only. Source of truth: `handlerstart.c`,
 `testhandler.c` and `testhandler.h`, built with m68k-amigaos-gcc by
 `fixtures/build_testhandler.sh`.
 

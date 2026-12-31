@@ -8,6 +8,7 @@
  * `handlerstart use NAME:` only starts the handler of a device that is there
  * already and sends it a packet, and `handlerstart deaf` one that does not
  * answer ACTION_FLUSH: for volamos, which ends the handlers as the program ends.
+ * `busy` and `orphan` are more of that.
  * `handlerstart task` has a task that is no process call DoPkt(), which the
  * autodoc and the AmigaDOS Manual allow; on a real Kickstart 3.1 it crashed the
  * machine, for a reason not looked into. Do not run those on a real system.
@@ -184,6 +185,30 @@ int main(int argc, char **argv)
     NameFromLock(GetProgramDir(), handler, sizeof(handler));
     AddPart(handler, "testhandler", sizeof(handler));
 
+    if (argc > 1 && strcmp(argv[1], "busy") == 0) {
+        /* The deaf one first, and then one that keeps the machine busy. */
+        static struct Report busy;
+        device("HtDeaf", handler, -1, MODE_DEAF);
+        proc("HTDEAF:", NULL);
+        d = device("HtBusy", handler, -1, MODE_BUSY);
+        busy = rep;
+        rep.mode = MODE_DEAF;
+        d->dn_Startup = (BPTR)&busy;
+        return proc("HTBUSY:", NULL) ? 5 : 20;
+    }
+    if (argc > 1 && strcmp(argv[1], "orphan") == 0) {
+        /* The process that wants the handler is gone before it has started. */
+        struct Process *p;
+        d = device("HtDeaf", handler, -1, MODE_DEAF);
+        rep.delay = 25;
+        want = "HTDEAF:";
+        p = CreateNewProcTags(NP_Entry, (ULONG)child, NP_StackSize, 8000, TAG_DONE);
+        Delay(5);
+        RemTask((struct Task *)p);
+        Delay(50);
+        printf("started all the same: %s\n", yesno(d->dn_Task != NULL));
+        return 5;
+    }
     if (argc > 1 && strcmp(argv[1], "deaf") == 0) {
         device("HtDeaf", handler, -1, MODE_DEAF);
         return proc("HTDEAF:", NULL) ? 5 : 20;

@@ -85,13 +85,24 @@ pub(crate) struct Handlers {
     starts: BTreeMap<u32, Start>,
     /// The entries whose handler was started here.
     started: Vec<u32>,
+    /// The devices of `-D ...,handler=`.
+    mounted: Vec<String>,
     /// What is still to be sent as the run ends: (entry, action).
     ending: Option<VecDeque<(u32, u32)>>,
+    /// When the handlers have to be done with that.
+    end_by: Option<std::time::Instant>,
+    /// The locks `DeviceProc()` gave out, by the name before the colon.
+    device_proc_locks: BTreeMap<String, u32>,
     /// What went wrong while ending.
     pub(crate) problems: Vec<String>,
 }
 
 impl Handlers {
+    /// Whether `-D ...,handler=` made a device `name`.
+    pub(crate) fn has_mounted(&self, name: &str) -> bool {
+        self.mounted.iter().any(|m| m.eq_ignore_ascii_case(name))
+    }
+
     /// Forgets the start `task` was in, which has ended.
     pub(crate) fn abandon(&mut self, tasks: &mut crate::taskswitch::TaskScheduler, task: u32) {
         if let Some(start) = self.starts.remove(&task) {
@@ -247,6 +258,11 @@ fn begin_start<C: Cpu>(
         wait_id,
     };
     ctx.dos.handlers.starts.insert(ctx.current_task, start);
+    // Already here: the handler runs on if the task that wanted it is removed
+    // before it answers, and has to be ended all the same.
+    if !ctx.dos.handlers.started.contains(&entry) {
+        ctx.dos.handlers.started.push(entry);
+    }
     Ok(start)
 }
 
@@ -289,10 +305,11 @@ fn finish_start<C: Cpu>(
         Err(code) => return Ok(Outcome::Done(Err(code))),
     };
     if reply.res1 == 0 {
+        if ctx.mem.read_u32(start.entry + DOL_TASK_OFFSET) == own_port {
+            // It set `dol_Task` and gave up: there is nobody to end.
+            ctx.dos.handlers.started.retain(|&e| e != start.entry);
+        }
         return Ok(Outcome::Done(Err(reply.res2 as i32)));
-    }
-    if !ctx.dos.handlers.started.contains(&start.entry) {
-        ctx.dos.handlers.started.push(start.entry);
     }
     ctx.dos.set_io_err(reply.res2 as i32);
     let listed_port = ctx.mem.read_u32(start.entry + DOL_TASK_OFFSET);
@@ -322,14 +339,14 @@ pub(crate) fn end_handlers<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<bo
             return Ok(true);
         }
         ctx.dos.handlers.ending = Some(queue);
+        ctx.dos.handlers.end_by = Some(ctx.timers.now() + END_LIMIT);
         ctx.timers.remove_delay(task);
         ctx.timers.limit = Some(task);
         // Above any handler, so that one that never waits doesn't keep the
         // run from ending when the time is up.
         ctx.mem.write_u8(task + crate::execlist::LN_PRI, 127);
     }
-    // A timer entry of this task's, so that waiting ends with the time.
-    let deadline = ctx.timers.delay_deadline(task, END_LIMIT);
+    let deadline = ctx.dos.handlers.end_by.expect("set with the queue");
     while let Some((entry, action)) = ctx
         .dos
         .handlers
@@ -338,6 +355,14 @@ pub(crate) fn end_handlers<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<bo
         .and_then(|queue| queue.front().copied())
     {
         let in_flight = ctx.dos.guest_io.waiting(task);
+        if !in_flight {
+            // A timer entry of this task's, so that waiting ends with the time.
+            // A new one for each packet: the last may have been spent early,
+            // on a handler that could not answer any more.
+            ctx.timers.remove_delay(task);
+            let left = deadline.saturating_duration_since(ctx.timers.now());
+            ctx.timers.delay_deadline(task, left);
+        }
         // One the program took off the list may be freed, and one with no
         // `dol_Task` has ended.
         let port = if crate::dosdevlist::is_listed(ctx.mem, ctx.dos, entry) {
@@ -390,6 +415,10 @@ pub(crate) fn end_handlers<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<bo
 /// `DeviceProc` (`D1` = name `CString*`), the one from before
 /// `GetDeviceProc()`: `D0` = the port, `IoErr()` = the lock the name is
 /// relative to, 0 for a device. NULL with an error code if there is none.
+///
+/// Nothing gives that lock back, so it is not the caller's: a name without a
+/// colon gets the current directory's own, and the runtime keeps one for each
+/// volume or assign ([`shared_lock`]).
 pub(crate) fn device_proc_handler<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
@@ -399,7 +428,17 @@ pub(crate) fn device_proc_handler<C: Cpu>(
         Some(Outcome::Done(found)) => found.map(|found| (found.port, 0)),
         None => {
             let name = crate::guestmem::guest_name(&name);
-            crate::dosdevproc::port_and_lock(ctx.heap, ctx.mem, ctx.dos, &name)
+            match name.find(':') {
+                Some(colon) => shared_lock(ctx.heap, ctx.mem, ctx.dos, &name[..=colon]),
+                None => {
+                    let current_dir = ctx
+                        .mem
+                        .read_u32(ctx.current_task + crate::exectask::PR_CURRENT_DIR_OFFSET);
+                    ctx.dos
+                        .fs_port_addr(ctx.heap, ctx.mem)
+                        .map(|port| (port, current_dir))
+                }
+            }
         }
     };
     let (port, err) = match found {
@@ -409,6 +448,29 @@ pub(crate) fn device_proc_handler<C: Cpu>(
     ctx.dos.set_io_err(err);
     ctx.cpu.set_data_register(DataRegister(0), port);
     Ok(())
+}
+
+/// The packet port and the one lock `DeviceProc()` gives for `prefix`, a volume
+/// or assign with its colon. An assign that has been changed since gets a new
+/// one, and the old goes, as an assign's own lock does.
+fn shared_lock(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    dos: &mut DosState,
+    prefix: &str,
+) -> Result<(u32, u32), i32> {
+    let (port, lock) = crate::dosdevproc::port_and_lock(heap, mem, dos, prefix)?;
+    let key = prefix.to_ascii_uppercase();
+    if let Some(&kept) = dos.handlers.device_proc_locks.get(&key) {
+        let (kept_addr, lock_addr) = (addr_from_bptr(kept), addr_from_bptr(lock));
+        if dos.same_lock(kept_addr, lock_addr) == crate::doslock::LOCK_SAME {
+            dos.unlock(heap, lock_addr);
+            return Ok((port, kept));
+        }
+        dos.unlock(heap, kept_addr);
+    }
+    dos.handlers.device_proc_locks.insert(key, lock);
+    Ok((port, lock))
 }
 
 /// Where a handler's partition is, as a `DosEnvec`.
@@ -492,6 +554,7 @@ impl DosState {
         ] {
             mem.write_u32(entry + offset, value);
         }
+        self.handlers.mounted.push(name.to_string());
         Ok(())
     }
 }
@@ -551,6 +614,31 @@ mod tests {
             "every block is in the partition, and no other"
         );
         (env[3], env[5], env[10], env[16])
+    }
+
+    #[test]
+    fn device_proc_keeps_one_lock_for_a_volume() {
+        let dir = std::env::temp_dir().join(format!("volamos-deviceproc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut heap = GuestHeap::new(0x1000, 0x40000);
+        let mut mem = crate::memory::FlatMemory::new(0x40000);
+        let vfs = crate::vfs::Vfs::new(crate::vfs::VfsConfig {
+            volumes: vec![("SYS".to_string(), dir.clone())],
+            cwd: "SYS:".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut dos = DosState::new(Some(vfs));
+        let first = shared_lock(&mut heap, &mut mem, &mut dos, "SYS:").unwrap();
+        let locks = dos.locks.len();
+        for _ in 0..3 {
+            assert_eq!(
+                shared_lock(&mut heap, &mut mem, &mut dos, "sys:").unwrap(),
+                first
+            );
+        }
+        assert_eq!(dos.locks.len(), locks);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

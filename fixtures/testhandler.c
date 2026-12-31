@@ -157,6 +157,9 @@ void handler(ULONG a0, ULONG d0, ULONG d1)
         case ACTION_FLUSH:
             if (r && r->mode == MODE_DEAF)
                 Wait(0);
+            if (r && r->mode == MODE_BUSY)
+                for (;;)
+                    Delay(5);
             if (io) {
                 /* Not at once: DOS is not to end before the answer. */
                 Delay(5);

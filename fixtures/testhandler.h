@@ -10,6 +10,7 @@
 #define MODE_FAIL 2       /* refuses to start */
 #define MODE_OTHER_PORT 3 /* gives one port in dp_Arg4 and another in dol_Task */
 
+#define MODE_BUSY 5       /* one that never stops, and answers nothing then */
 #define MODE_DEAF 4       /* a filesystem that does not answer ACTION_FLUSH */
 
 /* Packet types of its own. */

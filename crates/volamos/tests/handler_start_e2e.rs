@@ -180,6 +180,39 @@ fn a_handler_that_does_not_answer_as_the_program_ends_is_reported() {
     );
 }
 
+/// The time limit holds for a second handler too, after the first was given up
+/// on before the time was up.
+#[test]
+fn a_busy_handler_does_not_keep_the_run_from_ending() {
+    let dir = TempDir::new();
+    let started = std::time::Instant::now();
+    let output = run(&dir.0, &[], &["busy"]);
+    let took = started.elapsed().as_secs();
+    assert!((9..30).contains(&took), "{took} s");
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let stderr = text(&output.stderr);
+    for name in ["HtDeaf", "HtBusy"] {
+        let expected = format!("the handler of {name}: did not answer ACTION_FLUSH");
+        assert!(stderr.contains(&expected), "{stderr}");
+    }
+}
+
+#[test]
+fn a_handler_is_ended_though_the_process_that_wanted_it_was_removed() {
+    let dir = TempDir::new();
+    let output = run(&dir.0, &[], &["orphan"]);
+    assert_eq!(
+        text(&output.stdout),
+        "started all the same: yes\n",
+        "{output:?}"
+    );
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("the handler of HtDeaf: did not answer"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn a_handler_file_that_cannot_be_loaded_is_an_error_before_the_program_starts() {
     let dir = TempDir::new();
