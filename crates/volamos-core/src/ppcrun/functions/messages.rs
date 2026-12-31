@@ -448,6 +448,41 @@ mod tests {
         assert_eq!(allocated, 0xFFFF);
     }
 
+    /// The 68k gets the message of a `StartNotify`, and PowerPC code replies.
+    #[test]
+    fn a_reply_to_a_notification_counts() {
+        const REQUEST: u32 = SCRATCH + 0x90;
+        const NR_MSG_COUNT: u32 = REQUEST + 40;
+        let first: &[Call<'_>] = &[(UNTIL, &[Is(REPLY)]), ("ReplyMsgPPC", &[at(REPLY)])];
+        let second = [
+            create_port(),
+            d0_to(REQUEST + 16), // nr_Port
+            set_a(6, crate::dispatch::DOS_LIBRARY_BASE).to_vec(),
+            set_d(1, REQUEST).to_vec(),
+            call(-888).to_vec(), // StartNotify
+            receive(),
+            vec![RTS],
+        ]
+        .concat();
+        let mut rt = beside(first, &second, &[], |mem| {
+            write_c_string(mem, NAME, b"file");
+            mem.write_u32(REQUEST, NAME);
+            // NRF_SEND_MESSAGE, NRF_WAIT_REPLY and NRF_NOTIFY_INITIAL
+            mem.write_u32(REQUEST + 12, 1 | 8 | 16);
+        });
+        let config = crate::vfs::VfsConfig {
+            volumes: vec![("SYS".to_string(), std::env::temp_dir())],
+            cwd: "SYS:".to_string(),
+            ..Default::default()
+        };
+        rt.set_vfs(crate::vfs::Vfs::new(config).unwrap());
+        let mut rt = finish(rt);
+        let message = rt.memory().read_u32(REPLY);
+        assert_ne!(message, 0);
+        assert_eq!(rt.memory().read_u32(NR_MSG_COUNT), 0);
+        assert_eq!(rt.heap_mut().size_of_live_alloc(message), None);
+    }
+
     #[test]
     fn the_ppc_sends_a_message_and_gets_the_reply() {
         let first: &[Call<'_>] = &[

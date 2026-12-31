@@ -1909,6 +1909,43 @@ pub(super) mod tests {
         Of((address - RESULTS) / 4)
     }
 
+    /// One that comes up as the call blocks isn't lost: it is sent later, when
+    /// the task can be woken.
+    #[test]
+    fn a_change_wakes_ppc_code_that_has_just_blocked() {
+        // A `struct NotifyRequest` for a signal.
+        const REQUEST: u32 = SCRATCH + 0x90;
+        const NRF_SEND_SIGNAL: u32 = 2;
+        let wait: &[Call<'_>] = &[
+            ("CopyMemPPC", &[Is(FIRST), Is(REQUEST + 16), Is(4)]),
+            ("WaitPPC", &[Is(MASK)]),
+        ];
+        // The other process makes a library call once there is a change:
+        // SetSignal(0, 0).
+        let second = [
+            &until(REQUEST + 16)[..],
+            &set_d(0, 0),
+            &set_d(1, 0),
+            &[0x2C78, 4], // movea.l 4.w,a6
+            &call(-306),
+            &[RTS],
+        ]
+        .concat();
+        let mut rt = beside(wait, &second, &[], |mem| {
+            mem.write_u32(REQUEST + 12, NRF_SEND_SIGNAL);
+            mem.write_u8(REQUEST + 20, MASK.trailing_zeros() as u8);
+        });
+        let watches = rt.dos_mut().notify.shared();
+        // The last thing before the call that blocks.
+        let mut change = |call: &crate::dispatch::CallInfo| {
+            if call.handler_name == "CopyMemPPC" {
+                watches.borrow_mut().tell_first(REQUEST);
+            }
+        };
+        rt.run(&mut Vec::new(), Some(&mut change)).unwrap();
+        assert_eq!(results::<2>(&rt)[1], MASK);
+    }
+
     #[test]
     fn a_signal_to_either_side_of_a_task_wakes_its_ppc_code() {
         let wait: &[Call<'_>] = &[

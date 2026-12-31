@@ -183,15 +183,22 @@ fn a_disk_image_tells_of_changes_as_a_real_ffs_does() {
 
 /// A change that waits for a reply is no message any more after `EndNotify`,
 /// and the software interrupt of a `PA_SOFTINT` port has run as `Close` returns.
+/// A handle that is freed without a close, and the directory that is made for a
+/// default icon, are told of too.
 #[test]
-fn an_ended_request_and_a_port_with_an_interrupt() {
+fn what_a_real_filesystem_was_not_asked() {
     let dir = temp_dir("more");
     let volume = format!("TEST:{}", dir.display());
-    let output = run(&dir, &["-V", &volume], &["more"]);
+    std::fs::create_dir(dir.join("env")).unwrap();
+    let env = format!("ENV:{}", dir.join("env").display());
+    let output = run(&dir, &["-V", &volume, "-V", &env], &["more"]);
     let expected = [
         "due: 1 waiting, flags 80000009",
         "ended: 0 waiting",
         "interrupts by the end of Close: 1",
+        "opened: -1, 0 waiting",
+        "freed: 1 waiting",
+        "icon: 1, 1 waiting",
     ];
     assert_same(&output, &expected.map(str::to_string));
     std::fs::remove_dir_all(dir).unwrap();

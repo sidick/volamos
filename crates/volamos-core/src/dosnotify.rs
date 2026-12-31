@@ -210,6 +210,14 @@ pub struct Watches {
 /// [`Watches`], as a program shares them with those it starts.
 pub type SharedWatches = Rc<RefCell<Watches>>;
 
+#[cfg(test)]
+impl Watches {
+    /// Makes `request`, of the program that was started first, one to tell.
+    pub(crate) fn tell_first(&mut self, request: u32) {
+        self.pending.push((0, request));
+    }
+}
+
 /// The notification state of one runtime; part of [`DosState`].
 #[derive(Default)]
 pub(crate) struct Notify {
