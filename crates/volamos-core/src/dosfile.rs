@@ -1732,6 +1732,28 @@ impl DosState {
         self.handles.contains_key(&fh_addr)
     }
 
+    /// Whether the handle at `addr` is `NIL:`'s.
+    pub(crate) fn is_nil(&self, addr: u32) -> bool {
+        matches!(self.handles.get(&addr), Some(HostHandle::Null))
+    }
+
+    /// Why a call for a file (`DupLockFromFH`, `ExamineFH`, `LockRecord`, ...)
+    /// fails for the handle at `addr`: a console's handler doesn't know the
+    /// packet (209, measured on Kickstart 3.1 and 3.2), and what is no handle is
+    /// [`ERROR_INVALID_LOCK`]. `None` for a file, and for `NIL:`, which has no
+    /// handler to ask.
+    pub(crate) fn not_a_file(&self, addr: u32) -> Option<i32> {
+        match self.handles.get(&addr) {
+            Some(HostHandle::Stdin | HostHandle::Stdout | HostHandle::Pipe { .. }) => {
+                Some(ERROR_ACTION_NOT_KNOWN)
+            }
+            Some(HostHandle::HostFile { .. } | HostHandle::Device { .. } | HostHandle::Null) => {
+                None
+            }
+            None => Some(ERROR_INVALID_LOCK),
+        }
+    }
+
     /// See [`Self::lock_record`]'s doc -- the same validate-only posture
     /// for `UnLockRecord`.
     pub fn unlock_record(&self, fh_addr: u32) -> bool {
@@ -2133,8 +2155,9 @@ fn lock_record_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     let _mode = ctx.cpu.data_register(DataRegister(4));
     let _timeout = ctx.cpu.data_register(DataRegister(5));
     let addr = addr_from_bptr(fh);
-    ctx.dos.set_io_err(0);
-    let ok = ctx.dos.lock_record(addr);
+    let error = ctx.dos.not_a_file(addr);
+    ctx.dos.set_io_err(error.unwrap_or(0));
+    let ok = error.is_none() && ctx.dos.lock_record(addr);
     ctx.cpu
         .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
     Ok(())
@@ -2160,8 +2183,9 @@ fn unlock_record_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
     let _offset = ctx.cpu.data_register(DataRegister(2));
     let _length = ctx.cpu.data_register(DataRegister(3));
     let addr = addr_from_bptr(fh);
-    ctx.dos.set_io_err(0);
-    let ok = ctx.dos.unlock_record(addr);
+    let error = ctx.dos.not_a_file(addr);
+    ctx.dos.set_io_err(error.unwrap_or(0));
+    let ok = error.is_none() && ctx.dos.unlock_record(addr);
     ctx.cpu
         .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
     Ok(())
@@ -2209,7 +2233,7 @@ fn input_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
 /// `FreeDosObject`, nor
 /// `SelectInput`/`SelectOutput`, which store the handle as given, nor
 /// `OpenFromLock` and `ChangeMode`, whose argument is a lock or depends on
-/// its type. From the NDK 3.2 `dos.library` autodocs. The list is kept by
+/// its type (`ChangeMode` does it itself). From the NDK 3.2 `dos.library` autodocs. The list is kept by
 /// hand, as the LVO tables don't say which argument is a handle: a new
 /// handler that takes one in `D1` is added here, and the test beside it
 /// checks that each name is such a function.

@@ -263,6 +263,8 @@ fn get_var(
     };
 
     let binary = flags & GVF_BINARY_VAR != 0;
+    // The size before the cut, too (measured on Kickstart 3.1 and 3.2).
+    let whole = content.len() as i32;
     let mut content: &[u8] = &content;
     if !binary {
         let cut = content
@@ -290,7 +292,7 @@ fn get_var(
         mem.write_u8(addr, 0);
     }
 
-    Ok((copy_len as i32, content.len() as i32))
+    Ok((copy_len as i32, whole))
 }
 
 /// The error for a variable whose file can't be reached. With no `ENV:` at all

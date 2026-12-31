@@ -200,6 +200,30 @@ SystemTagList(exit 5 99 >NIL:): 5, IoErr 99
 Execute(exit 5 99 >NIL:): -1, IoErr 99
 SystemTagList(exit 20 205 >NIL:): 20, IoErr 205
 Execute(exit 20 205 >NIL:): -1, IoErr 205
+-- kinds
+MatchFirst("kind#?", &more): 0, IoErr 0
+MatchNext(&more): 0, IoErr 0
+MatchNext(&more): 232, IoErr 232
+MatchEnd(&more): IoErr 77
+DupLockFromFH(nil): no, IoErr 77
+ParentOfFH(nil): no, IoErr 77
+DupLockFromFH(console): no, IoErr 209
+ParentOfFH(console): no, IoErr 209
+ExamineFH(console, fib): 0, IoErr 209
+ChangeMode(CHANGE_FH, console, MODE_OLDFILE): 0, IoErr 209
+LockRecord(console, 0, 4, REC_EXCLUSIVE, 0): 0, IoErr 209
+UnLockRecord(console, 0, 4): 0, IoErr 209
+IsFileSystem("CON:"): 0, IoErr 209
+IsFileSystem("RAW:"): 0, IoErr 209
+IsFileSystem("NIL:"): 0, IoErr 209
+IsFileSystem("*"): 0, IoErr 209
+GetVar("ioerrs", text, 100, GVF_LOCAL_ONLY): 3, IoErr 8
+GetVar("ioerrs", text, 100, GVF_LOCAL_ONLY | GVF_BINARY_VAR): 8, IoErr 8
+GetVar("ioerrs", text, 3, GVF_LOCAL_ONLY): 2, IoErr 8
+GetVar("ioerrs", text, 3, GVF_LOCAL_ONLY | GVF_BINARY_VAR): 2, IoErr 8
+GetVar("ioerrs", text, 100, GVF_GLOBAL_ONLY): 3, IoErr 8
+GetVar("ioerrs", text, 100, GVF_GLOBAL_ONLY | GVF_BINARY_VAR): 8, IoErr 8
+GetVar("ioerrs", text, 3, GVF_GLOBAL_ONLY): 2, IoErr 8
 -- removal
 DeleteFile("none"): 0, IoErr 205
 DeleteFile("NoSuchVolume:x"): 0, IoErr 218

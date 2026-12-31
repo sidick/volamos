@@ -671,9 +671,8 @@ impl DosState {
     /// file at `fh` was opened from -- only works for a
     /// [`crate::dosfile::HostHandle::HostFile`]-backed handle;
     /// `Input()`/`Output()`/`NIL:` have no Amiga path to lock. Returns `0`
-    /// for any other handle (real `DupLockFromFH`'s own "lock or `NULL` for
-    /// failure" contract documents no distinct `IoErr()` code for this, so
-    /// none is set, matching [`Self::parent_of_fh`] below), and `0` with
+    /// for any other handle (what `IoErr()` is then is
+    /// [`Self::not_a_file`]'s), and `0` with
     /// [`ERROR_OBJECT_IN_USE`] for one whose own lock is exclusive.
     pub fn dup_lock_from_fh(
         &mut self,
@@ -699,7 +698,10 @@ impl DosState {
         }
         let (amiga_path, host_path) = (amiga_path.clone(), host_path.clone());
         self.new_lock(heap, mem, host_path, amiga_path, SHARED_LOCK)
-            .unwrap_or(0)
+            .unwrap_or_else(|code| {
+                self.set_io_err(code);
+                0
+            })
     }
 
     /// `ParentOfFH(fh)`: a [`SHARED_LOCK`] on the parent directory of
@@ -715,9 +717,8 @@ impl DosState {
     /// this runtime's own well-formed paths anyway). Returns `0` for an
     /// unknown or non-file-backed handle, or when the handle is already
     /// at a volume root (no parent -- not an error, matching
-    /// `parent_dir`'s own convention, though with no `IoErr()` set
-    /// either way here since real `ParentOfFH` documents no code for
-    /// this case).
+    /// `parent_dir`'s own convention). `IoErr()` for a handle that is no
+    /// file's is [`Self::not_a_file`]'s.
     pub fn parent_of_fh(
         &mut self,
         heap: &mut GuestHeap,
@@ -744,17 +745,22 @@ impl DosState {
         let Some(vfs) = self.vfs.as_ref() else {
             return 0;
         };
-        let Ok(resolved) = vfs.resolve_with_amiga_path(&parent_path, ResolveMode::MustExist) else {
-            return 0;
-        };
-        self.new_lock(
-            heap,
-            mem,
-            resolved.host_path,
-            resolved.amiga_path,
-            SHARED_LOCK,
-        )
-        .unwrap_or(0)
+        let resolved = vfs.resolve_with_amiga_path(&parent_path, ResolveMode::MustExist);
+        resolved
+            .map_err(|e| map_vfs_error(&e))
+            .and_then(|resolved| {
+                self.new_lock(
+                    heap,
+                    mem,
+                    resolved.host_path,
+                    resolved.amiga_path,
+                    SHARED_LOCK,
+                )
+            })
+            .unwrap_or_else(|code| {
+                self.set_io_err(code);
+                0
+            })
     }
 
     /// `ExamineFH(fh, fib)`: fills `fib` from the open file at `fh`,
@@ -779,7 +785,12 @@ impl DosState {
                 host_path,
                 ..
             }) => (amiga_path.clone(), host_path.clone()),
-            _ => return Err(ERROR_INVALID_LOCK),
+            // `NIL:` too: the call crashes a real system.
+            _ => {
+                return Err(self
+                    .not_a_file(fh_addr)
+                    .unwrap_or(crate::dosfile::ERROR_ACTION_NOT_KNOWN));
+            }
         };
         let display_name = own_display_name(&amiga_path);
         let meta = std::fs::metadata(&host_path).map_err(|e| map_io_error(&e))?;
@@ -1736,30 +1747,37 @@ fn dup_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
 }
 
 /// `DupLockFromFH` (`D1` = `BPTR` filehandle). `D0` = new lock `BPTR`
-/// or `0`; no `IoErr()` code is set on failure, matching real
-/// `DupLockFromFH`'s own undocumented-error-code contract.
+/// or `0` (+`IoErr()` set on failure, but not for `NIL:`, as measured on
+/// Kickstart 3.1 and 3.2).
 fn dup_lock_from_fh_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     if crate::dosfilepkt::dup_lock_from_fh(ctx)? {
         return Ok(());
     }
-    ctx.dos.set_io_err(0);
     let fh = ctx.cpu.data_register(DataRegister(1));
     let addr = addr_from_bptr(fh);
+    if let Some(code) = ctx.dos.not_a_file(addr) {
+        ctx.dos.set_io_err(code);
+    } else if !ctx.dos.is_nil(addr) {
+        ctx.dos.set_io_err(0);
+    }
     let new_bptr = ctx.dos.dup_lock_from_fh(ctx.heap, ctx.mem, addr);
     ctx.cpu.set_data_register(DataRegister(0), new_bptr);
     Ok(())
 }
 
 /// `ParentOfFH` (`D1` = `BPTR` filehandle). `D0` = parent lock `BPTR`
-/// or `0`; no `IoErr()` code is set on failure, matching real
-/// `ParentOfFH`'s own undocumented-error-code contract.
+/// or `0` (`IoErr()` as for `DupLockFromFH`).
 fn parent_of_fh_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     if crate::dosfilepkt::parent_of_fh(ctx)? {
         return Ok(());
     }
-    ctx.dos.set_io_err(0);
     let fh = ctx.cpu.data_register(DataRegister(1));
     let addr = addr_from_bptr(fh);
+    if let Some(code) = ctx.dos.not_a_file(addr) {
+        ctx.dos.set_io_err(code);
+    } else if !ctx.dos.is_nil(addr) {
+        ctx.dos.set_io_err(0);
+    }
     let parent_bptr = ctx.dos.parent_of_fh(ctx.heap, ctx.mem, addr);
     ctx.cpu.set_data_register(DataRegister(0), parent_bptr);
     Ok(())
@@ -1839,19 +1857,30 @@ fn get_current_dir_name_handler<C: Cpu>(
 
 /// `ChangeMode` (`D1` = `type` [`CHANGE_LOCK`]/[`CHANGE_FH`], `D2` =
 /// `BPTR` lock or filehandle, `D3` = new mode). `D0` =
-/// `DOSTRUE`/`DOSFALSE`. No `IoErr()` code is set on failure -- the real
-/// autodoc documents only a boolean `BOOL success` result, no error
-/// code to go with it.
+/// `DOSTRUE`/`DOSFALSE` (+`IoErr()` set on failure: 209 for a console's handle,
+/// as measured on Kickstart 3.1 and 3.2).
 fn change_mode_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     if crate::dosfilepkt::change_mode(ctx)? {
         return Ok(());
     }
-    ctx.dos.set_io_err(0);
     let change_type = ctx.cpu.data_register(DataRegister(1)) as i32;
     let object_bptr = ctx.cpu.data_register(DataRegister(2));
     let newmode = ctx.cpu.data_register(DataRegister(3)) as i32;
-    let object_addr = addr_from_bptr(object_bptr);
-    let ok = ctx.dos.change_mode(change_type, object_addr, newmode);
+    let mut object_addr = addr_from_bptr(object_bptr);
+    if change_type == CHANGE_FH {
+        object_addr = ctx.dos.resolve_copied_handle(&*ctx.mem, object_addr);
+    }
+    let error = match change_type {
+        CHANGE_FH => ctx.dos.not_a_file(object_addr),
+        _ => None,
+    };
+    let ok = error.is_none() && ctx.dos.change_mode(change_type, object_addr, newmode);
+    ctx.dos.set_io_err(match error {
+        Some(code) => code,
+        None if ok => 0,
+        None if change_type == CHANGE_LOCK => ERROR_INVALID_LOCK,
+        None => crate::dosfile::ERROR_OBJECT_WRONG_TYPE,
+    });
     ctx.cpu
         .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
     Ok(())
@@ -3434,13 +3463,13 @@ mod tests {
     }
 
     #[test]
-    fn examine_fh_on_the_output_default_handle_is_an_invalid_lock() {
+    fn examine_fh_on_the_output_default_handle_is_an_unknown_packet() {
         let mut heap = GuestHeap::new(0x1000, 0x4000);
         let mut mem = FlatMemory::new(0x4000);
         let mut dos = DosState::new(None);
         let addr = dos.output_addr(&mut heap, &mut mem).unwrap();
         let err = dos.examine_fh(&mut mem, addr, 0x2000).unwrap_err();
-        assert_eq!(err, ERROR_INVALID_LOCK);
+        assert_eq!(err, crate::dosfile::ERROR_ACTION_NOT_KNOWN);
     }
 
     #[test]

@@ -360,6 +360,53 @@ static void commands(void)
     command("20 205 >NIL:");
 }
 
+/* Handles, names and variables of other kinds than a file's. */
+static void kinds(void)
+{
+    static struct AnchorPath more;
+    BPTR nil, console;
+
+    printf("-- kinds\n");
+    Close(Open("kind1", MODE_NEWFILE));
+    Close(Open("kind2", MODE_NEWFILE));
+    NUMBER(MatchFirst("kind#?", &more));
+    NUMBER(MatchNext(&more));
+    NUMBER(MatchNext(&more));
+    NOTHING(MatchEnd(&more));
+    DeleteFile("kind1");
+    DeleteFile("kind2");
+    /* Not the calls that crash for NIL:, such as ExamineFH(). */
+    nil = Open("NIL:", MODE_OLDFILE);
+    POINTER(DupLockFromFH(nil));
+    POINTER(ParentOfFH(nil));
+    Close(nil);
+    console = Open("CON:0/0/300/50/x", MODE_OLDFILE);
+    if (console) {
+        POINTER(DupLockFromFH(console));
+        POINTER(ParentOfFH(console));
+        NUMBER(ExamineFH(console, fib));
+        NUMBER(ChangeMode(CHANGE_FH, console, MODE_OLDFILE));
+        NUMBER(LockRecord(console, 0, 4, REC_EXCLUSIVE, 0));
+        NUMBER(UnLockRecord(console, 0, 4));
+        Close(console);
+    }
+    NUMBER(IsFileSystem("CON:"));
+    NUMBER(IsFileSystem("RAW:"));
+    NUMBER(IsFileSystem("NIL:"));
+    NUMBER(IsFileSystem("*"));
+    SetVar("ioerrs", "one\ntwo\n", 8, GVF_LOCAL_ONLY);
+    NUMBER(GetVar("ioerrs", text, 100, GVF_LOCAL_ONLY));
+    NUMBER(GetVar("ioerrs", text, 100, GVF_LOCAL_ONLY | GVF_BINARY_VAR));
+    NUMBER(GetVar("ioerrs", text, 3, GVF_LOCAL_ONLY));
+    NUMBER(GetVar("ioerrs", text, 3, GVF_LOCAL_ONLY | GVF_BINARY_VAR));
+    DeleteVar("ioerrs", GVF_LOCAL_ONLY);
+    SetVar("ioerrs", "one\ntwo\n", 8, GVF_GLOBAL_ONLY);
+    NUMBER(GetVar("ioerrs", text, 100, GVF_GLOBAL_ONLY));
+    NUMBER(GetVar("ioerrs", text, 100, GVF_GLOBAL_ONLY | GVF_BINARY_VAR));
+    NUMBER(GetVar("ioerrs", text, 3, GVF_GLOBAL_ONLY));
+    DeleteVar("ioerrs", GVF_GLOBAL_ONLY);
+}
+
 static void removal(void)
 {
     BPTR file = Open("dir/inside", MODE_NEWFILE);
@@ -420,6 +467,7 @@ int main(int argc, char **argv)
     scans();
     others();
     commands();
+    kinds();
     removal();
     CurrentDir(base);
     UnLock(work);

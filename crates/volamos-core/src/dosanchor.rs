@@ -855,6 +855,7 @@ fn match_next_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
         return Ok(());
     }
     let ap_addr = ctx.cpu.data_register(DataRegister(1));
+    ctx.dos.set_io_err(0);
     let result = match_next(ctx.heap, ctx.mem, ctx.dos, ap_addr);
     ctx.cpu.set_data_register(
         DataRegister(0),
