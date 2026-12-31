@@ -104,6 +104,11 @@ pub(crate) struct Handlers {
     pub(crate) scans: BTreeMap<u32, crate::dosanchorpkt::Scan>,
     /// Those of `ExAll()`, by `ExAllControl` ([`crate::dosexallpkt`]).
     pub(crate) listings: BTreeMap<u32, crate::dosexallpkt::Listing>,
+    /// What has been read of the program a task loads ([`crate::dosprogpkt`]).
+    pub(crate) loads: BTreeMap<u32, Vec<u8>>,
+    /// The files of overlaid programs that were unloaded, for
+    /// [`crate::dosfilepkt::close_left`].
+    pub(crate) to_close: Vec<u32>,
     /// The devices of `-D ...,handler=`.
     mounted: Vec<String>,
     /// Those not started yet ([`start_mounted`]).
@@ -137,6 +142,7 @@ impl Handlers {
     pub(crate) fn abandon(&mut self, tasks: &mut crate::taskswitch::TaskScheduler, task: u32) {
         self.renames.remove(&task);
         self.steps.remove(&task);
+        self.loads.remove(&task);
         self.listings.retain(|_, listing| !listing.at_work(task));
         if let Some(start) = self.starts.remove(&task) {
             tasks.wake_pipe(start.wait_id);
@@ -206,6 +212,19 @@ pub(crate) fn device_proc<C: Cpu>(
         }));
     };
     let name = crate::guestmem::guest_name(&path[..colon]);
+    // `PROGDIR:` is no assign, but the home directory of the process; one of
+    // the runtime's own volumes is left to those.
+    if name.eq_ignore_ascii_case("PROGDIR") {
+        let home = crate::dosfilepkt::home_dir_lock(ctx);
+        let port = crate::dosfilepkt::lock_port(ctx.dos, ctx.mem, home);
+        return Ok(port.map(|port| {
+            Outcome::Done(Ok(Found {
+                port,
+                entry: crate::dosfilepkt::lock_volume(ctx.mem, home),
+                lock: home,
+            }))
+        }));
+    }
     let entry = crate::dosdevlist::entry_for_path(ctx.mem, ctx.dos, &name);
     // The start this task is waiting for. The name may be a volume's by now, that
     // the handler has added, so it is the path that tells.

@@ -65,6 +65,7 @@ pub(crate) struct ProcessState {
     /// buffer is the `FileHandle`'s, so a process that did not read
     /// `Input()` cannot see or consume another's.
     pub(crate) input_buf: Vec<u8>,
+    pub(crate) input_buf_owner: Option<u32>,
     pub(crate) input_pos: usize,
 }
 
@@ -89,6 +90,7 @@ impl DosState {
             local_var_nodes: std::mem::take(&mut self.local_var_nodes),
             file_sys_task: self.current_file_sys_task,
             input_buf: std::mem::take(&mut self.input_buf),
+            input_buf_owner: self.input_buf_owner.take(),
             input_pos: self.input_pos,
         }
     }
@@ -105,6 +107,7 @@ impl DosState {
         self.local_var_nodes = state.local_var_nodes;
         self.current_file_sys_task = state.file_sys_task;
         self.input_buf = state.input_buf;
+        self.input_buf_owner = state.input_buf_owner;
         self.input_pos = state.input_pos;
         if let Some(vfs) = self.vfs.as_mut() {
             match state.progdir {
@@ -251,6 +254,7 @@ impl DosState {
                 self.local_vars.clear();
                 self.local_var_nodes.clear();
                 self.input_buf.clear();
+                self.input_buf_owner = None;
                 self.input_pos = 0;
             }
         }

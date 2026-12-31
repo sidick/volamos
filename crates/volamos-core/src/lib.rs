@@ -49,6 +49,7 @@ pub mod dospipe;
 pub mod dospkt;
 pub mod dosprintf;
 pub mod dosproc;
+mod dosprogpkt;
 pub mod dosprotect;
 pub mod dosresident;
 pub mod dosseg;

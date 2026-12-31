@@ -840,16 +840,23 @@ pub fn begin_open<C: Cpu>(
     requested_version: u32,
     kind: OpenKind,
 ) -> Result<LoadAttempt, DispatchError> {
-    let caller_a6 = ctx.cpu.address_register(AddressRegister(6));
+    match ctx.dos.load_seg(ctx.heap, ctx.mem, search_path) {
+        Ok(seglist) => begin_open_loaded(ctx, name, seglist, requested_version, kind),
+        Err(code) => Ok(LoadAttempt::StructuralFailure(format!(
+            "LoadSeg failed (IoErr {code})"
+        ))),
+    }
+}
 
-    let seglist_bptr = match ctx.dos.load_seg(ctx.heap, ctx.mem, search_path) {
-        Ok(bptr) => bptr,
-        Err(code) => {
-            return Ok(LoadAttempt::StructuralFailure(format!(
-                "LoadSeg failed (IoErr {code})"
-            )));
-        }
-    };
+/// [`begin_open`] of a file that is loaded, as `seglist_bptr`.
+pub(crate) fn begin_open_loaded<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    name: &str,
+    seglist_bptr: u32,
+    requested_version: u32,
+    kind: OpenKind,
+) -> Result<LoadAttempt, DispatchError> {
+    let caller_a6 = ctx.cpu.address_register(AddressRegister(6));
 
     let Some(resident_addr) = find_resident(ctx.mem, seglist_bptr) else {
         let _ = ctx.dos.unload_seg(ctx.heap, ctx.mem, seglist_bptr);

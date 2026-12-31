@@ -2968,6 +2968,49 @@ fn open_library_common<C: Cpu>(
         return Ok(());
     }
 
+    // On the volume of a handler process, which is asked for the file. Until
+    // the answer is in this is entered again from the top, and others that want
+    // the library wait.
+    if crate::dosdevlist::has_guest_entries(ctx.mem, ctx.dos) {
+        use crate::dossteps::Stop;
+        use crate::execlib::{LoadAttempt, OpenKind};
+        let leaf = crate::execlib::leaf_name(name).to_string();
+        ctx.registry.begin_loading(&leaf, ctx.current_task);
+        let loaded = crate::dossteps::run(ctx, |ctx| crate::dosprogpkt::load_library(ctx, name));
+        if matches!(loaded, Err(Stop::Parked)) {
+            return Ok(());
+        }
+        ctx.registry.finish_loading(&leaf);
+        ctx.tasks.wake_load_waiters();
+        let failure = match loaded {
+            Ok(Some(seglist)) => {
+                let library = OpenKind::Library;
+                match crate::execlib::begin_open_loaded(
+                    ctx,
+                    name,
+                    seglist,
+                    requested_version,
+                    library,
+                )? {
+                    LoadAttempt::Started => return Ok(()),
+                    LoadAttempt::StructuralFailure(reason) => {
+                        eprintln!("volamos: OpenLibrary {name:?}: {reason}");
+                        Some(reason)
+                    }
+                }
+            }
+            // As on AmigaOS, where a file that is no program is no library.
+            Err(Stop::Dos(code)) => Some(format!("LoadSeg failed (IoErr {code})")),
+            Err(Stop::Fatal(error)) => return Err(error),
+            _ => None,
+        };
+        if let Some(reason) = failure {
+            *ctx.call_detail = Some(format!("library {name:?} -> NULL ({reason})"));
+            ctx.cpu.set_data_register(DataRegister(0), 0);
+            return Ok(());
+        }
+    }
+
     // Not a ROM-resident library this runtime implements: on real
     // AmigaOS this is a disk-based library, only openable if it
     // actually exists on the searched disk -- see this function's doc

@@ -1542,6 +1542,12 @@ fn parse_node(r: &mut Reader<'_>) -> Result<(HeaderInfo, Vec<Hunk>), LoadError> 
     ))
 }
 
+/// Whether a file begins as a hunk executable does. One that doesn't is another
+/// kind of file, to `LoadSeg`, and not a bad executable.
+pub(crate) fn is_hunk_file(bytes: &[u8]) -> bool {
+    bytes.starts_with(&HUNK_HEADER.to_be_bytes())
+}
+
 /// Parses a hunk executable's bytes into a [`HunkFile`]: the root node's
 /// hunks (index 0 is the entry hunk), plus [`HunkFile::overlay`] if the
 /// root's header only declares a prefix of the full hunk table -- see the

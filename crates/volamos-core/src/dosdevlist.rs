@@ -346,6 +346,16 @@ pub(crate) fn entry_for_path(mem: &dyn AddressSpace, dos: &DosState, name: &str)
         .filter(|entry| !dos.volume_nodes.values().any(|node| node == entry))
 }
 
+/// Whether there is anything on the list that is not one of the runtime's own
+/// volumes: a command run in guest memory of its own could not reach it.
+pub(crate) fn has_guest_entries(mem: &dyn AddressSpace, dos: &DosState) -> bool {
+    entries(mem, dos.dos_list).any(|addr| {
+        let kind = mem.read_u32(addr.wrapping_add(DOL_TYPE_OFFSET)) as i32;
+        matches!(kind, DLT_DEVICE | DLT_VOLUME | DLT_DIRECTORY)
+            && !dos.volume_nodes.values().any(|&node| node == addr)
+    })
+}
+
 /// Whether `entry` is on the list.
 pub(crate) fn is_listed(mem: &dyn AddressSpace, dos: &DosState, entry: u32) -> bool {
     entries(mem, dos.dos_list).any(|addr| addr == entry)

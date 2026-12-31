@@ -1868,3 +1868,15 @@ number of input lines. `sysredir MODE COMMAND...` runs COMMAND with `SystemTagLi
 (`sync` or `async`) or `Execute` (`execute`) and prints the result. Together they test
 redirection in the command string (issue #637; `crates/volamos/tests/system_redirect_e2e.rs`).
 Build with `build_redirect.sh`.
+
+## Programs on a handler's volume: `runcalls`
+
+`runcalls` is also its own handler. It serves its own file as `HTDEV:bin/prog` and
+`testlib_noauto` (which has to be beside it) as `HTDEV:bin/noauto.library`, and starts the
+program from there with `LoadSeg`, `RunCommand`, `SystemTagList` and `Execute`, with
+relative names, a command path and redirections, and opens the library.
+`crates/volamos/tests/runcalls.txt` is what it printed on a real Kickstart 3.1 as
+`TEST:runcalls`; 3.2 printed the same but for the `IoErr()` of an empty file (212)
+and a space at the end of a line. `handler_files_e2e.rs` compares volamos with it,
+and lists the differences there are for want of a Shell. Source is the ground
+truth: `runcalls.c` and `packetlog.h`, built by `fixtures/build_testhandler.sh`.

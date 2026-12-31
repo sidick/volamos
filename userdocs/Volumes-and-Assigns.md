@@ -140,18 +140,26 @@ itself (`MakeDosEntry`, `AddDosEntry`).
   233, or 217 for `Open`. `Rename` doesn't follow links, as on AmigaOS. If the
   handler can't read the link, the call fails with the handler's error, where
   AmigaOS 3.x gives 264 or takes the link for an empty name.
-- **Not yet**: record locks, notification, and loading a program from the
-  volume. They fail.
+- Programs run from the volume: `LoadSeg`, `System`, `Execute` and `Run` load
+  them from there (overlaid ones too), and the current directory, the command
+  path, `PROGDIR:`, `C:` and redirections may all be on it. `OpenLibrary` finds
+  libraries there, with a path, in `LIBS:` or in the current directory. So a
+  compiler can be installed on the volume and work there. The program that
+  volamos itself is given to run has to be a host file.
+- **Not yet**: record locks, notification, and loading a device
+  (`OpenDevice`) from the volume. They fail.
 - `Rename` between the handler's volume and any other is error 215, as on
   AmigaOS. A name longer than 255 bytes is error 120, where AmigaOS 3.x crashes.
 - When the program ends, volamos sends each handler it started `ACTION_FLUSH`
   and `ACTION_DIE`, so that what it has cached is written to the image, and
   waits up to 10 seconds in all (less if nothing more can happen). One that doesn't answer is reported on stderr.
   A run that ends in an error, with Ctrl-C or at a limit doesn't do this.
-- A program started with `System()` or `Execute()` does not see its parent's
-  handlers. One that runs beside the caller (`SYS_Asynch`, `Run`, or a command
-  line with redirections) does, but not with a current directory on a handler's
-  volume: a relative name is not found there.
+- While there is such a device, a command that a program starts with `System()`
+  or `Execute()` runs in the same memory as the program, as on an Amiga, and not
+  in a run of its own as it otherwise does. So it sees the same device list and
+  handlers, and shares the memory that `--ram` gives. `CreateNewProc` with
+  `NP_Cli` leaves directories on a handler's volume out of the command path it
+  copies.
 
 ## Names with accents
 

@@ -1853,7 +1853,7 @@ mod tests {
         assert_ne!(seglist, 0);
         assert_eq!(
             dos.load_seg(&mut heap, &mut mem, "DH0:readme.txt"),
-            Err(crate::dosfile::ERROR_FILE_NOT_OBJECT),
+            Err(crate::dosfile::ERROR_OBJECT_WRONG_TYPE),
             "a file that is not an executable is refused"
         );
         assert_eq!(
