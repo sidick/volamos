@@ -4976,6 +4976,7 @@ fn run_nested_program(
                     cwd: req.device_cwd,
                     command_dirs: req.command_dirs.clone(),
                     assigns: Some(req.assigns.clone()),
+                    io_err: req.io_err.clone(),
                     ..own_mounts.clone()
                 },
                 depth + 1,
@@ -4997,7 +4998,7 @@ fn run_nested_program(
         }
         other => other.unwrap_or(-1),
     };
-    runtime.give_back_assigns(mounts);
+    runtime.give_back(mounts);
     if runtime.cpu_library_open_failed() {
         eprintln!(
             "volamos: --cpu-library: OpenLibrary failed in the nested run of {}, so it was not run",
@@ -5383,6 +5384,7 @@ fn run(opts: &Options) -> Result<i32, String> {
                 cwd: req.device_cwd,
                 command_dirs: req.command_dirs.clone(),
                 assigns: Some(req.assigns.clone()),
+                io_err: req.io_err.clone(),
                 ..nested_mounts.clone()
             },
             1,

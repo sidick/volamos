@@ -1943,7 +1943,8 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
         0 => 0,
         cli => ctx.mem.read_u32(cli + CLI_RETURN_CODE_OFFSET) as i32,
     };
-    end_dos_waits_on(ctx.dos, ctx.tasks, task, code);
+    let end = (code, ctx.dos.io_err());
+    end_dos_waits_on(ctx.dos, ctx.tasks, task, end);
     let flags = ctx.mem.read_u32(task + PR_FLAGS_OFFSET);
     // DOS unlocks the current directory when `PRF_FREECURRDIR` is set (see
     // there), before it closes the handles (measured on Kickstart 3.1 and 3.2,
@@ -2839,7 +2840,7 @@ fn rem_task_handler<C: Cpu + 'static>(
     // A task removed from outside never reached its exit: whoever waited for it
     // (a `SystemTagList` caller) or whatever it had in flight with a guest
     // handler would wait for ever. It ended abnormally, so `RETURN_FAIL`.
-    end_dos_waits_on(ctx.dos, ctx.tasks, task, 20);
+    end_dos_waits_on(ctx.dos, ctx.tasks, task, (20, 0));
     ctx.tasks.softints.forget_task(task);
     ctx.tasks.remove(task);
     ctx.timers.remove_owned_by(task);
@@ -2891,12 +2892,12 @@ pub(crate) fn end_from_outside<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u3
 /// or `RemTask` removed it): its request to a guest handler still in flight, a
 /// synchronous `SystemTagList` it was removed in the middle of, and
 /// a caller of a synchronous `SystemTagList` parked until it ends, which gets
-/// `code` as its return code and is woken.
+/// `end`, its return code and `IoErr()`, and is woken.
 fn end_dos_waits_on(
     dos: &mut crate::dosfile::DosState,
     tasks: &mut crate::taskswitch::TaskScheduler,
     task: u32,
-    code: i32,
+    end: (i32, i32),
 ) {
     dos.guest_io.abandon(tasks, task);
     dos.handlers.abandon(tasks, task);
@@ -2904,7 +2905,7 @@ fn end_dos_waits_on(
     let mut woken = Vec::new();
     for wait in dos.system_waits.values_mut() {
         if wait.child == task {
-            wait.code = Some(code);
+            wait.end = Some(end);
             woken.push(wait.wait_id);
         }
     }
@@ -8234,7 +8235,7 @@ mod tests {
             crate::dosfile::SystemWait {
                 child: 0x2000,
                 wait_id: 7,
-                code: None,
+                end: None,
             },
         );
         dos.system_waits.insert(
@@ -8242,17 +8243,17 @@ mod tests {
             crate::dosfile::SystemWait {
                 child: 0x3000,
                 wait_id: 8,
-                code: None,
+                end: None,
             },
         );
-        end_dos_waits_on(&mut dos, &mut tasks, 0x2000, 20);
-        assert_eq!(dos.system_waits[&7].code, Some(20));
+        end_dos_waits_on(&mut dos, &mut tasks, 0x2000, (20, 205));
+        assert_eq!(dos.system_waits[&7].end, Some((20, 205)));
         assert_eq!(
-            dos.system_waits[&8].code, None,
+            dos.system_waits[&8].end, None,
             "another child's wait is left"
         );
         // The one that waits is gone itself.
-        end_dos_waits_on(&mut dos, &mut tasks, 8, 20);
+        end_dos_waits_on(&mut dos, &mut tasks, 8, (20, 0));
         assert!(!dos.system_waits.contains_key(&8));
     }
 

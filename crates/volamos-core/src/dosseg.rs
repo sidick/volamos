@@ -778,7 +778,11 @@ fn build_overlay_root_seglist(
 /// Whether an error from reading a command means "not there" -- nothing by
 /// that name, or a directory -- as opposed to a real failure.
 fn is_missing(code: i32) -> bool {
-    code == ERROR_OBJECT_NOT_FOUND || code == crate::dosfile::ERROR_OBJECT_WRONG_TYPE
+    use crate::dosfile::{ERROR_DEVICE_NOT_MOUNTED, ERROR_OBJECT_WRONG_TYPE};
+    matches!(
+        code,
+        ERROR_OBJECT_NOT_FOUND | ERROR_OBJECT_WRONG_TYPE | ERROR_DEVICE_NOT_MOUNTED
+    )
 }
 
 /// Where to look for a command.
@@ -897,6 +901,10 @@ pub struct SystemRequest {
     /// The calling process's assigns, which the runner gives the command and
     /// puts back as they are when it has ended.
     pub assigns: crate::vfs::SharedAssigns,
+    /// `IoErr()` as the command left it, which the runner puts here
+    /// ([`crate::dispatch::Runtime::give_back`]). `ERROR_OBJECT_NOT_FOUND` if the
+    /// command could not be loaded.
+    pub io_err: std::rc::Rc<std::cell::Cell<i32>>,
 }
 
 /// The host-side `System()`/`Execute()` runner callback's type -- what
@@ -1700,8 +1708,10 @@ impl DosState {
                 .as_ref()
                 .map(|vfs| std::cell::RefCell::new(vfs.assigns()).into())
                 .unwrap_or_default(),
+            io_err: std::cell::Cell::new(ERROR_OBJECT_NOT_FOUND).into(),
         };
         let code = runner(&request);
+        self.set_io_err(result2(code, request.io_err.get()));
         if let Some(vfs) = self.vfs.as_mut() {
             let mut assigns = request.assigns.take();
             self.command_paths = std::mem::take(&mut assigns.listed);
@@ -1821,7 +1831,10 @@ fn loadseg_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
         ctx.dos.load_seg(ctx.heap, ctx.mem, &name)
     };
     match result {
-        Ok(bptr) => ctx.cpu.set_data_register(DataRegister(0), bptr),
+        Ok(bptr) => {
+            ctx.dos.set_io_err(0);
+            ctx.cpu.set_data_register(DataRegister(0), bptr)
+        }
         Err(code) => {
             ctx.dos.set_io_err(code);
             ctx.cpu.set_data_register(DataRegister(0), 0);
@@ -2194,10 +2207,10 @@ fn system_tag_list_handler<C: Cpu + 'static>(
     // Back from waiting for the command of an in-process synchronous run
     // (below): the call is entered again from the start once it has ended.
     if let Some(done) = ctx.dos.system_waits.get(&ctx.current_task).copied() {
-        match done.code {
-            Some(code) => {
+        match done.end {
+            Some(end) => {
                 ctx.dos.system_waits.remove(&ctx.current_task);
-                finish_wait(ctx, code, false);
+                finish_wait(ctx, end, false);
             }
             None => wait_for_system_child(ctx, done.wait_id, false)?,
         }
@@ -2448,7 +2461,7 @@ fn wait_for_new_child<C: Cpu>(
         crate::dosfile::SystemWait {
             child,
             wait_id,
-            code: None,
+            end: None,
         },
     );
     wait_for_system_child(ctx, wait_id, execute)
@@ -2471,14 +2484,14 @@ fn wait_for_system_child<C: Cpu>(
             crate::dospipe::Parked::Switched => return Ok(()),
             crate::dospipe::Parked::Retry => {
                 // The timer that fired let the command end: collect it.
-                if let Some(code) = ctx
+                if let Some(end) = ctx
                     .dos
                     .system_waits
                     .get(&ctx.current_task)
-                    .and_then(|wait| wait.code)
+                    .and_then(|wait| wait.end)
                 {
                     ctx.dos.system_waits.remove(&ctx.current_task);
-                    finish_wait(ctx, code, execute);
+                    finish_wait(ctx, end, execute);
                     return Ok(());
                 }
             }
@@ -2486,9 +2499,18 @@ fn wait_for_system_child<C: Cpu>(
     }
 }
 
+/// `IoErr()` after `SystemTagList` or `Execute` ran a command that ended with the
+/// return code `code` and its own `IoErr()` at `error`: the Shell only keeps the
+/// error of a command that failed (measured on Kickstart 3.1 and 3.2,
+/// `fixtures/ioerrs`).
+fn result2(code: i32, error: i32) -> i32 {
+    if code == 0 { 0 } else { error }
+}
+
 /// The result of a call that waited for its command: `SystemTagList`'s is the
 /// command's return code, `Execute`'s only that it was run.
-fn finish_wait<C: Cpu>(ctx: &mut HandlerContext<'_, C>, code: i32, execute: bool) {
+fn finish_wait<C: Cpu>(ctx: &mut HandlerContext<'_, C>, (code, error): (i32, i32), execute: bool) {
+    ctx.dos.set_io_err(result2(code, error));
     let result = if execute { DOSTRUE } else { code as u32 };
     ctx.cpu.set_data_register(DataRegister(0), result);
 }
@@ -2631,10 +2653,10 @@ fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
     // Back from waiting for a redirected command (below): the call is entered
     // again once it has ended.
     if let Some(done) = ctx.dos.system_waits.get(&ctx.current_task).copied() {
-        match done.code {
-            Some(code) => {
+        match done.end {
+            Some(end) => {
                 ctx.dos.system_waits.remove(&ctx.current_task);
-                finish_wait(ctx, code, true);
+                finish_wait(ctx, end, true);
             }
             None => wait_for_system_child(ctx, done.wait_id, true)?,
         }

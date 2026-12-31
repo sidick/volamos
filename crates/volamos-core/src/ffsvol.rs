@@ -190,7 +190,6 @@ pub(crate) mod err {
     pub const SEEK_ERROR: u32 = 219;
     pub const DELETE_PROTECTED: u32 = 222;
     pub const OBJECT_EXISTS: u32 = 203;
-    pub const DIR_NOT_FOUND: u32 = 204;
     pub const OBJECT_NOT_FOUND: u32 = 205;
     pub const ACTION_NOT_KNOWN: u32 = 209;
     pub const INVALID_COMPONENT_NAME: u32 = 210;
@@ -914,13 +913,8 @@ impl FfsVolume {
         if leaf.is_empty() {
             return Err(err::INVALID_COMPONENT_NAME);
         }
-        let dir = self.walk(dir_lba, dir_part).map_err(|e| {
-            if e == err::OBJECT_NOT_FOUND {
-                err::DIR_NOT_FOUND
-            } else {
-                e
-            }
-        })?;
+        // Object, not directory, not found: as real FFS (`fixtures/ioerrs`).
+        let dir = self.walk(dir_lba, dir_part)?;
         if !self.is_dir(dir)? {
             return Err(err::OBJECT_WRONG_TYPE);
         }
@@ -1566,7 +1560,7 @@ impl FfsVolume {
             Err(code) => return (DOSFALSE, code),
         };
         match existing {
-            Some(entry) if entry.kind != EntryKind::File => (DOSFALSE, err::OBJECT_WRONG_TYPE),
+            Some(entry) if entry.kind != EntryKind::File => (DOSFALSE, err::OBJECT_EXISTS),
             Some(entry) if entry.protection & amiga_ffs::meta::FIBF_WRITE != 0 => {
                 (DOSFALSE, err::WRITE_PROTECTED_FILE)
             }

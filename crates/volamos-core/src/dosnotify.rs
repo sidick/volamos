@@ -33,7 +33,7 @@ const DOSFALSE: u32 = 0;
 /// handler returns for a request it doesn't implement, which is
 /// exactly this runtime's situation -- no notification machinery at
 /// all, on any path.
-const ERROR_ACTION_NOT_KNOWN: i32 = 203;
+const ERROR_ACTION_NOT_KNOWN: i32 = crate::dosfile::ERROR_ACTION_NOT_KNOWN;
 
 /// `StartNotify` (`D1` = `struct NotifyRequest *`). Always fails with
 /// `ERROR_ACTION_NOT_KNOWN` -- see this module's docs for why that is

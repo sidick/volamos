@@ -238,7 +238,10 @@ fn directory(path: &[u8]) -> &[u8] {
 
 /// Whether an error means that a command is not there, and may be elsewhere.
 fn is_missing(code: i32) -> bool {
-    code == ERROR_OBJECT_NOT_FOUND || code == ERROR_OBJECT_WRONG_TYPE
+    matches!(
+        code,
+        ERROR_OBJECT_NOT_FOUND | ERROR_OBJECT_WRONG_TYPE | crate::dosfile::ERROR_DEVICE_NOT_MOUNTED
+    )
 }
 
 /// Loads a command from a handler's volume, and locks its directory. An error to

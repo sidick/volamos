@@ -110,7 +110,11 @@ fn guest_string(mem: &dyn AddressSpace, addr: u32) -> String {
 /// Whether `err` means the icon (or the directory it would be in) is
 /// simply not there, as opposed to being there and unreadable.
 fn is_missing(err: i32) -> bool {
-    err == crate::dosfile::ERROR_OBJECT_NOT_FOUND || err == crate::dosfile::ERROR_DIR_NOT_FOUND
+    use crate::dosfile::{ERROR_DEVICE_NOT_MOUNTED, ERROR_DIR_NOT_FOUND, ERROR_OBJECT_NOT_FOUND};
+    matches!(
+        err,
+        ERROR_OBJECT_NOT_FOUND | ERROR_DIR_NOT_FOUND | ERROR_DEVICE_NOT_MOUNTED
+    )
 }
 
 /// The icon file for the object `name`: `name.info`, always -- a volume

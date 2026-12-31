@@ -34,8 +34,8 @@ use crate::vfs::ResolveMode;
 const DOSTRUE: u32 = 0xFFFF_FFFF;
 const DOSFALSE: u32 = 0;
 
-/// `IsFileSystem` (`D1` = path). `D0` = `DOSTRUE`/`DOSFALSE`. Cannot
-/// fail (no `IoErr()` is set either way, per the RKRM).
+/// `IsFileSystem` (`D1` = path). `D0` = `DOSTRUE`/`DOSFALSE`. `IoErr()` is
+/// 0, or 218 for a name that is on no volume or assign (`fixtures/ioerrs`).
 fn is_file_system_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     if crate::dosfilepkt::is_file_system(ctx)? {
         return Ok(());
@@ -62,6 +62,12 @@ fn is_file_system_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
         }
     };
 
+    let unknown = !result && path != b"*";
+    ctx.dos.set_io_err(if unknown {
+        crate::dosfile::ERROR_DEVICE_NOT_MOUNTED
+    } else {
+        0
+    });
     ctx.cpu
         .set_data_register(DataRegister(0), if result { DOSTRUE } else { DOSFALSE });
     Ok(())

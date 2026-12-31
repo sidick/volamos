@@ -658,11 +658,11 @@ fn assigns_to_an_image_make_find_and_let_go_of_directories() {
     let expected = "dir TEST:two TEST:two\ndir TEST:two/sub TEST:two/sub\n\
         lock A TEST:dir -1\nadd A TEST:two -1\nadd A H: -1\n\
         dir A:sub/new TEST:two/sub/new\ndir A:d/new H:d/new\ndir A:n TEST:dir/n\n\
-        dir A:none/n error 204\nmatch A:sub/new 'new'\nlock B TEST:two/sub/new -1\n\
+        dir A:none/n error 205\nmatch A:sub/new 'new'\nlock B TEST:two/sub/new -1\n\
         show B type 1 TEST:two/sub/new (on TEST)\noff B -1\ndelete TEST:two/sub/new -1\n\
         late L TEST:two -1\nproc L: TEST:two\nshow L type 1 TEST:two (on TEST)\n\
-        late S H: -1\nlate S S:x -1\ntype S:y error 205\nlate T U: -1\nlate U T: -1\n\
-        type T:y error 217\nnew TEST:two/log made\nupdate A:log TEST:dir/log\n\
+        late S H: -1\nlate S S:x -1\ntype S:y error 218\nlate T U: -1\nlate U T: -1\n\
+        type T:y error 218\nnew TEST:two/log made\nupdate A:log TEST:dir/log\n\
         update A:sub/up TEST:two/sub/up\n";
     assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
     assert_eq!(output.status.code(), Some(0), "{output:?}");

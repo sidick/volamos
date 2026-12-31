@@ -33,14 +33,13 @@
 
 use crate::cpu::{Cpu, DataRegister};
 use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
+use crate::dosfile::ERROR_DEVICE_NOT_MOUNTED;
 use crate::dosfile::{DosState, ERROR_ACTION_NOT_KNOWN};
 use crate::guestmem::{guest_name, read_c_string};
 use crate::lvos::dos::DOS_LVOS;
 
 const DOSTRUE: u32 = 0xFFFF_FFFF;
 const DOSFALSE: u32 = 0;
-/// `ERROR_DEVICE_NOT_MOUNTED`, NDK `dos/dos.h`.
-const ERROR_DEVICE_NOT_MOUNTED: i32 = 218;
 
 /// What a whole-volume call came to: the device volume's own answer, or, for
 /// a name that isn't one, the error a handler that doesn't take the packet

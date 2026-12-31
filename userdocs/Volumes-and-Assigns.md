@@ -332,7 +332,7 @@ whatever names a guest program happens to reference all just work as
 subdirectories of one fallback root, without needing an explicit
 `-V`/`-a` for each one. This mirrors `vamos`'s own auto-assign
 fallback. Without `--auto-assign` configured, referencing an unknown
-volume/assign name is a clean `IoErr()`, not a crash.
+volume/assign name is a clean `IoErr()` 218, not a crash.
 
 The name must be a single plain directory name: one containing `/`,
 or equal to `.` or `..`, is refused, so a guest can't use

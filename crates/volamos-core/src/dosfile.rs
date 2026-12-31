@@ -103,6 +103,8 @@ pub const ERROR_OBJECT_IN_USE: i32 = 202;
 pub const ERROR_OBJECT_EXISTS: i32 = 203;
 /// A directory component of the path doesn't exist.
 pub const ERROR_DIR_NOT_FOUND: i32 = 204;
+/// `ERROR_DEVICE_NOT_MOUNTED`: a name that is on no volume or assign.
+pub const ERROR_DEVICE_NOT_MOUNTED: i32 = 218;
 /// The final path component doesn't exist.
 pub const ERROR_OBJECT_NOT_FOUND: i32 = 205;
 /// `LoadSeg`'s "the file exists but isn't a valid AmigaOS object module"
@@ -277,16 +279,11 @@ pub fn map_vfs_error(err: &VfsError) -> i32 {
     match err {
         VfsError::NotFound { .. } => ERROR_OBJECT_NOT_FOUND,
         VfsError::NotADirectory { .. } => ERROR_OBJECT_WRONG_TYPE,
-        // No known volume/assign for the leading name: from the guest's
-        // point of view this looks just like "that device/dir doesn't
-        // exist" -- there's no dedicated AmigaOS code for "unknown
-        // volume" distinct from "not found" that `IoErr()` callers
-        // meaningfully act on differently.
-        VfsError::UnknownVolume { .. } => ERROR_OBJECT_NOT_FOUND,
-        // An assign cycle is a configuration bug, not something a guest
-        // program can act on; map it to the same "can't get there"
-        // bucket as UnknownVolume rather than inventing a new code.
-        VfsError::AssignLoop { .. } => ERROR_OBJECT_NOT_FOUND,
+        // As measured on Kickstart 3.1 and 3.2 (`fixtures/ioerrs`), once the
+        // "Please insert volume" requester is cancelled or, with a
+        // `pr_WindowPtr` of -1, not shown. The same for an assign that leads
+        // to itself (`fixtures/assigncalls`).
+        VfsError::UnknownVolume { .. } | VfsError::AssignLoop { .. } => ERROR_DEVICE_NOT_MOUNTED,
         VfsError::InvalidPath { .. } => ERROR_INVALID_COMPONENT_NAME,
         // A read-only volume (issue #455) behaves as a write-protected
         // disk.
@@ -335,6 +332,10 @@ fn open_host_file_for_mode(
             .map_err(|e| map_io_error(&e));
     }
     if access_mode == MODE_NEWFILE {
+        // As FFS and the RAM disk answer (`fixtures/ioerrs`).
+        if host_path.is_dir() {
+            return Err(ERROR_OBJECT_EXISTS);
+        }
         OpenOptions::new()
             .read(true)
             .write(true)
@@ -450,12 +451,12 @@ pub(crate) enum HostHandle {
 
 /// A synchronous `SystemTagList` whose command runs as a process of this
 /// runtime (see `dosseg::system_tag_list_handler`): the caller is parked on
-/// `wait_id` until `child` ends, which leaves its return code in `code`.
+/// `wait_id` until `child` ends, which leaves its return code and `IoErr()` in `end`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SystemWait {
     pub(crate) child: u32,
     pub(crate) wait_id: u32,
-    pub(crate) code: Option<i32>,
+    pub(crate) end: Option<(i32, i32)>,
 }
 
 /// Host-side dos.library state for one running guest program. See the
@@ -856,6 +857,16 @@ impl DosState {
     }
 
     /// The current `IoErr()` value.
+    ///
+    /// On AmigaOS it is the second result of the last packet, so a call that a
+    /// filesystem answers with success leaves 0, not what was there before, and
+    /// one that asks no filesystem leaves it alone (measured with
+    /// `fixtures/ioerrs`). The handlers of the first kind set it to 0 before
+    /// they do anything on a volume of the runtime's own, which has no packets.
+    /// The buffered calls (`FGetC`, `FPuts`, ...) don't, as a real one sends no
+    /// packet for most of them; a real filesystem's odder values (FFS leaves -1
+    /// for a read from its buffers, the RAM disk 205 for a new file) aren't
+    /// copied either.
     pub fn io_err(&self) -> i32 {
         self.io_err
     }
@@ -1879,6 +1890,7 @@ fn open_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
     if crate::dosfilepkt::open(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
     let mode = ctx.cpu.data_register(DataRegister(2)) as i32;
@@ -1911,6 +1923,7 @@ fn open_from_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
     if crate::dosfilepkt::open_from_lock(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let lock_bptr = ctx.cpu.data_register(DataRegister(1));
     let lock_addr = addr_from_bptr(lock_bptr);
     match ctx.dos.open_from_lock(ctx.heap, ctx.mem, lock_addr) {
@@ -1931,7 +1944,7 @@ fn close_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let addr = addr_from_bptr(bptr);
     let ok = crate::dospipe::close(ctx, addr);
-    if !ok {
+    if !ok && bptr != 0 {
         ctx.dos.set_io_err(ERROR_INVALID_LOCK);
     }
     ctx.cpu
@@ -1948,6 +1961,7 @@ fn name_from_fh_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
     if crate::dosfilepkt::name_from_fh(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let buf_addr = ctx.cpu.data_register(DataRegister(2));
     let cap = ctx.cpu.data_register(DataRegister(3)) as usize;
@@ -1986,6 +2000,7 @@ fn read_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
     if crate::dosfilepkt::read(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let buf_addr = ctx.cpu.data_register(DataRegister(2));
     let len = ctx.cpu.data_register(DataRegister(3)) as usize;
@@ -2022,6 +2037,7 @@ fn write_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
     if crate::dosfilepkt::write(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let buf_addr = ctx.cpu.data_register(DataRegister(2));
     let len = ctx.cpu.data_register(DataRegister(3)) as usize;
@@ -2070,6 +2086,7 @@ fn seek_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
     if crate::dosfilepkt::seek(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let position = ctx.cpu.data_register(DataRegister(2)) as i32;
     let offset_mode = ctx.cpu.data_register(DataRegister(3)) as i32;
@@ -2090,6 +2107,7 @@ fn set_file_size_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
     if crate::dosfilepkt::set_file_size(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let fh = ctx.cpu.data_register(DataRegister(1));
     let offset = ctx.cpu.data_register(DataRegister(2)) as i32;
     let mode = ctx.cpu.data_register(DataRegister(3)) as i32;
@@ -2115,6 +2133,7 @@ fn lock_record_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     let _mode = ctx.cpu.data_register(DataRegister(4));
     let _timeout = ctx.cpu.data_register(DataRegister(5));
     let addr = addr_from_bptr(fh);
+    ctx.dos.set_io_err(0);
     let ok = ctx.dos.lock_record(addr);
     ctx.cpu
         .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
@@ -2127,6 +2146,7 @@ fn lock_record_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 fn lock_records_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let _rec_array = ctx.cpu.data_register(DataRegister(1));
     let _timeout = ctx.cpu.data_register(DataRegister(2));
+    ctx.dos.set_io_err(0);
     let ok = ctx.dos.lock_records();
     ctx.cpu
         .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
@@ -2140,6 +2160,7 @@ fn unlock_record_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
     let _offset = ctx.cpu.data_register(DataRegister(2));
     let _length = ctx.cpu.data_register(DataRegister(3));
     let addr = addr_from_bptr(fh);
+    ctx.dos.set_io_err(0);
     let ok = ctx.dos.unlock_record(addr);
     ctx.cpu
         .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
@@ -2149,6 +2170,7 @@ fn unlock_record_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
 /// `UnLockRecords` (`D1` = recArray). `D0` = `DOSTRUE`/`DOSFALSE`.
 fn unlock_records_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let _rec_array = ctx.cpu.data_register(DataRegister(1));
+    ctx.dos.set_io_err(0);
     let ok = ctx.dos.unlock_records();
     ctx.cpu
         .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
@@ -2558,9 +2580,11 @@ fn get_program_name_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(
     }
     ctx.mem.write_u8(buf.wrapping_add(copy_len as u32), 0);
 
-    if !ok {
-        ctx.dos.set_io_err(crate::dospattern::ERROR_LINE_TOO_LONG);
-    }
+    ctx.dos.set_io_err(if ok {
+        0
+    } else {
+        crate::dospattern::ERROR_LINE_TOO_LONG
+    });
     ctx.cpu
         .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
     Ok(())

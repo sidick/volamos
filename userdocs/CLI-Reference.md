@@ -3271,8 +3271,8 @@ active (the default), `SYS:`, `C:`, `S:`, `LIBS:`, `DEVS:`, `ENVARC:`,
 `-a`/`--cwd`/`--auto-assign` given — backed by empty host directories
 created only on first actual use, so [Getting Started](Getting-Started.md)'s
 first two examples (which never touch the filesystem at all) leave no
-trace on disk either way. Any other name still fails cleanly with an
-`IoErr()` — a typo isn't silently treated as a new empty volume.
+trace on disk either way. Any other name still fails cleanly with
+`IoErr()` 218 (device not mounted) — a typo isn't silently treated as a new empty volume.
 
 With `--no-defaults`, or if none of the above apply, no volume/assign
 filesystem is installed at all: `dos.library` path-based calls

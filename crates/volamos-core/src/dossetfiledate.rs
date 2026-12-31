@@ -124,6 +124,7 @@ fn set_file_date_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
     if crate::dosfilepkt::set_file_date(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let date_ptr = ctx.cpu.data_register(DataRegister(2));
     let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));

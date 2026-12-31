@@ -106,7 +106,10 @@ use std::path::{Path, PathBuf};
 
 use crate::cpu::{Cpu, DataRegister};
 use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
-use crate::dosfile::{DosState, ERROR_NO_FREE_STORE, ERROR_OBJECT_IN_USE, ERROR_OBJECT_NOT_FOUND};
+use crate::dosfile::{
+    DosState, ERROR_DEVICE_NOT_MOUNTED, ERROR_NO_FREE_STORE, ERROR_OBJECT_IN_USE,
+    ERROR_OBJECT_NOT_FOUND,
+};
 use crate::doslock::{
     ERROR_NO_MORE_ENTRIES, FIB_FILENAME_MAX_CHARS, FIB_SIZE, SHARED_LOCK, fib_size, fill_fib,
 };
@@ -268,12 +271,11 @@ pub(crate) fn split_pattern(pattern: &str, latin1: bool) -> Result<(String, Vec<
 }
 
 /// What a scan reports for `code`, the error of a failed `Lock`: that the
-/// object is in use, or else that there is none.
+/// object is in use, that its volume is unknown, or else that there is none.
 fn lock_error(code: i32) -> i32 {
-    if code == ERROR_OBJECT_IN_USE {
-        code
-    } else {
-        ERROR_OBJECT_NOT_FOUND
+    match code {
+        ERROR_OBJECT_IN_USE | ERROR_DEVICE_NOT_MOUNTED => code,
+        _ => ERROR_OBJECT_NOT_FOUND,
     }
 }
 
@@ -823,6 +825,7 @@ fn match_first_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     let pat_ptr = ctx.cpu.data_register(DataRegister(1));
     let ap_addr = ctx.cpu.data_register(DataRegister(2));
     let pat_bytes = read_c_string(ctx.mem, pat_ptr);
+    ctx.dos.set_io_err(0);
     let result = match_first(
         ctx.heap,
         ctx.mem,

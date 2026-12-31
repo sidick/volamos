@@ -1788,6 +1788,20 @@ the test.
 vasmm68k_mot -Fhunkexe -nosym -o fixtures/scsitest fixtures/scsitest.s
 ```
 
+## issue #783 fixture: `ioerrs`
+
+Source: `ioerrs.c`. Sets `IoErr()` to 77 before each of about 190 `dos.library`
+calls and prints it after: `ioerrs TEST:` works in a new directory on the volume
+and removes it. `crates/volamos/tests/ioerrs.txt` is what it printed on a real
+Kickstart 3.2 on an FFS partition (A1200 under Copperline). Copperline's own
+host volumes are not a reference for this, as the values are the filesystem's.
+
+```sh
+/opt/m68k-amigaos-gcc-16.2/bin/m68k-amigaos-gcc -O1 -m68000 -mcrt=nix20 -s -Wall \
+    -Wno-pointer-sign -Wno-int-conversion -Wno-unused-value \
+    -o fixtures/ioerrs fixtures/ioerrs.c
+```
+
 ## issue #775 fixture: `diskcommands`
 
 Source: `diskcommands.c`. Sends one request of each command to a disk device

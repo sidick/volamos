@@ -73,6 +73,7 @@ fn set_owner_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     if crate::dosfilepkt::set_owner(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let owner = ctx.cpu.data_register(DataRegister(2));
     let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));

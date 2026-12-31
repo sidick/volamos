@@ -1,0 +1,212 @@
+-- locks
+CreateDir("dir"): yes, IoErr 0
+Lock("dir", SHARED_LOCK): no, IoErr 202
+UnLock(dir): IoErr 77
+CreateDir("dir"): no, IoErr 203
+CreateDir("none/dir"): no, IoErr 205
+Lock("none", SHARED_LOCK): no, IoErr 205
+Lock("none/none", SHARED_LOCK): no, IoErr 205
+Lock("NoSuchVolume:x", SHARED_LOCK): no, IoErr 218
+Lock("dir", SHARED_LOCK): yes, IoErr 0
+Lock("dir", EXCLUSIVE_LOCK): no, IoErr 202
+DupLock(lock): yes, IoErr 0
+DupLock(0): no, IoErr 77
+SameLock(lock, copy): 0, IoErr 0
+UnLock(copy): IoErr 77
+UnLock(0): IoErr 77
+ParentDir(lock): yes, IoErr 0
+SameLock(lock, parent): 1, IoErr 0
+ParentDir(copy): no, IoErr 0
+Examine(lock, fib): -1, IoErr 0
+ExNext(lock, fib): 0, IoErr 232
+Info(lock, info): -1, IoErr 0
+NameFromLock(lock, text, 256): -1, IoErr 0
+NameFromLock(lock, text, 3): 0, IoErr 120
+CurrentDir(lock): IoErr 77
+GetCurrentDirName(text, 256): -1, IoErr 0
+ChangeMode(CHANGE_LOCK, lock, EXCLUSIVE_LOCK): -1, IoErr 0
+-- files
+Open("none", MODE_OLDFILE): no, IoErr 205
+Open("none/none", MODE_NEWFILE): no, IoErr 205
+Open("dir", MODE_OLDFILE): no, IoErr 212
+Open("dir", MODE_NEWFILE): no, IoErr 203
+Open("NoSuchVolume:x", MODE_OLDFILE): no, IoErr 218
+Open("NoSuchVolume:x", MODE_NEWFILE): no, IoErr 218
+Open("file", MODE_NEWFILE): yes, IoErr 0
+Open("file", MODE_OLDFILE): no, IoErr 202
+Write(file, "0123456789", 10): 10, IoErr 0
+Write(file, "x", 0): 0, IoErr -1
+Close(file): -1, IoErr 77
+Close(0): 0, IoErr 77
+Open("file", MODE_OLDFILE): yes, IoErr 0
+Read(file, text, 4): 4, IoErr -1
+Read(file, text, 0): 0, IoErr -1
+Read(file, text, 100): 6, IoErr 0
+Read(file, text, 100): 0, IoErr 0
+Seek(file, 2, OFFSET_BEGINNING): 10, IoErr 0
+Seek(file, 100, OFFSET_BEGINNING): -1, IoErr 219
+Seek(file, -1, OFFSET_BEGINNING): -1, IoErr 219
+Seek(file, 0, 5): 2, IoErr 0
+IsInteractive(file): 0, IoErr 77
+ExamineFH(file, fib): -1, IoErr 0
+NameFromFH(file, text, 256): -1, IoErr 0
+DupLockFromFH(file): yes, IoErr 0
+ParentOfFH(file): yes, IoErr 0
+Flush(file): -1, IoErr 77
+SetMode(file, 0): 0, IoErr 209
+LockRecord(file, 0, 4, REC_EXCLUSIVE_IMMED, 0): -1, IoErr 0
+UnLockRecord(file, 0, 4): -1, IoErr 0
+UnLockRecord(file, 0, 4): 0, IoErr 240
+ChangeMode(CHANGE_FH, file, MODE_READWRITE): -1, IoErr 0
+Close(file): -1, IoErr 77
+Open("rw", MODE_READWRITE): yes, IoErr 0
+SetFileSize(file, 20, OFFSET_BEGINNING): 20, IoErr 0
+SetFileSize(file, -1, OFFSET_BEGINNING): -1, IoErr 219
+Close(file): -1, IoErr 77
+OpenFromLock(lock): yes, IoErr 0
+OpenFromLock(lock): no, IoErr 212
+-- buffered
+FPutC(file, 'a'): 97, IoErr 77
+FPuts(file, "bc\n"): 0, IoErr 77
+FWrite(file, "defgh\n", 2, 3): 3, IoErr 77
+VFPrintf(file, "%ld\n", values): 2, IoErr 77
+VFWritef(file, "%N*N", values): IoErr 77
+Flush(file): -1, IoErr 0
+SetVBuf(file, NULL, BUF_FULL, 512): 0, IoErr 77
+FGetC(file): 97, IoErr 0
+FGetC(file): 98, IoErr 77
+UnGetC(file, -1): -1, IoErr 77
+FGets(file, text, 100): yes, IoErr 77
+FRead(file, text, 2, 3): 3, IoErr 77
+FRead(file, text, 1, 100): 5, IoErr 0
+FRead(file, text, 1, 100): 0, IoErr 0
+FGetC(file): -1, IoErr 0
+FGets(file, text, 100): no, IoErr 0
+Seek(file, 0, OFFSET_BEGINNING): 15, IoErr 0
+FGetC(file): 97, IoErr 0
+-- names
+SetProtection("file", FIBF_ARCHIVE): -1, IoErr 0
+SetProtection("none", 0): 0, IoErr 205
+SetProtection("file", 0): -1, IoErr 0
+SetComment("file", "comment"): -1, IoErr 0
+SetComment("none", "comment"): 0, IoErr 205
+SetFileDate("file", &date): -1, IoErr 0
+SetFileDate("none", &date): 0, IoErr 205
+SetProtection("NoSuchVolume:x", 0): 0, IoErr 218
+Rename("file", "file2"): -1, IoErr 0
+Rename("none", "file3"): 0, IoErr 205
+Rename("file2", "dir"): 0, IoErr 203
+Rename("file2", "none/file"): 0, IoErr 205
+Rename("NoSuchVolume:x", "file3"): 0, IoErr 218
+Rename("file2", "NoSuchVolume:x"): 0, IoErr 218
+Rename("file2", "file"): -1, IoErr 0
+MakeLink("soft", (LONG)"file", TRUE): -1, IoErr 0
+MakeLink("hard", lock, FALSE): -1, IoErr 0
+Lock("soft", SHARED_LOCK): yes, IoErr 0
+GetDeviceProc("dir", NULL): yes, IoErr 218
+ReadLink(proc->dvp_Port, lock, "soft", text, 256): 4, IoErr 233
+ReadLink(proc->dvp_Port, lock, "file", text, 256): 0, IoErr 205
+GetDeviceProc("dir", proc): no, IoErr 77
+FreeDeviceProc(proc): IoErr 77
+GetDeviceProc("NoSuchVolume:", NULL): no, IoErr 218
+DeviceProc("file"): yes
+DeviceProc("NoSuchVolume:"): no, IoErr 218
+IsFileSystem("SYS:"): -1, IoErr 0
+IsFileSystem("dir"): -1, IoErr 1027
+IsFileSystem("NoSuchVolume:"): 0, IoErr 218
+-- scans
+MatchFirst("f#?", anchor): 0, IoErr 0
+MatchNext(anchor): 232, IoErr 232
+MatchEnd(anchor): IoErr 77
+MatchFirst("file", anchor): 0, IoErr 0
+MatchNext(anchor): 232, IoErr 232
+MatchEnd(anchor): IoErr 77
+MatchFirst("none", anchor): 205, IoErr 205
+MatchEnd(anchor): IoErr 77
+MatchFirst("NoSuchVolume:x", anchor): 218, IoErr 218
+MatchEnd(anchor): IoErr 77
+ExNext() after 6: IoErr 232
+AllocDosObject(DOS_EXALLCONTROL, NULL): yes, IoErr 77
+ExAll(lock, (struct ExAllData *)data, sizeof(data), ED_NAME, control): 0, IoErr 232
+FreeDosObject(DOS_EXALLCONTROL, control): IoErr 77
+-- others
+LoadSeg("none"): no, IoErr 205
+LoadSeg("file"): no, IoErr 212
+LoadSeg("NoSuchVolume:x"): no, IoErr 218
+LoadSeg("PROGDIR:ioerrs"): yes, IoErr 0
+UnLoadSeg(seg): IoErr 77
+SetVar("ioerrs", "value", 5, GVF_LOCAL_ONLY): -1, IoErr 77
+GetVar("ioerrs", text, 100, GVF_LOCAL_ONLY): 5, IoErr 5
+GetVar("ioerrsnone", text, 100, GVF_LOCAL_ONLY): -1, IoErr 205
+FindVar("ioerrs", LV_VAR): yes, IoErr 77
+FindVar("ioerrsnone", LV_VAR): no, IoErr 205
+DeleteVar("ioerrs", GVF_LOCAL_ONLY): -1, IoErr 77
+StartNotify(&notify): -1, IoErr 0
+EndNotify(&notify): IoErr 0
+LockDosList(LDF_ALL | LDF_READ): yes, IoErr 77
+FindDosEntry(list, "SYS", LDF_ASSIGNS): yes, IoErr 77
+FindDosEntry(list, "NoSuchVolume", LDF_ALL): no, IoErr 77
+NextDosEntry(list, LDF_ALL): yes, IoErr 77
+UnLockDosList(LDF_ALL | LDF_READ): IoErr 77
+AssignLock("ioerrs", Lock("dir", SHARED_LOCK)): -1, IoErr 0
+AssignLock("ioerrs", 0): -1, IoErr 77
+AssignLock("ioerrs", 0): -1, IoErr 77
+Input(): yes, IoErr 77
+Output(): yes, IoErr 77
+Cli(): yes, IoErr 77
+GetProgramDir(): yes, IoErr 77
+GetProgramName(text, 100): -1, IoErr 0
+GetPrompt(text, 100): -1, IoErr 0
+GetArgStr(): yes, IoErr 77
+DateStamp(&when.dat_Stamp): IoErr 77
+Delay(1): IoErr 77
+FilePart("a/b"): yes, IoErr 77
+PathPart("a/b"): yes, IoErr 77
+AddPart(text, "b", 100): -1, IoErr 77
+AddPart(text, "b", 3): 0, IoErr 120
+SplitName("a/b", '/', text, 0, 100): 2, IoErr 77
+ParsePattern("a#?", pattern, 40): 1, IoErr 114
+ParsePattern("a", pattern, 40): 0, IoErr 114
+ParsePattern("a#?", pattern, 2): -1, IoErr 120
+MatchPattern(pattern, "b"): 0, IoErr 0
+DateToStr(&when): -1, IoErr 77
+StrToDate(&when): 0, IoErr 77
+StrToLong("12", values): 2, IoErr 77
+StrToLong("x", values): -1, IoErr 77
+Fault(205, NULL, text, 100): 17, IoErr 77
+CheckSignal(0): 0, IoErr 77
+ReadArgs("NAME", values, args): yes, IoErr 77
+FreeArgs(args): IoErr 77
+ReadArgs("NAME/A", values, args): no, IoErr 116
+FindSegment("nosegment", NULL, 0): no, IoErr 205
+MaxCli() > 0: 1, IoErr 77
+-- commands
+TEST:ioerrs failed returncode 10
+TEST:ioerrs failed returncode 20
+TEST:ioerrs failed returncode 20
+SystemTagList(exit 0 0): 0, IoErr 0
+Execute(exit 0 0): -1, IoErr 0
+SystemTagList(exit 0 99): 0, IoErr 0
+Execute(exit 0 99): -1, IoErr 0
+SystemTagList(exit 5 99): 5, IoErr 99
+Execute(exit 5 99): -1, IoErr 99
+SystemTagList(exit 10 0): 10, IoErr 0
+Execute(exit 10 0): -1, IoErr 0
+SystemTagList(exit 20 205): 20, IoErr 205
+Execute(exit 20 205): -1, IoErr 205
+SystemTagList(exit 0 99 >NIL:): 0, IoErr 0
+Execute(exit 0 99 >NIL:): -1, IoErr 0
+SystemTagList(exit 5 99 >NIL:): 5, IoErr 99
+Execute(exit 5 99 >NIL:): -1, IoErr 99
+SystemTagList(exit 20 205 >NIL:): 20, IoErr 205
+Execute(exit 20 205 >NIL:): -1, IoErr 205
+-- removal
+DeleteFile("none"): 0, IoErr 205
+DeleteFile("NoSuchVolume:x"): 0, IoErr 218
+DeleteFile("dir"): 0, IoErr 216
+DeleteFile("dir/inside"): 0, IoErr 202
+DeleteFile("dir/inside"): -1, IoErr 0
+DeleteFile("dir"): -1, IoErr 0
+DeleteFile("file"): 0, IoErr 222
+DeleteFile("file"): -1, IoErr 0
+DeleteFile("ioerrs"): -1, IoErr 0

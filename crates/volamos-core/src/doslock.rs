@@ -1596,6 +1596,7 @@ fn lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
     if crate::dosfilepkt::lock(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
     let access_mode = ctx.cpu.data_register(DataRegister(2)) as i32;
@@ -1615,6 +1616,7 @@ fn create_dir_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
     if crate::dosfilepkt::create_dir(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
     match ctx.dos.create_dir(ctx.heap, ctx.mem, &name) {
@@ -1633,6 +1635,7 @@ fn same_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     if crate::dosfilepkt::same_lock(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let bptr1 = ctx.cpu.data_register(DataRegister(1));
     let bptr2 = ctx.cpu.data_register(DataRegister(2));
     let result = ctx
@@ -1666,6 +1669,7 @@ fn delete_file_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     if crate::dosfilepkt::delete_file(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
     match ctx.dos.delete_file(&name) {
@@ -1684,6 +1688,7 @@ fn rename_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
     if crate::dosfilepkt::rename(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let old_ptr = ctx.cpu.data_register(DataRegister(1));
     let new_ptr = ctx.cpu.data_register(DataRegister(2));
     let old_name = crate::guestmem::guest_name(&read_c_string(ctx.mem, old_ptr));
@@ -1717,6 +1722,9 @@ fn dup_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
     }
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let addr = addr_from_bptr(bptr);
+    if bptr != 0 {
+        ctx.dos.set_io_err(0);
+    }
     match ctx.dos.dup_lock(ctx.heap, ctx.mem, addr) {
         Ok(new_bptr) => ctx.cpu.set_data_register(DataRegister(0), new_bptr),
         Err(code) => {
@@ -1734,6 +1742,7 @@ fn dup_lock_from_fh_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(
     if crate::dosfilepkt::dup_lock_from_fh(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let fh = ctx.cpu.data_register(DataRegister(1));
     let addr = addr_from_bptr(fh);
     let new_bptr = ctx.dos.dup_lock_from_fh(ctx.heap, ctx.mem, addr);
@@ -1748,6 +1757,7 @@ fn parent_of_fh_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
     if crate::dosfilepkt::parent_of_fh(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let fh = ctx.cpu.data_register(DataRegister(1));
     let addr = addr_from_bptr(fh);
     let parent_bptr = ctx.dos.parent_of_fh(ctx.heap, ctx.mem, addr);
@@ -1761,6 +1771,7 @@ fn examine_fh_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
     if crate::dosfilepkt::examine_fh(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let fh = ctx.cpu.data_register(DataRegister(1));
     let fib_addr = ctx.cpu.data_register(DataRegister(2));
     let addr = addr_from_bptr(fh);
@@ -1796,6 +1807,7 @@ fn get_current_dir_name_handler<C: Cpu>(
         return Ok(());
     }
 
+    ctx.dos.set_io_err(0);
     let name = match ctx.dos.current_dir_name() {
         Ok(name) => name,
         Err(code) => {
@@ -1834,6 +1846,7 @@ fn change_mode_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     if crate::dosfilepkt::change_mode(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let change_type = ctx.cpu.data_register(DataRegister(1)) as i32;
     let object_bptr = ctx.cpu.data_register(DataRegister(2));
     let newmode = ctx.cpu.data_register(DataRegister(3)) as i32;
@@ -1853,6 +1866,7 @@ fn make_link_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     if crate::dosfilepkt::make_link(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
     let dest = ctx.cpu.data_register(DataRegister(2));
@@ -1896,6 +1910,7 @@ fn read_link_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     if crate::dosfilepkt::read_link(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let _port = ctx.cpu.data_register(DataRegister(1));
     let lock_bptr = ctx.cpu.data_register(DataRegister(2));
     let path_ptr = ctx.cpu.data_register(DataRegister(3));
@@ -1943,13 +1958,13 @@ fn read_link_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     Ok(())
 }
 
-/// `ParentDir` (`D1` = `BPTR`). `D0` = new `BPTR`, or `0` (with `IoErr()`
-/// left untouched -- "no parent" isn't an error -- unless `D1` itself was
-/// an invalid lock, which does set `IoErr()`).
+/// `ParentDir` (`D1` = `BPTR`). `D0` = new `BPTR`, or `0`, with `IoErr()` 0
+/// for the parent of a root ("no parent" isn't an error).
 fn parent_dir_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     if crate::dosfilepkt::parent_dir(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let addr = addr_from_bptr(bptr);
     match ctx.dos.parent_dir(ctx.heap, ctx.mem, addr) {
@@ -1998,6 +2013,7 @@ fn name_from_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
     if crate::dosfilepkt::name_from_lock(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let buf_addr = ctx.cpu.data_register(DataRegister(2));
     let cap = ctx.cpu.data_register(DataRegister(3)) as usize;
@@ -2036,6 +2052,7 @@ fn examine_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
     if crate::dosfilepkt::examine(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let fib_addr = ctx.cpu.data_register(DataRegister(2));
     let addr = addr_from_bptr(bptr);
@@ -2055,6 +2072,7 @@ fn ex_next_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
     if crate::dosfilepkt::ex_next(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let fib_addr = ctx.cpu.data_register(DataRegister(2));
     let addr = addr_from_bptr(bptr);
