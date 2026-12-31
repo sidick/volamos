@@ -3489,6 +3489,10 @@ pub struct PendingTimers {
 enum TimerCompletion {
     Request(u32),
     Delay(u32),
+    /// The message of an `ACTION_LOCK_RECORD` packet that waits for its record
+    /// ([`crate::dosrecord::queue_record_packet`]): it is answered that the
+    /// time is up.
+    RecordPacket(u32),
 }
 
 struct PendingTimer {
@@ -3624,6 +3628,30 @@ impl PendingTimers {
             elapsed: false,
         });
         deadline
+    }
+
+    /// The packet in `msg`, sent by `task`, waits for its record until
+    /// `deadline`.
+    pub(crate) fn add_record_packet(&mut self, msg: u32, deadline: std::time::Instant, task: u32) {
+        self.entries.push(PendingTimer {
+            completion: TimerCompletion::RecordPacket(msg),
+            deadline,
+            owner_task: task,
+            elapsed: false,
+        });
+    }
+
+    /// Whether the packet in `msg` still waits for its record.
+    pub(crate) fn has_record_packet(&self, msg: u32) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.completion == TimerCompletion::RecordPacket(msg))
+    }
+
+    /// The packet in `msg` waits no more.
+    pub(crate) fn remove_record_packet(&mut self, msg: u32) {
+        self.entries
+            .retain(|e| e.completion != TimerCompletion::RecordPacket(msg));
     }
 
     /// Whether `task` has a `Delay` entry: whether its current
@@ -3871,7 +3899,7 @@ impl PendingTimers {
                 self.entries[idx].elapsed = true;
                 completion
             }
-            completion @ TimerCompletion::Request(_) => {
+            completion @ (TimerCompletion::Request(_) | TimerCompletion::RecordPacket(_)) => {
                 self.entries.remove(idx);
                 completion
             }
@@ -3888,6 +3916,9 @@ impl PendingTimers {
         match completion {
             TimerCompletion::Request(ioreq) => complete_timer_request(mem, tasks, ioreq),
             TimerCompletion::Delay(task) => tasks.wake_task(task),
+            TimerCompletion::RecordPacket(msg) => {
+                crate::dosrecord::packet_timed_out(mem, tasks, msg);
+            }
         }
     }
 }

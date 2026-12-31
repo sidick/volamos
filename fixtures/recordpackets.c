@@ -13,11 +13,12 @@ static struct FileHandle *handle(BPTR file)
     return (struct FileHandle *)BADDR(file);
 }
 
-/* A packet by PutMsg(). */
-static LONG sent(BPTR file, LONG type, LONG a2, LONG a3, LONG a4, LONG a5, LONG *res2)
+static struct StandardPacket packet;
+static struct MsgPort *port;
+
+/* Sends a packet by PutMsg() and does not wait. */
+static void send(BPTR file, LONG type, LONG a2, LONG a3, LONG a4, LONG a5)
 {
-    static struct StandardPacket packet;
-    struct MsgPort *port = CreateMsgPort();
     packet.sp_Msg.mn_Node.ln_Name = (char *)&packet.sp_Pkt;
     packet.sp_Pkt.dp_Link = &packet.sp_Msg;
     packet.sp_Pkt.dp_Port = port;
@@ -28,11 +29,25 @@ static LONG sent(BPTR file, LONG type, LONG a2, LONG a3, LONG a4, LONG a5, LONG 
     packet.sp_Pkt.dp_Arg4 = a4;
     packet.sp_Pkt.dp_Arg5 = a5;
     PutMsg(handle(file)->fh_Type, &packet.sp_Msg);
+}
+
+static LONG answer(LONG *res2)
+{
     WaitPort(port);
     GetMsg(port);
-    DeleteMsgPort(port);
     *res2 = packet.sp_Pkt.dp_Res2;
     return packet.sp_Pkt.dp_Res1;
+}
+
+/* The answer to a packet that had to wait, and how long that took. */
+static void waited(const char *what, struct DateStamp *since)
+{
+    struct DateStamp now;
+    LONG error, ticks, result = answer(&error);
+    DateStamp(&now);
+    ticks = (now.ds_Minute - since->ds_Minute) * 3000 + now.ds_Tick - since->ds_Tick;
+    printf("%s: %s %ld, %s\n", what, result ? "yes" : "no", result ? 0 : error,
+           ticks < 45 ? "at once" : ticks < 200 ? "after a second" : "late");
 }
 
 #define PKT(file, type, a2, a3, a4, a5)                                                      \
@@ -41,7 +56,7 @@ static LONG sent(BPTR file, LONG type, LONG a2, LONG a3, LONG a4, LONG a5, LONG 
                              #a5, result ? "yes" : "no"),                                    \
      printf(result ? "\n" : " %ld\n", error))
 #define MSG(file, type, a2, a3, a4, a5)                                                       \
-    (result = sent(file, type, a2, a3, a4, a5, &error),                                       \
+    (send(file, type, a2, a3, a4, a5), result = answer(&error),                                       \
      printf("PutMsg %s(%s, %s, %s, %s, %s): %s", #type, #file, #a2, #a3, #a4, #a5,            \
             result ? "yes" : "no"),                                                           \
      printf(result ? "\n" : " %ld\n", error))
@@ -52,6 +67,7 @@ int main(int argc, char **argv)
     struct DateStamp before, after;
     LONG result, error, ticks;
 
+    port = CreateMsgPort();
     one = Open("records", MODE_NEWFILE);
     Write(one, "abcdefgh", 8);
     Close(one);
@@ -80,8 +96,28 @@ int main(int argc, char **argv)
     MSG(two, ACTION_FREE_RECORD, 0, 2, 0, 0);
     printf("UnLockRecord of one from a packet: %s\n", UnLockRecord(two, 4, 4) ? "yes" : "no");
 
+    /* The program goes on while a packet waits. */
+    LockRecord(one, 0, 4, REC_EXCLUSIVE, 0);
+    DateStamp(&before);
+    send(two, ACTION_LOCK_RECORD, 0, 4, REC_EXCLUSIVE, 500);
+    Delay(5);
+    printf("answered while it is locked: %s\n", GetMsg(port) ? "yes" : "no");
+    UnLockRecord(one, 0, 4);
+    waited("once it is unlocked", &before);
+    printf("and it is locked: %s\n", LockRecord(one, 0, 4, REC_SHARED, 0) ? "no" : "yes");
+    DateStamp(&before);
+    send(one, ACTION_LOCK_RECORD, 0, 4, REC_SHARED, 50);
+    waited("never unlocked", &before);
+    UnLockRecord(two, 0, 4);
+    LockRecord(one, 0, 4, REC_EXCLUSIVE, 0);
+    DateStamp(&before);
+    send(two, ACTION_LOCK_RECORD, 0, 4, REC_SHARED, 50);
     Close(one);
+    waited("once the other file is closed", &before);
+    UnLockRecord(two, 0, 4);
+
     Close(two);
+    DeleteMsgPort(port);
     DeleteFile("records");
     UnLock(CurrentDir(old));
     return 0;

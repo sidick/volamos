@@ -26,6 +26,11 @@
 //! the calls on an array too, which may have files of both kinds (measured with
 //! `fixtures/dircalls notify`). `NIL:` has no handler, so a record of it can't be
 //! locked, and `IoErr()` is left alone.
+//!
+//! A program can send the two packets itself ([`crate::dospkt`]). `DoPkt` waits
+//! as `LockRecord` does; a packet sent with `PutMsg` or `SendPkt` waits in
+//! [`DosState::record_packets`] and the program goes on, as it may be the one to
+//! unlock the record (measured with `fixtures/recordpackets`).
 
 use crate::cpu::{Cpu, DataRegister};
 use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
@@ -35,6 +40,7 @@ use crate::dossteps::{Done as Step, Flow, Stop, call, caught, once, packet, step
 use crate::guestmem::addr_from_bptr;
 use crate::lvos::dos::DOS_LVOS;
 use crate::memory::AddressSpace;
+use crate::taskswitch::TaskScheduler;
 use std::time::Duration;
 
 /// `ERROR_RECORD_NOT_LOCKED`, `<dos/dos.h>`.
@@ -64,6 +70,11 @@ type Record = [u32; 4];
 
 /// How often a call that waits looks again.
 const RETRY: Duration = Duration::from_millis(20);
+
+/// A timeout, which is in fiftieths of a second.
+fn ticks_to_time(ticks: u32) -> Duration {
+    Duration::from_millis(u64::from(ticks) * 1000 / 50)
+}
 
 /// One locked range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,7 +168,7 @@ fn lock_here<C: Cpu + 'static>(
             break Err(Some(ERROR_LOCK_COLLISION));
         }
         let now = ctx.timers.now();
-        let timeout = Duration::from_millis(u64::from(ticks) * 1000 / 50);
+        let timeout = ticks_to_time(ticks);
         let deadline = *ctx.dos.record_waits.entry(task).or_insert(now + timeout);
         if now >= deadline {
             break Err(Some(ERROR_LOCK_TIMEOUT));
@@ -251,18 +262,22 @@ fn unlock_one<C: Cpu>(
     if let Some(done) = ask_handler(ctx, what, owner, ACTION_FREE_RECORD, args)? {
         return Ok(done);
     }
-    here(ctx, |ctx| Some(unlock_here(ctx.dos, owner, offset, length)))
+    here(ctx, |ctx| Some(unlock_here(ctx, owner, offset, length)))
 }
 
 /// Unlocks a record of the file at `owner`, which is not a handler's.
-fn unlock_here(dos: &mut DosState, owner: u32, offset: u32, length: u32) -> Done {
-    match no_records(dos, owner) {
-        Some(error) => Err(error),
-        None => dos
-            .unlock_record(owner, offset, length)
-            .map_err(Some)
-            .map(|()| 0),
+fn unlock_here<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    owner: u32,
+    offset: u32,
+    length: u32,
+) -> Done {
+    if let Some(error) = no_records(ctx.dos, owner) {
+        return Err(error);
     }
+    ctx.dos.unlock_record(owner, offset, length).map_err(Some)?;
+    grant_waiting_packets(ctx);
+    Ok(0)
 }
 
 /// `ACTION_LOCK_RECORD` or `ACTION_FREE_RECORD` for one of the runtime's own
@@ -278,10 +293,58 @@ pub(crate) fn record_packet<C: Cpu>(
     let done = if action == ACTION_LOCK_RECORD {
         lock_here(ctx, &RecordLock::new(owner, offset, length, mode), ticks)?
     } else {
-        unlock_here(ctx.dos, owner, offset, length)
+        unlock_here(ctx, owner, offset, length)
     };
     let (result, error) = answer(done);
     Some((result, error.unwrap_or(0) as u32))
+}
+
+/// Keeps the `ACTION_LOCK_RECORD` packet in `msg` until its record is free or
+/// its time is up, if it has to wait: whoever sends a packet with `PutMsg` or
+/// `SendPkt` goes on meanwhile, and may be the one to free the record. `false`
+/// if [`record_packet`] can answer it at once.
+pub(crate) fn queue_record_packet<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    msg: u32,
+    [owner, offset, length, mode, ticks]: [u32; 5],
+) -> bool {
+    let wanted = RecordLock::new(owner, offset, length, mode);
+    if wanted.immediate
+        || ticks == 0
+        || no_records(ctx.dos, owner).is_some()
+        || !ctx.dos.collides(&wanted)
+    {
+        return false;
+    }
+    let deadline = ctx.timers.now() + ticks_to_time(ticks);
+    ctx.timers.remove_record_packet(msg);
+    ctx.dos.record_packets.retain(|(other, _)| *other != msg);
+    ctx.timers
+        .add_record_packet(msg, deadline, ctx.current_task);
+    ctx.dos.record_packets.push((msg, wanted));
+    true
+}
+
+/// Answers the waiting packets whose records are free now, the first one first.
+pub(crate) fn grant_waiting_packets<C: Cpu>(ctx: &mut HandlerContext<'_, C>) {
+    for (msg, wanted) in std::mem::take(&mut ctx.dos.record_packets) {
+        if !ctx.timers.has_record_packet(msg) {
+            continue;
+        }
+        // One whose own file was closed is left to run out of time.
+        if no_records(ctx.dos, wanted.owner).is_some() || ctx.dos.collides(&wanted) {
+            ctx.dos.record_packets.push((msg, wanted));
+            continue;
+        }
+        ctx.dos.record_locks.push(wanted);
+        ctx.timers.remove_record_packet(msg);
+        crate::dospkt::reply_packet(ctx.mem, ctx.tasks, msg, DOSTRUE, 0);
+    }
+}
+
+/// The time of the waiting packet in `msg` is up.
+pub(crate) fn packet_timed_out<M: AddressSpace>(mem: &mut M, tasks: &mut TaskScheduler, msg: u32) {
+    crate::dospkt::reply_packet(mem, tasks, msg, DOSFALSE, ERROR_LOCK_TIMEOUT as u32);
 }
 
 /// `D0` and `IoErr()` for the caller.

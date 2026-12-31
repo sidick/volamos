@@ -436,6 +436,7 @@ pub(crate) fn close<C: Cpu>(ctx: &mut HandlerContext<'_, C>, addr: u32) -> bool 
     if let Some(pipe) = pipe {
         ctx.tasks.wake_pipe(pipe);
     }
+    crate::dosrecord::grant_waiting_packets(ctx);
     closed
 }
 

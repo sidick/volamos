@@ -13,3 +13,8 @@ DoPkt ACTION_FREE_RECORD(one, 0, 4, 0, 0): no 240
 PutMsg ACTION_LOCK_RECORD(two, 0, 2, REC_SHARED_IMMED, 0): yes
 PutMsg ACTION_FREE_RECORD(two, 0, 2, 0, 0): yes
 UnLockRecord of one from a packet: yes
+answered while it is locked: no
+once it is unlocked: yes 0, at once
+and it is locked: yes
+never unlocked: no 242, after a second
+once the other file is closed: no 242, after a second

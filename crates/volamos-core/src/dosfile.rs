@@ -697,6 +697,9 @@ pub struct DosState {
     pub(crate) record_locks: Vec<crate::dosrecord::RecordLock>,
     /// Until when a task waits for a record, by task.
     pub(crate) record_waits: HashMap<u32, std::time::Instant>,
+    /// The `ACTION_LOCK_RECORD` packets that wait for their record, by message.
+    /// One that is in [`crate::exectask::PendingTimers`] no more is over.
+    pub(crate) record_packets: Vec<(u32, crate::dosrecord::RecordLock)>,
 
     /// The guest address of the device list's header, or `0` before anything
     /// has asked for the list -- see `crate::dosdevlist`.
@@ -861,6 +864,7 @@ impl DosState {
             last_getc: HashMap::new(),
             record_locks: Vec::new(),
             record_waits: HashMap::new(),
+            record_packets: Vec::new(),
             dos_list: 0,
             volume_task_ids: HashMap::new(),
             volume_nodes: HashMap::new(),

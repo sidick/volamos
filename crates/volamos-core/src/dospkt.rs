@@ -1173,24 +1173,38 @@ pub fn handle_fs_packet<C: Cpu>(
         },
     ];
     let arg1 = args[0];
+    if action == ACTION_LOCK_RECORD && crate::dosrecord::queue_record_packet(ctx, msg, args) {
+        return Ok(());
+    }
     let (res1, res2) = match host_packet(ctx, port, action, args)? {
         Some(ActionOutcome::Done(res1, res2)) => (res1, res2),
         Some(ActionOutcome::Switched) => return Ok(()),
         None => (DOSFALSE, ERROR_ACTION_NOT_KNOWN as u32),
     };
 
-    ctx.mem.write_u32(pkt + DP_RES1, res1);
-    ctx.mem.write_u32(pkt + DP_RES2, res2);
     *ctx.call_detail = Some(format!(
         "DosPacket action {action} (fh_Arg1 {arg1:#x}) -> Res1 {res1:#x}"
     ));
+    reply_packet(ctx.mem, ctx.tasks, msg, res1, res2);
+    Ok(())
+}
 
-    let reply_port = ctx.mem.read_u32(pkt + DP_PORT);
-    crate::execlist::put_msg_impl(ctx.mem, reply_port, msg, crate::execlist::NT_REPLYMSG);
+/// Answers the packet of `msg`, at its `dp_Port`.
+pub(crate) fn reply_packet<M: AddressSpace>(
+    mem: &mut M,
+    tasks: &mut crate::taskswitch::TaskScheduler,
+    msg: u32,
+    res1: u32,
+    res2: u32,
+) {
+    let pkt = mem.read_u32(msg + crate::execlist::LN_NAME);
+    mem.write_u32(pkt + DP_RES1, res1);
+    mem.write_u32(pkt + DP_RES2, res2);
+    let reply_port = mem.read_u32(pkt + DP_PORT);
+    crate::execlist::put_msg_impl(mem, reply_port, msg, crate::execlist::NT_REPLYMSG);
     // A DoPkt/SendPkt client may `Wait(1 << mp_SigBit)` on its reply port
     // instead of `WaitPort`ing it.
-    crate::execlist::signal_port_task(ctx.mem, ctx.tasks, reply_port);
-    Ok(())
+    crate::execlist::signal_port_task(mem, tasks, reply_port);
 }
 
 /// `ReplyPkt` (`D1` = `struct DosPacket*`, `D2` = `dp_Res1`, `D3` =
