@@ -669,11 +669,9 @@ pub struct DosState {
     /// rather than a caller-specified byte.
     pub(crate) last_getc: HashMap<u32, i32>,
 
-    /// One entry per outstanding `LockDosList` call (innermost last): the
-    /// heap addresses it allocated (the header node, every `DosList`
-    /// entry built, and their `dol_Name` buffers), freed by the matching
-    /// `UnLockDosList`. See `crate::dosdevlist`'s module docs.
-    pub(crate) dos_list_active: Vec<Vec<u32>>,
+    /// The guest address of the device list's header, or `0` before anything
+    /// has asked for the list -- see `crate::dosdevlist`.
+    pub(crate) dos_list: u32,
     /// Uppercased volume name -> a stable, process-lifetime, non-
     /// dereferenceable synthetic `dol_Task` id, allocated lazily the
     /// first time a `DosList` entry is built for that volume (see
@@ -681,8 +679,7 @@ pub struct DosState {
     /// `DoPkt` uses this (in reverse) to tell which volume a packet's
     /// destination `port` identifies.
     pub(crate) volume_task_ids: HashMap<String, u32>,
-    /// Each volume's persistent `DosList` node, by uppercased name, for
-    /// `InfoData`'s `id_VolumeNode` -- see
+    /// Each volume's `DosList` node, by uppercased name -- see
     /// `crate::dosdevlist::volume_node`.
     pub(crate) volume_nodes: HashMap<String, u32>,
     /// The pretend filesystem cache-buffer count `AddBuffers` reports
@@ -823,7 +820,7 @@ impl DosState {
             anchor_states: HashMap::new(),
             ungetc_buf: HashMap::new(),
             last_getc: HashMap::new(),
-            dos_list_active: Vec::new(),
+            dos_list: 0,
             volume_task_ids: HashMap::new(),
             volume_nodes: HashMap::new(),
             fs_buffers: 30,

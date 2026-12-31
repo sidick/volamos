@@ -1,38 +1,44 @@
-//! `dos.library` `LockDosList`/`AttemptLockDosList`/`NextDosEntry`/`UnLockDosList`: read-only
-//! iteration of the device list.
+//! `dos.library`'s device list: `LockDosList`/`AttemptLockDosList`/
+//! `UnLockDosList`, `NextDosEntry`/`FindDosEntry`, and `MakeDosEntry`/
+//! `AddDosEntry`/`RemDosEntry`/`FreeDosEntry`.
 //!
-//! Found missing while running the real Workbench 3.1.4 `C:/Info`
-//! binary, which walks the device list to report on every mounted
-//! volume.
+//! First needed by the real Workbench 3.1.4 `C:/Info` binary, which walks
+//! the list to report on every mounted volume. A filesystem handler puts
+//! its own volumes on it (issue #115).
 //!
-//! # Scope: volumes only
+//! # What is on it
 //!
-//! This runtime models Amiga volumes ([`crate::vfs::VfsConfig::volumes`])
-//! but has no separate representation of handler devices or assigns as
-//! distinct `DosList` entries (assigns resolve internally within
-//! [`crate::vfs`] without ever producing an addressable object). So only
-//! `LDF_VOLUMES` entries are ever materialized here; a `flags` value
-//! that also (or only) requests `LDF_DEVICES`/`LDF_ASSIGNS` simply never
-//! yields any of those -- matching a real device list on a system with
-//! no other handlers/assigns mounted, rather than crashing or lying
-//! about entries this runtime can't back.
+//! One list in guest memory for the whole run, made the first time
+//! anything asks for it ([`ensure_list`]). It starts out with a `DLT_VOLUME`
+//! entry for each volume this runtime has ([`crate::vfs::VfsConfig::volumes`],
+//! then those mounted from disk images), and a program adds and removes
+//! entries of its own. An entry stays where it is until it is removed, so
+//! the one `InfoData`'s `id_VolumeNode` points at ([`volume_node`]) is the
+//! one on the list.
 //!
-//! # Locking model
+//! The assigns are not on it: they resolve inside [`crate::vfs`] without
+//! ever producing an addressable object, so a scan with `LDF_ASSIGNS`
+//! finds only what a program added. Nor does an entry a program adds lead
+//! anywhere yet: no handler is started for a `DLT_DEVICE`, and a path on it
+//! is not found.
 //!
-//! Real `LockDosList` blocks until the list is available and returns an
-//! opaque handle; `UnLockDosList` takes no handle back, only the same
-//! `flags` used to lock (see the RKRM: the real implementation tracks
-//! the lock itself, not per-caller state). This runtime is
-//! single-threaded and never blocks. Each `LockDosList` builds its own
-//! "session" -- the header node, each `DosList` entry and their
-//! `dol_Name` buffers -- pushed on
-//! [`crate::dosfile::DosState::dos_list_active`]; `UnLockDosList` pops
-//! and frees the most recent one. The call nests as the NDK autodoc says
-//! ("you can call it multiple times, and then must unlock it the same
-//! number of times"): a second lock no longer replaces (and leaks) the
-//! first, and the first's entries stay valid until it is unlocked
-//! itself. If the guest heap is exhausted `LockDosList` returns NULL with
-//! `ERROR_NO_FREE_STORE` rather than panicking.
+//! # Locking
+//!
+//! Measured with `fixtures/doslist` on real Kickstart 3.1 (A1200) and 3.2,
+//! in Copperline. One lock covers the whole list, whichever of
+//! `LDF_DEVICES`, `LDF_VOLUMES` and `LDF_ASSIGNS` are given, and it behaves
+//! as a `SignalSemaphore`, which is what it is here ([`semaphore`]):
+//!
+//! - `LockDosList` takes it shared for `LDF_READ` and exclusive for
+//!   `LDF_WRITE`, and waits for it. With neither flag it is refused.
+//! - `AttemptLockDosList` always tries for it exclusively, so it fails while
+//!   anyone else has the list, if only for reading, and also while the
+//!   caller itself has it for reading.
+//! - The holder has a `Forbid()` too, which `UnLockDosList` ends.
+//! - A process that waits for a lock no one can give up (its own shared one,
+//!   for an exclusive one) is stopped with an error, as for any semaphore.
+//!
+//! An `UnLockDosList` without a lock does nothing.
 //!
 //! # `struct DosList` layout
 //!
@@ -58,7 +64,8 @@
 
 use crate::cpu::{Cpu, DataRegister};
 use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
-use crate::dosfile::DosState;
+use crate::dosfile::{DOSTRUE, DosState};
+use crate::execsem::{Obtained, SIGNAL_SEMAPHORE_SIZE, obtain_or_block, obtain_semaphore_impl};
 use crate::guestmem::{GuestHeap, addr_from_bptr, bptr_from_addr, write_bstr};
 use crate::lvos::dos::DOS_LVOS;
 use crate::memory::AddressSpace;
@@ -81,15 +88,11 @@ const ID_DOS_DISK: u32 = 0x444F_5300;
 const DOL_NEXT_OFFSET: u32 = 0;
 const DOL_TYPE_OFFSET: u32 = 4;
 const DOL_TASK_OFFSET: u32 = 8;
+/// `dol_VolumeDate`, a `struct DateStamp`: 12 bytes.
+const DOL_VOLUMEDATE_OFFSET: u32 = 16;
 const DOL_DISKTYPE_OFFSET: u32 = 32;
 const DOL_NAME_OFFSET: u32 = 40;
 const DOSLIST_SIZE: u32 = 44;
-
-fn zero_doslist(mem: &mut dyn AddressSpace, addr: u32) {
-    for i in 0..DOSLIST_SIZE {
-        mem.write_u8(addr.wrapping_add(i), 0);
-    }
-}
 
 /// Returns a stable, process-lifetime, non-dereferenceable synthetic
 /// `dol_Task` id for `volume_name`, allocated the first time it's
@@ -116,13 +119,135 @@ pub(crate) fn volume_for_task_id(dos: &DosState, task_id: u32) -> Option<String>
         .map(|(name, _)| name.clone())
 }
 
-/// A `DosList` node for volume `name` that stays valid for the rest of
-/// the run, allocated the first time it is asked for: what an
-/// `InfoData`'s `id_VolumeNode` points at (see `crate::dospkt`). Real
-/// `C:Info` reads the volume's name through it, and without one prints
-/// "Invalid/unknown" for every disk. It is filled like a `LockDosList`
-/// entry but isn't on any list, so it outlives `UnLockDosList` -- a
-/// program may keep an `InfoData` after unlocking. `0` if the heap is
+/// Where the list's semaphore is, in the same block as the header.
+fn semaphore(header: u32) -> u32 {
+    header + HEADER_SIZE
+}
+
+/// The header node, rounded up to a longword.
+const HEADER_SIZE: u32 = (DOSLIST_SIZE + 3) & !3;
+
+/// The guest address of the device list's header, making the list if there
+/// is none yet and appending a volume mounted since the last call. `None` if
+/// the guest heap has no room.
+fn ensure_list(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    dos: &mut DosState,
+) -> Option<u32> {
+    let header = if dos.dos_list != 0 {
+        dos.dos_list
+    } else {
+        let header = heap
+            .alloc(&mut *mem, HEADER_SIZE + SIGNAL_SEMAPHORE_SIZE)
+            .ok()?;
+        for i in 0..HEADER_SIZE + SIGNAL_SEMAPHORE_SIZE {
+            mem.write_u8(header + i, 0);
+        }
+        // DLT_PRIVATE, not a real entry type: this node is a scan starting
+        // point only, and must never itself match a NextDosEntry/
+        // FindDosEntry type filter (DLT_DEVICE is 0, i.e. what a zeroed
+        // dol_Type would otherwise read as).
+        mem.write_u32(header + DOL_TYPE_OFFSET, DLT_PRIVATE as u32);
+        crate::execsem::init_semaphore_impl(mem, semaphore(header));
+        dos.dos_list = header;
+        header
+    };
+
+    let mut volumes: Vec<String> = dos
+        .vfs
+        .as_ref()
+        .map(|vfs| vfs.volumes().iter().map(|(name, _)| name.clone()).collect())
+        .unwrap_or_default();
+    // The volumes mounted from disk images (issue #461) are volumes too.
+    volumes.extend(dos.device_volume_names());
+    for name in volumes {
+        // One that has a node was put on the list with it, and is not put
+        // back if the guest took it off.
+        if dos.volume_nodes.contains_key(&name.to_ascii_uppercase()) {
+            continue;
+        }
+        let node = new_volume_node(heap, mem, dos, &name)?;
+        let last = entries(mem, header).last().unwrap_or(header);
+        mem.write_u32(last + DOL_NEXT_OFFSET, bptr_from_addr(node));
+    }
+    Some(header)
+}
+
+/// The entries after `dlist` (a header or an entry), in order. Bounded: every
+/// `dol_Next` comes from guest memory, which can be cyclic (a stale pointer
+/// into reused heap, a hand-built list), and the host must not spin on that
+/// (issue #362).
+fn entries(mem: &dyn AddressSpace, dlist: u32) -> impl Iterator<Item = u32> + '_ {
+    let next = move |addr: u32| match mem.read_u32(addr.wrapping_add(DOL_NEXT_OFFSET)) {
+        0 => None,
+        bptr => Some(addr_from_bptr(bptr)),
+    };
+    let first = if dlist == 0 { None } else { next(dlist) };
+    std::iter::successors(first, move |&addr| next(addr))
+        .take(crate::guestmem::MAX_GUEST_LIST_WALK as usize)
+}
+
+/// Makes the `DosList` node of volume `name` and records it in
+/// [`DosState::volume_nodes`], without putting it on the list.
+fn new_volume_node(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    dos: &mut DosState,
+    name: &str,
+) -> Option<u32> {
+    let node = new_entry(heap, mem, name.as_bytes(), DLT_VOLUME as u32)?;
+    // Non-NULL, matching a real live volume -- see
+    // crate::dosfile::DEFAULT_FILE_SYS_TASK's doc comment for why callers
+    // like Info() check this for NULL rather than dereferencing it, and
+    // task_id_for_volume's for why each volume gets a distinct id rather
+    // than sharing one.
+    mem.write_u32(node + DOL_TASK_OFFSET, task_id_for_volume(dos, name));
+    mem.write_u32(node + DOL_DISKTYPE_OFFSET, ID_DOS_DISK);
+    dos.volume_nodes.insert(name.to_ascii_uppercase(), node);
+    Some(node)
+}
+
+/// The size `AllocVec` keeps in front of a block.
+const VEC_HEADER: u32 = 4;
+
+/// A cleared block as `AllocVec` gives one, so that the guest may `FreeVec`
+/// what `MakeDosEntry` allocated, and `FreeDosEntry` a name the guest put in
+/// its place.
+fn alloc_vec(heap: &mut GuestHeap, mem: &mut dyn AddressSpace, size: u32) -> Option<u32> {
+    let block = heap.alloc(&mut *mem, size + VEC_HEADER).ok()?;
+    mem.write_u32(block, size + VEC_HEADER);
+    for i in 0..size {
+        mem.write_u8(block + VEC_HEADER + i, 0);
+    }
+    Some(block + VEC_HEADER)
+}
+
+/// A `DosList` of `dol_Type` `kind` with a copy of `name`, all else 0; `None`
+/// if the guest heap has no room.
+fn new_entry(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    name: &[u8],
+    kind: u32,
+) -> Option<u32> {
+    let name = &name[..name.len().min(255)];
+    let node = alloc_vec(heap, mem, DOSLIST_SIZE)?;
+    // +1 length byte, +1 for the NUL after the text (see the module docs).
+    let Some(name_addr) = alloc_vec(heap, mem, name.len() as u32 + 2) else {
+        let _ = heap.free(node - VEC_HEADER);
+        return None;
+    };
+    write_bstr(mem, name_addr, name);
+    mem.write_u32(node + DOL_TYPE_OFFSET, kind);
+    mem.write_u32(node + DOL_NAME_OFFSET, bptr_from_addr(name_addr));
+    Some(node)
+}
+
+/// The `DosList` node of volume `name`, which stays valid for the rest of the
+/// run: what an `InfoData`'s `id_VolumeNode` points at (see
+/// `crate::dospkt`). Real `C:Info` reads the volume's name through it, and
+/// without one prints "Invalid/unknown" for every disk. `0` if the heap is
 /// exhausted.
 pub(crate) fn volume_node(
     heap: &mut GuestHeap,
@@ -130,169 +255,87 @@ pub(crate) fn volume_node(
     dos: &mut DosState,
     name: &str,
 ) -> u32 {
-    let key = name.to_ascii_uppercase();
-    if let Some(&node) = dos.volume_nodes.get(&key) {
-        return node;
-    }
-    let Ok(node) = heap.alloc(&mut *mem, DOSLIST_SIZE) else {
-        return 0;
-    };
-    // The volume's own spelling (`-V Work:...` is "Work"), whatever case
-    // the caller had it in: the DoPkt path only has the uppercased key.
-    let configured = dos
-        .vfs
-        .as_ref()
-        .and_then(|vfs| vfs.find_volume(name))
-        .map(|(vol, _)| vol.clone());
-    let name_bytes = configured.as_deref().unwrap_or(name).as_bytes();
-    let Ok(name_addr) = heap.alloc(&mut *mem, name_bytes.len() as u32 + 2) else {
-        let _ = heap.free(node);
-        return 0;
-    };
-    zero_doslist(mem, node);
-    mem.write_u32(node + DOL_TYPE_OFFSET, DLT_VOLUME as u32);
-    mem.write_u32(node + DOL_TASK_OFFSET, task_id_for_volume(dos, name));
-    mem.write_u32(node + DOL_DISKTYPE_OFFSET, ID_DOS_DISK);
-    let written = write_bstr(mem, name_addr, name_bytes);
-    mem.write_u8(name_addr + 1 + written as u32, 0);
-    mem.write_u32(node + DOL_NAME_OFFSET, bptr_from_addr(name_addr));
-    dos.volume_nodes.insert(key, node);
-    node
-}
-
-/// Core of `LockDosList`: builds a header node plus one `DosList` entry
-/// per configured volume (if `flags & LDF_VOLUMES`), chained via
-/// `dol_Next`, and pushes every allocated address as one session on
-/// `dos.dos_list_active` for the matching `unlock_dos_list` to free.
-/// Returns the header's address, or `0` (with `ERROR_NO_FREE_STORE`) if
-/// the guest heap is exhausted -- see the module docs' locking model.
-fn lock_dos_list(
-    heap: &mut GuestHeap,
-    mem: &mut dyn AddressSpace,
-    dos: &mut DosState,
-    flags: u32,
-) -> u32 {
-    let mut allocated = Vec::new();
-    match build_dos_list(heap, mem, dos, flags, &mut allocated) {
-        Some(header) => {
-            // One entry per `LockDosList`, popped by `UnLockDosList`: the
-            // call nests (NDK autodoc: "you can call it multiple times,
-            // and then must unlock it the same number of times").
-            dos.dos_list_active.push(allocated);
-            header
-        }
-        None => {
-            // Out of guest heap. Real LockDosList cannot fail (it waits for
-            // the list), so there is no real error code for this; hand back
-            // NULL with `ERROR_NO_FREE_STORE`, as `GetDeviceProc` does,
-            // instead of panicking the host (issue #362).
-            for addr in allocated {
-                let _ = heap.free(addr);
-            }
-            // Still a lock level as far as the guest is concerned: its
-            // cleanup path calls `UnLockDosList` regardless, and without an
-            // entry of its own that unlock would pop (and free) an *outer*
-            // session that is still in use.
-            dos.dos_list_active.push(Vec::new());
-            dos.set_io_err(crate::dosfile::ERROR_NO_FREE_STORE);
-            0
-        }
+    let _ = ensure_list(heap, mem, dos);
+    match dos.volume_nodes.get(&name.to_ascii_uppercase()) {
+        Some(&node) => node,
+        None => new_volume_node(heap, mem, dos, name).unwrap_or(0),
     }
 }
 
-/// The body of [`lock_dos_list`]: pushes every allocation onto
-/// `allocated` as it is made, so a failure part-way can free them.
-/// `None` if the heap runs out.
-fn build_dos_list(
-    heap: &mut GuestHeap,
-    mem: &mut dyn AddressSpace,
-    dos: &mut DosState,
-    flags: u32,
-    allocated: &mut Vec<u32>,
-) -> Option<u32> {
-    let header = heap.alloc(&mut *mem, DOSLIST_SIZE).ok()?;
-    allocated.push(header);
-    zero_doslist(mem, header);
-    // DLT_PRIVATE, not a real entry type: this node is a scan starting
-    // point only, and must never itself match a NextDosEntry/
-    // FindDosEntry type filter (DLT_DEVICE is 0, i.e. what a zeroed
-    // dol_Type would otherwise read as).
-    mem.write_u32(header + DOL_TYPE_OFFSET, DLT_PRIVATE as u32);
-
-    let mut entries = Vec::new();
-    if flags & LDF_VOLUMES != 0 {
-        let mut volumes: Vec<String> = dos
-            .vfs
-            .as_ref()
-            .map(|vfs| vfs.volumes().iter().map(|(name, _)| name.clone()).collect())
-            .unwrap_or_default();
-        // The volumes mounted from disk images (issue #461) are volumes too.
-        volumes.extend(dos.device_volume_names());
-        for name in volumes {
-            let addr = heap.alloc(&mut *mem, DOSLIST_SIZE).ok()?;
-            allocated.push(addr);
-            zero_doslist(mem, addr);
-            mem.write_u32(addr + DOL_TYPE_OFFSET, DLT_VOLUME as u32);
-            // Non-NULL, matching a real live volume -- see
-            // crate::dosfile::DEFAULT_FILE_SYS_TASK's doc comment for
-            // why callers like Info() check this for NULL rather than
-            // dereferencing it, and task_id_for_volume's for why each
-            // volume gets a distinct id rather than sharing one.
-            mem.write_u32(addr + DOL_TASK_OFFSET, task_id_for_volume(dos, &name));
-            mem.write_u32(addr + DOL_DISKTYPE_OFFSET, ID_DOS_DISK);
-
-            let name_bytes = name.as_bytes();
-            // +1 length byte, +1 NUL courtesy byte (see module docs).
-            let name_addr = heap.alloc(&mut *mem, name_bytes.len() as u32 + 2).ok()?;
-            allocated.push(name_addr);
-            let written = write_bstr(mem, name_addr, name_bytes);
-            mem.write_u8(name_addr + 1 + written as u32, 0);
-            mem.write_u32(addr + DOL_NAME_OFFSET, bptr_from_addr(name_addr));
-
-            entries.push(addr);
-        }
+/// Core of `AddDosEntry`: puts `entry` at the head of the list, where real
+/// DOS puts it, or fails with `ERROR_OBJECT_EXISTS` for a name that is taken.
+///
+/// A volume's is taken only by a volume with the same name and date, any
+/// other's by any entry of that name: so a volume may have the name of a
+/// device, but a device that comes after the volume may not. That is the
+/// autodoc's rule, and what Kickstart 3.1 and 3.2 do; the AmigaDOS Manual
+/// has a volume refused for a device's name.
+fn add_dos_entry(mem: &mut dyn AddressSpace, dos: &DosState, entry: u32) -> Result<(), i32> {
+    let name = entry_name(mem, entry);
+    let is_volume = |mem: &dyn AddressSpace, addr: u32| {
+        mem.read_u32(addr.wrapping_add(DOL_TYPE_OFFSET)) as i32 == DLT_VOLUME
+    };
+    let date = |mem: &dyn AddressSpace, addr: u32| {
+        [0, 4, 8].map(|i| mem.read_u32(addr.wrapping_add(DOL_VOLUMEDATE_OFFSET + i)))
+    };
+    let volume = is_volume(mem, entry);
+    let taken = entries(mem, dos.dos_list).any(|other| {
+        entry_name(mem, other).eq_ignore_ascii_case(&name)
+            && (!volume || is_volume(mem, other) && date(mem, other) == date(mem, entry))
+    });
+    // The runtime's own assigns are names on a real list as well.
+    let assign = !volume
+        && dos.vfs.as_ref().is_some_and(|vfs| {
+            vfs.assign_target(&crate::guestmem::guest_name(&name))
+                .is_some()
+        });
+    if taken || assign {
+        return Err(crate::dosfile::ERROR_OBJECT_EXISTS);
     }
+    let head = mem.read_u32(dos.dos_list + DOL_NEXT_OFFSET);
+    mem.write_u32(entry + DOL_NEXT_OFFSET, head);
+    mem.write_u32(dos.dos_list + DOL_NEXT_OFFSET, bptr_from_addr(entry));
+    Ok(())
+}
 
-    let mut prev = header;
-    for &entry in &entries {
-        mem.write_u32(prev + DOL_NEXT_OFFSET, bptr_from_addr(entry));
-        prev = entry;
+/// Core of `RemDosEntry`: whether `entry` was on the list.
+fn rem_dos_entry(mem: &mut dyn AddressSpace, list: u32, entry: u32) -> bool {
+    if entry == 0 {
+        return false;
     }
+    let Some(before) = std::iter::once(list)
+        .chain(entries(mem, list))
+        .find(|&addr| addr != 0 && mem.read_u32(addr + DOL_NEXT_OFFSET) == bptr_from_addr(entry))
+    else {
+        return false;
+    };
+    let next = mem.read_u32(entry + DOL_NEXT_OFFSET);
+    mem.write_u32(before + DOL_NEXT_OFFSET, next);
+    true
+}
 
-    Some(header)
+fn entry_name(mem: &dyn AddressSpace, entry: u32) -> Vec<u8> {
+    let bptr = mem.read_u32(entry.wrapping_add(DOL_NAME_OFFSET));
+    crate::guestmem::read_bstr(mem, addr_from_bptr(bptr))
+}
+
+/// Whether an entry of `dol_Type` `kind` is one `flags` asks for.
+fn type_matches(kind: u32, flags: u32) -> bool {
+    match kind as i32 {
+        DLT_VOLUME => flags & LDF_VOLUMES != 0,
+        DLT_DEVICE => flags & LDF_DEVICES != 0,
+        DLT_DIRECTORY | DLT_LATE | DLT_NONBINDING => flags & LDF_ASSIGNS != 0,
+        _ => false,
+    }
 }
 
 /// Core of `NextDosEntry`: walks forward from `dlist` (a header or entry
 /// address), returning the first entry whose `dol_Type` matches `flags`,
 /// or `0` at the end of the list.
 fn next_dos_entry(mem: &dyn AddressSpace, dlist: u32, flags: u32) -> u32 {
-    let mut next_bptr = if dlist == 0 {
-        0
-    } else {
-        mem.read_u32(dlist.wrapping_add(DOL_NEXT_OFFSET))
-    };
-
-    // Bounded: `dlist` and every `dol_Next` come from guest memory, which
-    // can be cyclic (a stale pointer into reused heap, a hand-built list);
-    // the host must not spin on that (issue #362).
-    for _ in 0..crate::guestmem::MAX_GUEST_LIST_WALK {
-        if next_bptr == 0 {
-            break;
-        }
-        let addr = addr_from_bptr(next_bptr);
-        let dol_type = mem.read_u32(addr.wrapping_add(DOL_TYPE_OFFSET)) as i32;
-        let matches = match dol_type {
-            DLT_VOLUME => flags & LDF_VOLUMES != 0,
-            DLT_DEVICE => flags & LDF_DEVICES != 0,
-            DLT_DIRECTORY | DLT_LATE | DLT_NONBINDING => flags & LDF_ASSIGNS != 0,
-            _ => false,
-        };
-        if matches {
-            return addr;
-        }
-        next_bptr = mem.read_u32(addr.wrapping_add(DOL_NEXT_OFFSET));
-    }
-    0
+    entries(mem, dlist)
+        .find(|&addr| type_matches(mem.read_u32(addr.wrapping_add(DOL_TYPE_OFFSET)), flags))
+        .unwrap_or(0)
 }
 
 /// Core of `FindDosEntry`: scans starting at (and *including*) `dlist`
@@ -308,66 +351,218 @@ fn next_dos_entry(mem: &dyn AddressSpace, dlist: u32, flags: u32) -> u32 {
 /// with its own result returns that same entry, as the autodoc's "Starts
 /// with the entry dlist" says (the autodoc's `while (dl = FindDosEntry(dl,
 /// ...))` example would not terminate on a match).
-fn find_dos_entry(mem: &dyn AddressSpace, dlist: u32, name: Option<&str>, flags: u32) -> u32 {
-    let mut cur = dlist;
-    // Bounded, like `next_dos_entry`.
-    for _ in 0..crate::guestmem::MAX_GUEST_LIST_WALK {
-        if cur == 0 {
-            break;
-        }
-        let dol_type = mem.read_u32(cur.wrapping_add(DOL_TYPE_OFFSET)) as i32;
-        let type_matches = match dol_type {
-            DLT_VOLUME => flags & LDF_VOLUMES != 0,
-            DLT_DEVICE => flags & LDF_DEVICES != 0,
-            DLT_DIRECTORY | DLT_LATE | DLT_NONBINDING => flags & LDF_ASSIGNS != 0,
-            _ => false,
-        };
-        if type_matches {
-            let name_matches = match name {
-                None => true,
-                Some(wanted) => {
-                    let name_bptr = mem.read_u32(cur.wrapping_add(DOL_NAME_OFFSET));
-                    let entry_name = crate::guestmem::read_bstr(mem, addr_from_bptr(name_bptr));
-                    entry_name.eq_ignore_ascii_case(wanted.as_bytes())
-                }
-            };
-            if name_matches {
-                return cur;
-            }
-        }
-        cur = addr_from_bptr(mem.read_u32(cur.wrapping_add(DOL_NEXT_OFFSET)));
+fn find_dos_entry(mem: &dyn AddressSpace, dlist: u32, name: Option<&[u8]>, flags: u32) -> u32 {
+    if dlist == 0 {
+        return 0;
     }
-    0
+    std::iter::once(dlist)
+        .chain(entries(mem, dlist))
+        .find(|&addr| {
+            type_matches(mem.read_u32(addr.wrapping_add(DOL_TYPE_OFFSET)), flags)
+                && name.is_none_or(|name| entry_name(mem, addr).eq_ignore_ascii_case(name))
+        })
+        .unwrap_or(0)
 }
 
-/// Core of `UnLockDosList`: frees every heap allocation the most recent
-/// still-active session made (see the module docs' locking model). With
-/// no session active it does nothing.
-fn unlock_dos_list(heap: &mut GuestHeap, dos: &mut DosState) {
-    if let Some(session) = dos.dos_list_active.pop() {
-        for addr in session {
-            let _ = heap.free(addr);
-        }
+/// The list for a caller about to lock it; `None`, with `D0` and `IoErr()`
+/// set, if there is no memory for it. Real `LockDosList` cannot fail for that,
+/// so there is no real error code (issue #362).
+fn list_or_no_memory<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Option<u32> {
+    let list = ensure_list(ctx.heap, ctx.mem, ctx.dos);
+    if list.is_none() {
+        ctx.dos.set_io_err(crate::dosfile::ERROR_NO_FREE_STORE);
+        ctx.cpu.set_data_register(DataRegister(0), 0);
     }
+    list
+}
+
+/// Takes the list's semaphore for the call `name`, waiting if need be;
+/// `false` if the caller must return and is entered again.
+fn obtain<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+    list: u32,
+    shared: bool,
+    name: &str,
+) -> Result<bool, DispatchError> {
+    match obtain_or_block(ctx, semaphore(list), shared, None) {
+        Ok(obtained) => Ok(obtained == Obtained::Yes),
+        Err(DispatchError::HandlerFailed { message, .. }) => Err(DispatchError::HandlerFailed {
+            library: "dos.library".to_string(),
+            lvo: crate::dospipe::dos_lvo(name),
+            handler_name: name.to_string(),
+            message: format!("{name}: the device list is locked: {message}"),
+        }),
+        Err(other) => Err(other),
+    }
+}
+
+/// Gives up one level of the list's semaphore; whether the caller had it.
+fn release<C: Cpu>(ctx: &mut HandlerContext<'_, C>, list: u32) -> bool {
+    crate::execsem::release_and_hand_over(
+        ctx.mem,
+        ctx.heap,
+        ctx.tasks,
+        semaphore(list),
+        ctx.current_task,
+    )
+    .is_ok()
 }
 
 /// `LockDosList` (`D1` = flags). `D0` = an opaque `struct DosList *`
-/// handle, valid for `NextDosEntry`.
-fn lock_dos_list_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+/// handle, valid for `NextDosEntry`; NULL without `LDF_READ` or `LDF_WRITE`.
+/// See the module docs' "Locking" section.
+fn lock_dos_list_handler<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
     let flags = ctx.cpu.data_register(DataRegister(1));
-    let header = lock_dos_list(ctx.heap, ctx.mem, ctx.dos, flags);
-    ctx.cpu.set_data_register(DataRegister(0), header);
+    if flags & (LDF_READ | LDF_WRITE) == 0 {
+        ctx.cpu.set_data_register(DataRegister(0), 0);
+        return Ok(());
+    }
+    let Some(list) = list_or_no_memory(ctx) else {
+        return Ok(());
+    };
+    if obtain(ctx, list, flags & LDF_WRITE == 0, "LockDosList")? {
+        crate::exectask::forbid(ctx);
+        ctx.cpu.set_data_register(DataRegister(0), list);
+    }
     Ok(())
 }
 
-/// `AttemptLockDosList` (`D1` = flags). The same as `LockDosList`: the
-/// list is never busy here (see the module docs' locking model), so the
-/// "busy, return NULL" arm of the NDK 3.2 autodoc never applies and the
-/// only NULL is a full guest heap.
+/// `AttemptLockDosList` (`D1` = flags): as `LockDosList`, but `D0` = NULL if
+/// anyone has the list. `IoErr()` is left alone.
 fn attempt_lock_dos_list_handler<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
-    lock_dos_list_handler(ctx)
+    let flags = ctx.cpu.data_register(DataRegister(1));
+    if flags & (LDF_READ | LDF_WRITE) == 0 {
+        ctx.cpu.set_data_register(DataRegister(0), 0);
+        return Ok(());
+    }
+    let Some(list) = list_or_no_memory(ctx) else {
+        return Ok(());
+    };
+    let task = ctx.current_task;
+    let locked = obtain_semaphore_impl(ctx.mem, semaphore(list), task, task).is_ok();
+    if locked {
+        crate::exectask::forbid(ctx);
+    }
+    ctx.cpu
+        .set_data_register(DataRegister(0), if locked { list } else { 0 });
+    Ok(())
+}
+
+/// `MakeDosEntry` (`D1` = name `CString*`, `D2` = type). `D0` = a `DosList`
+/// with that type and name and all else 0, or NULL with
+/// `ERROR_NO_FREE_STORE`.
+fn make_dos_entry_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let name = crate::guestmem::read_c_string(ctx.mem, ctx.cpu.data_register(DataRegister(1)));
+    let kind = ctx.cpu.data_register(DataRegister(2));
+    let entry = new_entry(ctx.heap, ctx.mem, &name, kind);
+    match entry {
+        Some(entry) => {
+            let name_addr = addr_from_bptr(ctx.mem.read_u32(entry + DOL_NAME_OFFSET));
+            for addr in [entry, name_addr] {
+                crate::execmem::poison_allocation_edges(ctx, addr - VEC_HEADER, false);
+            }
+        }
+        None => {
+            ctx.dos.set_io_err(crate::dosfile::ERROR_NO_FREE_STORE);
+        }
+    }
+    ctx.cpu
+        .set_data_register(DataRegister(0), entry.unwrap_or(0));
+    Ok(())
+}
+
+/// `FreeDosEntry` (`D1` = the entry). No return value. Frees the `DosList` and
+/// its name, nothing else. An entry still on the list, or one that
+/// `MakeDosEntry` did not make, is a guest bug that would corrupt a real
+/// system's memory, and stops the run.
+fn free_dos_entry_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let entry = ctx.cpu.data_register(DataRegister(1));
+    if entry == 0 {
+        return Ok(());
+    }
+    let fail = |message: &str| DispatchError::HandlerFailed {
+        library: "dos.library".to_string(),
+        lvo: crate::dospipe::dos_lvo("FreeDosEntry"),
+        handler_name: "FreeDosEntry".to_string(),
+        message: format!("FreeDosEntry({entry:#010x}): {message}"),
+    };
+    if ctx.dos.dos_list != 0 && entries(ctx.mem, ctx.dos.dos_list).any(|addr| addr == entry) {
+        return Err(fail("the entry is still on the device list"));
+    }
+    if ctx.dos.volume_nodes.values().any(|&node| node == entry) {
+        return Err(fail(
+            "the entry belongs to a volume of volamos's, not to the program",
+        ));
+    }
+    if ctx
+        .heap
+        .size_of_live_alloc(entry.wrapping_sub(VEC_HEADER))
+        .is_none()
+    {
+        return Err(fail(
+            "not an entry MakeDosEntry made, or one that was freed already",
+        ));
+    }
+    let name = addr_from_bptr(ctx.mem.read_u32(entry + DOL_NAME_OFFSET));
+    if ctx
+        .heap
+        .size_of_live_alloc(name.wrapping_sub(VEC_HEADER))
+        .is_none()
+    {
+        return Err(fail("its dol_Name is not an AllocVec block"));
+    }
+    for addr in [name, entry] {
+        crate::execmem::poison_freed_block(ctx, addr - VEC_HEADER);
+        ctx.heap
+            .free(addr - VEC_HEADER)
+            .map_err(|e| fail(&e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// `AddDosEntry` (`D1` = the entry). `D0` = whether it was added, `IoErr()`
+/// saying why not; see [`add_dos_entry`]. It locks the list for writing
+/// itself.
+fn add_dos_entry_handler<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    let entry = ctx.cpu.data_register(DataRegister(1));
+    if entry == 0 {
+        ctx.cpu.set_data_register(DataRegister(0), 0);
+        return Ok(());
+    }
+    let Some(list) = list_or_no_memory(ctx) else {
+        return Ok(());
+    };
+    if !obtain(ctx, list, false, "AddDosEntry")? {
+        return Ok(());
+    }
+    let added = add_dos_entry(ctx.mem, ctx.dos, entry);
+    release(ctx, list);
+    if let Err(code) = added {
+        ctx.dos.set_io_err(code);
+    }
+    ctx.cpu
+        .set_data_register(DataRegister(0), if added.is_ok() { DOSTRUE } else { 0 });
+    Ok(())
+}
+
+/// `RemDosEntry` (`D1` = the entry). `D0` = whether it was on the list;
+/// `IoErr()` is left alone. The caller has to have the list locked, which is
+/// not checked.
+fn rem_dos_entry_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let entry = ctx.cpu.data_register(DataRegister(1));
+    let Some(list) = list_or_no_memory(ctx) else {
+        return Ok(());
+    };
+    let removed = rem_dos_entry(ctx.mem, list, entry);
+    ctx.cpu
+        .set_data_register(DataRegister(0), if removed { DOSTRUE } else { 0 });
+    Ok(())
 }
 
 /// `NextDosEntry` (`D1` = previous `DosList*`/handle, `D2` = flags).
@@ -390,20 +585,20 @@ fn find_dos_entry_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
     let name = if name_ptr == 0 {
         None
     } else {
-        Some(crate::guestmem::guest_name(
-            &crate::guestmem::read_c_string(ctx.mem, name_ptr),
-        ))
+        Some(crate::guestmem::read_c_string(ctx.mem, name_ptr))
     };
     let result = find_dos_entry(ctx.mem, dlist, name.as_deref(), flags);
     ctx.cpu.set_data_register(DataRegister(0), result);
     Ok(())
 }
 
-/// `UnLockDosList` (`D1` = flags, unused -- see the module docs' locking
-/// model). No return value. Frees every heap allocation the most recent
-/// still-active `LockDosList` session made (the call nests).
+/// `UnLockDosList` (`D1` = flags, unused: one lock covers the whole list).
+/// No return value.
 fn unlock_dos_list_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    unlock_dos_list(ctx.heap, ctx.dos);
+    let list = ctx.dos.dos_list;
+    if list != 0 && release(ctx, list) {
+        crate::exectask::permit(ctx);
+    }
     Ok(())
 }
 
@@ -427,74 +622,37 @@ fn add_buffers_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     Ok(())
 }
 
-/// Registers `LockDosList`/`NextDosEntry`/`UnLockDosList` onto
-/// [`DOS_LIBRARY_BASE`], looked up by name through [`DOS_LVOS`]. Called
-/// from [`crate::dispatch::Runtime::new`] alongside the other
-/// `dos.library` registrations.
+/// Registers this module's calls onto [`DOS_LIBRARY_BASE`], looked up by name
+/// through [`DOS_LVOS`]. Called from [`crate::dispatch::Runtime::new`]
+/// alongside the other `dos.library` registrations.
 pub fn register_dosdevlist_handlers<C: Cpu + 'static>(
     table: &mut LibraryTable<C>,
     mem: &mut C::Memory,
 ) {
-    table
-        .register_by_name(
-            mem,
-            DOS_LIBRARY_BASE,
-            DOS_LVOS,
-            "dos.library",
-            "LockDosList",
-            lock_dos_list_handler::<C>,
-        )
-        .unwrap_or_else(|e| panic!("LockDosList should be in DOS_LVOS: {e}"));
-    table
-        .register_by_name(
-            mem,
-            DOS_LIBRARY_BASE,
-            DOS_LVOS,
-            "dos.library",
-            "AttemptLockDosList",
-            attempt_lock_dos_list_handler::<C>,
-        )
-        .unwrap_or_else(|e| panic!("AttemptLockDosList should be in DOS_LVOS: {e}"));
-    table
-        .register_by_name(
-            mem,
-            DOS_LIBRARY_BASE,
-            DOS_LVOS,
-            "dos.library",
-            "NextDosEntry",
-            next_dos_entry_handler::<C>,
-        )
-        .unwrap_or_else(|e| panic!("NextDosEntry should be in DOS_LVOS: {e}"));
-    table
-        .register_by_name(
-            mem,
-            DOS_LIBRARY_BASE,
-            DOS_LVOS,
-            "dos.library",
-            "FindDosEntry",
-            find_dos_entry_handler::<C>,
-        )
-        .unwrap_or_else(|e| panic!("FindDosEntry should be in DOS_LVOS: {e}"));
-    table
-        .register_by_name(
-            mem,
-            DOS_LIBRARY_BASE,
-            DOS_LVOS,
-            "dos.library",
-            "UnLockDosList",
-            unlock_dos_list_handler::<C>,
-        )
-        .unwrap_or_else(|e| panic!("UnLockDosList should be in DOS_LVOS: {e}"));
-    table
-        .register_by_name(
-            mem,
-            DOS_LIBRARY_BASE,
-            DOS_LVOS,
-            "dos.library",
-            "AddBuffers",
-            add_buffers_handler::<C>,
-        )
-        .unwrap_or_else(|e| panic!("AddBuffers should be in DOS_LVOS: {e}"));
+    macro_rules! reg {
+        ($name:literal, $handler:expr) => {
+            table
+                .register_by_name(
+                    mem,
+                    DOS_LIBRARY_BASE,
+                    DOS_LVOS,
+                    "dos.library",
+                    $name,
+                    $handler,
+                )
+                .unwrap_or_else(|e| panic!("{} should be in DOS_LVOS: {e}", $name));
+        };
+    }
+    reg!("LockDosList", lock_dos_list_handler::<C>);
+    reg!("AttemptLockDosList", attempt_lock_dos_list_handler::<C>);
+    reg!("UnLockDosList", unlock_dos_list_handler::<C>);
+    reg!("NextDosEntry", next_dos_entry_handler::<C>);
+    reg!("FindDosEntry", find_dos_entry_handler::<C>);
+    reg!("MakeDosEntry", make_dos_entry_handler::<C>);
+    reg!("FreeDosEntry", free_dos_entry_handler::<C>);
+    reg!("AddDosEntry", add_dos_entry_handler::<C>);
+    reg!("RemDosEntry", rem_dos_entry_handler::<C>);
+    reg!("AddBuffers", add_buffers_handler::<C>);
 }
 
 #[cfg(test)]
@@ -534,10 +692,10 @@ mod tests {
     }
 
     #[test]
-    fn lock_dos_list_builds_one_entry_per_volume_with_bstr_names() {
+    fn the_list_has_one_entry_per_volume_with_bstr_names() {
         let (mut heap, mut mem, mut dos) = setup(&["SYS", "WORK"]);
 
-        let header = lock_dos_list(&mut heap, &mut mem, &mut dos, LDF_VOLUMES);
+        let header = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
         assert_ne!(header, 0);
 
         let first = next_dos_entry(&mem, header, LDF_VOLUMES);
@@ -574,7 +732,7 @@ mod tests {
         dos.mount_device_volume("DH0", std::rc::Rc::new(std::cell::RefCell::new(vol)))
             .unwrap();
 
-        let header = lock_dos_list(&mut heap, &mut mem, &mut dos, LDF_VOLUMES);
+        let header = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
         let sys = next_dos_entry(&mem, header, LDF_VOLUMES);
         let dh0 = next_dos_entry(&mem, sys, LDF_VOLUMES);
         assert_ne!(dh0, 0, "the image's volume follows the host ones");
@@ -603,7 +761,7 @@ mod tests {
     #[test]
     fn next_dos_entry_filters_by_type_flags() {
         let (mut heap, mut mem, mut dos) = setup(&["SYS"]);
-        let header = lock_dos_list(&mut heap, &mut mem, &mut dos, LDF_VOLUMES);
+        let header = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
         // Real volumes exist, but asking for devices only should yield
         // nothing -- see the module docs' "volumes only" scope note.
         assert_eq!(next_dos_entry(&mem, header, LDF_DEVICES), 0);
@@ -611,21 +769,11 @@ mod tests {
     }
 
     #[test]
-    fn lock_dos_list_with_no_volume_flag_yields_an_empty_list() {
-        let (mut heap, mut mem, mut dos) = setup(&["SYS"]);
-        let header = lock_dos_list(&mut heap, &mut mem, &mut dos, LDF_DEVICES | LDF_ASSIGNS);
-        assert_eq!(
-            next_dos_entry(&mem, header, LDF_VOLUMES | LDF_DEVICES | LDF_ASSIGNS),
-            0
-        );
-    }
-
-    #[test]
     fn find_dos_entry_matches_by_name_case_insensitively() {
         let (mut heap, mut mem, mut dos) = setup(&["SYS", "WORK"]);
-        let header = lock_dos_list(&mut heap, &mut mem, &mut dos, LDF_VOLUMES);
+        let header = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
 
-        let found = find_dos_entry(&mem, header, Some("work"), LDF_VOLUMES);
+        let found = find_dos_entry(&mem, header, Some(b"work"), LDF_VOLUMES);
         assert_ne!(found, 0);
         let name = read_bstr(&mem, addr_from_bptr(mem.read_u32(found + DOL_NAME_OFFSET)));
         assert_eq!(name, b"WORK");
@@ -634,7 +782,7 @@ mod tests {
     #[test]
     fn find_dos_entry_with_no_name_matches_the_first_of_the_type() {
         let (mut heap, mut mem, mut dos) = setup(&["SYS", "WORK"]);
-        let header = lock_dos_list(&mut heap, &mut mem, &mut dos, LDF_VOLUMES);
+        let header = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
         let found = find_dos_entry(&mem, header, None, LDF_VOLUMES);
         assert_eq!(found, next_dos_entry(&mem, header, LDF_VOLUMES));
     }
@@ -642,7 +790,7 @@ mod tests {
     #[test]
     fn find_dos_entry_never_matches_the_private_header_node() {
         let (mut heap, mut mem, mut dos) = setup(&["SYS"]);
-        let header = lock_dos_list(&mut heap, &mut mem, &mut dos, LDF_DEVICES);
+        let header = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
         // Header's dol_Type is DLT_PRIVATE, not DLT_DEVICE -- must not
         // spuriously match a DEVICES-flagged, name-less search.
         assert_eq!(find_dos_entry(&mem, header, None, LDF_DEVICES), 0);
@@ -651,26 +799,66 @@ mod tests {
     #[test]
     fn find_dos_entry_missing_name_returns_zero() {
         let (mut heap, mut mem, mut dos) = setup(&["SYS"]);
-        let header = lock_dos_list(&mut heap, &mut mem, &mut dos, LDF_VOLUMES);
-        assert_eq!(find_dos_entry(&mem, header, Some("NOPE"), LDF_VOLUMES), 0);
+        let header = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
+        assert_eq!(find_dos_entry(&mem, header, Some(b"NOPE"), LDF_VOLUMES), 0);
     }
 
     #[test]
-    fn unlock_dos_list_frees_the_active_session() {
+    fn the_list_is_one_list_for_the_whole_run() {
         let (mut heap, mut mem, mut dos) = setup(&["SYS", "WORK"]);
-        let before_free = heap.total_free();
-
-        let _ = lock_dos_list(&mut heap, &mut mem, &mut dos, LDF_VOLUMES);
-        assert!(!dos.dos_list_active.is_empty());
-        assert!(heap.total_free() < before_free);
-
-        unlock_dos_list(&mut heap, &mut dos);
-        assert!(dos.dos_list_active.is_empty());
+        let node = volume_node(&mut heap, &mut mem, &mut dos, "work");
+        let list = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
+        let free = heap.total_free();
+        assert_eq!(ensure_list(&mut heap, &mut mem, &mut dos), Some(list));
+        assert_eq!(heap.total_free(), free);
         assert_eq!(
-            heap.total_free(),
-            before_free,
-            "every session allocation should be freed"
+            find_dos_entry(&mem, list, Some(b"WORK"), LDF_VOLUMES),
+            node,
+            "id_VolumeNode is the entry on the list"
         );
+        // A volume the guest took off is not put back.
+        assert!(rem_dos_entry(&mut mem, list, node));
+        ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
+        assert_eq!(find_dos_entry(&mem, list, Some(b"WORK"), LDF_VOLUMES), 0);
+        assert!(!rem_dos_entry(&mut mem, list, node));
+        assert!(
+            !rem_dos_entry(&mut mem, list, 0),
+            "NULL is not the end of the list"
+        );
+    }
+
+    #[test]
+    fn a_name_of_the_runtimes_own_is_taken_for_a_new_entry() {
+        let (mut heap, mut mem, mut dos) = setup(&["SYS"]);
+        dos.vfs
+            .as_mut()
+            .unwrap()
+            .set_assign("LIBS", vec!["SYS:".to_string()]);
+        ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
+        for name in [&b"sys"[..], b"libs"] {
+            let device = new_entry(&mut heap, &mut mem, name, DLT_DEVICE as u32).unwrap();
+            assert_eq!(
+                add_dos_entry(&mut mem, &dos, device),
+                Err(crate::dosfile::ERROR_OBJECT_EXISTS)
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_that_does_not_fit_the_heap_is_none_not_a_panic_362() {
+        let mut mem = FlatMemory::new(0x2_0000);
+        let mut heap = GuestHeap::new(0x1000, 0x80); // room for ~one entry
+        let vfs = Vfs::new(VfsConfig {
+            volumes: ["A", "B", "C"]
+                .iter()
+                .map(|v| (v.to_string(), PathBuf::from("/tmp")))
+                .collect(),
+            cwd: "A:".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut dos = DosState::new(Some(vfs));
+        assert_eq!(ensure_list(&mut heap, &mut mem, &mut dos), None);
     }
 
     // --- End-to-end: real A-line trap dispatch ---
@@ -710,7 +898,7 @@ mod tests {
         // D1 = D0 (header); D2 = LDF_VOLUMES
         // NextDosEntry(header, LDF_VOLUMES) -> D0 = first entry addr
         let mut words = Vec::new();
-        push_move_imm_to_d(&mut words, 1, LDF_VOLUMES);
+        push_move_imm_to_d(&mut words, 1, LDF_VOLUMES | LDF_READ);
         push_jsr(&mut words, 6, -654); // LockDosList(a6)
         words.push(MOVE_L_D0_D1); // D1 = header
         push_move_imm_to_d(&mut words, 2, LDF_VOLUMES);
@@ -759,7 +947,7 @@ mod tests {
         // D1 = D0 (header); D2 = name ptr; D3 = LDF_VOLUMES
         // FindDosEntry(header, "WORK", LDF_VOLUMES) -> D0 = entry addr
         let mut words = Vec::new();
-        push_move_imm_to_d(&mut words, 1, LDF_VOLUMES);
+        push_move_imm_to_d(&mut words, 1, LDF_VOLUMES | LDF_READ);
         push_jsr(&mut words, 6, -654); // LockDosList(a6)
         words.push(MOVE_L_D0_D1); // D1 = header
         let name_idx = words.len();
@@ -810,60 +998,6 @@ mod tests {
     }
 
     #[test]
-    fn lock_dos_list_nests_and_each_unlock_frees_only_the_latest_362() {
-        // NDK autodoc: "you can call it multiple times, and then must
-        // unlock it the same number of times". A second lock used to
-        // replace (and leak) the first session, so the first unlock freed
-        // the second's entries while a lock level was still held.
-        let (mut heap, mut mem, mut dos) = setup(&["SYS", "WORK"]);
-        let before = heap.total_free();
-
-        let outer = lock_dos_list(&mut heap, &mut mem, &mut dos, LDF_VOLUMES);
-        let inner = lock_dos_list(&mut heap, &mut mem, &mut dos, LDF_VOLUMES);
-        assert_ne!(outer, inner);
-        assert_eq!(dos.dos_list_active.len(), 2);
-
-        unlock_dos_list(&mut heap, &mut dos);
-        assert_eq!(dos.dos_list_active.len(), 1, "one lock level still held");
-        assert_ne!(
-            next_dos_entry(&mem, outer, LDF_VOLUMES),
-            0,
-            "the outer session's entries are still valid"
-        );
-
-        unlock_dos_list(&mut heap, &mut dos);
-        assert!(dos.dos_list_active.is_empty());
-        assert_eq!(heap.total_free(), before, "nothing leaked");
-        unlock_dos_list(&mut heap, &mut dos); // an extra unlock is harmless
-    }
-
-    #[test]
-    fn lock_dos_list_returns_null_instead_of_panicking_when_the_heap_is_full_362() {
-        let mut mem = FlatMemory::new(0x2_0000);
-        let mut heap = GuestHeap::new(0x1000, 0x80); // room for ~one entry
-        let vfs = Vfs::new(VfsConfig {
-            volumes: ["A", "B", "C"]
-                .iter()
-                .map(|v| (v.to_string(), PathBuf::from("/tmp")))
-                .collect(),
-            cwd: "A:".to_string(),
-            ..Default::default()
-        })
-        .unwrap();
-        let mut dos = DosState::new(Some(vfs));
-        let before = heap.total_free();
-
-        assert_eq!(lock_dos_list(&mut heap, &mut mem, &mut dos, LDF_VOLUMES), 0);
-        assert_eq!(dos.io_err(), crate::dosfile::ERROR_NO_FREE_STORE);
-        assert_eq!(
-            dos.dos_list_active,
-            vec![Vec::<u32>::new()],
-            "an empty lock level, so the guest's UnLockDosList has its own entry"
-        );
-        assert_eq!(heap.total_free(), before, "the partial session was freed");
-    }
-
-    #[test]
     fn walks_over_a_cyclic_dos_list_terminate_362() {
         let mut mem = FlatMemory::new(0x1000);
         // One non-matching node whose dol_Next points at itself.
@@ -871,7 +1005,7 @@ mod tests {
         mem.write_u32(node + DOL_TYPE_OFFSET, DLT_PRIVATE as u32);
         mem.write_u32(node + DOL_NEXT_OFFSET, bptr_from_addr(node));
         assert_eq!(next_dos_entry(&mem, node, LDF_VOLUMES), 0);
-        assert_eq!(find_dos_entry(&mem, node, Some("X"), LDF_VOLUMES), 0);
+        assert_eq!(find_dos_entry(&mem, node, Some(b"X"), LDF_VOLUMES), 0);
     }
 
     #[test]
@@ -879,9 +1013,12 @@ mod tests {
         // Measured on real Kickstart 3.1: FindDosEntry(entry, same name)
         // returns `entry` itself, however many times it is called.
         let (mut heap, mut mem, mut dos) = setup(&["SYS", "WORK"]);
-        let header = lock_dos_list(&mut heap, &mut mem, &mut dos, LDF_VOLUMES);
-        let first = find_dos_entry(&mem, header, Some("SYS"), LDF_VOLUMES);
+        let header = ensure_list(&mut heap, &mut mem, &mut dos).unwrap();
+        let first = find_dos_entry(&mem, header, Some(b"SYS"), LDF_VOLUMES);
         assert_ne!(first, 0);
-        assert_eq!(find_dos_entry(&mem, first, Some("SYS"), LDF_VOLUMES), first);
+        assert_eq!(
+            find_dos_entry(&mem, first, Some(b"SYS"), LDF_VOLUMES),
+            first
+        );
     }
 }

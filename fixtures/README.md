@@ -1529,6 +1529,18 @@ after each `RemPort`. Prints one line per step, the same on a real Kickstart 3.1
 Source of truth: `publicports.c`, built with m68k-amigaos-gcc by
 `fixtures/build_publicports.sh`. Used by `crates/volamos/tests/publicports_e2e.rs`.
 
+## Device-list fixture: `doslist`
+
+Exercises the `dos.library` device list as a program changes it (issue #115):
+`MakeDosEntry`, `AddDosEntry`, `FindDosEntry`, `NextDosEntry`, `RemDosEntry` and
+`FreeDosEntry`, which names may be on the list twice, and whether a second
+process gets the list while the first has it. Its output was the same on real
+Kickstart 3.1 and 3.2 (A1200, Copperline), and is what
+`crates/volamos/tests/dos_list_e2e.rs` expects. The arguments `stuck` and
+`freelisted` make it do something wrong, for volamos to report (not for a real
+system). Source of truth: `doslist.c`, built with m68k-amigaos-gcc by
+`fixtures/build_doslist.sh`.
+
 ## Guest-handler fixture: `guesthandler`
 
 A program that is the DOS handler for a `FileHandle` of its own (issue
