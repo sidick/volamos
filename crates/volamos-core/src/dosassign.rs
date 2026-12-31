@@ -77,7 +77,7 @@ fn replace<C: Cpu>(
     name: &str,
     to: Option<AssignTo<'_>>,
 ) -> Result<Vec<u32>, i32> {
-    if name.len() > MAX_ASSIGN_NAME_LEN {
+    if name.chars().count() > MAX_ASSIGN_NAME_LEN {
         return Err(ERROR_INVALID_COMPONENT_NAME);
     }
     let old = listed(ctx, name);
@@ -198,30 +198,25 @@ fn assign_late_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     assign_path(ctx, true)
 }
 
-/// Moves an assign of the runtime's own to the device list, for a handler's
-/// directory to be added; `None` if the guest heap is full. A directory of it
-/// that isn't there is left out, and the entry is `None` if that is all of them.
-fn onto_the_list<C: Cpu>(ctx: &mut HandlerContext<'_, C>, name: &str) -> Option<Option<u32>> {
-    let vfs = ctx.dos.vfs.as_ref()?;
-    let targets = vfs.assign_target_list(name)?;
-    let mut entry = None;
-    for target in targets {
-        let locked = ctx.dos.lock(ctx.heap, ctx.mem, &target, SHARED_LOCK);
-        let Ok(lock) = locked else {
-            continue;
-        };
-        let added = match entry {
-            None => {
-                let to = AssignTo::Lock(lock);
-                let added = dosdevlist::add_assign(ctx.heap, ctx.mem, ctx.dos, name, to);
-                entry = listed(ctx, name);
-                added.ok()
-            }
-            Some(entry) => dosdevlist::add_assigned_lock(ctx.heap, ctx.mem, ctx.dos, entry, lock),
-        };
-        added?;
+/// Moves an assign of the runtime's own to the device list, with a handler's
+/// directory, of `lock`, after those it has; whether it could. One of those that
+/// isn't there is left out.
+fn onto_the_list<C: Cpu>(ctx: &mut HandlerContext<'_, C>, name: &str, lock: u32) -> bool {
+    let vfs = ctx.dos.vfs.as_ref();
+    let targets = vfs.and_then(|vfs| vfs.assign_target_list(name));
+    let mut locks = Vec::new();
+    for target in targets.unwrap_or_default() {
+        locks.extend(ctx.dos.lock(ctx.heap, ctx.mem, &target, SHARED_LOCK));
     }
-    Some(entry)
+    let own = locks.len();
+    locks.push(lock);
+    let made = dosdevlist::add_assign_to(ctx.heap, ctx.mem, ctx.dos, name, &locks);
+    if made.is_none() {
+        for &lock in &locks[..own] {
+            ctx.dos.unlock(ctx.heap, addr_from_bptr(lock));
+        }
+    }
+    made.is_some()
 }
 
 /// Adds the directory of `lock` to the assign `name`; whether it could.
@@ -235,7 +230,7 @@ fn add<C: Cpu>(ctx: &mut HandlerContext<'_, C>, name: &str, lock: u32) -> bool {
         }
     };
     let entry = match listed(ctx, name) {
-        Some(entry) if dosdevlist::is_assign(ctx.mem, entry) => Some(entry),
+        Some(entry) if dosdevlist::is_assign(ctx.mem, entry) => entry,
         Some(_) => return false,
         None => {
             // `PROGDIR:` is only an assign here.
@@ -252,21 +247,10 @@ fn add<C: Cpu>(ctx: &mut HandlerContext<'_, C>, name: &str, lock: u32) -> bool {
                 ctx.dos.unlock(ctx.heap, addr_from_bptr(lock));
                 return true;
             }
-            match onto_the_list(ctx, name) {
-                Some(entry) => entry,
-                None => return false,
-            }
+            return onto_the_list(ctx, name, lock);
         }
     };
-    match entry {
-        Some(entry) => {
-            dosdevlist::add_assigned_lock(ctx.heap, ctx.mem, ctx.dos, entry, lock).is_some()
-        }
-        None => {
-            let to = AssignTo::Lock(lock);
-            dosdevlist::add_assign(ctx.heap, ctx.mem, ctx.dos, name, to).is_ok()
-        }
-    }
+    dosdevlist::add_assigned_lock(ctx.heap, ctx.mem, ctx.dos, entry, lock).is_some()
 }
 
 /// `AssignAdd` (`D1` = name `CString*`, `D2` = lock `BPTR`). `D0` =

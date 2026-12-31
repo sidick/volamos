@@ -268,10 +268,12 @@ path a guest program opens under `LIBS:`.
 **Search order** (for reading/opening an existing file — `Open`,
 `Lock`, `Examine`, ...): each target is tried in list order, and the
 first one where the remaining path actually resolves wins. **Creating**
-a new file (`Open(..., MODE_NEWFILE)`, `CreateDir`) always uses the
-*first* target only — a multi-assign never searches to decide where a
-brand-new file goes, matching `vamos`'s own behavior. So do `Rename`
-and the first name after the colon in a scan with `MatchFirst`, which
+a new file with `Open(..., MODE_NEWFILE)` always uses the *first* target
+only, matching `vamos`'s own behavior. `CreateDir`, `MakeLink` and
+`Open(..., MODE_READWRITE)` use the first target that has the directory the
+new object goes in: that is the first one for `LIBS:x`, but may be another
+for `LIBS:sub/x`. `Rename` uses the first target only. So does the
+first name after the colon in a scan with `MatchFirst`, which
 commands such as `Type` and `List` use for their arguments: as on AmigaOS,
 `Type LIBS:x` finds only what is in the first directory.
 

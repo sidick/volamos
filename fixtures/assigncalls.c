@@ -9,7 +9,8 @@
  * finds the assign on the device list, type prints a file, new makes one, which
  * lists what GetDeviceProc() gives for a name, proc what DeviceProc() gives,
  * readd takes the assign off the device list and puts it back, dir makes a
- * directory, match is MatchFirst(), delete is DeleteFile(), and run has System()
+ * directory, match is MatchFirst(), scan is that with MatchNext() and the paths,
+ * update opens a file with MODE_READWRITE, delete is DeleteFile(), and run has System()
  * run a command line. Each prints what it does and gives.
  */
 #include <exec/types.h>
@@ -122,6 +123,33 @@ static void match(char *name)
     MatchEnd(&anchor);
 }
 
+static void scan(char *name)
+{
+    static ULONG block[(sizeof(struct AnchorPath) + 200) / 4 + 1];
+    struct AnchorPath *anchor = (struct AnchorPath *)block;
+    LONG error;
+
+    anchor->ap_Strlen = 200;
+    for (error = MatchFirst(name, anchor); !error; error = MatchNext(anchor))
+        printf(" '%s'", anchor->ap_Buf);
+    printf(" %ld", error);
+    MatchEnd(anchor);
+}
+
+static void update(char *name)
+{
+    char path[256];
+    BPTR file = Open(name, MODE_READWRITE);
+
+    if (!file) {
+        printf(" error %ld", IoErr());
+        return;
+    }
+    NameFromFH(file, path, sizeof(path));
+    printf(" %s", path);
+    Close(file);
+}
+
 static void which(char *name)
 {
     struct DevProc *proc = NULL;
@@ -186,6 +214,10 @@ int main(int argc, char **argv)
             dir(name);
         } else if (!strcmp(what, "match")) {
             match(name);
+        } else if (!strcmp(what, "scan")) {
+            scan(name);
+        } else if (!strcmp(what, "update")) {
+            update(name);
         } else if (!strcmp(what, "delete")) {
             printf(" %ld", (long)DeleteFile(name));
         } else if (!strcmp(what, "which")) {

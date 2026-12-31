@@ -651,7 +651,8 @@ fn assigns_to_an_image_make_find_and_let_go_of_directories() {
     let args = "dir TEST:two dir TEST:two/sub lock A TEST:dir add A TEST:two add A H: \
         dir A:sub/new dir A:d/new dir A:n dir A:none/n match A:sub/new \
         lock B TEST:two/sub/new show B off B delete TEST:two/sub/new \
-        late L TEST:two proc L: show L late S H: late S S:x type S:y late T U: late U T: type T:y";
+        late L TEST:two proc L: show L late S H: late S S:x type S:y late T U: late U T: type T:y \
+        new TEST:two/log update A:log update A:sub/up";
     let args: Vec<&str> = args.split_whitespace().collect();
     let output = run_assigncalls(&dir, &image, &host, &args);
     let expected = "dir TEST:two TEST:two\ndir TEST:two/sub TEST:two/sub\n\
@@ -661,7 +662,8 @@ fn assigns_to_an_image_make_find_and_let_go_of_directories() {
         show B type 1 TEST:two/sub/new (on TEST)\noff B -1\ndelete TEST:two/sub/new -1\n\
         late L TEST:two -1\nproc L: TEST:two\nshow L type 1 TEST:two (on TEST)\n\
         late S H: -1\nlate S S:x -1\ntype S:y error 205\nlate T U: -1\nlate U T: -1\n\
-        type T:y error 217\n";
+        type T:y error 217\nnew TEST:two/log made\nupdate A:log TEST:dir/log\n\
+        update A:sub/up TEST:two/sub/up\n";
     assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }

@@ -1032,6 +1032,10 @@ impl DosState {
         name: &str,
         access_mode: i32,
     ) -> Result<u32, i32> {
+        let found = (access_mode == MODE_READWRITE)
+            .then(|| self.where_the_parent_is(name))
+            .flatten();
+        let name = found.as_deref().unwrap_or(name);
         // `*` (the process's current console/window) and `CONSOLE:` (a
         // request for a *new* one): neither is a real `Vfs` path, so
         // falling through to path resolution below would always fail

@@ -1,0 +1,13 @@
+path P LATER:sub -1
+lock LATER TEST:ty -1
+scan P:#? 'P:f' 232
+scan P:f 'P:f' 232
+scan P:none 205
+lock A TEST:tx -1
+add A TEST:ty -1
+update A:a TEST:tx/a
+update A:sub/f TEST:ty/sub/f
+update A:sub/g TEST:ty/sub/g
+update A:b TEST:tx/b
+type A:b ''
+update A:none/x error 205

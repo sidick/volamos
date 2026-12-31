@@ -295,6 +295,22 @@ pub(crate) fn after_command(heap: &mut GuestHeap, mem: &mut dyn AddressSpace, do
 /// caller is the only one with the list locked. One that doesn't fit the guest
 /// heap is left out.
 fn show_assigns(heap: &mut GuestHeap, mem: &mut dyn AddressSpace, dos: &mut DosState) {
+    // One with a directory left out is made anew if that is there by now.
+    let mut shown_assigns = std::mem::take(&mut dos.shown_assigns);
+    for shown in shown_assigns.iter_mut().filter(|a| a.path.is_none()) {
+        let locks = assigned_locks(mem, shown.entry).len();
+        if locks < shown.targets.len() {
+            let mut there = |target: &String| {
+                let lock = dos.lock(heap, mem, target, crate::doslock::SHARED_LOCK);
+                lock.map(|lock| dos.unlock(heap, addr_from_bptr(lock)))
+                    .is_ok()
+            };
+            if shown.targets.iter().filter(|target| there(target)).count() != locks {
+                shown.targets.clear();
+            }
+        }
+    }
+    dos.shown_assigns = shown_assigns;
     drop_stale(heap, mem, dos);
     let Some(vfs) = dos.vfs.as_ref() else {
         return;
@@ -721,6 +737,28 @@ pub(crate) fn add_assign(
     Ok(())
 }
 
+/// Makes `name` an assign to the directories of all of `locks`, of which there is
+/// at least one, in place of one of the runtime's own. `None`, with nothing
+/// changed, if the guest heap is full.
+pub(crate) fn add_assign_to(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    dos: &mut DosState,
+    name: &str,
+    locks: &[u32],
+) -> Option<()> {
+    let (&first, more) = locks.split_first()?;
+    let entry = new_assign(heap, mem, dos, name, AssignTo::Lock(first)).ok()?;
+    for &lock in more {
+        if append_lock(heap, mem, dos, entry, lock).is_none() {
+            free_entry(heap, mem, entry);
+            return None;
+        }
+    }
+    list_assign(heap, mem, dos, entry);
+    Some(())
+}
+
 /// Makes the entry of an assign, but doesn't put it on the list yet
 /// ([`list_assign`]): an `IoErr()` code if the guest heap is full.
 pub(crate) fn new_assign(
@@ -810,12 +848,23 @@ pub(crate) fn add_assigned_lock(
     entry: u32,
     lock: u32,
 ) -> Option<()> {
+    append_lock(heap, mem, dos, entry, lock)?;
+    share_assign(mem, dos, entry);
+    Some(())
+}
+
+fn append_lock(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    dos: &mut DosState,
+    entry: u32,
+    lock: u32,
+) -> Option<()> {
     let node = alloc_vec(heap, mem, ASSIGN_LIST_SIZE)?;
     name_volume(heap, mem, dos, lock);
     mem.write_u32(node + AL_LOCK_OFFSET, lock);
     let last = more_dirs(mem, entry).last();
     mem.write_u32(last.unwrap_or(entry + DOL_LIST_OFFSET), node);
-    share_assign(mem, dos, entry);
     Some(())
 }
 

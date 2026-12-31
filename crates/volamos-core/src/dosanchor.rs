@@ -579,11 +579,16 @@ impl Scan<'_> {
 
     /// `MatchFirst`, with the pattern split into `prefix` and
     /// `state.components`.
-    fn first(&mut self, state: &mut AnchorMatchState, prefix: &str) -> Result<(), i32> {
+    fn first(
+        &mut self,
+        state: &mut AnchorMatchState,
+        prefix: &str,
+        display: &str,
+    ) -> Result<(), i32> {
         // An empty path is the current directory.
         let dir = Object {
             path: prefix.to_string(),
-            display: prefix.to_string(),
+            display: display.to_string(),
         };
         let kind = if prefix.is_empty() {
             NodeKind::Component(0)
@@ -710,6 +715,7 @@ fn match_first(
     mem: &mut dyn AddressSpace,
     dos: &mut DosState,
     pat_bytes: &[u8],
+    typed: Option<&[u8]>,
     ap_addr: u32,
 ) -> Result<(), i32> {
     // An `AnchorPath` used again without `MatchEnd`.
@@ -732,7 +738,12 @@ fn match_first(
     scan.set_flag(APF_ITSWILD, wild);
     scan.set_flag(APF_NOMEMERR, false);
     scan.set_flag(APF_DIR_CHANGED, false);
-    let result = scan.first(&mut state, &prefix);
+    // The prefix as the caller has it, if an assign on the device list led here.
+    let display = typed
+        .and_then(|typed| split_pattern(&crate::guestmem::guest_name(typed), latin1).ok())
+        .filter(|(_, components)| components.len() == state.components.len())
+        .map(|(prefix, _)| prefix);
+    let result = scan.first(&mut state, &prefix, display.as_deref().unwrap_or(&prefix));
     match result {
         // The caller may go on past a small `ap_Buf`.
         Ok(()) | Err(ERROR_BUFFER_OVERFLOW) => {
@@ -805,13 +816,21 @@ pub(crate) fn match_end(
 /// saw the wrong code and printed a bogus `PrintFault` for what should
 /// have been silent, successful loop termination.
 fn match_first_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let typed = read_c_string(ctx.mem, ctx.cpu.data_register(DataRegister(1)));
     if crate::dosanchorpkt::match_first(ctx)? {
         return Ok(());
     }
     let pat_ptr = ctx.cpu.data_register(DataRegister(1));
     let ap_addr = ctx.cpu.data_register(DataRegister(2));
     let pat_bytes = read_c_string(ctx.mem, pat_ptr);
-    let result = match_first(ctx.heap, ctx.mem, ctx.dos, &pat_bytes, ap_addr);
+    let result = match_first(
+        ctx.heap,
+        ctx.mem,
+        ctx.dos,
+        &pat_bytes,
+        (typed != pat_bytes).then_some(&typed[..]),
+        ap_addr,
+    );
     ctx.cpu.set_data_register(
         DataRegister(0),
         match result {
@@ -983,7 +1002,7 @@ mod tests {
         let (mut heap, mut mem, mut dos) = setup_device();
         let ap = alloc_ap(&mut heap, &mut mem, 64);
 
-        match_first(&mut heap, &mut mem, &mut dos, b"DH0:#?.txt", ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, b"DH0:#?.txt", None, ap).expect("match");
         assert_eq!(fib_name(&mem, ap), b"readme.txt");
         assert_eq!(fib_size(&mem, ap), 13, "the size comes from the filesystem");
         assert_eq!(read_c_string(&mem, ap + AP_BUF_OFFSET), b"DH0:readme.txt");
@@ -1020,7 +1039,7 @@ mod tests {
         let (mut heap, mut mem, mut dos) = setup_device();
         let ap = alloc_ap(&mut heap, &mut mem, 64);
         // The guest's bytes: 0xE9 then a wildcard.
-        match_first(&mut heap, &mut mem, &mut dos, b"DH0:\xE9#?", ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, b"DH0:\xE9#?", None, ap).expect("match");
         assert_eq!(fib_name(&mem, ap), b"\xE9dit.txt");
         assert_eq!(read_c_string(&mem, ap + AP_BUF_OFFSET), b"DH0:\xE9dit.txt");
         match_end(&mut heap, &mut mem, &mut dos, ap);
@@ -1033,14 +1052,14 @@ mod tests {
         let (mut heap, mut mem, mut dos) = setup_device();
         let ap = alloc_ap(&mut heap, &mut mem, 64);
         let pattern = "DH0:e\u{301}#?".as_bytes();
-        match_first(&mut heap, &mut mem, &mut dos, pattern, ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, pattern, None, ap).expect("match");
         assert_eq!(fib_name(&mem, ap), b"\xE9dit.txt");
         assert_eq!(read_c_string(&mem, ap + AP_BUF_OFFSET), b"DH0:\xE9dit.txt");
         match_end(&mut heap, &mut mem, &mut dos, ap);
         // And with no wildcard, where the name is locked directly.
         let ap = alloc_ap(&mut heap, &mut mem, 64);
         let name = "DH0:e\u{301}dit.txt".as_bytes();
-        match_first(&mut heap, &mut mem, &mut dos, name, ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, name, None, ap).expect("match");
         assert_eq!(fib_name(&mem, ap), b"\xE9dit.txt");
         match_end(&mut heap, &mut mem, &mut dos, ap);
     }
@@ -1050,7 +1069,7 @@ mod tests {
         let (mut heap, mut mem, mut dos) = setup_device();
         let ap = alloc_ap(&mut heap, &mut mem, 0);
         assert_eq!(
-            match_first(&mut heap, &mut mem, &mut dos, b"DH0:#?.zzz", ap),
+            match_first(&mut heap, &mut mem, &mut dos, b"DH0:#?.zzz", None, ap),
             Err(ERROR_NO_MORE_ENTRIES)
         );
         assert!(dos.locks.is_empty() && dos.dev.locks.is_empty());
@@ -1060,12 +1079,12 @@ mod tests {
     fn a_name_with_no_wildcard_on_a_device_volume_is_locked_directly() {
         let (mut heap, mut mem, mut dos) = setup_device();
         let ap = alloc_ap(&mut heap, &mut mem, 0);
-        match_first(&mut heap, &mut mem, &mut dos, b"DH0:big.dat", ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, b"DH0:big.dat", None, ap).expect("match");
         assert_eq!(fib_name(&mem, ap), b"big.dat");
         assert_eq!(fib_size(&mem, ap), 512 * 3 + 17);
         let missing = alloc_ap(&mut heap, &mut mem, 0);
         assert_eq!(
-            match_first(&mut heap, &mut mem, &mut dos, b"DH0:nothing", missing),
+            match_first(&mut heap, &mut mem, &mut dos, b"DH0:nothing", None, missing),
             Err(ERROR_OBJECT_NOT_FOUND)
         );
         match_end(&mut heap, &mut mem, &mut dos, ap);
@@ -1075,7 +1094,7 @@ mod tests {
     fn the_root_of_a_device_volume_reports_a_blank_name_like_any_volume_root() {
         let (mut heap, mut mem, mut dos) = setup_device();
         let ap = alloc_ap(&mut heap, &mut mem, 0);
-        match_first(&mut heap, &mut mem, &mut dos, b"DH0:", ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, b"DH0:", None, ap).expect("match");
         assert_eq!(fib_name(&mem, ap), b"");
         match_end(&mut heap, &mut mem, &mut dos, ap);
     }
@@ -1085,7 +1104,7 @@ mod tests {
         let (mut heap, mut mem, mut dos) = setup_device();
         let ap = alloc_ap(&mut heap, &mut mem, 64);
         let mut seen = Vec::new();
-        match_first(&mut heap, &mut mem, &mut dos, b"DH0:#?", ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, b"DH0:#?", None, ap).expect("match");
         loop {
             let name = String::from_utf8_lossy(&fib_name(&mem, ap)).into_owned();
             let is_dir = mem.read_u32(ap + AP_INFO_OFFSET + 4) as i32 > 0;
@@ -1118,7 +1137,7 @@ mod tests {
             .unwrap();
         dos.current_dir(addr_from_bptr(sub)).unwrap();
         let ap = alloc_ap(&mut heap, &mut mem, 64);
-        match_first(&mut heap, &mut mem, &mut dos, b"#?", ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, b"#?", None, ap).expect("match");
         assert_eq!(fib_name(&mem, ap), b"nested.txt");
         assert_eq!(
             read_c_string(&mem, ap + AP_BUF_OFFSET),
@@ -1135,7 +1154,7 @@ mod tests {
         let (mut heap, mut mem, mut dos) = setup(tmp.path());
         let ap = alloc_ap(&mut heap, &mut mem, 0);
 
-        match_first(&mut heap, &mut mem, &mut dos, b"SYS:hello.txt", ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, b"SYS:hello.txt", None, ap).expect("match");
         assert_eq!(fib_name(&mem, ap), b"hello.txt");
         let base = mem.read_u32(ap + AP_BASE_OFFSET);
         let last = mem.read_u32(ap + AP_LAST_OFFSET);
@@ -1157,7 +1176,8 @@ mod tests {
         let tmp = TempDir::new("nonwild-missing");
         let (mut heap, mut mem, mut dos) = setup(tmp.path());
         let ap = alloc_ap(&mut heap, &mut mem, 0);
-        let err = match_first(&mut heap, &mut mem, &mut dos, b"SYS:missing.txt", ap).unwrap_err();
+        let err =
+            match_first(&mut heap, &mut mem, &mut dos, b"SYS:missing.txt", None, ap).unwrap_err();
         assert_eq!(err, ERROR_OBJECT_NOT_FOUND);
     }
 
@@ -1180,7 +1200,7 @@ mod tests {
             (b"SYS:nodir/#?", ERROR_OBJECT_NOT_FOUND),
         ] {
             assert_eq!(
-                match_first(&mut heap, &mut mem, &mut dos, pattern, ap),
+                match_first(&mut heap, &mut mem, &mut dos, pattern, None, ap),
                 Err(error),
                 "{}",
                 String::from_utf8_lossy(pattern)
@@ -1199,7 +1219,7 @@ mod tests {
         let (mut heap, mut mem, mut dos) = setup(tmp.path());
         let ap = alloc_ap(&mut heap, &mut mem, 0);
 
-        match_first(&mut heap, &mut mem, &mut dos, b"SYS:work/#?.txt", ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, b"SYS:work/#?.txt", None, ap).expect("match");
         assert_eq!(fib_name(&mem, ap), b"a.txt");
         assert_ne!(flags(&mem, ap) & APF_ITSWILD, 0, "pattern had a wildcard");
 
@@ -1229,7 +1249,7 @@ mod tests {
         let (mut heap, mut mem, mut dos) = setup(tmp.path());
         let ap = alloc_ap(&mut heap, &mut mem, 0);
 
-        match_first(&mut heap, &mut mem, &mut dos, b"SYS:work/#?", ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, b"SYS:work/#?", None, ap).expect("match");
         assert_eq!(fib_name(&mem, ap), b"a.txt");
 
         let err = match_next(&mut heap, &mut mem, &mut dos, ap).unwrap_err();
@@ -1246,7 +1266,8 @@ mod tests {
         fs::write(tmp.path().join("work/x.dat"), b"x").unwrap();
         let (mut heap, mut mem, mut dos) = setup(tmp.path());
         let ap = alloc_ap(&mut heap, &mut mem, 0);
-        let err = match_first(&mut heap, &mut mem, &mut dos, b"SYS:work/#?.txt", ap).unwrap_err();
+        let err =
+            match_first(&mut heap, &mut mem, &mut dos, b"SYS:work/#?.txt", None, ap).unwrap_err();
         assert_eq!(err, ERROR_NO_MORE_ENTRIES);
         // MatchFirst's own failure path must not leave a dangling lock.
         assert!(dos.locks.is_empty());
@@ -1259,7 +1280,7 @@ mod tests {
         let (mut heap, mut mem, mut dos) = setup(tmp.path());
         let ap = alloc_ap(&mut heap, &mut mem, 64);
 
-        match_first(&mut heap, &mut mem, &mut dos, b"SYS:hello.txt", ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, b"SYS:hello.txt", None, ap).expect("match");
         let path = read_c_string(&mem, ap + AP_BUF_OFFSET);
         // The caller's own literal pattern text, verbatim -- confirmed
         // against real Kickstart 3.1 hardware (issue #46, which
@@ -1280,7 +1301,7 @@ mod tests {
         let (mut heap, mut mem, mut dos) = setup(tmp.path());
         let ap = alloc_ap(&mut heap, &mut mem, 64);
 
-        match_first(&mut heap, &mut mem, &mut dos, b"hello.txt", ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, b"hello.txt", None, ap).expect("match");
         let path = read_c_string(&mem, ap + AP_BUF_OFFSET);
         assert_eq!(path, b"hello.txt");
     }
@@ -1296,7 +1317,7 @@ mod tests {
         let (mut heap, mut mem, mut dos) = setup(tmp.path());
         let ap = alloc_ap(&mut heap, &mut mem, 64);
 
-        match_first(&mut heap, &mut mem, &mut dos, b"sys:#?", ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, b"sys:#?", None, ap).expect("match");
         let path = read_c_string(&mem, ap + AP_BUF_OFFSET);
         assert_eq!(path, b"sys:sub");
     }
@@ -1316,7 +1337,7 @@ mod tests {
 
         // "SYS:" is a prefix with an empty last component: the volume root
         // itself.
-        match_first(&mut heap, &mut mem, &mut dos, b"SYS:", ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, b"SYS:", None, ap).expect("match");
         assert_eq!(fib_name(&mem, ap), b"");
     }
 
@@ -1327,7 +1348,8 @@ mod tests {
         let (mut heap, mut mem, mut dos) = setup(tmp.path());
         let ap = alloc_ap(&mut heap, &mut mem, 4); // "SYS:hello.txt" doesn't fit in 4
 
-        let err = match_first(&mut heap, &mut mem, &mut dos, b"SYS:hello.txt", ap).unwrap_err();
+        let err =
+            match_first(&mut heap, &mut mem, &mut dos, b"SYS:hello.txt", None, ap).unwrap_err();
         assert_eq!(err, ERROR_BUFFER_OVERFLOW);
         // The FIB itself should still have been filled in correctly.
         assert_eq!(fib_name(&mem, ap), b"hello.txt");
@@ -1347,7 +1369,7 @@ mod tests {
         let (mut heap, mut mem, mut dos) = setup(tmp.path());
         let ap = alloc_ap(&mut heap, &mut mem, 0);
 
-        match_first(&mut heap, &mut mem, &mut dos, b"SYS:work", ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, b"SYS:work", None, ap).expect("match");
         set_flag_bit(&mut mem, ap, APF_DODIR, true);
 
         match_next(&mut heap, &mut mem, &mut dos, ap).expect("descend into work/");
@@ -1387,7 +1409,7 @@ mod tests {
         let (mut heap, mut mem, mut dos) = setup(tmp.path());
         let ap = alloc_ap(&mut heap, &mut mem, 0);
 
-        match_first(&mut heap, &mut mem, &mut dos, b"SYS:work", ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, b"SYS:work", None, ap).expect("match");
         assert_eq!(fib_name(&mem, ap), b"work");
         assert_eq!(flags(&mem, ap) & APF_ITSWILD, 0, "no wildcard was used");
 
@@ -1424,7 +1446,7 @@ mod tests {
         let ap = alloc_ap(&mut heap, &mut mem, 0);
 
         // "sub" < "top.txt" byte-wise, so the directory comes first.
-        match_first(&mut heap, &mut mem, &mut dos, b"SYS:root/#?", ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, b"SYS:root/#?", None, ap).expect("match");
         assert_eq!(fib_name(&mem, ap), b"sub");
 
         // Ask to descend into it.
@@ -1495,7 +1517,7 @@ mod tests {
         let ap = alloc_ap(&mut heap, &mut mem, 200);
         mem.write_u8(ap + AP_FLAGS_OFFSET, first_flags);
         let mut rows = Vec::new();
-        let mut result = match_first(&mut heap, &mut mem, &mut dos, pattern.as_bytes(), ap);
+        let mut result = match_first(&mut heap, &mut mem, &mut dos, pattern.as_bytes(), None, ap);
         while result.is_ok() && rows.len() < 40 {
             let buf = String::from_utf8(read_c_string(&mem, ap + AP_BUF_OFFSET)).unwrap();
             let dir = locked_dir(&mem, &dos, ap);
@@ -1584,7 +1606,7 @@ mod tests {
     fn dodir_after_leaving_a_directory_enters_it_again_76() {
         let (_tmp, mut heap, mut mem, mut dos) = setup_tree("reenter");
         let ap = alloc_ap(&mut heap, &mut mem, 0);
-        match_first(&mut heap, &mut mem, &mut dos, b"SYS:tree/empty", ap).unwrap();
+        match_first(&mut heap, &mut mem, &mut dos, b"SYS:tree/empty", None, ap).unwrap();
         for _ in 0..3 {
             set_flag_bit(&mut mem, ap, APF_DODIR, true);
             // Entered and left in one call, having nothing in it.
@@ -1635,7 +1657,7 @@ mod tests {
         let (_tmp, mut heap, mut mem, mut dos) = setup_tree("no-chain");
         let ap = alloc_ap(&mut heap, &mut mem, 0);
         assert_eq!(
-            match_first(&mut heap, &mut mem, &mut dos, b"SYS:nothere/#?", ap),
+            match_first(&mut heap, &mut mem, &mut dos, b"SYS:nothere/#?", None, ap),
             Err(ERROR_OBJECT_NOT_FOUND)
         );
         assert_eq!(flags(&mem, ap), APF_NOMEMERR);
@@ -1660,7 +1682,7 @@ mod tests {
             (17, true, "SYS:tree/file4"),
         ] {
             let ap = alloc_ap(&mut heap, &mut mem, strlen);
-            let result = match_first(&mut heap, &mut mem, &mut dos, b"SYS:tree/file4", ap);
+            let result = match_first(&mut heap, &mut mem, &mut dos, b"SYS:tree/file4", None, ap);
             let expected = if fits {
                 Ok(())
             } else {
@@ -1681,7 +1703,7 @@ mod tests {
             .lock(&mut heap, &mut mem, "SYS:tree", SHARED_LOCK)
             .unwrap();
         dos.current_dir(addr_from_bptr(lock)).unwrap();
-        let first = match_first(&mut heap, &mut mem, &mut dos, b"#?", ap);
+        let first = match_first(&mut heap, &mut mem, &mut dos, b"#?", None, ap);
         assert_eq!(first, Err(ERROR_BUFFER_OVERFLOW), "empty");
         let second = match_next(&mut heap, &mut mem, &mut dos, ap);
         assert_eq!(second, Err(ERROR_BUFFER_OVERFLOW), "file4");
@@ -1699,7 +1721,7 @@ mod tests {
             .unwrap();
         dos.current_dir(addr_from_bptr(lock)).unwrap();
         let ap = alloc_ap(&mut heap, &mut mem, 64);
-        match_first(&mut heap, &mut mem, &mut dos, b"one/#?", ap).unwrap();
+        match_first(&mut heap, &mut mem, &mut dos, b"one/#?", None, ap).unwrap();
         assert_eq!(fib_name(&mem, ap), b"deep");
         let last = mem.read_u32(ap + AP_LAST_OFFSET);
         let dir = addr_from_bptr(mem.read_u32(last + AN_LOCK_OFFSET));
@@ -1720,7 +1742,7 @@ mod tests {
         let ap = alloc_ap(&mut heap, &mut mem, 64);
         mem.write_u8(ap + AP_FLAGS_OFFSET, APF_DODIR);
         let mut rows = Vec::new();
-        let mut result = match_first(&mut heap, &mut mem, &mut dos, b"one", ap);
+        let mut result = match_first(&mut heap, &mut mem, &mut dos, b"one", None, ap);
         while result.is_ok() {
             rows.push((flags(&mem, ap), read_c_string(&mem, ap + AP_BUF_OFFSET)));
             let inside = dos
@@ -1745,7 +1767,7 @@ mod tests {
         let ap = alloc_ap(&mut heap, &mut mem, 64);
         mem.write_u8(ap + AP_FLAGS_OFFSET, APF_DODIR);
         assert_eq!(
-            match_first(&mut heap, &mut mem, &mut dos, b"nothere", ap),
+            match_first(&mut heap, &mut mem, &mut dos, b"nothere", None, ap),
             Err(ERROR_OBJECT_NOT_FOUND)
         );
         assert_eq!(flags(&mem, ap), APF_DIR_CHANGED);
@@ -1773,7 +1795,7 @@ mod tests {
             ("SYS:a)/x", Err(crate::dosargs::ERROR_BAD_TEMPLATE)),
         ] {
             let ap = alloc_ap(&mut heap, &mut mem, 64);
-            let found = match_first(&mut heap, &mut mem, &mut dos, pattern.as_bytes(), ap)
+            let found = match_first(&mut heap, &mut mem, &mut dos, pattern.as_bytes(), None, ap)
                 .map(|()| String::from_utf8(read_c_string(&mem, ap + AP_BUF_OFFSET)).unwrap());
             assert_eq!(found, expected.map(str::to_string), "{pattern}");
             match_end(&mut heap, &mut mem, &mut dos, ap);
@@ -1802,7 +1824,7 @@ mod tests {
             ("MV:#?", Ok("MV:z")),
         ] {
             let ap = alloc_ap(&mut heap, &mut mem, 64);
-            let found = match_first(&mut heap, &mut mem, &mut dos, pattern.as_bytes(), ap)
+            let found = match_first(&mut heap, &mut mem, &mut dos, pattern.as_bytes(), None, ap)
                 .map(|()| String::from_utf8(read_c_string(&mem, ap + AP_BUF_OFFSET)).unwrap());
             assert_eq!(found, expected.map(str::to_string), "{pattern}");
             match_end(&mut heap, &mut mem, &mut dos, ap);
@@ -1957,7 +1979,7 @@ mod tests {
 
         // A normal walk: every AChain it allocated is gone after MatchEnd.
         let ap = alloc_ap(&mut heap, &mut mem, 64);
-        match_first(&mut heap, &mut mem, &mut dos, b"SYS:#?", ap).expect("match");
+        match_first(&mut heap, &mut mem, &mut dos, b"SYS:#?", None, ap).expect("match");
         let base = mem.read_u32(ap + AP_BASE_OFFSET);
         assert!(
             heap.size_of_live_alloc(base).is_some(),
@@ -1973,7 +1995,8 @@ mod tests {
         // holds is freed by MatchEnd.
         let live_before = heap.size_of_live_alloc(ap);
         let small = alloc_ap(&mut heap, &mut mem, 4);
-        let err = match_first(&mut heap, &mut mem, &mut dos, b"SYS:a.txt", small).unwrap_err();
+        let err =
+            match_first(&mut heap, &mut mem, &mut dos, b"SYS:a.txt", None, small).unwrap_err();
         assert_eq!(err, ERROR_BUFFER_OVERFLOW);
         match_end(&mut heap, &mut mem, &mut dos, small);
         assert!(dos.locks.is_empty(), "the lock was released");

@@ -261,7 +261,7 @@ fn output_of(options: &[&str], fixture: &str, args: &[&str]) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "stderr: {stderr}");
     assert_eq!(stderr, "");
-    String::from_utf8(output.stdout).unwrap()
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 /// `assert_eq!` for long texts: the first line that differs, and where.
@@ -417,7 +417,14 @@ fn assigns_on_host_directories_work_as_on_a_real_kickstart() {
     let more_real = include_str!("assigncalls-more.txt")
         // An assign that leads to itself is error 217 here.
         .replace("type SELF:y error 218", "type SELF:y error 217");
-    for (args, real) in [(first, include_str!("assigncalls.txt")), (more, &more_real)] {
+    let update = "path P LATER:sub lock LATER TEST:ty scan P:#? scan P:f scan P:none \
+        lock A TEST:tx add A TEST:ty update A:a update A:sub/f update A:sub/g update A:b \
+        type A:b update A:none/x";
+    for (args, real) in [
+        (first, include_str!("assigncalls.txt")),
+        (more, &more_real),
+        (update, include_str!("assigncalls-update.txt")),
+    ] {
         let dir = assign_dirs("host");
         let volume = format!("TEST:{}", dir.display());
         let args: Vec<&str> = args.split_whitespace().collect();
@@ -447,6 +454,39 @@ fn a_command_shares_the_assigns_of_its_caller() {
     assert_same(
         &output_of(&["-V", &volume], "assigncalls", &args),
         &expected,
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The limit of 30 characters is one of the Amiga's bytes, and what the list shows
+/// of an assign follows a directory that is made later.
+#[test]
+fn an_accented_assign_name_counts_by_character_and_a_late_directory_is_shown() {
+    let dir = assign_dirs("shown");
+    let volume = format!("TEST:{}", dir.display());
+    let options = ["-V", &volume, "-a", "A:TEST:tx+TEST:later"];
+    let name = "\u{f6}".repeat(16);
+    let args = [
+        "path",
+        &name,
+        "TEST:tx",
+        "show",
+        "A",
+        "dir",
+        "TEST:later",
+        "show",
+        "A",
+    ];
+    let output = output_of(&options, "assigncalls", &args);
+    let lines: Vec<&str> = output.lines().collect();
+    assert!(lines[0].ends_with(" TEST:tx -1"), "{output}");
+    assert_eq!(
+        lines[1..],
+        [
+            "show A type 1 TEST:tx (on TEST)",
+            "dir TEST:later TEST:later",
+            "show A type 1 TEST:tx (on TEST) TEST:later (on TEST)",
+        ]
     );
     std::fs::remove_dir_all(dir).unwrap();
 }

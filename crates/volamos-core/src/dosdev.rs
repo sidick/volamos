@@ -600,9 +600,10 @@ impl DosState {
 
     /// The path to use for a new object `name`, if that is through an assign with
     /// several directories: in the first that has the directory the object is to
-    /// be in, on an image or the host. `CreateDir` and `MakeLink` search that way
+    /// be in, on an image or the host. `CreateDir`, `MakeLink` and `Open` with
+    /// `MODE_READWRITE`, which makes a file too, search that way
     /// (measured on Kickstart 3.1 and 3.2, which go on while the error is 205),
-    /// where `Open` and `Rename` only use the first. `None` if none has it, or
+    /// where `MODE_NEWFILE` and `Rename` only use the first. `None` if none has it, or
     /// for any other name.
     pub(crate) fn where_the_parent_is(&self, name: &str) -> Option<String> {
         self.parent_search(name, 0)
@@ -1035,10 +1036,10 @@ impl DosState {
         name: &str,
         access_mode: i32,
     ) -> Option<Result<HostHandle, i32>> {
-        let (vol, base, rest) = if access_mode == MODE_NEWFILE {
-            self.dev_first_target(name)?
-        } else {
+        let (vol, base, rest) = if access_mode == MODE_OLDFILE {
             self.dev_target(name)?
+        } else {
+            self.dev_first_target(name)?
         };
         let which = match access_mode {
             MODE_OLDFILE => action::FINDINPUT,
