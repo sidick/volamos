@@ -1236,6 +1236,9 @@ fn abort_pkt_handler<C: Cpu>(_ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
 /// lock is on. Found needed running an ixemul.library program (issue #196),
 /// which calls it when it resolves a path through the root, `/`.
 fn info_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::info(ctx)? {
+        return Ok(());
+    }
     let lock = ctx.cpu.data_register(DataRegister(1));
     let info = ctx.cpu.data_register(DataRegister(2));
     let lock_addr = crate::guestmem::addr_from_bptr(lock);

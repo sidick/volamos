@@ -128,13 +128,20 @@ itself (`MakeDosEntry`, `AddDosEntry`).
   `DeleteFile`, `Rename`, `CurrentDir` and names relative to it, `Open`,
   `OpenFromLock`, `Close`, `Read`, `Write`, `Seek`, `SetFileSize`, `ExamineFH`,
   `DupLockFromFH`, `ParentOfFH`, `ChangeMode`, `SetProtection`, `SetComment`,
-  `SetFileDate`, `SetOwner`, `IsFileSystem` and `AssignLock`, and the buffered
-  calls (`FGetC`, `FGets`, `FPuts` and so on, slowly: a packet for each byte
-  read). `DoPkt` and `SendPkt` reach it too.
-- **Not yet**: `NameFromLock`, `MatchFirst`, `ExAll`, `Info`, `MakeLink`, record
-  locks, `Format`, `AssignAdd`, and loading a program from the volume. They
-  fail, so most of the `C:` commands don't work on `TEST:`. A soft link is not
-  followed: the call fails with error 233.
+  `SetFileDate`, `SetOwner`, `IsFileSystem`, `AssignLock`, `NameFromLock`,
+  `NameFromFH`, `MatchFirst`/`MatchNext`/`MatchEnd`, `ExAll`/`ExAllEnd`, `Info`,
+  `MakeLink`, `ReadLink`, `Inhibit`, `Format`, `Relabel` and `AddBuffers`, and
+  the buffered calls (`FGetC`, `FGets`, `FPuts` and so on, slowly: a packet for each byte
+  read). `DoPkt` and `SendPkt` reach it too. So `List`, `Dir`, `Copy`, `Delete`,
+  `Info` and most other `C:` commands work on `TEST:`.
+- A soft link is followed, to another volume too: when the handler answers a
+  call with error 233, volamos asks it where the link leads (`ACTION_READ_LINK`)
+  and tries there, up to 15 links one after the other. Then the call fails with
+  233, or 217 for `Open`. `Rename` doesn't follow links, as on AmigaOS. If the
+  handler can't read the link, the call fails with the handler's error, where
+  AmigaOS 3.x gives 264 or takes the link for an empty name.
+- **Not yet**: record locks, notification, and loading a program from the
+  volume. They fail.
 - `Rename` between the handler's volume and any other is error 215, as on
   AmigaOS. A name longer than 255 bytes is error 120, where AmigaOS 3.x crashes.
 - When the program ends, volamos sends each handler it started `ACTION_FLUSH`

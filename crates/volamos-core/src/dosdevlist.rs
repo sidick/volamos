@@ -726,6 +726,9 @@ fn unlock_dos_list_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
 /// numbers. The count never drops below 1 -- a real filesystem keeps a
 /// minimum working set regardless of how negative the delta goes.
 fn add_buffers_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::add_buffers(ctx)? {
+        return Ok(());
+    }
     let delta = ctx.cpu.data_register(DataRegister(2)) as i32;
     let count = ctx.dos.fs_buffers.saturating_add(delta).max(1);
     ctx.dos.fs_buffers = count;

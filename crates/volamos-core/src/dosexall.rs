@@ -48,6 +48,9 @@
 //! fails with [`crate::dosfile::ERROR_NO_FREE_STORE`] rather than
 //! looping forever.
 //!
+//! A directory on a volume that a handler process serves is
+//! [`crate::dosexallpkt`]'s.
+//!
 //! # `eac_MatchString` and `eac_MatchFunc`
 //!
 //! `eac_MatchString`, when non-`NULL`, points to a *tokenized* pattern
@@ -141,26 +144,26 @@ pub const ED_OWNER: u32 = 7;
 /// adding its own fields' sizes, with `ed_OwnerUID`/`ed_OwnerGID` two
 /// `UWORD`s in one longword). The entry's name (and comment, from
 /// [`ED_COMMENT`] up) strings follow this fixed part.
-const ED_DATA_SIZES: [u32; 8] = [0, 8, 12, 16, 20, 32, 36, 40];
+pub(crate) const ED_DATA_SIZES: [u32; 8] = [0, 8, 12, 16, 20, 32, 36, 40];
 
 // struct ExAllData field offsets.
-const ED_NEXT_OFFSET: u32 = 0;
-const ED_NAME_OFFSET: u32 = 4;
-const ED_TYPE_OFFSET: u32 = 8;
-const ED_SIZE_OFFSET: u32 = 12;
-const ED_PROT_OFFSET: u32 = 16;
-const ED_DAYS_OFFSET: u32 = 20;
-const ED_MINS_OFFSET: u32 = 24;
-const ED_TICKS_OFFSET: u32 = 28;
-const ED_COMMENT_OFFSET: u32 = 32;
-const ED_OWNERUID_OFFSET: u32 = 36;
-const ED_OWNERGID_OFFSET: u32 = 38;
+pub(crate) const ED_NEXT_OFFSET: u32 = 0;
+pub(crate) const ED_NAME_OFFSET: u32 = 4;
+pub(crate) const ED_TYPE_OFFSET: u32 = 8;
+pub(crate) const ED_SIZE_OFFSET: u32 = 12;
+pub(crate) const ED_PROT_OFFSET: u32 = 16;
+pub(crate) const ED_DAYS_OFFSET: u32 = 20;
+pub(crate) const ED_MINS_OFFSET: u32 = 24;
+pub(crate) const ED_TICKS_OFFSET: u32 = 28;
+pub(crate) const ED_COMMENT_OFFSET: u32 = 32;
+pub(crate) const ED_OWNERUID_OFFSET: u32 = 36;
+pub(crate) const ED_OWNERGID_OFFSET: u32 = 38;
 
 // struct ExAllControl field offsets.
-const EAC_ENTRIES_OFFSET: u32 = 0;
-const EAC_LASTKEY_OFFSET: u32 = 4;
-const EAC_MATCHSTRING_OFFSET: u32 = 8;
-const EAC_MATCHFUNC_OFFSET: u32 = 12;
+pub(crate) const EAC_ENTRIES_OFFSET: u32 = 0;
+pub(crate) const EAC_LASTKEY_OFFSET: u32 = 4;
+pub(crate) const EAC_MATCHSTRING_OFFSET: u32 = 8;
+pub(crate) const EAC_MATCHFUNC_OFFSET: u32 = 12;
 /// `sizeof(struct ExAllControl)`: the four longword fields above. Used
 /// by [`crate::dosfile`]'s `AllocDosObject(DOS_EXALLCONTROL)`.
 pub(crate) const EXALLCONTROL_SIZE: u32 = 16;
@@ -517,7 +520,7 @@ impl DosState {
 
 /// Offset of `h_Entry` in `struct Hook` (`utility/hooks.h`): after the
 /// `MinNode` (`mln_Succ`, `mln_Pred`).
-const HOOK_ENTRY_OFFSET: u32 = 8;
+pub(crate) const HOOK_ENTRY_OFFSET: u32 = 8;
 
 /// An `ExAll` call parked while `eac_MatchFunc` runs: the scan, the
 /// scratch longword the hook's `A2` points at (`0` until the first hook
@@ -538,6 +541,9 @@ struct Parked {
 /// with `IoErr()` = [`ERROR_NO_MORE_ENTRIES`] on normal completion,
 /// or the real error code otherwise.
 fn ex_all_handler<C: Cpu + 'static>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosexallpkt::ex_all(ctx)? {
+        return Ok(());
+    }
     let lock_addr = addr_from_bptr(ctx.cpu.data_register(DataRegister(1)));
     let buffer = ctx.cpu.data_register(DataRegister(2));
     let size = ctx.cpu.data_register(DataRegister(3));
@@ -648,6 +654,9 @@ fn deliver<C: Cpu>(ctx: &mut HandlerContext<'_, C>, result: Result<bool, i32>) {
 /// `ExAllEnd` (same registers as `ExAll`; only `D5`'s control block is
 /// consulted). No return value (real `ExAllEnd` is `void`).
 fn ex_all_end_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosexallpkt::ex_all_end(ctx)? {
+        return Ok(());
+    }
     let control = ctx.cpu.data_register(DataRegister(5));
     ctx.dos.ex_all_end(ctx.mem, control);
     Ok(())

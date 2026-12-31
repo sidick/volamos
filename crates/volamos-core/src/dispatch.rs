@@ -2658,7 +2658,8 @@ fn continuation_stub_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<
     ctx.ppc
         .drop_calls_after(ctx.tasks, ctx.current_task, entry.number);
     let result = (entry.continuation)(ctx);
-    ctx.continuations.skip_epilogue = entry.skip_epilogue;
+    // The continuation may have asked for that itself.
+    ctx.continuations.skip_epilogue |= entry.skip_epilogue;
     result
 }
 

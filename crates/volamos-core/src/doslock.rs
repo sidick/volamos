@@ -1843,6 +1843,9 @@ fn change_mode_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// `DOSTRUE`/`DOSFALSE` (+`IoErr()` set on failure). See
 /// [`DosState::make_link_hard`]/[`DosState::make_link_soft`]'s docs.
 fn make_link_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::make_link(ctx)? {
+        return Ok(());
+    }
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
     let dest = ctx.cpu.data_register(DataRegister(2));
@@ -1883,6 +1886,9 @@ fn make_link_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
 /// first place, and accepting-and-ignoring it changes nothing
 /// observable for any guest program.
 fn read_link_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::read_link(ctx)? {
+        return Ok(());
+    }
     let _port = ctx.cpu.data_register(DataRegister(1));
     let lock_bptr = ctx.cpu.data_register(DataRegister(2));
     let path_ptr = ctx.cpu.data_register(DataRegister(3));
@@ -1982,6 +1988,9 @@ fn current_dir_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// capacity). `D0` = `DOSTRUE`/`DOSFALSE` (`DOSFALSE` + `IoErr()` =
 /// [`crate::dospattern::ERROR_LINE_TOO_LONG`] if the path doesn't fit).
 fn name_from_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::name_from_lock(ctx)? {
+        return Ok(());
+    }
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let buf_addr = ctx.cpu.data_register(DataRegister(2));
     let cap = ctx.cpu.data_register(DataRegister(3)) as usize;

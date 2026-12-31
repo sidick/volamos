@@ -68,6 +68,8 @@
 //! node of the chain ([`write_buf`]). When it is too small the match is still
 //! filled in, [`ERROR_BUFFER_OVERFLOW`] is returned, and the scan can go on.
 //!
+//! A scan on a volume that a handler process serves is [`crate::dosanchorpkt`]'s.
+//!
 //! # Scope
 //!
 //! - **No hard/soft-link distinction**, as in `Examine`/`ExNext`
@@ -118,43 +120,44 @@ use crate::memory::AddressSpace;
 pub const ERROR_BUFFER_OVERFLOW: i32 = 303;
 
 // --- struct AnchorPath field offsets ---
-const AP_BASE_OFFSET: u32 = 0;
-const AP_LAST_OFFSET: u32 = 4;
-const AP_FLAGS_OFFSET: u32 = 16;
+pub(crate) const AP_BASE_OFFSET: u32 = 0;
+pub(crate) const AP_LAST_OFFSET: u32 = 4;
+pub(crate) const AP_FLAGS_OFFSET: u32 = 16;
 const AP_STRLEN_OFFSET: u32 = 18;
-const AP_INFO_OFFSET: u32 = 20;
-const AP_BUF_OFFSET: u32 = AP_INFO_OFFSET + FIB_SIZE; // 280
+pub(crate) const AP_INFO_OFFSET: u32 = 20;
+pub(crate) const AP_BUF_OFFSET: u32 = AP_INFO_OFFSET + FIB_SIZE; // 280
 
 // --- struct AChain field offsets ---
-const AN_CHILD_OFFSET: u32 = 0;
-const AN_PARENT_OFFSET: u32 = 4;
-const AN_LOCK_OFFSET: u32 = 8;
-const AN_INFO_OFFSET: u32 = 12;
+pub(crate) const AN_CHILD_OFFSET: u32 = 0;
+pub(crate) const AN_PARENT_OFFSET: u32 = 4;
+pub(crate) const AN_LOCK_OFFSET: u32 = 8;
+pub(crate) const AN_INFO_OFFSET: u32 = 12;
 /// `sizeof(struct AChain)` up to (not including) the variable-length
 /// `an_String` tail -- this runtime doesn't populate `an_String` (it's
 /// documented as internal-only), so nothing is allocated for it.
-const ACHAIN_SIZE: u32 = AN_INFO_OFFSET + FIB_SIZE + 1; // an_Flags is 1 byte
+pub(crate) const ACHAIN_SIZE: u32 = AN_INFO_OFFSET + FIB_SIZE + 1; // an_Flags is 1 byte
 
 /// `fib_FileName` within a `FileInfoBlock`.
-const FIB_FILENAME_OFFSET: u32 = 8;
+pub(crate) const FIB_FILENAME_OFFSET: u32 = 8;
 
-const APF_ITSWILD: u8 = 2;
-const APF_DODIR: u8 = 4;
-const APF_DIDDIR: u8 = 8;
-const APF_NOMEMERR: u8 = 16;
-const APF_DIR_CHANGED: u8 = 64;
+pub(crate) const APF_ITSWILD: u8 = 2;
+pub(crate) const APF_DODIR: u8 = 4;
+pub(crate) const APF_DIDDIR: u8 = 8;
+pub(crate) const APF_NOMEMERR: u8 = 16;
+pub(crate) const APF_DIR_CHANGED: u8 = 64;
 
 /// One component of the pattern after the literal prefix.
-struct Component {
+#[derive(Debug, Clone)]
+pub(crate) struct Component {
     /// Without its `'` escapes, if it has no wildcard.
-    text: String,
+    pub(crate) text: String,
     /// The parsed pattern, for a component with a wildcard.
-    pattern: Option<Node>,
+    pub(crate) pattern: Option<Node>,
 }
 
 /// What a chain node goes through.
-#[derive(Clone, Copy, PartialEq)]
-enum NodeKind {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum NodeKind {
     /// The literal prefix: its one object is that directory, which leads to
     /// the first component and is only returned if `MatchFirst` entered it.
     Prefix,
@@ -228,7 +231,7 @@ fn with_trailing_sep(dir: &str) -> String {
 }
 
 /// `text` in the encoding of the names of its volume.
-fn encode_name(text: &str, latin1: bool) -> Vec<u8> {
+pub(crate) fn encode_name(text: &str, latin1: bool) -> Vec<u8> {
     if latin1 {
         crate::dosdev::latin1_bytes(text)
     } else {
@@ -238,7 +241,7 @@ fn encode_name(text: &str, latin1: bool) -> Vec<u8> {
 
 /// Splits a pattern into its literal prefix and its components (see the
 /// module docs). `latin1` is whether it names a volume with Latin-1 names.
-fn split_pattern(pattern: &str, latin1: bool) -> Result<(String, Vec<Component>), i32> {
+pub(crate) fn split_pattern(pattern: &str, latin1: bool) -> Result<(String, Vec<Component>), i32> {
     // One `/` after a name goes; after another separator it means something.
     let pattern = match pattern.strip_suffix('/') {
         Some(rest) if !rest.is_empty() && !rest.ends_with([':', '/']) => rest,
@@ -291,7 +294,7 @@ fn set_flag_bit(mem: &mut dyn AddressSpace, ap_addr: u32, bit: u8, set: bool) {
 /// 16 bytes and two nodes, takes an `ap_Strlen` of 19; at 18 it is all there
 /// and still [`ERROR_BUFFER_OVERFLOW`]). Measured on Kickstart 3.1 for every
 /// length around the ends of the nodes.
-fn write_buf(
+pub(crate) fn write_buf(
     mem: &mut dyn AddressSpace,
     ap_addr: u32,
     text: &[u8],
@@ -797,6 +800,9 @@ fn match_end(heap: &mut GuestHeap, mem: &mut dyn AddressSpace, dos: &mut DosStat
 /// saw the wrong code and printed a bogus `PrintFault` for what should
 /// have been silent, successful loop termination.
 fn match_first_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosanchorpkt::match_first(ctx)? {
+        return Ok(());
+    }
     let pat_ptr = ctx.cpu.data_register(DataRegister(1));
     let ap_addr = ctx.cpu.data_register(DataRegister(2));
     let pat_bytes = read_c_string(ctx.mem, pat_ptr);
@@ -818,6 +824,9 @@ fn match_first_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// otherwise), same convention -- including the `IoErr()` side effect on
 /// failure -- as [`match_first_handler`].
 fn match_next_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosanchorpkt::match_next(ctx)? {
+        return Ok(());
+    }
     let ap_addr = ctx.cpu.data_register(DataRegister(1));
     let result = match_next(ctx.heap, ctx.mem, ctx.dos, ap_addr);
     ctx.cpu.set_data_register(
@@ -835,6 +844,9 @@ fn match_next_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
 
 /// `MatchEnd` (`D1` = `AnchorPath*`). No return value.
 fn match_end_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosanchorpkt::match_end(ctx)? {
+        return Ok(());
+    }
     let ap_addr = ctx.cpu.data_register(DataRegister(1));
     match_end(ctx.heap, ctx.mem, ctx.dos, ap_addr);
     Ok(())

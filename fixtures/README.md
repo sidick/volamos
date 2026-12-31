@@ -1573,7 +1573,19 @@ output was the same on real Kickstart 3.1 and 3.2 (A1200, Copperline), and is
 what `crates/volamos/tests/handler_files_e2e.rs` expects. A name longer than
 255 bytes is not in it, because it crashes both, and neither is `Close` of a
 handle whose handler set `fh_Type` to NULL, for the same reason. Source of truth:
-`packetcalls.c`, built by `fixtures/build_testhandler.sh`.
+`packetcalls.c` and `packetlog.h`, built by `fixtures/build_testhandler.sh`.
+
+## Directory-packet fixture: `dircalls`
+
+The same for the calls that go through directories and names: `NameFromLock`,
+`NameFromFH`, `MatchFirst`, `ExAll` (with a handler that knows
+`ACTION_EXAMINE_ALL` and one that doesn't), soft links, `MakeLink`, `Info`,
+`Inhibit`, `Format`, `Relabel` and `AddBuffers`. Its handler has a small tree of
+directories, files and soft links. `crates/volamos/tests/dircalls.txt` is what it
+printed on real Kickstart 3.1 and 3.2, and what
+`crates/volamos/tests/handler_files_e2e.rs` expects. With any argument it runs
+the few cases in which volamos differs from a real system on purpose. Source of
+truth: `dircalls.c` and `packetlog.h`, built by `fixtures/build_testhandler.sh`.
 
 ## Guest-handler fixture: `guesthandler`
 

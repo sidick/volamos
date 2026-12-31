@@ -355,7 +355,8 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
 - Handler processes: `GetDeviceProc` and `DeviceProc` start the handler of a
   `DLT_DEVICE` entry (`GlobVec` -1 or -2; a BCPL handler is an error), and
   `DoPkt`, `SendPkt` and `WaitPkt` talk to it. `AbortPkt` does nothing, as on
-  AmigaOS. The file and lock calls are sent to it as packets. See
+  AmigaOS. The file, lock, directory and volume calls are sent to it as
+  packets, and soft links it reports are followed. See
   [Filesystem handlers](Volumes-and-Assigns.md#filesystem-handlers).
 - `Info`.
   `Info` and `ACTION_DISK_INFO`/`ACTION_INFO` report the real size and

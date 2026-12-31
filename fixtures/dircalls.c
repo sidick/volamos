@@ -1,0 +1,697 @@
+/* dircalls: which packets dos.library sends to a handler for the calls that
+ * take more than one: NameFromLock, MatchFirst, ExAll, soft links; and for
+ * those on a whole volume (issue #115).
+ *
+ * As in packetcalls, the program is the handler too. This one has a tree:
+ *
+ *     HtVol: dir/ a, sub/ deep, up -> /a
+ *                 b
+ *            file
+ *            link -> dir     loop -> loop     away -> HTDEV:dir
+ *            flat -> file    host -> SYS:     lost -> none
+ *
+ * Built with m68k-amigaos-gcc by build_testhandler.sh. The output on a real
+ * Kickstart 3.1 is what tests/handler_files_e2e.rs expects. */
+#include "packetlog.h"
+#include <dos/dosasl.h>
+#include <dos/exall.h>
+#include <utility/hooks.h>
+
+static const struct Object {
+    const char *name;
+    LONG parent, type;
+    const char *target;
+} nodes[] = {
+    {"HtVol", 0, ST_ROOT, NULL},     {"dir", 0, ST_USERDIR, NULL},
+    {"file", 0, ST_FILE, NULL},      {"link", 0, ST_SOFTLINK, "dir"},
+    {"loop", 0, ST_SOFTLINK, "loop"}, {"away", 0, ST_SOFTLINK, "HTDEV:dir"},
+    {"flat", 0, ST_SOFTLINK, "file"}, {"host", 0, ST_SOFTLINK, "SYS:"},
+    {"lost", 0, ST_SOFTLINK, "none"},
+    {"a", 1, ST_FILE, NULL},         {"sub", 1, ST_USERDIR, NULL},
+    {"b", 1, ST_FILE, NULL},         {"deep", 10, ST_FILE, NULL},
+    {"up", 10, ST_SOFTLINK, "/a"},
+};
+#define NODES ((LONG)(sizeof(nodes) / sizeof(nodes[0])))
+
+static struct DosList *volume;
+static struct FileLock locks[512] __attribute__((aligned(4)));
+static LONG lock_node[512];
+static LONG lock_count;
+static volatile LONG all_known;  /* the handler takes EXAMINE_ALL */
+static volatile LONG end_known;  /* and EXAMINE_ALL_END */
+static volatile LONG no_parent;  /* PARENT fails */
+static volatile LONG no_examine; /* EXAMINE_OBJECT fails */
+static volatile LONG no_next;    /* EXAMINE_NEXT fails */
+static volatile LONG no_link;    /* READ_LINK fails: 1 with 0, 2 with -1 */
+static volatile LONG no_system;  /* IS_FILESYSTEM: 1 says no, 2 is not known */
+
+static LONG new_lock(LONG node, LONG access)
+{
+    struct FileLock *l = &locks[lock_count];
+    lock_node[lock_count++] = node;
+    l->fl_Key = lock_count;
+    l->fl_Access = access;
+    l->fl_Task = port;
+    l->fl_Volume = MKBADDR(volume);
+    return MKBADDR(l);
+}
+
+static LONG node_of(LONG lock)
+{
+    return lock ? lock_node[((struct FileLock *)BADDR(lock))->fl_Key - 1] : 0;
+}
+
+static LONG same_name(const char *a, const char *b, LONG n)
+{
+    LONG i;
+    for (i = 0; i < n; i++)
+        if ((a[i] | 32) != (b[i] | 32))
+            return 0;
+    return a[n] == 0;
+}
+
+/* The node `path` leads to from `lock` (0 is the root, and a device or assign in
+ * front of the path is not looked at), or minus an error. For a soft link,
+ * `*at` and `*end` are where its name is. A link that is the last of the path is
+ * only one if `follow` is set. */
+static LONG find(LONG lock, const char *path, LONG follow, LONG *at, LONG *end)
+{
+    const char *colon = strchr(path, ':');
+    LONG node = node_of(lock), pos = colon ? colon + 1 - path : 0;
+    while (path[pos]) {
+        LONG n = 0, i;
+        if (path[pos] == '/') {
+            if (!node)
+                return -ERROR_OBJECT_NOT_FOUND;
+            node = nodes[node].parent;
+            pos++;
+            continue;
+        }
+        while (path[pos + n] && path[pos + n] != '/')
+            n++;
+        for (i = 1; i < NODES; i++)
+            if (nodes[i].parent == node && same_name(nodes[i].name, path + pos, n))
+                break;
+        if (i == NODES)
+            return -ERROR_OBJECT_NOT_FOUND;
+        node = i;
+        *at = pos;
+        *end = pos + n;
+        pos += n;
+        if (nodes[node].target && (path[pos] || follow))
+            return -ERROR_IS_SOFT_LINK;
+        if (path[pos])
+            pos++;
+    }
+    return node;
+}
+
+static LONG find_bstr(LONG lock, LONG bstr, LONG follow)
+{
+    char name[48];
+    LONG at, end;
+    name_of(name, bstr);
+    return find(lock, name, follow, &at, &end);
+}
+
+static void fill(LONG bptr, LONG node, LONG key)
+{
+    struct FileInfoBlock *fib = (struct FileInfoBlock *)BADDR(bptr);
+    LONG n = strlen(nodes[node].name);
+    fib->fib_DiskKey = key;
+    fib->fib_DirEntryType = fib->fib_EntryType = nodes[node].type;
+    fib->fib_FileName[0] = n;
+    memcpy(fib->fib_FileName + 1, nodes[node].name, n);
+    fib->fib_Size = nodes[node].type < 0 ? 1000 + node : 0;
+    fib->fib_NumBlocks = node;
+    fib->fib_Protection = 5;
+    fib->fib_Date.ds_Days = 1000;
+    fib->fib_Date.ds_Minute = 20;
+    fib->fib_Date.ds_Tick = 30;
+    fib->fib_Comment[0] = 4;
+    memcpy(fib->fib_Comment + 1, "note", 4);
+}
+
+/* EXAMINE_ALL for names only. */
+static LONG examine_all(struct DosPacket *p, LONG *error)
+{
+    struct ExAllControl *control = (struct ExAllControl *)p->dp_Arg5;
+    struct ExAllData *last = NULL;
+    char *to = (char *)p->dp_Arg2;
+    LONG room = p->dp_Arg3, dir = node_of(p->dp_Arg1), i;
+    control->eac_Entries = 0;
+    for (i = control->eac_LastKey + 1; i < NODES; i++) {
+        LONG size = (8 + strlen(nodes[i].name) + 2) & ~1;
+        if (nodes[i].parent != dir)
+            continue;
+        if (control->eac_MatchString &&
+            !MatchPatternNoCase(control->eac_MatchString, (STRPTR)nodes[i].name))
+            continue;
+        if (size > room) {
+            *error = 0;
+            return DOSTRUE;
+        }
+        if (last)
+            last->ed_Next = (struct ExAllData *)to;
+        last = (struct ExAllData *)to;
+        last->ed_Next = NULL;
+        last->ed_Name = to + 8;
+        strcpy(to + 8, nodes[i].name);
+        to += size;
+        room -= size;
+        control->eac_Entries++;
+        control->eac_LastKey = i;
+    }
+    *error = ERROR_NO_MORE_ENTRIES;
+    return 0;
+}
+
+static void serve(void)
+{
+    struct Process *me = (struct Process *)FindTask(NULL);
+    LONG running = 1;
+    port = &me->pr_MsgPort;
+    while (running) {
+        struct DosPacket *p;
+        LONG res1 = DOSTRUE, res2 = 0, node = 0;
+        WaitPort((struct MsgPort *)port);
+        p = (struct DosPacket *)GetMsg((struct MsgPort *)port)->mn_Node.ln_Name;
+        if (p->dp_Type != ACTION_QUIT)
+            log_packet(p);
+        switch (p->dp_Type) {
+        case ACTION_QUIT:
+            running = 0;
+            break;
+        case ACTION_LOCATE_OBJECT:
+            node = find_bstr(p->dp_Arg1, p->dp_Arg2, 1);
+            if (node >= 0)
+                res1 = new_lock(node, p->dp_Arg3);
+            break;
+        case ACTION_FINDINPUT:
+            node = find_bstr(p->dp_Arg2, p->dp_Arg3, 1);
+            if (node >= 0)
+                ((struct FileHandle *)BADDR(p->dp_Arg1))->fh_Arg1 = node;
+            break;
+        /* Creating what is there already is as good as anything here. */
+        case ACTION_CREATE_DIR:
+            node = find_bstr(p->dp_Arg1, p->dp_Arg2, 1);
+            if (node >= 0)
+                res1 = new_lock(node, EXCLUSIVE_LOCK);
+            break;
+        case ACTION_DELETE_OBJECT:
+            node = find_bstr(p->dp_Arg1, p->dp_Arg2, 0);
+            break;
+        case ACTION_MAKE_LINK:
+            node = find_bstr(p->dp_Arg1, p->dp_Arg2, 0);
+            break;
+        case ACTION_RENAME_OBJECT:
+            node = find_bstr(p->dp_Arg1, p->dp_Arg2, 0);
+            if (node >= 0)
+                node = find_bstr(p->dp_Arg3, p->dp_Arg4, 0);
+            break;
+        case ACTION_SET_PROTECT:
+        case ACTION_SET_COMMENT:
+        case ACTION_SET_DATE:
+        case ACTION_SET_OWNER:
+            node = find_bstr(p->dp_Arg2, p->dp_Arg3, 1);
+            break;
+        case ACTION_READ_LINK: {
+            const char *path = (const char *)p->dp_Arg2;
+            char *to = (char *)p->dp_Arg3;
+            LONG at = 0, end = 0;
+            if (no_link) {
+                res1 = no_link == 1 ? 0 : -1;
+                res2 = ERROR_OBJECT_IN_USE;
+                break;
+            }
+            node = find(p->dp_Arg1, path, 1, &at, &end);
+            if (node != -ERROR_IS_SOFT_LINK) {
+                res1 = -1;
+                res2 = ERROR_OBJECT_NOT_FOUND;
+            } else {
+                char link[100], name[48];
+                LONG i, found;
+                memcpy(name, path, end);
+                name[end] = 0;
+                found = find(p->dp_Arg1, name, 0, &i, &i);
+                link[0] = 0;
+                if (!strchr(nodes[found].target, ':')) {
+                    memcpy(link, path, at);
+                    link[at] = 0;
+                }
+                strcat(link, nodes[found].target);
+                strcat(link, path + end);
+                if ((LONG)strlen(link) >= p->dp_Arg4) {
+                    res1 = -2;
+                    res2 = ERROR_LINE_TOO_LONG;
+                } else {
+                    strcpy(to, link);
+                    res1 = strlen(link);
+                }
+            }
+            node = 0;
+            break;
+        }
+        case ACTION_COPY_DIR:
+            res1 = new_lock(node_of(p->dp_Arg1), SHARED_LOCK);
+            break;
+        case ACTION_COPY_DIR_FH:
+            res1 = new_lock(p->dp_Arg1, SHARED_LOCK);
+            break;
+        case ACTION_PARENT_FH:
+            res1 = new_lock(nodes[p->dp_Arg1].parent, SHARED_LOCK);
+            break;
+        case ACTION_PARENT:
+            node = node_of(p->dp_Arg1);
+            if (no_parent)
+                node = -ERROR_OBJECT_IN_USE;
+            else if (node)
+                res1 = new_lock(nodes[node].parent, SHARED_LOCK);
+            else
+                res1 = 0;
+            break;
+        case ACTION_SAME_LOCK:
+            res1 = node_of(p->dp_Arg1) == node_of(p->dp_Arg2) ? DOSTRUE : DOSFALSE;
+            break;
+        case ACTION_EXAMINE_OBJECT:
+            if (no_examine)
+                node = -ERROR_OBJECT_IN_USE;
+            else
+                fill(p->dp_Arg2, node_of(p->dp_Arg1), 0);
+            break;
+        case ACTION_EXAMINE_FH:
+            fill(p->dp_Arg2, p->dp_Arg1, 0);
+            break;
+        case ACTION_EXAMINE_NEXT: {
+            LONG dir = node_of(p->dp_Arg1);
+            node = ((struct FileInfoBlock *)BADDR(p->dp_Arg2))->fib_DiskKey + 1;
+            while (node < NODES && nodes[node].parent != dir)
+                node++;
+            if (no_next)
+                node = -ERROR_OBJECT_IN_USE;
+            else if (node == NODES)
+                node = -ERROR_NO_MORE_ENTRIES;
+            else
+                fill(p->dp_Arg2, node, node);
+            break;
+        }
+        case ACTION_EXAMINE_ALL:
+            if (all_known)
+                res1 = examine_all(p, &res2);
+            else
+                node = -ERROR_ACTION_NOT_KNOWN;
+            break;
+        case ACTION_EXAMINE_ALL_END:
+            if (!end_known)
+                node = -ERROR_ACTION_NOT_KNOWN;
+            break;
+        case ACTION_INFO: {
+            struct InfoData *info = (struct InfoData *)BADDR(p->dp_Arg2);
+            info->id_NumBlocks = 1234;
+            info->id_VolumeNode = MKBADDR(volume);
+            break;
+        }
+        case ACTION_MORE_CACHE:
+            res1 = p->dp_Arg1 == 99 ? 0 : 42;
+            res2 = p->dp_Arg1 == 99 ? ERROR_NO_FREE_STORE : 43;
+            break;
+        case ACTION_INHIBIT:
+            res2 = 44;
+            break;
+        case ACTION_RENAME_DISK:
+        case ACTION_FORMAT: {
+            char name[48];
+            name_of(name, p->dp_Arg1);
+            if (!strcmp(name, "bad"))
+                node = -ERROR_OBJECT_IN_USE;
+            break;
+        }
+        case ACTION_FREE_LOCK:
+        case ACTION_END:
+            break;
+        case ACTION_IS_FILESYSTEM:
+            if (no_system)
+                res1 = 0;
+            if (no_system == 2)
+                res2 = ERROR_ACTION_NOT_KNOWN;
+            break;
+        default:
+            node = -ERROR_ACTION_NOT_KNOWN;
+        }
+        if (node < 0) {
+            res1 = 0;
+            res2 = -node;
+        }
+        if (!running)
+            Forbid();
+        ReplyPkt(p, res1, res2);
+    }
+}
+
+static struct Hook hook;
+static LONG use_hook, asked, asked_type;
+
+static struct {
+    struct AnchorPath ap;
+    char more[80];
+} anchor __attribute__((aligned(4)));
+
+static void show_anchor(const char *call, LONG error)
+{
+    struct AnchorPath *ap = &anchor.ap;
+    LONG err = IoErr();
+    static char line[40];
+    sprintf(line, "%s", call);
+    show(line, error, err, 0);
+    if (error == 0 || error == ERROR_BUFFER_OVERFLOW) {
+        printf("    '%s' in '%s' type %ld size %ld flags %ld", ap->ap_Info.fib_FileName,
+               ap->ap_Strlen ? (char *)ap->ap_Buf : "-", ap->ap_Info.fib_DirEntryType,
+               ap->ap_Info.fib_Size, (LONG)(UBYTE)ap->ap_Flags);
+        if (ap->ap_Last && ap->ap_Last->an_Lock && no_system != 1)
+            printf(" lock%ld", ((struct FileLock *)BADDR(ap->ap_Last->an_Lock))->fl_Key);
+        printf("\n");
+    } else
+        printf("    flags %ld%s\n", (LONG)(UBYTE)ap->ap_Flags, ap->ap_Base ? " chain" : "");
+}
+
+/* One scan: `flags` before MatchFirst, into directories if `deep`, and given up
+ * after `most` calls. */
+static void scan(const char *pattern, LONG flags, LONG deep, LONG most, LONG room)
+{
+    struct AnchorPath *ap = &anchor.ap;
+    LONG error;
+    memset(&anchor, 0, sizeof(anchor));
+    ap->ap_Strlen = room;
+    ap->ap_Flags = flags;
+    printf("scan '%s'%s%s\n", pattern, flags ? ", entered" : "", deep ? ", deep" : "");
+    SetIoErr(77);
+    error = MatchFirst((STRPTR)pattern, ap);
+    show_anchor("MatchFirst", error);
+    while (error == 0 && --most) {
+        if (ap->ap_Flags & APF_DIDDIR)
+            ap->ap_Flags &= ~APF_DIDDIR;
+        else if (deep && ap->ap_Info.fib_DirEntryType > 0 &&
+                 ap->ap_Info.fib_DirEntryType != ST_SOFTLINK)
+            ap->ap_Flags |= APF_DODIR;
+        SetIoErr(77);
+        error = MatchNext(ap);
+        show_anchor("MatchNext", error);
+    }
+    SetIoErr(77);
+    MatchEnd(ap);
+    show("MatchEnd", 0, IoErr(), 0);
+}
+
+/* An eac_MatchFunc that turns down any name with an "s" in it. */
+static ULONG accept(struct Hook *h __asm("a0"), struct ExAllData *ed __asm("a1"),
+                    LONG *type __asm("a2"))
+{
+    asked++;
+    asked_type = *type;
+    return strchr(ed->ed_Name, 's') == NULL;
+}
+
+/* All of a directory by ExAll(), in a buffer of `size`. */
+static void all(BPTR lock, LONG size, LONG type, STRPTR match, LONG stop)
+{
+    static LONG data[128];
+    struct ExAllControl *control = AllocDosObject(DOS_EXALLCONTROL, NULL);
+    LONG more, err;
+    printf("ExAll size %ld type %ld%s, handler: %s\n", size, type, match ? " matching" : "",
+           all_known ? "yes" : "no");
+    control->eac_LastKey = 0;
+    control->eac_MatchString = match;
+    control->eac_MatchFunc = use_hook ? &hook : NULL;
+    do {
+        struct ExAllData *ed = (struct ExAllData *)data;
+        LONG i;
+        SetIoErr(77);
+        more = ExAll(lock, ed, size, type, control);
+        err = IoErr();
+        show("ExAll", more, err, 0);
+        printf("    entries %ld%s", control->eac_Entries, control->eac_LastKey ? ", key" : "");
+        if (use_hook)
+            printf(", hook asked %ld, type %ld", asked, asked_type);
+        printf("\n");
+        asked = asked_type = 0;
+        for (i = 0; i < (LONG)control->eac_Entries && ed; i++, ed = ed->ed_Next) {
+            printf("    '%s' at %ld, name at %ld", ed->ed_Name, (LONG)ed - (LONG)data,
+                   (LONG)ed->ed_Name - (LONG)data);
+            if (type >= ED_TYPE)
+                printf(" type %ld", ed->ed_Type);
+            if (type >= ED_SIZE)
+                printf(" size %ld", ed->ed_Size);
+            if (type >= ED_PROTECTION)
+                printf(" prot %ld", ed->ed_Prot);
+            if (type >= ED_DATE)
+                printf(" date %ld %ld %ld", ed->ed_Days, ed->ed_Mins, ed->ed_Ticks);
+            if (type >= ED_COMMENT)
+                printf(" '%s'", ed->ed_Comment);
+            printf("\n");
+        }
+    } while (more && --stop);
+    if (more) {
+        SetIoErr(77);
+        ExAllEnd(lock, (struct ExAllData *)data, size, type, control);
+        show("ExAllEnd", 0, IoErr(), 0);
+    }
+    FreeDosObject(DOS_EXALLCONTROL, control);
+}
+
+/* For volamos alone, given an argument: what a real Kickstart makes of a
+ * READ_LINK that fails is of no use (IoErr() is 264, or the link leads to an
+ * empty name, wherever that is), and after an EXAMINE_OBJECT that fails
+ * NameFromLock() leaves a lock behind. */
+static void failures(LONG deep)
+{
+    static char buf[100];
+    LONG result, error;
+    no_examine = 1;
+    DO(NameFromLock(deep, buf, 100), 0);
+    no_examine = 0;
+    for (no_link = 1; no_link <= 2; no_link++) {
+        DO(Lock("HTDEV:link", SHARED_LOCK), 'l');
+        DO(Open("HTDEV:link/a", MODE_OLDFILE), 'p');
+        scan("HTDEV:link/#?", 0, 0, 9, 80);
+        scan("HTDEV:l#?/a", 0, 0, 9, 80);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    struct Process *me = (struct Process *)FindTask(NULL);
+    struct DosList *dev = MakeDosEntry("HtDev", DLT_DEVICE);
+    static struct DateStamp when = {1, 2, 3};
+    static struct InfoData info __attribute__((aligned(4)));
+    static char buf[100], match[40];
+    BPTR root, dir, sub, deep, old, fh;
+    LONG result, error;
+
+    me->pr_WindowPtr = (APTR)-1;
+    volume = MakeDosEntry("HtVol", DLT_VOLUME);
+    CreateNewProcTags(NP_Entry, (ULONG)serve, NP_StackSize, 8000, NP_Priority, 5, NP_Name,
+                      (ULONG)"dircalls handler", TAG_DONE);
+    while (!port)
+        Delay(1);
+    dev->dol_Task = volume->dol_Task = (struct MsgPort *)port;
+    AddDosEntry(dev);
+    AddDosEntry(volume);
+
+    root = DO(Lock("HTDEV:", SHARED_LOCK), 'l');
+    dir = DO(Lock("HTDEV:dir", SHARED_LOCK), 'l');
+    sub = DO(Lock("HTDEV:dir/sub", SHARED_LOCK), 'l');
+    deep = DO(Lock("HTDEV:dir/sub/deep", SHARED_LOCK), 'l');
+
+    if (argc > 1) {
+        failures(deep);
+        goto end;
+    }
+
+    /* Names. */
+#define NAME(call)                 \
+    do {                           \
+        strcpy(buf, "?????????");  \
+        SetIoErr(77);              \
+        result = call;             \
+        show(#call, result, IoErr(), 0); \
+        printf("    '%s'\n", buf); \
+    } while (0)
+    NAME(NameFromLock(root, buf, 100));
+    NAME(NameFromLock(dir, buf, 100));
+    NAME(NameFromLock(deep, buf, 100));
+    NAME(NameFromLock(deep, buf, 19));
+    NAME(NameFromLock(deep, buf, 18));
+    NAME(NameFromLock(deep, buf, 7));
+    NAME(NameFromLock(root, buf, 7));
+    NAME(NameFromLock(root, buf, 6));
+    no_parent = 1;
+    NAME(NameFromLock(deep, buf, 100));
+    no_parent = 0;
+    fh = DO(Open("HTDEV:dir/a", MODE_OLDFILE), 'p');
+    NAME(NameFromFH(fh, buf, 100));
+    NAME(NameFromFH(fh, buf, 11));
+    DO(Close(fh), 0);
+
+    for (error = 1; error < 20; error++) {
+        strcpy(buf, "?????????");
+        SetIoErr(77);
+        result = NameFromLock(deep, buf, error);
+        printf("%ld: %ld, IoErr %ld, %ld packets, '%s'\n", error, result, IoErr(), count, buf);
+        count = 0;
+    }
+    fflush(stdout);
+
+    /* Scans. */
+    scan("HTDEV:file", 0, 0, 9, 80);
+    scan("HTDEV:dir/a", 0, 0, 9, 80);
+    scan("HTDEV:none", 0, 0, 9, 80);
+    scan("HTDEV:none/a", 0, 0, 9, 80);
+    scan("HTDEV:none/#?", 0, 0, 9, 80);
+    scan("HTDEV:file/#?", 0, 0, 9, 80);
+    scan("HTDEV:", 0, 0, 9, 80);
+    scan("HTDEV:#?", 0, 0, 12, 80);
+    scan("HTDEV:dir/#?", 0, 0, 9, 80);
+    scan("HTDEV:dir/x#?", 0, 0, 9, 80);
+    scan("HTDEV:d#?/#?b", 0, 0, 9, 80);
+    scan("HTDEV:#?/sub/d#?", 0, 0, 9, 80);
+    scan("HTDEV:dir", 0, 1, 12, 80);
+    scan("HTDEV:dir", APF_DODIR, 0, 12, 80);
+    scan("HTDEV:dir/s#?", APF_DODIR, 0, 12, 80);
+    scan("HTDEV:d#?", 0, 1, 12, 80);
+    scan("HTDEV:dir/#?", 0, 0, 2, 80);
+    scan("HTDEV:dir/a", 0, 0, 9, 0);
+    scan("HTDEV:dir/sub/d#?", 0, 0, 9, 12);
+    scan("HTDEV:link", 0, 0, 9, 80);
+    scan("HTDEV:link/a", 0, 0, 9, 80);
+    scan("HTDEV:link/#?", 0, 0, 9, 80);
+    scan("HTDEV:lost", 0, 0, 9, 80);
+    scan("HTDEV:l#?", 0, 0, 9, 80);
+    scan("HTDEV:#?/sub", 0, 0, 9, 80);
+    scan("HTDEV:d#?/none", 0, 0, 9, 80);
+    scan("HTDEV:d#?/none/x#?", 0, 0, 9, 80);
+    scan("HTDEV:d#?/a/x#?", 0, 0, 9, 80);
+    scan("HTDEV:lost/#?", 0, 0, 9, 80);
+    scan("HTDEV:#?t/a", 0, 0, 9, 80);
+    scan("HTDEV:f#?/#?", 0, 0, 9, 80);
+    scan("HTDEV:dir//f#?", 0, 0, 9, 80);
+    scan("HTDEV:l#?", 0, 0, 1, 80);
+    scan("HTDEV:dir/", 0, 0, 9, 80);
+    scan("HTDEV:dir/a)", 0, 0, 9, 80);
+    no_system = 1;
+    scan("HTDEV:file", 0, 0, 9, 80);
+    no_system = 2;
+    scan("HTDEV:file", 0, 0, 9, 80);
+    DO(IsFileSystem("HTDEV:"), 0);
+    no_system = 0;
+    old = CurrentDir(dir);
+    scan("a", 0, 0, 9, 80);
+    scan("#?", 0, 0, 9, 80);
+    scan("sub/#?", 0, 0, 9, 80);
+    scan("/f#?", 0, 0, 9, 80);
+    scan(":f#?", 0, 0, 9, 80);
+    scan("", 0, 0, 9, 80);
+    scan("sub", 0, 1, 9, 80);
+    scan("s#?", 0, 1, 9, 80);
+    scan("sub", APF_DODIR, 0, 9, 80);
+    scan("s#?", APF_DODIR, 0, 9, 80);
+    CurrentDir(old);
+    no_next = 1;
+    scan("HTDEV:#?", 0, 0, 9, 80);
+    no_next = 0;
+    no_examine = 1;
+    scan("HTDEV:file", 0, 0, 9, 80);
+    scan("HTDEV:#?", 0, 0, 9, 80);
+    no_examine = 0;
+
+    /* ExAll(). */
+    all(dir, 500, ED_NAME, NULL, 9);
+    all(dir, 500, ED_COMMENT, NULL, 9);
+    all(dir, 32, ED_SIZE, NULL, 9);
+    all(root, 40, ED_NAME, NULL, 1);
+    all(dir, 4, ED_NAME, NULL, 2);
+    ParsePatternNoCase("L#?", match, sizeof(match));
+    all(root, 500, ED_TYPE, match, 9);
+    all(deep, 500, ED_NAME, NULL, 9);
+    all(dir, 500, ED_OWNER, NULL, 9);
+    all(dir, 500, 8, NULL, 9);
+    all(dir, 500, 0, NULL, 9);
+    hook.h_Entry = (HOOKFUNC)accept;
+    use_hook = 1;
+    all(root, 500, ED_TYPE, NULL, 9);
+    all(root, 500, ED_TYPE, match, 9);
+    all(root, 40, ED_NAME, NULL, 9);
+    use_hook = 0;
+    no_next = 1;
+    all(root, 500, ED_NAME, NULL, 9);
+    no_next = 0;
+    all_known = 1;
+    all(dir, 500, ED_NAME, NULL, 9);
+    all(root, 40, ED_NAME, NULL, 9);
+    all(root, 40, ED_NAME, NULL, 1);
+    end_known = 1;
+    all(root, 40, ED_NAME, NULL, 1);
+
+    /* Soft links. */
+#define LOOP(call)                                                                 \
+    (SetIoErr(77), result = (LONG)(call), error = IoErr(),                         \
+     printf("%s: %ld, IoErr %ld, %ld packets\n", #call, result, error, count), count = 0)
+    DO(Lock("HTDEV:link", SHARED_LOCK), 'l');
+    DO(Lock("HTDEV:link/a", SHARED_LOCK), 'l');
+    DO(Lock("HTDEV:away/a", SHARED_LOCK), 'l');
+    DO(Lock("HTDEV:dir/sub/up", SHARED_LOCK), 'l');
+    DO(Lock("HTDEV:lost", SHARED_LOCK), 'l');
+    DO(Lock("HTDEV:loop", SHARED_LOCK), 'l');
+    DO((UnLock(Lock("HTDEV:host", SHARED_LOCK)), 0), 0);
+    fh = DO(Open("HTDEV:link/a", MODE_OLDFILE), 'p');
+    DO(Close(fh), 0);
+    DO(Open("HTDEV:loop", MODE_OLDFILE), 'p');
+    DO(CreateDir("HTDEV:link/sub"), 'l');
+    printf("In a loop:\n");
+    LOOP(CreateDir("HTDEV:loop/x"));
+    LOOP(DeleteFile("HTDEV:loop/x"));
+    LOOP(SetProtection("HTDEV:loop/x", 5));
+    LOOP(SetComment("HTDEV:loop/x", "text"));
+    LOOP(SetFileDate("HTDEV:loop/x", &when));
+    LOOP(SetOwner("HTDEV:loop/x", 7));
+    LOOP(MakeLink("HTDEV:loop/x", (LONG)"text", LINK_SOFT));
+    DO(DeleteFile("HTDEV:link"), 0);
+    DO(DeleteFile("HTDEV:link/a"), 0);
+    DO(SetProtection("HTDEV:link/a", 5), 0);
+    DO(SetComment("HTDEV:link/a", "text"), 0);
+    DO(SetFileDate("HTDEV:link/a", &when), 0);
+    DO(SetOwner("HTDEV:link/a", 7), 0);
+    DO(Rename("HTDEV:link/a", "HTDEV:dir/b"), 0);
+    DO(Rename("HTDEV:dir/b", "HTDEV:link/a"), 0);
+    old = CurrentDir(sub);
+    DO(Lock("up", SHARED_LOCK), 'l');
+    DO(Lock("HTDEV:link/a", SHARED_LOCK), 'l');
+    DO(Lock(":link/a", SHARED_LOCK), 'l');
+    CurrentDir(old);
+    DO(MakeLink("HTDEV:file", (LONG)"any:text", LINK_SOFT), 0);
+    DO(MakeLink("HTDEV:link/a", (LONG)"text", LINK_SOFT), 0);
+    DO(MakeLink("HTDEV:file", deep, LINK_HARD), 0);
+    DO(MakeLink("HTDEV:none", deep, LINK_HARD), 0);
+    NAME(ReadLink((struct MsgPort *)port, root, "link/a", buf, 100));
+    NAME(ReadLink((struct MsgPort *)port, 0, "HTDEV:link", buf, 4));
+    NAME(ReadLink((struct MsgPort *)port, root, "file", buf, 100));
+
+    /* The volume. */
+    DO(Info(dir, &info), 0);
+    printf("    blocks %ld, node %s\n", info.id_NumBlocks,
+           info.id_VolumeNode == MKBADDR(volume) ? "yes" : "no");
+    DO(Inhibit("HTDEV:", DOSTRUE), 0);
+    DO(Inhibit("HTVOL:dir", 0), 0);
+    DO(Format("HTDEV:", "New", 0x444F5303), 0);
+    DO(Format("HTDEV:", "bad", 0), 0);
+    DO(Relabel("HTVOL:", "New"), 0);
+    DO(Relabel("HTVOL:", "bad"), 0);
+    DO(AddBuffers("HTDEV:", 5), 0);
+    DO(AddBuffers("HTDEV:", 99), 0);
+
+end:
+    RemDosEntry(dev);
+    RemDosEntry(volume);
+    DoPkt((struct MsgPort *)port, ACTION_QUIT, 0, 0, 0, 0, 0);
+    printf("done\n");
+    return 0;
+}
