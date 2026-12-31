@@ -19,6 +19,12 @@
 //! `NSCMD_DEVICEQUERY` hands out, which clients such as devsoak check
 //! against what the device really accepts.
 //!
+//! `,commands=` takes groups of them away ([`CommandSet`]), as drivers differ in
+//! what they have: the command is then `IOERR_NOCMD` and off the list. What the
+//! drivers in the A1200 ROMs take was measured with `fixtures/diskcommands` on an
+//! IDE disk. 3.0 and 3.1 have the 32-bit commands without `TD_GETGEOMETRY`, and
+//! `HD_SCSICMD`. 3.2 adds `TD_GETGEOMETRY`, TD64 and NSD. None has `ETD_*`.
+//!
 //! Real `scsi.device` answers `ETD_*` with `IOERR_NOCMD`; this one
 //! implements them (the count starts at 1 and never changes, as the media is fixed)
 //! because a filesystem handler asks for them when `TD_CHANGENUM` works.
@@ -190,6 +196,82 @@ pub const COMMANDS: &[u16] = &[
     NSCMD_ETD_FORMAT64,
 ];
 
+/// Which groups of [`COMMANDS`] a unit has (`,commands=`). The 32-bit commands
+/// but `TD_GETGEOMETRY` are always there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandSet {
+    /// `TD_GETGEOMETRY`.
+    pub geometry: bool,
+    /// `TD_READ64` and the other three.
+    pub td64: bool,
+    /// `NSCMD_DEVICEQUERY` and the `NSCMD_*` commands.
+    pub nsd: bool,
+    /// `HD_SCSICMD`.
+    pub scsi: bool,
+    /// The `ETD_*` commands, and with `nsd` the `NSCMD_ETD_*` ones.
+    pub etd: bool,
+}
+
+impl CommandSet {
+    pub const ALL: Self = Self {
+        geometry: true,
+        td64: true,
+        nsd: true,
+        scsi: true,
+        etd: true,
+    };
+    pub const BASIC: Self = Self {
+        geometry: false,
+        td64: false,
+        nsd: false,
+        scsi: false,
+        etd: false,
+    };
+
+    /// Parses groups joined by `+`, each adding to the set. `ks3.1` and `ks3.2`
+    /// are what the `scsi.device` in those ROMs has (see the module doc).
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut set = Self::BASIC;
+        for group in text.split('+') {
+            match group {
+                "basic" => {}
+                "geometry" => set.geometry = true,
+                "td64" => set.td64 = true,
+                "nsd" => set.nsd = true,
+                "scsi" => set.scsi = true,
+                "etd" => set.etd = true,
+                "all" => set = Self::ALL,
+                "ks3.1" => set.scsi = true,
+                "ks3.2" => {
+                    set = Self {
+                        etd: set.etd,
+                        ..Self::ALL
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "unknown group {group:?} in commands={text} (expected basic, geometry, \
+                         td64, nsd, scsi, etd, all, ks3.1 or ks3.2, joined by +)"
+                    ));
+                }
+            }
+        }
+        Ok(set)
+    }
+
+    /// Whether a unit with this set has `command`, one of [`COMMANDS`].
+    fn has(self, command: u16) -> bool {
+        match command {
+            TD_GETGEOMETRY => self.geometry,
+            TD_READ64..=TD_FORMAT64 => self.td64,
+            HD_SCSICMD => self.scsi,
+            NSCMD_DEVICEQUERY | NSCMD_TD_READ64..=NSCMD_TD_FORMAT64 => self.nsd,
+            NSCMD_ETD_READ64..=NSCMD_ETD_FORMAT64 => self.nsd && self.etd,
+            _ => command & TDF_EXTCOM == 0 || self.etd,
+        }
+    }
+}
+
 /// What a command does, once its width and `ETD_` bit are stripped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
@@ -270,7 +352,11 @@ fn decode(command: u16) -> Option<Decoded> {
 
 /// `struct Unit` (`exec/devices.h`): a `MsgPort` (34 bytes), `unit_flags`,
 /// `unit_pad`, `unit_OpenCnt`. What a request's `io_Unit` points at.
-pub const UNIT_STRUCT_SIZE: u32 = 38;
+const UNIT_STRUCT_SIZE: u32 = 38;
+
+/// What to allocate for a unit: its `struct Unit`, and after that the list of
+/// its commands for `NSCMD_DEVICEQUERY`, as units can have different ones.
+pub const UNIT_ALLOC_SIZE: u32 = UNIT_STRUCT_SIZE + 2 * (COMMANDS.len() as u32 + 1);
 
 /// The state of a unit's media, shared with the nested runtimes
 /// `System()`/`Execute()` start: a command such as `tdeject`, run that
@@ -295,6 +381,7 @@ pub struct SharedDisk {
     media: Rc<SharedMedia>,
     label: String,
     removable: bool,
+    commands: CommandSet,
     /// Worked out once, when the image was added: nested runtimes share it
     /// and do not read the disk's partition table again.
     geometry: Geometry,
@@ -319,6 +406,8 @@ pub struct ScsiUnit {
     last_sense: Sense,
     /// `,removable`: `TD_EJECT` and `START STOP UNIT` take the media out.
     removable: bool,
+    /// `,commands=`: what the unit answers.
+    commands: CommandSet,
     /// `CMD_STOP` is in effect: transfers queue in `held` until `CMD_START`.
     stopped: bool,
     /// `TD_ADDCHANGEINT` requests the unit keeps: `(request, Interrupt*)`.
@@ -432,10 +521,18 @@ impl ScsiDevice {
                 media,
                 label,
                 removable,
+                commands: CommandSet::ALL,
                 geometry,
             },
             unit_struct,
         );
+    }
+
+    /// Leaves a unit only the commands of `commands`.
+    pub fn set_commands(&mut self, number: u32, commands: CommandSet) {
+        if let Some(unit) = self.units.get_mut(&number) {
+            unit.commands = commands;
+        }
     }
 
     /// Adds the unit `disk` describes, which another runtime already has:
@@ -457,6 +554,7 @@ impl ScsiDevice {
                 motor_on: false,
                 last_sense: Sense::NONE,
                 removable: disk.removable,
+                commands: disk.commands,
                 stopped: false,
                 change_ints: Vec::new(),
                 remove_int: 0,
@@ -475,6 +573,7 @@ impl ScsiDevice {
                 media: Rc::clone(&unit.media),
                 label: unit.label.clone(),
                 removable: unit.removable,
+                commands: unit.commands,
                 geometry: unit.geometry,
             })
             .collect()
@@ -525,14 +624,10 @@ impl Drop for ScsiDevice {
 
 // --- The guest-visible device: header, vectors, driver ------------------
 
-/// Where `NSCMD_DEVICEQUERY`'s `SupportedCommands` list sits in the base
-/// chunk, after the `struct Library` header, the name and the id string.
-const NSD_LIST_OFFSET: u32 = 96;
 const ID_STRING: &[u8] = b"scsi.device 40.10 (volamos disk image)\r\n\0";
 
-/// Writes the device's `struct Library` header, name, id string and the
-/// `SupportedCommands` list at [`SCSI_DEVICE_BASE`], and links the node
-/// onto `ExecBase.DeviceList`. The list header must already be set up.
+/// Writes the device's `struct Library` header, name and id string at
+/// [`SCSI_DEVICE_BASE`], and links the node onto `ExecBase.DeviceList`. The list header must already be set up.
 pub(crate) fn install_scsi_device(mem: &mut dyn AddressSpace, device_list: u32) {
     let base = SCSI_DEVICE_BASE;
     crate::dispatch::write_library_node(mem, base);
@@ -550,10 +645,6 @@ pub(crate) fn install_scsi_device(mem: &mut dyn AddressSpace, device_list: u32) 
     }
     mem.write_u32(base + crate::execlist::LN_NAME, name);
     mem.write_u32(base + 24, id); // lib_IdString
-    let list = base + NSD_LIST_OFFSET;
-    for (i, &command) in COMMANDS.iter().chain(&[0]).enumerate() {
-        mem.write_u16(list + 2 * i as u32, command);
-    }
     crate::execlist::add_tail_impl(mem, device_list, base);
 }
 
@@ -691,7 +782,7 @@ pub(crate) fn execute<M: AddressSpace>(
 ) -> Exec {
     unit.sync_shared(mem, tasks);
     let command = mem.read_u16(ioreq + IO_COMMAND_OFFSET);
-    let outcome = match decode(command) {
+    let outcome = match decode(command).filter(|_| unit.commands.has(command)) {
         Some(decoded) => run(unit, mem, tasks, ioreq, decoded),
         None => Exec::Done(IOERR_NOCMD),
     };
@@ -909,7 +1000,7 @@ fn run<M: AddressSpace>(
         Op::ChangeState => Exec::Done(finish(mem, ioreq, u32::from(!unit.media_present()))),
         Op::ProtStatus => Exec::Done(finish(mem, ioreq, u32::from(unit.read_only()))),
         Op::GetGeometry => Exec::Done(get_geometry(unit, mem, ioreq)),
-        Op::DeviceQuery => Exec::Done(device_query(mem, ioreq)),
+        Op::DeviceQuery => Exec::Done(device_query(unit, mem, ioreq)),
         Op::ScsiCmd => Exec::Done(scsi_cmd(unit, mem, tasks, ioreq)),
     }
 }
@@ -1049,17 +1140,22 @@ fn get_geometry<M: AddressSpace>(unit: &ScsiUnit, mem: &mut M, ioreq: u32) -> i8
 
 /// `NSCMD_DEVICEQUERY`: a 16-byte `struct NSDeviceQueryResult`
 /// (`devices/newstyle.h`) naming this a trackdisk-type device and its
-/// command list.
-fn device_query<M: AddressSpace>(mem: &mut M, ioreq: u32) -> i8 {
+/// command list, which is after its `struct Unit` ([`UNIT_ALLOC_SIZE`]).
+fn device_query<M: AddressSpace>(unit: &ScsiUnit, mem: &mut M, ioreq: u32) -> i8 {
     let data = mem.read_u32(ioreq + IO_DATA);
     if mem.read_u32(ioreq + IO_LENGTH) < 16 || data == 0 {
         return IOERR_BADLENGTH;
+    }
+    let list = unit.unit_struct + UNIT_STRUCT_SIZE;
+    let has = |command: &&u16| unit.commands.has(**command);
+    for (i, &command) in COMMANDS.iter().filter(has).chain(&[0]).enumerate() {
+        mem.write_u16(list + 2 * i as u32, command);
     }
     mem.write_u32(data, 0); // DevQueryFormat
     mem.write_u32(data + 4, 16); // SizeAvailable
     mem.write_u16(data + 8, 5); // DeviceType: NSDEVTYPE_TRACKDISK
     mem.write_u16(data + 10, 0); // DeviceSubType
-    mem.write_u32(data + 12, SCSI_DEVICE_BASE + NSD_LIST_OFFSET);
+    mem.write_u32(data + 12, list);
     finish(mem, ioreq, 16)
 }
 
@@ -1701,6 +1797,41 @@ mod tests {
             issue(&mut u, &mut m, TD_GETGEOMETRY, 31, BUF, 0, 0).0,
             IOERR_BADLENGTH
         );
+    }
+
+    /// Also the unit of a nested runtime, which is made from the parent's.
+    #[test]
+    fn a_unit_with_fewer_commands_lists_and_answers_only_those() {
+        let mut device = ScsiDevice::new();
+        let dev = MemBlockDevice::new(8, false);
+        device.add_unit(0, Box::new(dev), 0x50, "test".to_string(), false);
+        for groups in [
+            "basic", "td64", "nsd", "nsd+etd", "scsi+etd", "ks3.2", "all",
+        ] {
+            let set = CommandSet::parse(groups).unwrap();
+            device.set_commands(0, set);
+            let mut nested = ScsiDevice::new();
+            nested.attach(device.shared_disks().remove(0), 0x50);
+            let mut u = nested.units.remove(&0).unwrap();
+            let mut m = memory();
+            m.write_u32(REQ + IOTD_COUNT, 1);
+            let (error, _) = issue(&mut u, &mut m, NSCMD_DEVICEQUERY, 16, BUF, 0, 0);
+            assert_eq!(error, if set.nsd { 0 } else { IOERR_NOCMD }, "{groups}");
+            let mut listed = Vec::new();
+            if set.nsd {
+                let list = m.read_u32(BUF + 12);
+                let at = (0..).map(|i| m.read_u16(list + 2 * i));
+                listed.extend(at.take_while(|&command| command != 0));
+            }
+            for &command in COMMANDS {
+                issue(&mut u, &mut m, command, 0, 0, 0, 0);
+                let answered = m.read_u8(REQ + IO_ERROR_OFFSET) as i8 != IOERR_NOCMD;
+                assert_eq!(answered, set.has(command), "{groups} {command:#x}");
+                if set.nsd {
+                    assert_eq!(listed.contains(&command), answered, "{groups} {command:#x}");
+                }
+            }
+        }
     }
 
     #[test]

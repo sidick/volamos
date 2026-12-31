@@ -5885,9 +5885,9 @@ impl<C: Cpu + 'static> Runtime<C> {
         for disk in disks {
             let unit_struct = self
                 .heap
-                .alloc(&mut self.mem, crate::scsidev::UNIT_STRUCT_SIZE)
+                .alloc(&mut self.mem, crate::scsidev::UNIT_ALLOC_SIZE)
                 .map_err(|_| "the guest heap is full".to_string())?;
-            for i in 0..crate::scsidev::UNIT_STRUCT_SIZE {
+            for i in 0..crate::scsidev::UNIT_ALLOC_SIZE {
                 self.mem.write_u8(unit_struct + i, 0);
             }
             self.mem.write_u8(unit_struct + crate::execlist::LN_TYPE, 4); // NT_MSGPORT
@@ -5960,9 +5960,9 @@ impl<C: Cpu + 'static> Runtime<C> {
         .unwrap_or_else(|| crate::diskimage::Geometry::for_sectors(total));
         let unit_struct = self
             .heap
-            .alloc(&mut self.mem, crate::scsidev::UNIT_STRUCT_SIZE)
+            .alloc(&mut self.mem, crate::scsidev::UNIT_ALLOC_SIZE)
             .map_err(|_| "the guest heap is full".to_string())?;
-        for i in 0..crate::scsidev::UNIT_STRUCT_SIZE {
+        for i in 0..crate::scsidev::UNIT_ALLOC_SIZE {
             self.mem.write_u8(unit_struct + i, 0);
         }
         self.mem.write_u8(unit_struct + crate::execlist::LN_TYPE, 4); // NT_MSGPORT
@@ -5974,6 +5974,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             spec.removable,
             geometry,
         );
+        self.disks.set_commands(unit, spec.commands);
         if spec.mount_all {
             let dev = self
                 .disks

@@ -866,7 +866,10 @@ struct Cli {
                       OpenDevice(\"scsi.device\", UNIT, ...) and reads and writes by sector. \
                       The image is read-only unless you add ,rw, and its file is locked \
                       while volamos runs. Units are numbered from 0 in the order given; \
-                      ,unit=N picks one (0..=99). Repeatable. Also the DISK= config key."
+                      ,unit=N picks one (0..=99). ,commands=GROUPS limits the commands the unit \
+                      has, to test against a more limited driver: ks3.1, ks3.2, or basic, \
+                      geometry, td64, nsd, scsi and etd joined by +. Repeatable. Also the \
+                      DISK= config key."
     )]
     disk: Vec<volamos_core::diskimage::DiskImageSpec>,
 

@@ -1775,6 +1775,21 @@ the test.
 vasmm68k_mot -Fhunkexe -nosym -o fixtures/scsitest fixtures/scsitest.s
 ```
 
+## issue #775 fixture: `diskcommands`
+
+Source: `diskcommands.c`. Sends one request of each command to a disk device
+and prints which it takes: `diskcommands scsi.device 0`. It writes back what it
+read from the first block, so use an image that can be spared.
+`crates/volamos/tests/diskcommands-3.1.txt` and `diskcommands-3.2.txt` are what
+it printed on real Kickstart 3.1 and 3.2 (A1200, IDE disk) under Copperline.
+Kickstart 3.0 takes the same commands as 3.1 but answers the others with -1, not
+`IOERR_NOCMD` (-3).
+
+```sh
+/opt/m68k-amigaos-gcc-16.2/bin/m68k-amigaos-gcc -O1 -m68000 -mcrt=nix20 -s -Wall \
+    -o fixtures/diskcommands fixtures/diskcommands.c
+```
+
 ## issue #461 fixtures: `removabletest`, `tdeject`
 
 Sources: `removabletest.s` and `tdeject.s` (vasm only, no `gen_*.py`).
