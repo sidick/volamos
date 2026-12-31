@@ -1,47 +1,59 @@
-//! `dos.library` `AssignLock`: create, update or cancel an assign.
+//! `dos.library`'s assign calls: `AssignLock`, `AssignPath`, `AssignLate`,
+//! `AssignAdd` and `RemAssignList`.
 //!
-//! Found missing while running the real Workbench 3.1.4 `C:/Assign`
-//! binary against `Assign NAME: TARGET:` (its primary purpose -- the
-//! no-argument "list current assigns" form already worked with no
-//! gaps, since it's built entirely out of `LockDosList`/`NextDosEntry`/
-//! `UnLockDosList`, already implemented for `Info`).
+//! # Where an assign is
 //!
-//! # Scope: `AssignLock` only
+//! One with a directory on a volume that a handler serves is a real entry on the
+//! device list ([`crate::dosdevlist`]), with what NDK 3.2 `dos/dosextens.h` has:
 //!
-//! The RKRM documents five related functions (`AssignLock`,
-//! `AssignPath`, `AssignLate`, `AssignAdd`, `RemAssignList`) for
-//! creating/updating/extending assigns. Only `AssignLock` -- create,
-//! replace, or cancel a regular assign from a lock -- is implemented
-//! here, since it's the only one the real `Assign` binary's simple
-//! `NAME: TARGET` form calls. The others (non-binding/late-binding
-//! assigns, multi-assign extension) are real gaps, not stubbed; a
-//! future corpus binary that needs `Assign ADD`/`Assign NAME: PATH
-//! NONBINDING` (etc.) will hit an honest "unhandled library call"
-//! trap rather than a silent no-op.
+//! - a `DLT_DIRECTORY` with the lock of the first directory in `dol_Lock`, its
+//!   handler's port in `dol_Task` and those after it in `dol_List`;
+//! - a `DLT_NONBINDING` (`AssignPath`) or `DLT_LATE` (`AssignLate`) with the
+//!   path in `dol_AssignName`. The first use of a `DLT_LATE` turns it into a
+//!   `DLT_DIRECTORY`.
 //!
-//! # Implementation: a plain `Vfs` assign, not a `DosList` entry
+//! [`crate::dossteps::find_dir`] looks names up there, a packet to each
+//! directory in turn. A lock in one may also be on one of the runtime's own
+//! volumes.
 //!
-//! Real `AssignLock` builds and links a genuine `DosList` entry.
-//! This runtime instead reuses its existing [`crate::vfs::Vfs`] assign
-//! model directly ([`crate::vfs::Vfs::set_assign`]/`remove_assign`,
-//! keyed on the *Amiga path string* the target lock resolved to, per
-//! [`crate::doslock::LockEntry::amiga_path`]) -- the same
-//! representation `-a`/`--assign` on the CLI already produces. This
-//! means an assign made with `AssignLock` immediately works for every
-//! other path-resolving call (`Lock`, `Open`, ...) within the same
-//! process, which is the only thing that matters for a corpus binary;
-//! it does *not* show up in a subsequent `LockDosList(LDF_ASSIGNS)`
-//! walk, since `crate::dosdevlist` doesn't materialize assign-type
-//! `DosList` entries at all (see that module's "What is on it"
-//! docs) -- a real gap if a future binary needs to *enumerate*
-//! assigns it created, not just use them.
+//! An assign with only directories on the runtime's own volumes is one of
+//! [`crate::vfs::Vfs`]'s, as `-a` makes them, by the path of the directory: so
+//! everything that finds a file without asking a handler finds it there. The
+//! lock is freed. What the list has of it is a copy for a program to look at
+//! ([`crate::dosdevlist`]). One of `AssignPath` or `AssignLate` is there as the
+//! path it is given, looked up at each use, or for the second only until that
+//! finds a directory. The first handler's directory that is
+//! added makes such an assign a real entry ([`onto_the_list`]), and those to a
+//! path that goes through it as well.
+//!
+//! A command that `System()` runs in a runtime of its own is given the assigns
+//! of the second kind, and what it makes of them is its caller's afterwards
+//! ([`crate::vfs::Assigns`]).
+//!
+//! # What the calls do
+//!
+//! Measured on Kickstart 3.1 and 3.2 with `fixtures/dircalls assigns`:
+//!
+//! - `AssignAdd` puts the directory last. It fails, with `IoErr()` left alone,
+//!   if there is no such assign, or if the name is a device's or a volume's or
+//!   an assign's to a path.
+//! - `RemAssignList` compares the lock with each directory's as `SameLock()`
+//!   does, removes the first that is the same and frees its lock; the assign goes
+//!   with its last directory. `IoErr()` is 0 then, also if there was none.
+//! - `AssignPath` and `AssignLate` don't look at the path.
+//! - A name longer than 30 characters is error 210, one that a device or volume
+//!   has 203.
 
 use crate::cpu::{Cpu, DataRegister};
 use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
+use crate::dosdevlist::{self, AssignTo};
 use crate::dosfile::{
     ERROR_INVALID_COMPONENT_NAME, ERROR_INVALID_LOCK, ERROR_OBJECT_EXISTS, ERROR_OBJECT_NOT_FOUND,
 };
-use crate::guestmem::{addr_from_bptr, read_c_string};
+use crate::dosfilepkt::{ACTION_SAME_LOCK, free_lock, lock_port, lock_volume};
+use crate::doslock::{LOCK_SAME, SHARED_LOCK};
+use crate::dossteps::{Done, Flow, Stop, call, once, packet, step};
+use crate::guestmem::{addr_from_bptr, guest_name, read_c_string};
 use crate::lvos::dos::DOS_LVOS;
 
 const DOSTRUE: u32 = 0xFFFF_FFFF;
@@ -52,85 +64,345 @@ const DOSFALSE: u32 = 0;
 /// `ERROR_INVALID_COMPONENT_NAME` condition).
 pub(crate) const MAX_ASSIGN_NAME_LEN: usize = 30;
 
-/// `AssignLock` (`D1` = name `CString*`, `D2` = lock `BPTR`). `D0` =
-/// `DOSTRUE`/`DOSFALSE` (+ `IoErr()` set on failure). See the module
-/// docs for exactly what this does and doesn't model.
-fn assign_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    if crate::dosfilepkt::assign_lock(ctx)? {
-        return Ok(());
+/// The entry of an assign on the device list.
+fn listed<C: Cpu>(ctx: &HandlerContext<'_, C>, name: &str) -> Option<u32> {
+    dosdevlist::entry_for_path(ctx.mem, ctx.dos, name)
+        .filter(|&entry| dosdevlist::is_any_assign(ctx.mem, entry))
+}
+
+/// Makes `name` what `to` says, or with `None` nothing, in place of what assign
+/// it was: the locks of that one, which are to be freed.
+fn replace<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    name: &str,
+    to: Option<AssignTo<'_>>,
+) -> Result<Vec<u32>, i32> {
+    if name.chars().count() > MAX_ASSIGN_NAME_LEN {
+        return Err(ERROR_INVALID_COMPONENT_NAME);
     }
-    let name_ptr = ctx.cpu.data_register(DataRegister(1));
-    let lock_bptr = ctx.cpu.data_register(DataRegister(2));
-    let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
-
-    let result = (|| -> Result<(), i32> {
-        if name.len() > MAX_ASSIGN_NAME_LEN {
-            return Err(ERROR_INVALID_COMPONENT_NAME);
-        }
-
-        if lock_bptr == 0 {
-            let vfs = ctx.dos.vfs.as_mut().ok_or(ERROR_OBJECT_NOT_FOUND)?;
-            vfs.remove_assign(&name);
-            return Ok(());
-        }
-
-        let addr = addr_from_bptr(lock_bptr);
-        let amiga_path = ctx
-            .dos
-            .locks
-            .get(&addr)
-            .map(|entry| entry.amiga_path.clone())
-            .ok_or(ERROR_INVALID_LOCK)?;
-
-        if crate::dosdevlist::has_entry_named(ctx.mem, ctx.dos, &name) {
-            return Err(ERROR_OBJECT_EXISTS);
-        }
-        let vfs = ctx.dos.vfs.as_mut().ok_or(ERROR_OBJECT_NOT_FOUND)?;
-        if vfs
-            .volumes()
-            .iter()
-            .any(|(vol_name, _)| vol_name.eq_ignore_ascii_case(&name))
-        {
-            return Err(ERROR_OBJECT_EXISTS);
-        }
-        vfs.set_assign(&name, vec![amiga_path]);
-
-        // "The lock ... is then absorbed into the assign and should no
-        // longer be used by the calling program" -- this runtime's
-        // assign model doesn't need to keep the FileLock struct alive
-        // (it stores the resolved Amiga path string instead), so
-        // release it now rather than leaking the heap block.
-        ctx.dos.unlock(ctx.heap, addr);
-        Ok(())
-    })();
-
-    match result {
-        Ok(()) => ctx.cpu.set_data_register(DataRegister(0), DOSTRUE),
-        Err(code) => {
-            ctx.dos.set_io_err(code);
-            ctx.cpu.set_data_register(DataRegister(0), DOSFALSE);
-        }
+    let old = listed(ctx, name);
+    let vfs = ctx.dos.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
+    if to.is_some()
+        && (old.is_none() && dosdevlist::has_entry_named(ctx.mem, ctx.dos, name)
+            || vfs.find_volume(name).is_some())
+    {
+        return Err(ERROR_OBJECT_EXISTS);
     }
+    // One of the runtime's own: the directory's name, and its lock.
+    let own = match &to {
+        Some(AssignTo::Lock(lock)) if lock_port(ctx.dos, ctx.mem, *lock).is_none() => {
+            let addr = addr_from_bptr(*lock);
+            if !ctx.dos.locks.contains_key(&addr) {
+                return Err(ERROR_INVALID_LOCK);
+            }
+            Some(ctx.dos.name_from_lock(addr)?)
+        }
+        _ => None,
+    };
+    // The new entry is made first: if there is no memory for it, the old assign
+    // stays.
+    let new = match to {
+        Some(AssignTo::Path { path, .. }) if is_own_path(ctx, path) => None,
+        Some(to) if own.is_none() => Some(dosdevlist::new_assign(
+            ctx.heap, ctx.mem, ctx.dos, name, to,
+        )?),
+        _ => None,
+    };
+    let mut locks = Vec::new();
+    if let Some(old) = old {
+        locks = dosdevlist::assigned_locks(ctx.mem, old);
+        dosdevlist::remove_assign(ctx.heap, ctx.mem, ctx.dos, old);
+    }
+    let vfs = ctx.dos.vfs.as_mut().expect("there was one above");
+    match (to, own) {
+        (None, _) => vfs.remove_assign(name),
+        (Some(AssignTo::Lock(lock)), Some(directory)) => {
+            vfs.set_assign(name, vec![directory]);
+            // "The lock ... is then absorbed into the assign and should no
+            // longer be used by the calling program".
+            ctx.dos.unlock(ctx.heap, addr_from_bptr(lock));
+        }
+        (Some(AssignTo::Path { path, late }), _) if new.is_none() => {
+            let path = guest_name(path);
+            let vfs = ctx.dos.vfs.as_mut().expect("there was one above");
+            vfs.set_path_assign(name, &path, late);
+        }
+        (Some(_), _) => {}
+    }
+    if let Some(new) = new {
+        dosdevlist::list_assign(ctx.heap, ctx.mem, ctx.dos, new);
+    }
+    Ok(locks)
+}
+
+/// Whether a path begins with a volume or assign of the runtime's own.
+fn is_own_path<C: Cpu>(ctx: &HandlerContext<'_, C>, path: &[u8]) -> bool {
+    let Some(colon) = path.iter().position(|&c| c == b':') else {
+        return false;
+    };
+    let name = guest_name(&path[..colon]);
+    dosdevlist::entry_for_path(ctx.mem, ctx.dos, &name).is_none() && ctx.dos.has_volume(&name)
+}
+
+/// The three calls that make an assign, whatever it was before.
+fn assign<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    to: Option<AssignTo<'_>>,
+) -> Result<(), DispatchError> {
+    let name = guest_name(&read_c_string(
+        ctx.mem,
+        ctx.cpu.data_register(DataRegister(1)),
+    ));
+    let handled = call(ctx, DOSFALSE, |ctx| {
+        // The new one is there before the locks of the old are freed: another
+        // task may use the name while this one waits.
+        let locks = step(ctx, |ctx| {
+            replace(ctx, &name, to).map(Done::Locks).map_err(Stop::Dos)
+        })?
+        .locks();
+        for lock in locks {
+            free_lock(ctx, what, lock)?;
+        }
+        once(ctx, |ctx| {
+            dosdevlist::assigns_changed(ctx.heap, ctx.mem, ctx.dos);
+            (0, 0)
+        })?;
+        Ok((DOSTRUE, None))
+    })?;
+    debug_assert!(handled);
     Ok(())
 }
 
-/// Registers `AssignLock` onto [`DOS_LIBRARY_BASE`], looked up by name
+/// `AssignLock` (`D1` = name `CString*`, `D2` = lock `BPTR`, 0 to cancel the
+/// assign). `D0` = `DOSTRUE`/`DOSFALSE` (+ `IoErr()` set on failure).
+fn assign_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let lock = ctx.cpu.data_register(DataRegister(2));
+    let to = (lock != 0).then_some(AssignTo::Lock(lock));
+    assign(ctx, "AssignLock", to)
+}
+
+/// `AssignPath` and `AssignLate` (`D1` = name `CString*`, `D2` = path
+/// `CString*`). `D0` as for `AssignLock`.
+fn assign_path<C: Cpu>(ctx: &mut HandlerContext<'_, C>, late: bool) -> Result<(), DispatchError> {
+    let path = read_c_string(ctx.mem, ctx.cpu.data_register(DataRegister(2)));
+    let what = if late { "AssignLate" } else { "AssignPath" };
+    assign(ctx, what, Some(AssignTo::Path { path: &path, late }))
+}
+
+fn assign_path_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    assign_path(ctx, false)
+}
+
+fn assign_late_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    assign_path(ctx, true)
+}
+
+/// Moves an assign of the runtime's own to the device list, with a handler's
+/// directory, of `lock`, after those it has; whether it could. One of those that
+/// isn't there is left out.
+fn onto_the_list<C: Cpu>(ctx: &mut HandlerContext<'_, C>, name: &str, lock: u32) -> bool {
+    let vfs = ctx.dos.vfs.as_ref();
+    let targets = vfs.and_then(|vfs| vfs.assign_target_list(name));
+    let mut locks = Vec::new();
+    for target in targets.unwrap_or_default() {
+        locks.extend(ctx.dos.lock(ctx.heap, ctx.mem, &target, SHARED_LOCK));
+    }
+    let own = locks.len();
+    locks.push(lock);
+    let made = dosdevlist::add_assign_to(ctx.heap, ctx.mem, ctx.dos, name, &locks);
+    if made.is_none() {
+        for &lock in &locks[..own] {
+            ctx.dos.unlock(ctx.heap, addr_from_bptr(lock));
+        }
+    }
+    made.is_some()
+}
+
+/// Adds the directory of `lock` to the assign `name`; whether it could.
+fn add<C: Cpu>(ctx: &mut HandlerContext<'_, C>, name: &str, lock: u32) -> bool {
+    let own = if lock_port(ctx.dos, ctx.mem, lock).is_some() {
+        None
+    } else {
+        match ctx.dos.name_from_lock(addr_from_bptr(lock)) {
+            Ok(directory) if lock != 0 => Some(directory),
+            _ => return false,
+        }
+    };
+    let entry = match listed(ctx, name) {
+        Some(entry) if dosdevlist::is_assign(ctx.mem, entry) => entry,
+        Some(_) => return false,
+        None => {
+            // `PROGDIR:` is only an assign here.
+            let vfs = ctx.dos.vfs.as_mut();
+            let Some(vfs) = vfs.filter(|vfs| {
+                vfs.is_directory_assign(name) && !name.eq_ignore_ascii_case("PROGDIR")
+            }) else {
+                return false;
+            };
+            if let Some(directory) = own {
+                let mut targets = vfs.assign_target_list(name).unwrap_or_default();
+                targets.push(directory);
+                vfs.set_assign(name, targets);
+                ctx.dos.unlock(ctx.heap, addr_from_bptr(lock));
+                return true;
+            }
+            return onto_the_list(ctx, name, lock);
+        }
+    };
+    dosdevlist::add_assigned_lock(ctx.heap, ctx.mem, ctx.dos, entry, lock).is_some()
+}
+
+/// `AssignAdd` (`D1` = name `CString*`, `D2` = lock `BPTR`). `D0` =
+/// `DOSTRUE`/`DOSFALSE`; `IoErr()` is left alone.
+fn assign_add_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let name = read_c_string(ctx.mem, ctx.cpu.data_register(DataRegister(1)));
+    let lock = ctx.cpu.data_register(DataRegister(2));
+    let added = add(ctx, &guest_name(&name), lock);
+    dosdevlist::assigns_changed(ctx.heap, ctx.mem, ctx.dos);
+    ctx.cpu
+        .set_data_register(DataRegister(0), if added { DOSTRUE } else { DOSFALSE });
+    Ok(())
+}
+
+/// Whether two locks are on the same directory, as `SameLock()` has it.
+fn same<C: Cpu>(ctx: &mut HandlerContext<'_, C>, a: u32, b: u32) -> Flow<bool> {
+    // The port to ask, or 0 with the answer.
+    let (port, known) = once(ctx, |ctx| {
+        let ports = [a, b].map(|lock| lock_port(ctx.dos, ctx.mem, lock));
+        match ports {
+            [None, None] => {
+                let answer = ctx.dos.same_lock(addr_from_bptr(a), addr_from_bptr(b));
+                (0, (answer == LOCK_SAME).into())
+            }
+            _ if a == b => (0, 1),
+            [Some(port), Some(other)]
+                if port == other && lock_volume(ctx.mem, a) == lock_volume(ctx.mem, b) =>
+            {
+                (port, 0)
+            }
+            _ => (0, 0),
+        }
+    })?;
+    if port == 0 {
+        return Ok(known != 0);
+    }
+    let args = [a, b, 0, 0, 0, 0, 0];
+    let (same, _) = packet(ctx, "RemAssignList", port, ACTION_SAME_LOCK, args, &[])?;
+    Ok(same != 0)
+}
+
+/// Removes the directory of `lock` from an assign of the runtime's own; whether
+/// it had it.
+fn remove_own<C: Cpu>(ctx: &mut HandlerContext<'_, C>, name: &str, lock: u32) -> bool {
+    let vfs = ctx.dos.vfs.as_ref();
+    let mut targets = vfs
+        .and_then(|vfs| vfs.assign_target_list(name))
+        .unwrap_or_default();
+    let at = targets.iter().position(|target| {
+        let locked = ctx.dos.lock(ctx.heap, ctx.mem, target, SHARED_LOCK);
+        locked.is_ok_and(|own| {
+            let own = addr_from_bptr(own);
+            let same = ctx.dos.same_lock(own, addr_from_bptr(lock)) == LOCK_SAME;
+            ctx.dos.unlock(ctx.heap, own);
+            same
+        })
+    });
+    let (Some(at), Some(vfs)) = (at, ctx.dos.vfs.as_mut()) else {
+        return false;
+    };
+    targets.remove(at);
+    if targets.is_empty() {
+        vfs.remove_assign(name);
+    } else {
+        vfs.set_assign(name, targets);
+    }
+    true
+}
+
+/// `RemAssignList` (`D1` = name `CString*`, `D2` = lock `BPTR`, which stays the
+/// caller's). `D0` = `DOSTRUE`/`DOSFALSE`.
+fn rem_assign_list_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let name = read_c_string(ctx.mem, ctx.cpu.data_register(DataRegister(1)));
+    let name = guest_name(&name);
+    let lock = ctx.cpu.data_register(DataRegister(2));
+    call(ctx, DOSFALSE, |ctx| {
+        let (entry, own) = once(ctx, |ctx| {
+            let entry = listed(ctx, &name).unwrap_or(0);
+            let vfs = ctx.dos.vfs.as_ref();
+            // `PROGDIR:` is only an assign here.
+            let own = entry == 0
+                && !name.eq_ignore_ascii_case("PROGDIR")
+                && vfs.is_some_and(|vfs| vfs.is_directory_assign(&name));
+            (entry, own.into())
+        })?;
+        if own != 0 {
+            let (removed, _) = once(ctx, |ctx| {
+                let removed = remove_own(ctx, &name, lock);
+                dosdevlist::assigns_changed(ctx.heap, ctx.mem, ctx.dos);
+                (removed.into(), 0)
+            })?;
+            return Ok((if removed != 0 { DOSTRUE } else { DOSFALSE }, Some(0)));
+        }
+        let locks = step(ctx, |ctx| {
+            Ok(Done::Locks(match entry {
+                0 => Vec::new(),
+                entry => dosdevlist::assigned_locks(ctx.mem, entry),
+            }))
+        })?
+        .locks();
+        if locks.is_empty() {
+            return Ok((DOSFALSE, None));
+        }
+        for at in locks {
+            if !same(ctx, at, lock)? {
+                continue;
+            }
+            let (removed, _) = once(ctx, |ctx| {
+                // Another task may have changed it since.
+                let there = dosdevlist::is_listed(ctx.mem, ctx.dos, entry)
+                    && dosdevlist::assigned_locks(ctx.mem, entry).contains(&at);
+                if there {
+                    dosdevlist::remove_assigned_lock(ctx.heap, ctx.mem, ctx.dos, entry, at);
+                }
+                (there.into(), 0)
+            })?;
+            if removed != 0 {
+                free_lock(ctx, "RemAssignList", at)?;
+                return Ok((DOSTRUE, Some(0)));
+            }
+        }
+        Ok((DOSFALSE, Some(0)))
+    })?;
+    Ok(())
+}
+
+/// Registers this module's calls onto [`DOS_LIBRARY_BASE`], looked up by name
 /// through [`DOS_LVOS`]. Called from [`crate::dispatch::Runtime::new`]
 /// alongside the other `dos.library` registrations.
 pub fn register_dosassign_handlers<C: Cpu + 'static>(
     table: &mut LibraryTable<C>,
     mem: &mut C::Memory,
 ) {
-    table
-        .register_by_name(
-            mem,
-            DOS_LIBRARY_BASE,
-            DOS_LVOS,
-            "dos.library",
-            "AssignLock",
-            assign_lock_handler::<C>,
-        )
-        .unwrap_or_else(|e| panic!("AssignLock should be in DOS_LVOS: {e}"));
+    macro_rules! reg {
+        ($name:literal, $handler:expr) => {
+            table
+                .register_by_name(
+                    mem,
+                    DOS_LIBRARY_BASE,
+                    DOS_LVOS,
+                    "dos.library",
+                    $name,
+                    $handler,
+                )
+                .unwrap_or_else(|e| panic!("{} should be in DOS_LVOS: {e}", $name));
+        };
+    }
+    reg!("AssignLock", assign_lock_handler::<C>);
+    reg!("AssignPath", assign_path_handler::<C>);
+    reg!("AssignLate", assign_late_handler::<C>);
+    reg!("AssignAdd", assign_add_handler::<C>);
+    reg!("RemAssignList", rem_assign_list_handler::<C>);
 }
 
 #[cfg(test)]

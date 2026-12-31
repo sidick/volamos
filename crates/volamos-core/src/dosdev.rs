@@ -153,6 +153,17 @@ const MAX_DIR_ENTRIES: usize = 1 << 20;
 /// was joined to it, which makes a path relative to the host process's own
 /// directory. A NUL is in no host path, and every host filesystem call
 /// refuses a path with one in it, whatever is joined to it.
+fn in_directory(directory: &str, rest: &str) -> String {
+    if rest.is_empty() || directory.ends_with([':', '/']) {
+        format!("{directory}{rest}")
+    } else {
+        format!("{directory}/{rest}")
+    }
+}
+
+/// How many assigns may lead from one to the next.
+const MAX_ASSIGNS: usize = 8;
+
 fn device_lock_host_path() -> std::path::PathBuf {
     std::path::PathBuf::from("\0volamos-device-volume")
 }
@@ -481,6 +492,12 @@ impl DosState {
         })
     }
 
+    /// Whether `name` (no colon) is a volume or assign of the runtime's own.
+    pub(crate) fn has_volume(&self, name: &str) -> bool {
+        self.dev_volume_named(name).is_some()
+            || self.vfs.as_ref().is_some_and(|vfs| vfs.claims_name(name))
+    }
+
     /// Which device volume `name` is on, the service lock it is relative to
     /// (`0`, the root, for a `NAME:` name) and the part the service reads.
     fn dev_target(&self, name: &str) -> Option<(usize, u32, String)> {
@@ -509,43 +526,134 @@ impl DosState {
         Some((cwd.vol, cwd.handle, name.to_string()))
     }
 
-    /// `name:rest` where `name` is an assign (not a host volume) whose first
-    /// target leads, through any further assigns, onto a volume held in a
-    /// disk image: the same path spelled on that volume (`C:foo` with `C:`
-    /// assigned to `DH0:C` is `DH0:C/foo`). `None` otherwise, which is every
-    /// assign onto a host directory. Only an assign with a single target is
-    /// followed: a multi-assign is left to the host search, as before.
+    /// [`Self::dev_target`] for a call that makes a new object or doesn't
+    /// search: an assign with several directories leads to its first.
+    fn dev_first_target(&self, name: &str) -> Option<(usize, u32, String)> {
+        match name.split_once(':') {
+            Some((assign, rest))
+                if !assign.is_empty() && !assign.eq_ignore_ascii_case("PROGDIR") =>
+            {
+                self.dev_target(&self.dev_assigned(assign, rest, false, 0)?)
+            }
+            _ => self.dev_target(name),
+        }
+    }
+
+    /// `name:rest` where `name` is an assign (not a host volume) that leads,
+    /// through any further assigns, onto a volume held in a disk image: the same
+    /// path spelled on that volume (`C:foo` with `C:` assigned to `DH0:C` is
+    /// `DH0:C/foo`). `None` otherwise, which is every assign onto a host
+    /// directory.
+    ///
+    /// Of an assign with several directories it is the first that has the
+    /// object, on an image or the host, or the first one if none has.
     fn dev_through_assign(&self, name: &str, rest: &str) -> Option<String> {
-        const MAX_DEPTH: usize = 8;
-        if self.dev.volumes.is_empty() {
+        self.dev_assigned(name, rest, true, 0)
+    }
+
+    fn dev_assigned(&self, name: &str, rest: &str, search: bool, depth: usize) -> Option<String> {
+        if self.dev.volumes.is_empty() || depth > MAX_ASSIGNS {
             return None;
         }
-        let vfs = self.vfs.as_ref()?;
-        let (mut name, mut rest) = (name.to_string(), rest.to_string());
-        for _ in 0..MAX_DEPTH {
-            if vfs.find_volume(&name).is_some() {
-                return None;
-            }
-            // A multi-assign searches several directories in order, and one
-            // that has a directory on a disk image as well as host ones is
-            // left to the host search: only an assign with a single target
-            // is followed onto a volume.
-            if vfs.assign_target_count(&name)? != 1 {
-                return None;
-            }
-            let target = vfs.assign_target(&name)?;
-            let joined = if rest.is_empty() || target.ends_with([':', '/']) {
-                format!("{target}{rest}")
-            } else {
-                format!("{target}/{rest}")
-            };
-            let (next, next_rest) = joined.split_once(':')?;
-            if self.dev_volume_named(next).is_some() {
-                return Some(joined);
-            }
-            (name, rest) = (next.to_string(), next_rest.to_string());
+        if self.dev_volume_named(name).is_some() {
+            return Some(format!("{name}:{rest}"));
         }
-        None
+        let vfs = self.vfs.as_ref()?;
+        if vfs.find_volume(name).is_some() {
+            return None;
+        }
+        let targets = vfs.assign_target_list(name)?;
+        if vfs.path_assign_is_late(name) == Some(true)
+            && let Some((next, rest)) = targets.first().and_then(|target| target.split_once(':'))
+            && let Some(path) = self.dev_assigned(next, rest, search, depth + 1)
+            && self.dev_has(&path)
+            && let Some(directory) = self.dev_canonical_name(&path)
+        {
+            vfs.bind_assign(name, directory);
+        }
+        let several = targets.len() > 1;
+        let mut first = None;
+        for (i, target) in targets.iter().enumerate() {
+            let joined = in_directory(target, rest);
+            let on_image = joined
+                .split_once(':')
+                .and_then(|(next, rest)| self.dev_assigned(next, rest, search, depth + 1));
+            if i == 0 {
+                first.clone_from(&on_image);
+                if !several || !search {
+                    break;
+                }
+            }
+            match on_image {
+                Some(path) if self.dev_has(&path) => return Some(path),
+                None if vfs
+                    .resolve(&joined, crate::vfs::ResolveMode::MustExist)
+                    .is_ok() =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        first
+    }
+
+    /// The path to use for a new object `name`, if that is through an assign with
+    /// several directories: in the first that has the directory the object is to
+    /// be in, on an image or the host. `CreateDir`, `MakeLink` and `Open` with
+    /// `MODE_READWRITE`, which makes a file too, search that way
+    /// (measured on Kickstart 3.1 and 3.2, which go on while the error is 205),
+    /// where `MODE_NEWFILE` and `Rename` only use the first. `None` if none has it, or
+    /// for any other name.
+    pub(crate) fn where_the_parent_is(&self, name: &str) -> Option<String> {
+        self.parent_search(name, 0)
+    }
+
+    fn parent_search(&self, name: &str, depth: usize) -> Option<String> {
+        let (assign, rest) = name.split_once(':')?;
+        let (parent, _) = rest.trim_end_matches('/').rsplit_once('/')?;
+        let vfs = self.vfs.as_ref()?;
+        if depth > MAX_ASSIGNS
+            || self.dev_volume_named(assign).is_some()
+            || vfs.find_volume(assign).is_some()
+        {
+            return None;
+        }
+        let targets = vfs.assign_target_list(assign)?;
+        let several = targets.len() > 1;
+        targets.iter().find_map(|target| {
+            let path = in_directory(target, rest);
+            let further = self.parent_search(&path, depth + 1);
+            if further.is_some() || !several {
+                return further;
+            }
+            let parent = in_directory(target, parent);
+            let there = match self.dev_target(&parent) {
+                Some(_) => self.dev_has(&parent),
+                None => vfs
+                    .resolve(&parent, crate::vfs::ResolveMode::MustExist)
+                    .is_ok(),
+            };
+            there.then_some(path)
+        })
+    }
+
+    /// Whether there is an object at `path`, which is on a device volume.
+    fn dev_has(&self, path: &str) -> bool {
+        let Some((vol, base, rest)) = self.dev_target(path) else {
+            return false;
+        };
+        let mut s = Scratch::new(0);
+        let Ok(bptr) = s.put_name(&latin1_bytes(&rest)) else {
+            return false;
+        };
+        let args = [base, bptr, SHARED_LOCK as u32, 0, 0, 0, 0];
+        let (lock, error) = self.dev_call(vol, action::LOCATE_OBJECT, args, &mut s);
+        if error != 0 {
+            return error as i32 != crate::dosfile::ERROR_OBJECT_NOT_FOUND;
+        }
+        self.dev_call(vol, action::FREE_LOCK, [lock, 0, 0, 0, 0, 0, 0], &mut s);
+        true
     }
 
     /// `name` spelled as a path on the device volume it is on (`DH0:sub/x`),
@@ -928,7 +1036,11 @@ impl DosState {
         name: &str,
         access_mode: i32,
     ) -> Option<Result<HostHandle, i32>> {
-        let (vol, base, rest) = self.dev_target(name)?;
+        let (vol, base, rest) = if access_mode == MODE_OLDFILE {
+            self.dev_target(name)?
+        } else {
+            self.dev_first_target(name)?
+        };
         let which = match access_mode {
             MODE_OLDFILE => action::FINDINPUT,
             MODE_NEWFILE => action::FINDOUTPUT,
@@ -1099,7 +1211,7 @@ impl DosState {
         mem: &mut dyn AddressSpace,
         name: &str,
     ) -> Option<Result<u32, i32>> {
-        let (vol, base, rest) = self.dev_target(name)?;
+        let (vol, base, rest) = self.dev_first_target(name)?;
         let mut s = Scratch::new(0);
         let bptr = match s.put_name(&latin1_bytes(&rest)) {
             Ok(b) => b,
@@ -1131,14 +1243,15 @@ impl DosState {
     /// rename from one volume to another is `ERROR_RENAME_ACROSS_DEVICES`.
     pub(crate) fn dev_rename(&self, old: &str, new: &str) -> Option<Result<(), i32>> {
         use crate::dosfile::ERROR_RENAME_ACROSS_DEVICES;
-        let (vol, base, rest, base2, rest2) = match (self.dev_target(old), self.dev_target(new)) {
-            (None, None) => return None,
-            (Some((vol, base, rest)), Some((vol2, base2, rest2))) if vol == vol2 => {
-                (vol, base, rest, base2, rest2)
-            }
-            // Two device volumes, or one end on one and the other not.
-            _ => return Some(Err(ERROR_RENAME_ACROSS_DEVICES)),
-        };
+        let (vol, base, rest, base2, rest2) =
+            match (self.dev_first_target(old), self.dev_first_target(new)) {
+                (None, None) => return None,
+                (Some((vol, base, rest)), Some((vol2, base2, rest2))) if vol == vol2 => {
+                    (vol, base, rest, base2, rest2)
+                }
+                // Two device volumes, or one end on one and the other not.
+                _ => return Some(Err(ERROR_RENAME_ACROSS_DEVICES)),
+            };
         let mut s = Scratch::new(0);
         let names = s
             .put_name(&latin1_bytes(&rest))
@@ -1164,7 +1277,7 @@ impl DosState {
     ) -> Option<Result<(), i32>> {
         const ERROR_OBJECT_WRONG_TYPE: i32 = 212;
         let dest = self.dev.locks.get(&dest_lock_addr).copied();
-        let (vol, base, rest) = match (self.dev_target(name), dest) {
+        let (vol, base, rest) = match (self.dev_first_target(name), dest) {
             (None, None) => return None,
             (Some((vol, base, rest)), Some(d)) if d.vol == vol => (vol, base, rest),
             _ => return Some(Err(ERROR_OBJECT_WRONG_TYPE)),
@@ -1184,7 +1297,7 @@ impl DosState {
     /// `MakeLink(name, path, TRUE)`: a soft link holding `target` as it is
     /// written; `None` if `name` is not on a device volume.
     pub(crate) fn dev_make_link_soft(&self, name: &str, target: &str) -> Option<Result<(), i32>> {
-        let (vol, base, rest) = self.dev_target(name)?;
+        let (vol, base, rest) = self.dev_first_target(name)?;
         let target = latin1_bytes(target);
         let mut s = Scratch::new(target.len() + 1);
         s.0[DATA_AT as usize..DATA_AT as usize + target.len()].copy_from_slice(&target);
@@ -2362,11 +2475,26 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(dos.read(fh, 64).unwrap(), b"nested content");
-        // A multi-assign keeps searching the host directories, as before,
-        // even when its first target is on the image.
+        // A multi-assign is searched in order, on the image and the host, and
+        // leads to its first directory for what isn't there.
+        let on_host = format!("volamos-only-host-{}.txt", std::process::id());
+        let host_file = std::env::temp_dir().join(&on_host);
+        std::fs::write(&host_file, "host").unwrap();
         let vfs = dos.vfs.as_mut().unwrap();
         vfs.set_assign("MULTI", vec!["DH0:sub".to_string(), "SYS:".to_string()]);
-        assert!(dos.dev_canonical_name("MULTI:nested.txt").is_none());
+        assert_eq!(
+            dos.dev_canonical_name("MULTI:nested.txt").as_deref(),
+            Some("DH0:sub/nested.txt")
+        );
+        assert!(
+            dos.dev_canonical_name(&format!("MULTI:{on_host}"))
+                .is_none()
+        );
+        std::fs::remove_file(host_file).unwrap();
+        assert_eq!(
+            dos.dev_canonical_name("MULTI:none").as_deref(),
+            Some("DH0:sub/none")
+        );
         assert!(dos.dev_canonical_name("HOSTCOPY:x").is_none());
         assert!(dos.dev_canonical_name("NOSUCH:x").is_none());
     }

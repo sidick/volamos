@@ -45,7 +45,10 @@ use crate::dosanchor::{
 use crate::dosfile::ERROR_OBJECT_NOT_FOUND;
 use crate::dosfilepkt::{ACTION_LOCATE_OBJECT, examine_into, file_system, free_lock, lock_port};
 use crate::doslock::{ERROR_NO_MORE_ENTRIES, FIB_FILENAME_MAX_CHARS, FIB_SIZE, SHARED_LOCK};
-use crate::dossteps::{Done, Flow, Stop, Target, alloc, call, find, following, free, packet, step};
+use crate::dossteps::{
+    Done, Flow, Search, Stop, Target, alloc, call, caught, find, following, free, once, packet,
+    release, step,
+};
 use crate::guestmem::{addr_from_bptr, guest_name, read_c_string, write_c_string};
 use crate::memory::AddressSpace;
 
@@ -109,7 +112,10 @@ fn with_separator(mut text: Vec<u8>) -> Vec<u8> {
 }
 
 /// Locks `name` in the directory of `dir`, or as it is in the current directory
-/// for `None`.
+/// for `None`. All directories of an assign are searched for that, as `Lock()` does:
+/// it is the literal prefix, and only a name that is directly after the colon is
+/// looked for in the first alone, as the prefix is the assign itself then
+/// (measured).
 fn lock_in<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     what: &str,
@@ -132,17 +138,29 @@ fn lock_in<C: Cpu>(
                 })
                 .map(|done| done.pair().0);
             }
-            Some(Target { port, lock: dir })
+            Some(Target::at(port, dir))
         }
     };
-    let locked = following(ctx, what, name, target, |ctx, target, path| {
-        let args = [target.lock, 0, SHARED_LOCK as u32, 0, 0, 0, 0];
-        let names = [(1, path)];
-        packet(ctx, what, target.port, ACTION_LOCATE_OBJECT, args, &names)
-    });
+    let locked = following(
+        ctx,
+        what,
+        name,
+        target,
+        Search::Object,
+        |ctx, target, path| {
+            let args = [target.lock, 0, SHARED_LOCK as u32, 0, 0, 0, 0];
+            let names = [(1, path)];
+            packet(ctx, what, target.port, ACTION_LOCATE_OBJECT, args, &names)
+        },
+    );
     match locked {
-        Ok((0, error)) => Err(Stop::Dos(error as i32)),
-        Ok((lock, _)) => Ok(lock),
+        Ok(((lock, error), target)) => {
+            release(ctx, what, target)?;
+            match lock {
+                0 => Err(Stop::Dos(error as i32)),
+                lock => Ok(lock),
+            }
+        }
         Err(Stop::Elsewhere(path)) => lock_here(ctx, path),
         Err(stop) => Err(stop),
     }
@@ -526,9 +544,9 @@ pub(crate) fn match_first<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<boo
         let begun = begin(ctx, ap, &pattern);
         // The old one is gone, whatever became of the new.
         match begun {
-            Err(Stop::Host) => {
+            Err(stop @ (Stop::Host | Stop::Elsewhere(_))) => {
                 ctx.dos.handlers.scans.remove(&ap);
-                Err(Stop::Host)
+                Err(stop)
             }
             Err(Stop::Dos(code)) => {
                 ctx.dos.handlers.scans.remove(&ap);
@@ -542,24 +560,45 @@ pub(crate) fn match_first<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<boo
     })
 }
 
+/// Whether any directory of the assign that `path` begins with is a handler's.
+fn leads_to_a_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>, path: &[u8]) -> Flow<bool> {
+    let (leads, _) = once(ctx, |ctx| {
+        let colon = path.iter().position(|&c| c == b':').unwrap_or(0);
+        let name = guest_name(&path[..colon]);
+        let locks = crate::dosdevlist::entry_for_path(ctx.mem, ctx.dos, &name)
+            .map(|entry| crate::dosdevlist::assigned_locks(ctx.mem, entry));
+        let mut locks = locks.unwrap_or_default().into_iter();
+        let leads = locks.any(|lock| lock_port(ctx.dos, ctx.mem, lock).is_some());
+        (leads.into(), 0)
+    })?;
+    Ok(leads != 0)
+}
+
 fn begin<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     ap: u32,
     pattern: &[u8],
 ) -> Flow<(u32, Option<i32>)> {
     let what = WHAT[0];
-    find(ctx, what, pattern)?;
+    // Whose it is, too.
+    let is_file_system = if pattern.contains(&b':') {
+        match caught(file_system(ctx, what, pattern)) {
+            // Only the first directory of the assign is known to be the runtime's
+            // own. What the pattern begins with may be in one after it.
+            Err(Stop::Host) if leads_to_a_handler(ctx, pattern)? => Ok((1, 0)),
+            answer => answer?,
+        }
+    } else {
+        find(ctx, what, pattern, Search::First)?;
+        Ok((1, 0))
+    };
     // One of the runtime's own volumes that the same `AnchorPath` was used for.
     step(ctx, |ctx| {
         crate::dosanchor::match_end(ctx.heap, ctx.mem, ctx.dos, ap);
         Ok(Done::Pair(0, 0))
     })?;
     let flags = flags(ctx, ap)? & !(APF_ITSWILD | APF_NOMEMERR | APF_DIR_CHANGED);
-    let (yes, error) = if pattern.contains(&b':') {
-        file_system(ctx, what, pattern)?
-    } else {
-        (1, 0)
-    };
+    let (yes, error) = is_file_system.map_err(Stop::Dos)?;
     if yes == 0 && error != 0 {
         return Err(Stop::Dos(error as i32));
     }

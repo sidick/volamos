@@ -894,6 +894,9 @@ pub struct SystemRequest {
     /// paths, for the command's own CLI to start with, as a shell's command
     /// inherits its path.
     pub command_dirs: Vec<String>,
+    /// The calling process's assigns, which the runner gives the command and
+    /// puts back as they are when it has ended.
+    pub assigns: crate::vfs::SharedAssigns,
 }
 
 /// The host-side `System()`/`Execute()` runner callback's type -- what
@@ -1692,8 +1695,19 @@ impl DosState {
             },
             device_cwd,
             command_dirs: self.command_dirs.clone(),
+            assigns: self
+                .vfs
+                .as_ref()
+                .map(|vfs| std::cell::RefCell::new(vfs.assigns()).into())
+                .unwrap_or_default(),
         };
-        Ok(runner(&request))
+        let code = runner(&request);
+        if let Some(vfs) = self.vfs.as_mut() {
+            let mut assigns = request.assigns.take();
+            self.command_paths = std::mem::take(&mut assigns.listed);
+            vfs.adopt_assigns(assigns);
+        }
+        Ok(code)
     }
 
     /// `System()`/`SystemTagList()`: returns the invoked command's exit
@@ -2217,6 +2231,7 @@ fn system_tag_list_handler<C: Cpu + 'static>(
                 HashMap::new()
             };
             let code = ctx.dos.system(&command_line, copy_vars, &names);
+            crate::dosdevlist::after_command(ctx.heap, ctx.mem, ctx.dos);
             ctx.disks.notice_changes(ctx.mem, ctx.tasks);
             code
         }
@@ -2649,6 +2664,7 @@ fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
     }
     let names = ctx.dos.local_var_names(ctx.mem);
     let ok = ctx.dos.execute(&command_line, &names);
+    crate::dosdevlist::after_command(ctx.heap, ctx.mem, ctx.dos);
     // A command that ejected a disk causes this runtime's change
     // interrupts as the call returns, not at its next request on the unit.
     ctx.disks.notice_changes(ctx.mem, ctx.tasks);

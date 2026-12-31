@@ -636,6 +636,38 @@ pub struct Resolved {
     pub amiga_path: String,
 }
 
+/// The assigns of a [`Vfs`] but for `PROGDIR:`, which is each program's own: on
+/// an Amiga there is one set for all, so a command that `System()` runs in a
+/// runtime of its own is given its caller's, and what it makes of them is its
+/// caller's again when it ends.
+#[derive(Debug, Clone, Default)]
+pub struct Assigns {
+    assigns: Vec<(String, Vec<String>)>,
+    path_assigns: Vec<PathAssign>,
+    /// Those to a path that are on the device list of the command that gives
+    /// them back ([`crate::dosdevlist`]).
+    pub(crate) listed: Vec<ListedPath>,
+}
+
+/// The name and the path of an assign, and whether it is late.
+pub(crate) type ListedPath = (String, Vec<u8>, bool);
+
+/// An assign that is to a path.
+#[derive(Debug, Clone)]
+struct PathAssign {
+    name: String,
+    /// Whether the first use makes it an assign to the directory
+    /// (`AssignLate()`).
+    late: bool,
+    /// The directory it was found to lead to at the first use, if it is late.
+    bound: std::cell::OnceCell<String>,
+}
+
+/// [`Assigns`] on their way to a command and back.
+pub type SharedAssigns = std::rc::Rc<std::cell::RefCell<Assigns>>;
+
+const PROGDIR: &str = "PROGDIR";
+
 /// The volume/assign manager. See the module docs for path semantics.
 #[derive(Debug, Clone)]
 pub struct Vfs {
@@ -661,6 +693,9 @@ pub struct Vfs {
     /// Whether the process's current directory is on one of them, so that
     /// a name with no volume part is not a host path either.
     cwd_on_device: bool,
+    /// The assigns that `AssignPath()` or `AssignLate()` made, which are to a
+    /// path and take no more directories.
+    path_assigns: Vec<PathAssign>,
 }
 
 impl Vfs {
@@ -680,6 +715,7 @@ impl Vfs {
             volume_roots,
             device_volumes: Vec::new(),
             cwd_on_device: false,
+            path_assigns: Vec::new(),
         };
         // Validate cwd resolves to *some* volume root (doesn't need to
         // exist on the host as a directory for us to accept it as
@@ -913,6 +949,8 @@ impl Vfs {
     /// their `lock`/`path` arguments down to Amiga path strings before
     /// calling this.
     pub fn set_assign(&mut self, name: &str, targets: Vec<String>) {
+        self.path_assigns
+            .retain(|path| !path.name.eq_ignore_ascii_case(name));
         match self
             .config
             .assigns
@@ -922,6 +960,84 @@ impl Vfs {
             Some((_, existing)) => *existing = targets,
             None => self.config.assigns.push((name.to_string(), targets)),
         }
+    }
+
+    /// The assigns there are now, for another runtime.
+    pub fn assigns(&self) -> Assigns {
+        let mut assigns = self.config.assigns.clone();
+        assigns.retain(|(name, _)| !name.eq_ignore_ascii_case(PROGDIR));
+        Assigns {
+            assigns,
+            path_assigns: self.path_assigns.clone(),
+            listed: Vec::new(),
+        }
+    }
+
+    /// Has the assigns of another runtime in place of its own.
+    pub fn adopt_assigns(&mut self, assigns: Assigns) {
+        self.config
+            .assigns
+            .retain(|(name, _)| name.eq_ignore_ascii_case(PROGDIR));
+        self.config.assigns.extend(assigns.assigns);
+        self.path_assigns = assigns.path_assigns;
+    }
+
+    /// Makes `name:` an assign to `path` itself, whatever that leads to when it
+    /// is used.
+    pub(crate) fn set_path_assign(&mut self, name: &str, path: &str, late: bool) {
+        self.set_assign(name, vec![path.to_string()]);
+        self.path_assigns.push(PathAssign {
+            name: name.to_string(),
+            late,
+            bound: std::cell::OnceCell::new(),
+        });
+    }
+
+    fn path_assign(&self, name: &str) -> Option<&PathAssign> {
+        self.path_assigns
+            .iter()
+            .find(|path| path.name.eq_ignore_ascii_case(name))
+    }
+
+    /// If `name:` is an assign to a path, whether it is one that the first use
+    /// binds; `None` for one to directories, as that use makes it.
+    pub(crate) fn path_assign_is_late(&self, name: &str) -> Option<bool> {
+        self.path_assign(name)
+            .filter(|path| path.bound.get().is_none())
+            .map(|path| path.late)
+    }
+
+    /// Makes a late assign one to `directory`, which its path led to.
+    pub(crate) fn bind_assign(&self, name: &str, directory: String) {
+        if let Some(path) = self.path_assign(name).filter(|path| path.late) {
+            let _ = path.bound.set(directory);
+        }
+    }
+
+    /// The assigns to a path that begins with the name `to`: their names and
+    /// paths, and whether they are late.
+    pub(crate) fn path_assigns_to(&self, to: &str) -> Vec<(String, String, bool)> {
+        self.path_assigns
+            .iter()
+            .filter(|path| path.bound.get().is_none())
+            .filter_map(|path| {
+                let target = self.assign_target(&path.name)?;
+                let (leading, _) = target.split_once(':')?;
+                let leads = leading.eq_ignore_ascii_case(to);
+                leads.then(|| (path.name.clone(), target, path.late))
+            })
+            .collect()
+    }
+
+    /// The names of the assigns there are.
+    pub(crate) fn assign_names(&self) -> impl Iterator<Item = &str> {
+        self.config.assigns.iter().map(|(name, _)| name.as_str())
+    }
+
+    /// Whether `name:` is an assign to one or more directories, and not to a
+    /// path.
+    pub(crate) fn is_directory_assign(&self, name: &str) -> bool {
+        self.lookup_assign(name).is_some() && self.path_assign_is_late(name).is_none()
     }
 
     /// How many targets the assign `name:` has: `Some(1)` for a regular
@@ -938,11 +1054,7 @@ impl Vfs {
     /// The first target of the assign `name:`, if there is one (the
     /// single target of a regular assign).
     pub(crate) fn assign_target(&self, name: &str) -> Option<String> {
-        self.config
-            .assigns
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .and_then(|(_, targets)| targets.first().cloned())
+        self.lookup_assign(name)?.into_iter().next()
     }
 
     /// Removes the assign `name:` if one exists (a no-op otherwise).
@@ -952,6 +1064,8 @@ impl Vfs {
         self.config
             .assigns
             .retain(|(n, _)| !n.eq_ignore_ascii_case(name));
+        self.path_assigns
+            .retain(|path| !path.name.eq_ignore_ascii_case(name));
     }
 
     /// Set the current directory. The new value is validated (assign/
@@ -1384,11 +1498,37 @@ impl Vfs {
     }
 
     fn lookup_assign(&self, name: &str) -> Option<Vec<String>> {
+        if let Some(bound) = self.path_assign(name).and_then(|path| path.bound.get()) {
+            return Some(vec![bound.clone()]);
+        }
         self.config
             .assigns
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, targets)| targets.clone())
+    }
+
+    /// Whether `path` begins with the name of a volume held in a disk image, or
+    /// with an assign that leads to one.
+    fn is_on_device(&self, path: &str) -> bool {
+        let mut path = path.to_string();
+        for _ in 0..MAX_ASSIGN_DEPTH {
+            let Some((name, _)) = path.split_once(':') else {
+                return false;
+            };
+            if self
+                .device_volumes
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(name))
+            {
+                return true;
+            }
+            match self.assign_target(name) {
+                Some(target) => path = target,
+                None => return false,
+            }
+        }
+        false
     }
 
     /// Expand `name:` into the full ordered list of host directories a
@@ -1415,11 +1555,31 @@ impl Vfs {
             for target in &targets {
                 let target_parsed = parse_path(target)?;
                 let target_vol = self.leading_name(&target_parsed, target)?;
-                let bases = self.assign_targets(&target_vol, depth + 1)?;
+                let bases = match self.assign_targets(&target_vol, depth + 1) {
+                    // A directory of several that is on a disk image is
+                    // [`crate::dosdev`]'s to look in.
+                    Err(VfsError::UnknownVolume { .. } | VfsError::DeviceVolume { .. })
+                        if targets.len() > 1 && self.is_on_device(target) =>
+                    {
+                        continue;
+                    }
+                    bases => bases?,
+                };
                 let named = apply_parent_pops(&target_parsed.components, target)?;
                 for base in bases {
                     result.push(join_components(&base, &named));
                 }
+            }
+            if result.is_empty() {
+                return Err(VfsError::UnknownVolume {
+                    name: name.to_string(),
+                });
+            }
+            if self.path_assign_is_late(name) == Some(true)
+                && result[0].is_dir()
+                && let Some(directory) = self.amiga_path_for_host_dir(&result[0])
+            {
+                self.bind_assign(name, directory);
             }
             return Ok(result);
         }

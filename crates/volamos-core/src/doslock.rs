@@ -10,10 +10,10 @@
 //! requested access mode into `fl_Access` and a debug id into `fl_Key`,
 //! purely so a guest- or host-side debugger inspecting the struct sees
 //! something meaningful there -- exactly [`crate::dosfile`]'s
-//! `FileHandle`/`fh_Arg1` pattern, reused verbatim. `fl_Volume` is still
-//! always zeroed -- nothing in this runtime inspects it, and there's no
-//! real multi-volume `DosList` entry it could meaningfully point at
-//! (see `crate::dosdevlist`'s module docs). `fl_Task`, however, is
+//! `FileHandle`/`fh_Arg1` pattern, reused verbatim. `fl_Volume` is
+//! zeroed -- nothing in this runtime inspects it -- but in the locks of an
+//! assign on the device list, where real `C:Assign` reads it, it is the
+//! volume's entry (`crate::dosdevlist`). `fl_Task`, however, is
 //! *not* zeroed (issue #186, a reversal of this module's original
 //! choice): every lock's `fl_Task` points at the same synthetic
 //! filesystem handler `MsgPort` a `FileHandle`'s `fh_Type` does
@@ -194,7 +194,8 @@ const FL_ACCESS_OFFSET: u32 = 8;
 /// Byte offset of `fl_Task` within `struct FileLock` -- see
 /// [`DosState::new_lock`]'s doc for why this is now populated (issue
 /// #186) rather than always zeroed.
-const FL_TASK_OFFSET: u32 = 12;
+pub(crate) const FL_TASK_OFFSET: u32 = 12;
+pub(crate) const FL_VOLUME_OFFSET: u32 = 16;
 
 /// `sizeof(struct FileInfoBlock)`: 260 bytes. Allocated by the *guest
 /// program*, never by this runtime -- see [`fill_fib`].
@@ -395,6 +396,8 @@ impl DosState {
         mem: &mut dyn AddressSpace,
         name: &str,
     ) -> Result<u32, i32> {
+        let found = self.where_the_parent_is(name);
+        let name = found.as_deref().unwrap_or(name);
         if let Some(made) = self.dev_create_dir(heap, mem, name) {
             return made;
         }
@@ -876,6 +879,8 @@ impl DosState {
     /// open lock, or a mapped [`std::io::Error`] if the host
     /// `hard_link` call itself fails.
     pub fn make_link_hard(&mut self, name: &str, dest_lock_addr: u32) -> Result<(), i32> {
+        let found = self.where_the_parent_is(name);
+        let name = found.as_deref().unwrap_or(name);
         if let Some(done) = self.dev_make_link_hard(name, dest_lock_addr) {
             return done;
         }
@@ -937,6 +942,8 @@ impl DosState {
     /// fails with -- see [`make_symlink`]'s doc for the Unix-vs-other-
     /// platforms story.
     pub fn make_link_soft(&mut self, name: &str, dest_amiga_path: &str) -> Result<(), i32> {
+        let found = self.where_the_parent_is(name);
+        let name = found.as_deref().unwrap_or(name);
         if let Some(done) = self.dev_make_link_soft(name, dest_amiga_path) {
             return done;
         }

@@ -546,3 +546,146 @@ fn a_program_that_runs_itself_ends_in_a_failed_system_not_a_crash() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+const ASSIGNCALLS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/assigncalls");
+
+/// With the image, writable, as `TEST:` and the directory `host` as `H:`.
+fn run_assigncalls(dir: &TempDir, image: &Path, host: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_volamos"))
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .args(["-V", &format!("H:{}", host.display())])
+        .args(["-D", &format!("{},rw,mount=TEST", image.display())])
+        .arg(ASSIGNCALLS)
+        .args(args)
+        .output()
+        .expect("failed to run the volamos binary")
+}
+
+/// An assign with directories on an image and on the host is searched in order,
+/// and a new file goes to the first. A command sees and changes it.
+#[test]
+fn assigns_to_an_image_and_the_host_are_searched_in_order() {
+    let dir = TempDir::new("assign");
+    let image = make_adf(&dir, "vol.adf");
+    let host = dir.path().join("host");
+    fs::create_dir(&host).unwrap();
+    fs::write(host.join("alpha.txt"), "host\n").unwrap();
+    fs::write(host.join("own.txt"), "own\n").unwrap();
+    fs::copy(ASSIGNCALLS, host.join("assigncalls")).unwrap();
+    let run = "H:assigncalls type A:beta.txt off B path P TEST:dir";
+    let args = [
+        "lock",
+        "A",
+        "TEST:dir",
+        "add",
+        "A",
+        "H:",
+        "lock",
+        "B",
+        "H:",
+        "show",
+        "A",
+        "type",
+        "A:alpha.txt",
+        "type",
+        "A:own.txt",
+        "type",
+        "A:none",
+        "which",
+        "A:",
+        "new",
+        "A:new",
+        "type",
+        "TEST:dir/new",
+        "run",
+        run,
+        "show",
+        "B",
+        "type",
+        "P:beta.txt",
+        "rem",
+        "A",
+        "TEST:dir",
+        "type",
+        "A:alpha.txt",
+        "add",
+        "A",
+        "TEST:dir",
+        "type",
+        "A:beta.txt",
+        "late",
+        "L",
+        "TEST:dir",
+        "show",
+        "L",
+        "type",
+        "L:beta.txt",
+        "show",
+        "L",
+    ];
+    let output = run_assigncalls(&dir, &image, &host, &args);
+    let expected = format!(
+        "lock A TEST:dir -1\nadd A H: -1\nlock B H: -1\n\
+         show A type 1 TEST:dir (on TEST) H: (on H)\ntype A:alpha.txt 'first'\n\
+         type A:own.txt 'own'\ntype A:none error 205\n\
+         which A: [flags 2] TEST:dir [flags 0] H:\nnew A:new made\ntype TEST:dir/new 'new'\n\
+         run {run}\ntype A:beta.txt 'second'\noff B -1\npath P TEST:dir -1\nran 0\n\
+         show B none\ntype P:beta.txt 'second'\nrem A TEST:dir -1\ntype A:alpha.txt 'host'\n\
+         add A TEST:dir -1\ntype A:beta.txt 'second'\nlate L TEST:dir -1\n\
+         show L type 3 'TEST:dir'\ntype L:beta.txt 'second'\nshow L type 1 TEST:dir (on TEST)\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+}
+
+/// A new directory goes where its parent is, a late assign that leads to itself is
+/// an error, and what the device list shows of an assign that is gone doesn't keep
+/// its directory locked.
+#[test]
+fn assigns_to_an_image_make_find_and_let_go_of_directories() {
+    let dir = TempDir::new("assign-dirs");
+    let image = make_adf(&dir, "vol.adf");
+    let host = dir.path().join("host");
+    fs::create_dir_all(host.join("d")).unwrap();
+    let args = "dir TEST:two dir TEST:two/sub lock A TEST:dir add A TEST:two add A H: \
+        dir A:sub/new dir A:d/new dir A:n dir A:none/n match A:sub/new \
+        lock B TEST:two/sub/new show B off B delete TEST:two/sub/new \
+        late L TEST:two proc L: show L late S H: late S S:x type S:y late T U: late U T: type T:y \
+        new TEST:two/log update A:log update A:sub/up";
+    let args: Vec<&str> = args.split_whitespace().collect();
+    let output = run_assigncalls(&dir, &image, &host, &args);
+    let expected = "dir TEST:two TEST:two\ndir TEST:two/sub TEST:two/sub\n\
+        lock A TEST:dir -1\nadd A TEST:two -1\nadd A H: -1\n\
+        dir A:sub/new TEST:two/sub/new\ndir A:d/new H:d/new\ndir A:n TEST:dir/n\n\
+        dir A:none/n error 204\nmatch A:sub/new 'new'\nlock B TEST:two/sub/new -1\n\
+        show B type 1 TEST:two/sub/new (on TEST)\noff B -1\ndelete TEST:two/sub/new -1\n\
+        late L TEST:two -1\nproc L: TEST:two\nshow L type 1 TEST:two (on TEST)\n\
+        late S H: -1\nlate S S:x -1\ntype S:y error 205\nlate T U: -1\nlate U T: -1\n\
+        type T:y error 217\nnew TEST:two/log made\nupdate A:log TEST:dir/log\n\
+        update A:sub/up TEST:two/sub/up\n";
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// `PROGDIR:` of a program on an image is there, for new files too.
+#[test]
+fn a_program_on_an_image_makes_files_in_its_progdir() {
+    let dir = TempDir::new("progdir");
+    let opts = FormatOptions::new(Variant::Ffs, BLOCKS, b"Vol");
+    let mut pop = Populator::new(Mem(vec![0; BLOCKS as usize * 512]), &opts).unwrap();
+    let root = pop.root_lba();
+    let program = fs::read(ASSIGNCALLS).unwrap();
+    pop.create_file(root, b"assigncalls", &Metadata::new(), &program)
+        .unwrap();
+    let image = dir.path().join("vol.adf");
+    fs::write(&image, pop.finish().unwrap().0).unwrap();
+    let run = "TEST:assigncalls new PROGDIR:fresh dir PROGDIR:made";
+    let args = ["run", run, "type", "TEST:fresh"];
+    let output = run_assigncalls(&dir, &image, dir.path(), &args);
+    let expected = format!(
+        "run {run}\nnew PROGDIR:fresh made\ndir PROGDIR:made TEST:made\nran 0\n\
+         type TEST:fresh 'new'\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+}

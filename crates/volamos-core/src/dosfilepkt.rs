@@ -27,6 +27,8 @@
 //! - `SameLock()` asks the handler only about two different locks on one volume.
 //!   `Rename()` from one handler to another is error 215 with no packet, and so
 //!   is a rename to or from a volume of the runtime's own.
+//! - An assign to several directories is searched, one packet for each until one
+//!   has the object, by the calls [`Search`] says ([`crate::dosassign`]).
 //! - `Examine()` and the like turn the two strings of the `FileInfoBlock` from
 //!   BSTRs, which a handler writes, into the C strings the caller gets.
 //! - A name with a soft link in it is asked for again where the link leads
@@ -50,9 +52,10 @@ use crate::dosguest::{Reply, Transfer, exchange, handler_port, is_guest_port, po
 use crate::doslock::{LOCK_DIFFERENT, LOCK_SAME, LOCK_SAME_VOLUME};
 use crate::dospipe::{Outcome, dos_lvo};
 use crate::dossteps::{
-    Done, ERROR_IS_SOFT_LINK, Flow, Stop, Target, alloc, call, find, following, once, packet, step,
+    Done, ERROR_IS_SOFT_LINK, Flow, Search, Stop, Target, alloc, call, find, following, once,
+    packet, release, released_if_failed, step,
 };
-use crate::guestmem::{addr_from_bptr, bptr_from_addr, read_c_string, write_c_string};
+use crate::guestmem::{addr_from_bptr, bptr_from_addr, guest_name, read_c_string, write_c_string};
 use crate::memory::AddressSpace;
 
 /// The current directory of the runtime's own volumes while the process's is a
@@ -94,7 +97,6 @@ pub(crate) const ACTION_EXAMINE_FH: u32 = 1034;
 pub(crate) const ACTION_SET_OWNER: u32 = 1036;
 
 /// `struct FileLock` (`<dos/dosextens.h>`).
-const FL_TASK: u32 = 12;
 const FL_VOLUME: u32 = 16;
 const FILE_LOCK_SIZE: u32 = 20;
 
@@ -112,7 +114,7 @@ const FIB_DIR_ENTRY_TYPE: u32 = 4;
 /// `ERROR_TOO_MANY_LEVELS` (`<dos/dos.h>`).
 const ERROR_TOO_MANY_LEVELS: i32 = 217;
 
-/// The longest name a BSTR holds.
+/// The longest comment that is sent on.
 const MAX_NAME: usize = 255;
 
 /// Whose a call is, and what came of asking.
@@ -123,21 +125,6 @@ enum Answer {
     Parked,
     Failed(i32),
     Reply(Reply),
-}
-
-/// Where a name is ([`place`]).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Place {
-    pub(crate) port: u32,
-    /// The lock it is relative to, a BPTR.
-    pub(crate) lock: u32,
-}
-
-pub(crate) enum Placed {
-    Host,
-    Parked,
-    Failed(i32),
-    At(Place),
 }
 
 /// The port of the handler that made the lock at the BPTR `lock`; `None` if it
@@ -151,7 +138,7 @@ pub(crate) fn lock_port(dos: &DosState, mem: &dyn AddressSpace, lock: u32) -> Op
     {
         return None;
     }
-    let port = mem.read_u32(addr + FL_TASK);
+    let port = mem.read_u32(addr + crate::doslock::FL_TASK_OFFSET);
     (!crate::dospkt::is_host_port(dos, port) && is_guest_port(mem, port)).then_some(port)
 }
 
@@ -170,30 +157,6 @@ fn in_flight<C: Cpu>(ctx: &HandlerContext<'_, C>) -> bool {
 /// Whether the call being entered is one of several steps that has done some.
 fn under_way<C: Cpu>(ctx: &HandlerContext<'_, C>) -> bool {
     ctx.dos.handlers.steps.contains_key(&ctx.current_task)
-}
-
-/// Finds the handler of `path`, starting it if need be.
-pub(crate) fn place<C: Cpu>(
-    ctx: &mut HandlerContext<'_, C>,
-    path: &[u8],
-    what: &str,
-) -> Result<Placed, DispatchError> {
-    let found = match crate::doshandler::device_proc(ctx, path, what)? {
-        None => return Ok(Placed::Host),
-        Some(Outcome::Switched) => return Ok(Placed::Parked),
-        Some(Outcome::Done(Err(code))) => return Ok(Placed::Failed(code)),
-        Some(Outcome::Done(Ok(found))) => found,
-    };
-    if crate::dospkt::is_host_port(ctx.dos, found.port) {
-        return Ok(Placed::Host);
-    }
-    if path.len() > MAX_NAME {
-        return Ok(Placed::Failed(crate::dospattern::ERROR_LINE_TOO_LONG));
-    }
-    Ok(Placed::At(Place {
-        port: found.port,
-        lock: found.lock,
-    }))
 }
 
 /// Sends a packet and waits for the answer. Each of `names` goes in the argument
@@ -256,14 +219,20 @@ fn on_path<C: Cpu>(
     more: Option<(usize, &[u8])>,
 ) -> Handled {
     let path = string(ctx, 1);
+    let search = match action {
+        ACTION_CREATE_DIR | ACTION_MAKE_LINK => Search::Parent,
+        _ => Search::Object,
+    };
     call(ctx, 0, |ctx| {
-        let (res1, res2) = following(ctx, what, &path, None, |ctx, target, path| {
+        let send = |ctx: &mut HandlerContext<'_, C>, target: Target, path: &[u8]| {
             let mut args = args;
             args[at] = target.lock;
             let mut names = vec![(at + 1, path)];
             names.extend(more);
             packet(ctx, what, target.port, action, args, &names)
-        })?;
+        };
+        let ((res1, res2), target) = following(ctx, what, &path, None, search, send)?;
+        release(ctx, what, target)?;
         Ok((res1, Some(res2 as i32)))
     })
 }
@@ -279,8 +248,10 @@ fn on_volume<C: Cpu>(
 ) -> Handled {
     let path = string(ctx, 1);
     call(ctx, 0, |ctx| {
-        let target = find(ctx, what, &path)?;
-        let (res1, res2) = packet(ctx, what, target.port, action, args, names)?;
+        let target = find(ctx, what, &path, Search::First)?;
+        let sent = packet(ctx, what, target.port, action, args, names);
+        let (res1, res2) = released_if_failed(ctx, what, target, sent)?;
+        release(ctx, what, target)?;
         Ok((res1, Some(res2 as i32)))
     })
 }
@@ -421,49 +392,57 @@ pub(crate) fn info<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
     Ok(finish(ctx, &answer, DOSFALSE))
 }
 
-/// `Rename(old, new)`.
+/// `Rename(old, new)`. Of an assign with several directories it looks in the
+/// first only, for either name (measured on Kickstart 3.1 and 3.2).
 pub(crate) fn rename<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
+    let what = "Rename";
     let (old, new) = (string(ctx, 1), string(ctx, 2));
-    let mut port = 0;
-    let mut args = [0; 7];
-    if !in_flight(ctx) {
-        let mut places = [None, None];
-        // The old name's is kept while the new one's handler starts: asking for
-        // it again would start another if the handler leaves `dol_Task` alone.
-        let task = ctx.current_task;
-        let known = ctx.dos.handlers.renames.remove(&task);
-        for (i, name) in [&old, &new].into_iter().enumerate() {
-            if let (0, Some(old_place)) = (i, known) {
-                places[0] = old_place;
-                continue;
+    call(ctx, DOSFALSE, |ctx| {
+        let from = served(find(ctx, what, &old, Search::First))?;
+        let to = served(find(ctx, what, &new, Search::First));
+        let to = match &from {
+            Ok(from) => released_if_failed(ctx, what, *from, to)?,
+            Err(_) => to?,
+        };
+        let done = match (&from, &to) {
+            (Ok(from), Ok(to)) if from.port == to.port => {
+                let args = [from.lock, 0, to.lock, 0, 0, 0, 0];
+                let names: [(usize, &[u8]); 2] = [(1, &old), (3, &new)];
+                packet(ctx, what, from.port, ACTION_RENAME_OBJECT, args, &names)
             }
-            places[i] = match place(ctx, name, "Rename")? {
-                Placed::Host => None,
-                Placed::Parked => {
-                    if i == 1 {
-                        ctx.dos.handlers.renames.insert(task, places[0]);
-                    }
-                    return Ok(true);
-                }
-                Placed::Failed(code) => return Ok(finish(ctx, &Answer::Failed(code), DOSFALSE)),
-                Placed::At(place) => Some(place),
-            };
+            (Err(None), Err(None)) => return Err(Stop::Host),
+            // By way of an assign to a path.
+            (Err(from), Err(to)) => {
+                let from = guest_name(from.as_deref().unwrap_or(&old));
+                let to = guest_name(to.as_deref().unwrap_or(&new));
+                step(ctx, |ctx| {
+                    ctx.dos.rename(&from, &to).map_err(Stop::Dos)?;
+                    Ok(Done::Pair(DOSTRUE, 0))
+                })
+                .map(Done::pair)
+            }
+            _ => Err(Stop::Dos(crate::dosfile::ERROR_RENAME_ACROSS_DEVICES)),
+        };
+        if matches!(done, Err(Stop::Parked)) {
+            return Err(Stop::Parked);
         }
-        match places {
-            [None, None] => return Ok(false),
-            [Some(from), Some(to)] if from.port == to.port => {
-                port = from.port;
-                args = [from.lock, 0, to.lock, 0, 0, 0, 0];
-            }
-            _ => {
-                let answer = Answer::Failed(crate::dosfile::ERROR_RENAME_ACROSS_DEVICES);
-                return Ok(finish(ctx, &answer, DOSFALSE));
-            }
+        for target in [from, to].into_iter().flatten() {
+            release(ctx, what, target)?;
         }
+        let (res1, res2) = done?;
+        Ok((res1, Some(res2 as i32)))
+    })
+}
+
+/// Where a name is, or for one on the runtime's own volumes the name it has
+/// there if an assign led to it.
+fn served(found: Flow<Target>) -> Flow<Result<Target, Option<Vec<u8>>>> {
+    match found {
+        Ok(target) => Ok(Ok(target)),
+        Err(Stop::Host) => Ok(Err(None)),
+        Err(Stop::Elsewhere(name)) => Ok(Err(Some(name))),
+        Err(stop) => Err(stop),
     }
-    let names: [(usize, &[u8]); 2] = [(1, &old), (3, &new)];
-    let answer = send(ctx, "Rename", port, ACTION_RENAME_OBJECT, args, &names)?;
-    Ok(finish(ctx, &answer, DOSFALSE))
 }
 
 /// `SetProtection(name, mask)`, `SetFileDate(name, date)` and `SetOwner(name,
@@ -512,7 +491,20 @@ pub(crate) fn file_system<C: Cpu>(
     what: &str,
     path: &[u8],
 ) -> Flow<(u32, u32)> {
-    let Target { port, lock } = find(ctx, what, path)?;
+    let target = find(ctx, what, path, Search::First)?;
+    let answer = target_is_file_system(ctx, what, path, target);
+    let answer = released_if_failed(ctx, what, target, answer)?;
+    release(ctx, what, target)?;
+    Ok(answer)
+}
+
+fn target_is_file_system<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    path: &[u8],
+    target: Target,
+) -> Flow<(u32, u32)> {
+    let Target { port, lock, .. } = target;
     let (yes, error) = packet(ctx, what, port, ACTION_IS_FILESYSTEM, [0; 7], &[])?;
     if yes != 0 || error as i32 != crate::dosfile::ERROR_ACTION_NOT_KNOWN {
         return Ok((yes, error));
@@ -1013,6 +1005,7 @@ pub(crate) fn open<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
     };
     let handled = call(ctx, 0, |ctx| {
         let file = open_file(ctx, "Open", &name, None, action)?;
+        release(ctx, "Open", file.target)?;
         Ok((bptr_from_addr(file.handle), Some(file.error)))
     })?;
     if handled && !under_way(ctx) {
@@ -1033,9 +1026,19 @@ pub(crate) struct OpenedFile {
     pub handle: u32,
     /// `dp_Res2` of the packet that opened it.
     pub error: i32,
-    /// Where it is, with any soft links followed.
+    /// Where it is, with any soft links followed; the caller's to [`release`].
     pub target: Target,
     pub path: Vec<u8>,
+}
+
+/// In which directories of an assign `Open()` looks, by its packet (measured on
+/// Kickstart 3.1 and 3.2).
+pub(crate) fn open_search(action: u32) -> Search {
+    match action as i32 {
+        MODE_NEWFILE => Search::First,
+        MODE_READWRITE => Search::Parent,
+        _ => Search::Object,
+    }
 }
 
 /// Opens a file of a handler as part of a longer call; `target` is where `name`
@@ -1047,30 +1050,37 @@ pub(crate) fn open_file<C: Cpu>(
     target: Option<Target>,
     action: u32,
 ) -> Flow<OpenedFile> {
+    let search = open_search(action);
     // Found first, so that there is no handle to free if it is not a handler's.
     let target = match target {
         Some(target) => target,
-        None => find(ctx, what, name)?,
+        None => find(ctx, what, name, search)?,
     };
-    let (handle, _) = step(ctx, |ctx| match new_handle(ctx, target.port) {
+    let handle = step(ctx, |ctx| match new_handle(ctx, target.port) {
         Some(handle) => Ok(Done::Pair(handle, 0)),
         None => Err(Stop::Dos(crate::dosfile::ERROR_NO_FREE_STORE)),
-    })?
-    .pair();
-    let mut place = (target, name.to_vec());
-    let opened = following(ctx, what, name, Some(target), |ctx, target, path| {
-        place = (target, path.to_vec());
-        once(ctx, |ctx| {
-            ctx.mem.write_u32(handle + FH_TYPE, target.port);
-            (0, 0)
-        })?;
-        let args = [bptr_from_addr(handle), target.lock, 0, 0, 0, 0, 0];
-        packet(ctx, what, target.port, action, args, &[(2, path)])
     });
-    let (target, path) = place;
+    let (handle, _) = released_if_failed(ctx, what, target, handle)?.pair();
+    let mut path = name.to_vec();
+    let opened = following(
+        ctx,
+        what,
+        name,
+        Some(target),
+        search,
+        |ctx, target, name| {
+            path = name.to_vec();
+            once(ctx, |ctx| {
+                ctx.mem.write_u32(handle + FH_TYPE, target.port);
+                (0, 0)
+            })?;
+            let args = [bptr_from_addr(handle), target.lock, 0, 0, 0, 0, 0];
+            packet(ctx, what, target.port, action, args, &[(2, name)])
+        },
+    );
     match opened {
         Err(Stop::Parked) => Err(Stop::Parked),
-        Ok((res1, res2)) if res1 != 0 => {
+        Ok(((res1, res2), target)) if res1 != 0 => {
             once(ctx, |ctx| {
                 ctx.dos.handlers.files.insert(handle);
                 (0, 0)
@@ -1087,7 +1097,9 @@ pub(crate) fn open_file<C: Cpu>(
                 let _ = ctx.heap.free(handle);
                 (0, 0)
             })?;
-            match failed? {
+            let (answer, target) = failed?;
+            release(ctx, what, target)?;
+            match answer {
                 // Only here: the others leave the handler's error.
                 (_, code) if code as i32 == ERROR_IS_SOFT_LINK => {
                     Err(Stop::Dos(ERROR_TOO_MANY_LEVELS))
@@ -1269,48 +1281,4 @@ pub(crate) fn parent_of_fh<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
     let file = reg(ctx, 1);
     let answer = on_file(ctx, "ParentOfFH", file, ACTION_PARENT_FH, [0; 2])?;
     Ok(finish(ctx, &answer, 0))
-}
-
-/// The first part of `AssignLock(name, lock)`: takes an assign of that name to
-/// a handler's directory off the list, freeing its lock, and makes one if `lock`
-/// is a handler's. `false` leaves the rest to the runtime's own assigns.
-///
-/// The assign is a real entry on the device list (`DLT_DIRECTORY`, `dol_Lock`,
-/// `dol_Task`), where [`crate::doshandler::device_proc`] finds it.
-pub(crate) fn assign_lock<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
-    let (name, lock) = (string(ctx, 1), reg(ctx, 2));
-    let name = crate::guestmem::guest_name(&name);
-    let port = lock_port(ctx.dos, ctx.mem, lock);
-    loop {
-        let mut old_lock = 0;
-        if !in_flight(ctx) {
-            let old = crate::dosdevlist::entry_for_path(ctx.mem, ctx.dos, &name)
-                .filter(|&entry| crate::dosdevlist::is_assign(ctx.mem, entry));
-            let Some(old) = old else {
-                break;
-            };
-            // Off the list before its lock is freed: another task may use the
-            // name while this one waits.
-            old_lock = crate::dosdevlist::assigned_lock(ctx.mem, old);
-            crate::dosdevlist::remove_assign(ctx.heap, ctx.mem, ctx.dos, old);
-        }
-        let args = [old_lock, 0, 0, 0, 0, 0, 0];
-        if let Answer::Parked = on_lock(ctx, "AssignLock", old_lock, ACTION_FREE_LOCK, args)? {
-            return Ok(true);
-        }
-    }
-    let Some(port) = port else {
-        return Ok(false);
-    };
-    let made = if name.len() > crate::dosassign::MAX_ASSIGN_NAME_LEN {
-        Err(crate::dosfile::ERROR_INVALID_COMPONENT_NAME)
-    } else {
-        crate::dosdevlist::add_assign(ctx.heap, ctx.mem, ctx.dos, &name, port, lock)
-    };
-    if let Err(code) = made {
-        ctx.dos.set_io_err(code);
-    }
-    let result = if made.is_ok() { DOSTRUE } else { DOSFALSE };
-    ctx.cpu.set_data_register(DataRegister(0), result);
-    Ok(true)
 }

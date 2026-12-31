@@ -261,7 +261,7 @@ fn output_of(options: &[&str], fixture: &str, args: &[&str]) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "stderr: {stderr}");
     assert_eq!(stderr, "");
-    String::from_utf8(output.stdout).unwrap()
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 /// `assert_eq!` for long texts: the first line that differs, and where.
@@ -338,4 +338,155 @@ Open("HTDEV:link/a", MODE_OLDFILE): 0, IoErr 202
     assert!(name.contains("): 0, IoErr 202\n"), "{output}");
     let copies = name.matches("COPY_DIR").count() + name.matches("  PARENT").count();
     assert_eq!(name.matches("FREE_LOCK").count(), copies, "{output}");
+}
+
+/// `assert_same` for calls that are partly to volumes of the runtime's own, which
+/// differ from a real system in two ways, in any call: a success leaves `IoErr()`
+/// alone (77 here), and a name that is on no volume or assign is error 205.
+fn assert_same_but_own_errors(actual: &str, real: &str) {
+    let own = |line: &str| {
+        let host = ["Lock(\"SYS:\"", "Open(\"HTMANY:dircalls\""];
+        match line.strip_suffix("IoErr 0") {
+            Some(call) if host.iter().any(|name| call.contains(name)) => format!("{call}IoErr 77"),
+            _ => line.replace(" 218", " 205"),
+        }
+    };
+    for (i, (a, r)) in actual.lines().zip(real.lines()).enumerate() {
+        if a != r {
+            assert_eq!(a, own(r), "line {}", i + 1);
+        }
+    }
+    assert_eq!(actual.lines().count(), real.lines().count());
+}
+
+/// A fresh directory with what the assign tests expect on the volume.
+fn assign_dirs(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("volamos-assign-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for sub in ["tx", "ty/d", "ty/sub"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    for (name, text) in [
+        ("tx/a", "ax\n"),
+        ("ty/a", "ay\n"),
+        ("ty/b", "by\n"),
+        ("ty/sub/f", "sf\n"),
+    ] {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    for name in ["dircalls", "assigncalls"] {
+        let from = format!("{}/../../fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::copy(from, dir.join(name)).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn assigns_on_the_volume_work_as_on_a_real_kickstart() {
+    let dir = assign_dirs("handler");
+    std::fs::remove_dir_all(dir.join("ty")).unwrap();
+    let sys = format!("SYS:{}", dir.display());
+    for jit in [&[][..], &["--no-jit"]] {
+        let options = [&["-V", &sys], jit].concat();
+        let output = output_of(&options, "dircalls", &["assigns"]);
+        assert_same_but_own_errors(&output, include_str!("dircalls-assigns.txt"));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The same calls on volumes of the runtime's own, compared with a real 3.1 and
+/// 3.2 on a filesystem of theirs.
+#[test]
+fn assigns_on_host_directories_work_as_on_a_real_kickstart() {
+    let first = "lock FOO TEST:tx add FOO TEST:ty show FOO type FOO:a type FOO:b new FOO:n \
+        type TEST:tx/n which FOO:b rem FOO TEST:ty/d rem FOO TEST:tx type FOO:a \
+        add NONE TEST:tx add TEST TEST:tx lock TEST TEST:tx \
+        lock ANAMEOFMORETHANTHIRTYCHARACTERS TEST:tx rem FOO TEST:ty show FOO type FOO:a \
+        path P TEST:ty add P TEST:tx show P type P:b which P:b show P \
+        late L TEST:ty add L TEST:tx show L type L:b show L add L TEST:tx type L:n show L \
+        drop L show L off P type P:b late G NOWHERE:x show G";
+    let more = "late L TEST:ty proc L: show L proc L: path P TEST:ty proc P: \
+        lock FOO TEST:tx add FOO TEST:ty proc FOO:b dir FOO:sub/new dir FOO:n2 dir FOO:none/x \
+        match FOO:b match FOO:sub/f match FOO:sub/#? \
+        readd FOO show FOO type FOO:a type FOO:b readd P type P:b show P \
+        rem PROGDIR PROGDIR: rem PROGDIR TEST: add PROGDIR TEST:tx \
+        late Q TEST:none proc Q: show Q late SELF SELF:x type SELF:y proc NOPE: \
+        lock D TEST:ty/d show D delete TEST:ty/d off D delete TEST:ty/d \
+        lock A TEST:tx path B A: lock A TEST:ty type B:b late C A: type C:b \
+        lock A TEST:tx type C:b";
+    let more_real = include_str!("assigncalls-more.txt")
+        // An assign that leads to itself is error 217 here.
+        .replace("type SELF:y error 218", "type SELF:y error 217");
+    let update = "path P LATER:sub lock LATER TEST:ty scan P:#? scan P:f scan P:none \
+        lock A TEST:tx add A TEST:ty update A:a update A:sub/f update A:sub/g update A:b \
+        type A:b update A:none/x";
+    for (args, real) in [
+        (first, include_str!("assigncalls.txt")),
+        (more, &more_real),
+        (update, include_str!("assigncalls-update.txt")),
+    ] {
+        let dir = assign_dirs("host");
+        let volume = format!("TEST:{}", dir.display());
+        let args: Vec<&str> = args.split_whitespace().collect();
+        assert_same_but_own_errors(&output_of(&["-V", &volume], "assigncalls", &args), real);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// On an Amiga there is one device list, so what a command makes of the assigns
+/// is there for the program that started it.
+#[test]
+fn a_command_shares_the_assigns_of_its_caller() {
+    let dir = assign_dirs("child");
+    let volume = format!("TEST:{}", dir.display());
+    // LATER: is no volume or assign yet.
+    let run = "TEST:assigncalls type FOO:a add FOO TEST:ty off GONE late L TEST:ty path P LATER:ty";
+    let args = [
+        "lock", "FOO", "TEST:tx", "lock", "GONE", "TEST:ty", "run", run, "type", "FOO:b", "type",
+        "GONE:b", "show", "L", "lock", "LATER", "TEST:", "type", "P:b",
+    ];
+    let expected = format!(
+        "lock FOO TEST:tx -1\nlock GONE TEST:ty -1\nrun {run}\ntype FOO:a 'ax'\n\
+         add FOO TEST:ty -1\noff GONE -1\nlate L TEST:ty -1\npath P LATER:ty -1\nran 0\ntype FOO:b 'by'\n\
+         type GONE:b error 205\nshow L type 3 'TEST:ty'\nlock LATER TEST: -1\n\
+         type P:b 'by'\n"
+    );
+    assert_same(
+        &output_of(&["-V", &volume], "assigncalls", &args),
+        &expected,
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The limit of 30 characters is one of the Amiga's bytes, and what the list shows
+/// of an assign follows a directory that is made later.
+#[test]
+fn an_accented_assign_name_counts_by_character_and_a_late_directory_is_shown() {
+    let dir = assign_dirs("shown");
+    let volume = format!("TEST:{}", dir.display());
+    let options = ["-V", &volume, "-a", "A:TEST:tx+TEST:later"];
+    let name = "\u{f6}".repeat(16);
+    let args = [
+        "path",
+        &name,
+        "TEST:tx",
+        "show",
+        "A",
+        "dir",
+        "TEST:later",
+        "show",
+        "A",
+    ];
+    let output = output_of(&options, "assigncalls", &args);
+    let lines: Vec<&str> = output.lines().collect();
+    assert!(lines[0].ends_with(" TEST:tx -1"), "{output}");
+    assert_eq!(
+        lines[1..],
+        [
+            "show A type 1 TEST:tx (on TEST)",
+            "dir TEST:later TEST:later",
+            "show A type 1 TEST:tx (on TEST) TEST:later (on TEST)",
+        ]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

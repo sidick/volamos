@@ -50,13 +50,10 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   bare command name is looked for in `C:` there, so a mounted Workbench disk
   can supply the commands. An assign onto an assign onto a volume works, and
   `NameFromLock` reports the volume's own path (`DH0:C/foo`). The target has to
-  name the volume (`DH0:C`, not a path relative to the current directory), and
-  only an assign with a single target is followed for a path. A
-  multi-assign (`Assign C: DH0:C SYS:C ADD`) is searched on the host
-  directories only by `Lock`, `Open` and the like, but a bare command name
-  given to `System()` or `Execute()` is looked for in each of the `C:`
-  directories in turn, on the image or the host, and the first one holding it
-  is run.
+  name the volume (`DH0:C`, not a path relative to the current directory). An
+  assign to several directories (`Assign C: DH0:C SYS:C ADD`) may have them on
+  images and on the host, and is [searched](#assigning-a-name-to-one-or-more-amiga-paths-a)
+  in their order.
 - A partition of the same disk is also open through `scsi.device` as a whole;
   writing blocks that way while it is mounted isn't coordinated with the volume,
   so don't both mount a disk `,rw` and write to it raw.
@@ -137,12 +134,14 @@ itself (`MakeDosEntry`, `AddDosEntry`).
   `DeleteFile`, `Rename`, `CurrentDir` and names relative to it, `Open`,
   `OpenFromLock`, `Close`, `Read`, `Write`, `Seek`, `SetFileSize`, `ExamineFH`,
   `DupLockFromFH`, `ParentOfFH`, `ChangeMode`, `SetProtection`, `SetComment`,
-  `SetFileDate`, `SetOwner`, `IsFileSystem`, `AssignLock`, `NameFromLock`,
+  `SetFileDate`, `SetOwner`, `IsFileSystem`, `NameFromLock`,
   `NameFromFH`, `MatchFirst`/`MatchNext`/`MatchEnd`, `ExAll`/`ExAllEnd`, `Info`,
   `MakeLink`, `ReadLink`, `Inhibit`, `Format`, `Relabel` and `AddBuffers`, and
   the buffered calls (`FGetC`, `FGets`, `FPuts` and so on, slowly: a packet for each byte
   read). `DoPkt` and `SendPkt` reach it too. So `List`, `Dir`, `Copy`, `Delete`,
   `Info` and most other `C:` commands work on `TEST:`.
+- [Assigns](#assigns-that-a-program-makes) may lead to the volume, also together
+  with directories of the host.
 - A soft link is followed, to another volume too: when the handler answers a
   call with error 233, volamos asks it where the link leads (`ACTION_READ_LINK`)
   and tries there, up to 15 links one after the other. Then the call fails with
@@ -269,15 +268,43 @@ path a guest program opens under `LIBS:`.
 **Search order** (for reading/opening an existing file — `Open`,
 `Lock`, `Examine`, ...): each target is tried in list order, and the
 first one where the remaining path actually resolves wins. **Creating**
-a new file (`Open(..., MODE_NEWFILE)`, `CreateDir`) always uses the
-*first* target only — a multi-assign never searches to decide where a
-brand-new file goes, matching `vamos`'s own behavior.
+a new file with `Open(..., MODE_NEWFILE)` always uses the *first* target
+only, matching `vamos`'s own behavior. `CreateDir`, `MakeLink` and
+`Open(..., MODE_READWRITE)` use the first target that has the directory the
+new object goes in: that is the first one for `LIBS:x`, but may be another
+for `LIBS:sub/x`. `Rename` uses the first target only. So does the
+first name after the colon in a scan with `MatchFirst`, which
+commands such as `Type` and `List` use for their arguments: as on AmigaOS,
+`Type LIBS:x` finds only what is in the first directory.
 
 An assign target can itself be another assign, resolved recursively —
 useful for layering (`SUBLIBS:` -> `LIBS:sub` -> `SYS:libs/sub`). A
 cycle (an assign that, through however many levels, ends up
 referencing itself) is detected and reported rather than looping
 forever.
+
+### Assigns that a program makes
+
+`AssignLock`, `AssignAdd`, `AssignPath`, `AssignLate` and `RemAssignList` work as
+on Kickstart 3.1 and 3.2, and so does the real `C:Assign` with `ADD`, `REMOVE`,
+`PATH` and `DEFER`:
+
+```text
+Assign LIBS: Work:Libs ADD      ; one more directory to search
+Assign LIBS: Work:Libs REMOVE   ; and without it again
+Assign WORKC: DH0:C DEFER       ; looked up when it is first used
+Assign DISK: DH0: PATH          ; looked up at each use
+```
+
+The directories may be on host volumes, [disk-image
+volumes](#disk-image-volumes) and [handlers' volumes](#filesystem-handlers), also
+in one assign. A program finds the assigns on the device list, with those from
+`-a` and the defaults, so `Assign` lists them.
+
+A command that is started with `System()` or `Execute()` has the assigns of the
+program that started it, and those it makes or removes are changed for that
+program too. They last until volamos ends; for one that is there every time, use
+`-a` or the [configuration file](Configuration.md).
 
 ## Setting the initial current directory: `--cwd`
 

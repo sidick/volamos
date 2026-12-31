@@ -1,0 +1,38 @@
+lock FOO TEST:tx -1
+add FOO TEST:ty -1
+show FOO type 1 TEST:tx (on TEST) TEST:ty (on TEST)
+type FOO:a 'ax'
+type FOO:b 'by'
+new FOO:n made
+type TEST:tx/n 'new'
+which FOO:b [flags 2] TEST:tx [flags 0] TEST:ty
+rem FOO TEST:ty/d 0, IoErr 0
+rem FOO TEST:tx -1
+type FOO:a 'ay'
+add NONE TEST:tx 0, IoErr 77
+add TEST TEST:tx 0, IoErr 77
+lock TEST TEST:tx 0, IoErr 203
+lock ANAMEOFMORETHANTHIRTYCHARACTERS TEST:tx 0, IoErr 210
+rem FOO TEST:ty -1
+show FOO none
+type FOO:a error 218
+path P TEST:ty -1
+add P TEST:tx 0, IoErr 77
+show P type 4 'TEST:ty'
+type P:b 'by'
+which P:b [flags 1] TEST:ty
+show P type 4 'TEST:ty'
+late L TEST:ty -1
+add L TEST:tx 0, IoErr 77
+show L type 3 'TEST:ty'
+type L:b 'by'
+show L type 1 TEST:ty (on TEST)
+add L TEST:tx -1
+type L:n 'new'
+show L type 1 TEST:ty (on TEST) TEST:tx (on TEST)
+drop L -1
+show L none
+off P -1
+type P:b error 218
+late G NOWHERE:x -1
+show G type 3 'NOWHERE:x'
