@@ -8,6 +8,7 @@
 #include <dos/notify.h>
 #include <proto/dos.h>
 #include <proto/exec.h>
+#include <proto/icon.h>
 
 #define WATCHED 9
 static const char *const names[WATCHED] = {
@@ -406,6 +407,35 @@ static void more(void)
     port->mp_SigTask = FindTask(0);
     printf("interrupts by the end of Close: %d\n", seen);
     EndNotify(r);
+    empty();
+
+    /* A file that is opened by packet, and its handle freed without a close. */
+    {
+        static ULONG name[] = {0x0466696C, 0x65000000}; /* "file" as a BSTR */
+        struct FileHandle *fh = AllocDosObject(DOS_FILEHANDLE, NULL);
+        BPTR dir = Lock("", SHARED_LOCK);
+        struct MsgPort *handler = ((struct FileLock *)BADDR(dir))->fl_Task;
+        start(r, "file", NRF_SEND_MESSAGE);
+        StartNotify(r);
+        printf("opened: %ld", DoPkt3(handler, ACTION_FINDOUTPUT, MKBADDR(fh), dir, MKBADDR(name)));
+        printf(", %d waiting\n", waiting());
+        FreeDosObject(DOS_FILEHANDLE, fh);
+        printf("freed: %d waiting\n", waiting());
+        EndNotify(r);
+        UnLock(dir);
+    }
+    empty();
+
+    /* A default icon, whose directory is made with it. */
+    {
+        struct DiskObject *icon = GetDefDiskObject(WBTOOL);
+        start(r, "ENV:", NRF_SEND_MESSAGE);
+        StartNotify(r);
+        printf("icon: %d", PutDefDiskObject(icon) != 0);
+        printf(", %d waiting\n", waiting());
+        EndNotify(r);
+        FreeDiskObject(icon);
+    }
 }
 
 int main(int argc, char **argv)
