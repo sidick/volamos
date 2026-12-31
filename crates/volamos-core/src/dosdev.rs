@@ -948,16 +948,25 @@ impl DosState {
         Some(Ok(HostHandle::Device { vol, handle, path }))
     }
 
-    /// `Close` of a device file; whether `addr` was one.
-    pub(crate) fn dev_close(&mut self, heap: &mut GuestHeap, addr: u32) -> bool {
-        if !matches!(self.handles.get(&addr), Some(HostHandle::Device { .. })) {
-            return false;
-        }
-        let Some(HostHandle::Device { vol, handle, .. }) = self.handles.remove(&addr) else {
+    /// Closes the device file open under `addr`, if there is one, leaving the
+    /// guest's `FileHandle` alone; whether there was. A host file closes when
+    /// its entry in `handles` goes, but the filesystem service has to be
+    /// told, or the file stays in use for the rest of the run.
+    pub(crate) fn dev_end(&mut self, addr: u32) -> bool {
+        let Some((vol, handle)) = self.dev_file(addr) else {
             return false;
         };
+        self.handles.remove(&addr);
         let mut s = Scratch::new(0);
         self.dev_call(vol, action::END, [handle, 0, 0, 0, 0, 0, 0], &mut s);
+        true
+    }
+
+    /// `Close` of a device file; whether `addr` was one.
+    pub(crate) fn dev_close(&mut self, heap: &mut GuestHeap, addr: u32) -> bool {
+        if !self.dev_end(addr) {
+            return false;
+        }
         // A handle the guest got from AllocDosObject(DOS_FILEHANDLE) is freed
         // by its own FreeDosObject, not by the ACTION_END that closes it.
         if !self.dos_object_filehandles.contains(&addr) {
@@ -1915,6 +1924,21 @@ mod tests {
         assert_eq!(mem.read_u32(FIB + 132), 9000, "fib_Date days");
         assert_eq!(mem.read_u32(FIB + 136), 600);
         assert_eq!(mem.read_u32(FIB + 140), 100);
+    }
+
+    #[test]
+    fn a_handle_opened_again_by_packet_lets_go_of_its_first_file() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        let fh = dos.alloc_file_handle(&mut heap, &mut mem, false).unwrap();
+        dos.open_into_handle(fh, 0, "DH0:readme.txt", MODE_OLDFILE)
+            .unwrap();
+        assert_eq!(dos.delete_file("DH0:readme.txt"), Err(202), "in use");
+        dos.open_into_handle(fh, 0, "DH0:sub/nested.txt", MODE_OLDFILE)
+            .unwrap();
+        dos.delete_file("DH0:readme.txt").unwrap();
+        assert!(dos.dev_end(fh));
+        assert!(!dos.dev_end(fh));
+        dos.delete_file("DH0:sub/nested.txt").unwrap();
     }
 
     #[test]

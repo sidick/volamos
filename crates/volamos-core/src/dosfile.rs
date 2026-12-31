@@ -1237,7 +1237,9 @@ impl DosState {
     ) -> Result<(), i32> {
         let combined = self.combine_lock_path(parent_lock_addr, name)?;
         if let Some(opened) = self.dev_open_file(&combined, access_mode) {
-            self.handles.insert(fh_addr, opened?);
+            let opened = opened?;
+            self.dev_end(fh_addr);
+            self.handles.insert(fh_addr, opened);
             return Ok(());
         }
         let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
@@ -1250,6 +1252,7 @@ impl DosState {
             .resolve_with_amiga_path(&combined, resolve_mode)
             .map_err(|e| map_vfs_error(&e))?;
         let handle = self.open_host_file(resolved.host_path, resolved.amiga_path, access_mode)?;
+        self.dev_end(fh_addr);
         self.handles.insert(fh_addr, handle);
         Ok(())
     }
@@ -2829,6 +2832,7 @@ fn free_dos_object_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
     match object_type {
         DOS_FILEHANDLE => {
             ctx.dos.dos_object_filehandles.remove(&addr);
+            ctx.dos.dev_end(addr);
             ctx.dos.handles.remove(&addr);
             free_dos_block_at(ctx, file_handle_block(addr), addr)
         }

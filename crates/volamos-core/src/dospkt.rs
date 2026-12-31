@@ -294,6 +294,46 @@ fn current_volume<C: Cpu>(
         .ok_or(ERROR_OBJECT_NOT_FOUND)
 }
 
+/// Whether the locks `a` and `b` (`BPTR`s) are on one object, `ZERO` being
+/// the root of the volume.
+fn same_lock_packet<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    port: u32,
+    a: u32,
+    b: u32,
+) -> Result<bool, i32> {
+    let locks = [addr_from_bptr(a), addr_from_bptr(b)];
+    if locks
+        .iter()
+        .any(|lock| *lock != 0 && !ctx.dos.locks.contains_key(lock))
+    {
+        return Err(crate::dosfile::ERROR_INVALID_LOCK);
+    }
+    if locks == [0, 0] {
+        return Ok(true);
+    }
+    let root = if locks.contains(&0) {
+        addr_from_bptr(root_lock(ctx, port)?)
+    } else {
+        0
+    };
+    let [a, b] = locks.map(|lock| if lock == 0 { root } else { lock });
+    let same = ctx.dos.same_lock(a, b) == crate::doslock::LOCK_SAME;
+    if root != 0 {
+        ctx.dos.unlock(ctx.heap, root);
+    }
+    Ok(same)
+}
+
+/// `Res1`/`Res2` for an action whose `DOSFALSE` can be an answer.
+fn bool_or_error(result: Result<bool, i32>) -> (u32, u32) {
+    match result {
+        Ok(true) => (DOSTRUE, 0),
+        Ok(false) => (DOSFALSE, 0),
+        Err(code) => (DOSFALSE, code as u32),
+    }
+}
+
 /// `Res1`/`Res2` for a boolean action.
 fn bool_result(result: Result<(), i32>) -> (u32, u32) {
     match result {
@@ -804,20 +844,10 @@ fn service_action<C: Cpu>(
         ACTION_PARENT if arg1 == 0 => (0, 0),
         ACTION_PARENT => lock_result(ctx.dos.parent_dir(ctx.heap, ctx.mem, addr_from_bptr(arg1))),
         // ACTION_SAME_LOCK (40): Arg1, Arg2 = the locks. Res1 = DOSTRUE for
-        // one object, DOSFALSE with no error for two.
-        ACTION_SAME_LOCK => {
-            let locks = [addr_from_bptr(arg1), addr_from_bptr(arg2)];
-            if locks
-                .iter()
-                .any(|lock| *lock != 0 && !ctx.dos.locks.contains_key(lock))
-            {
-                (DOSFALSE, crate::dosfile::ERROR_INVALID_LOCK as u32)
-            } else if ctx.dos.same_lock(locks[0], locks[1]) == crate::doslock::LOCK_SAME {
-                (DOSTRUE, 0)
-            } else {
-                (DOSFALSE, 0)
-            }
-        }
+        // one object, DOSFALSE with no error for two. The RKRM says nothing
+        // of ZERO here; it is the root, as in the packets above, which is
+        // not SameLock()'s rule (only another ZERO is the same).
+        ACTION_SAME_LOCK => bool_or_error(same_lock_packet(ctx, port, arg1, arg2)),
         // ACTION_CURRENT_VOLUME (7): Arg1 = fh_Arg1 of a file, or ZERO.
         // Res1 = BPTR to the DosList node of the volume it is on, or for
         // ZERO of the volume itself. A console has none.
@@ -1691,6 +1721,9 @@ mod tests {
                     (ACTION_FREE_LOCK, [Arg::Res1Of(1), ZERO, ZERO]),
                     (ACTION_SAME_LOCK, [Arg::Res1Of(0), Arg::Res1Of(1), ZERO]),
                     (ACTION_FREE_LOCK, [ZERO, ZERO, ZERO]),
+                    (ACTION_SAME_LOCK, [Arg::Res1Of(3), ZERO, ZERO]),
+                    (ACTION_SAME_LOCK, [ZERO, Arg::Res1Of(0), ZERO]),
+                    (ACTION_SAME_LOCK, [ZERO, ZERO, ZERO]),
                 ],
             );
             for lock in [0, 1, 3, 5] {
@@ -1705,6 +1738,9 @@ mod tests {
             assert_eq!(r[10], (DOSFALSE, INVALID_LOCK), "freed already");
             assert_eq!(r[11], (DOSFALSE, INVALID_LOCK));
             assert_eq!(r[12], (DOSTRUE, 0), "ZERO is ignored");
+            assert_eq!(r[13], (DOSTRUE, 0), "ZERO is the root");
+            assert_eq!(r[14], (DOSFALSE, 0));
+            assert_eq!(r[15], (DOSTRUE, 0));
         }
     }
 
