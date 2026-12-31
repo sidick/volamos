@@ -1595,8 +1595,9 @@ truth: `dircalls.c` and `packetlog.h`, built by `fixtures/build_testhandler.sh`.
 A program that does what its arguments say, one after the other: the assign
 calls, looking for an assign on the device list, `GetDeviceProc`, reading and
 making a file, and starting a command. The comment in `assigncalls.c` has the
-list. `crates/volamos/tests/assigncalls.txt` is what it printed on real Kickstart
-3.1 and 3.2 for the arguments in `handler_files_e2e.rs`; `device_volume_e2e.rs`
+list. `crates/volamos/tests/assigncalls.txt` and `assigncalls-more.txt` are what
+it printed on real Kickstart 3.1 and 3.2 for the arguments in
+`handler_files_e2e.rs` (don't use `path SELF SELF:x` there, which crashes both); `device_volume_e2e.rs`
 uses it with an image. Built by `fixtures/build_testhandler.sh`.
 
 ## Guest-handler fixture: `guesthandler`

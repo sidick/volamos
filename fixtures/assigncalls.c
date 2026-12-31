@@ -7,11 +7,14 @@
  * AssignLate() of a name (without its colon) to a directory, rem is
  * RemAssignList(), off is AssignLock(name, 0) and drop is RemDosEntry(). show
  * finds the assign on the device list, type prints a file, new makes one, which
- * lists what GetDeviceProc() gives for a name, and run has System() run a
- * command line. Each prints what it does and gives.
+ * lists what GetDeviceProc() gives for a name, proc what DeviceProc() gives,
+ * readd takes the assign off the device list and puts it back, dir makes a
+ * directory, match is MatchFirst(), delete is DeleteFile(), and run has System()
+ * run a command line. Each prints what it does and gives.
  */
 #include <exec/types.h>
 #include <dos/dos.h>
+#include <dos/dosasl.h>
 #include <dos/dosextens.h>
 #include <proto/dos.h>
 #include <proto/exec.h>
@@ -65,6 +68,58 @@ static void drop(char *name)
 
     printf(" %ld", entry ? (long)RemDosEntry(entry) : 0L);
     UnLockDosList(LDF_ASSIGNS | LDF_WRITE);
+}
+
+static void readd(char *name)
+{
+    struct DosList *list = LockDosList(LDF_ASSIGNS | LDF_WRITE);
+    struct DosList *entry = FindDosEntry(list, name, LDF_ASSIGNS);
+
+    if (entry) {
+        /* Found again by another scan, where it still is. */
+        UnLockDosList(LDF_ASSIGNS | LDF_WRITE);
+        list = LockDosList(LDF_ASSIGNS | LDF_WRITE);
+        printf(" %ld", (long)RemDosEntry(entry));
+    }
+    UnLockDosList(LDF_ASSIGNS | LDF_WRITE);
+    if (entry)
+        printf(" %ld", (long)AddDosEntry(entry));
+}
+
+static void proc(char *name)
+{
+    struct MsgPort *port;
+
+    SetIoErr(77);
+    port = (struct MsgPort *)DeviceProc(name);
+    if (port)
+        show_lock(IoErr());
+    else
+        printf(" none, IoErr %ld", IoErr());
+}
+
+static void dir(char *name)
+{
+    BPTR lock = CreateDir(name);
+
+    if (lock) {
+        show_lock(lock);
+        UnLock(lock);
+    } else {
+        printf(" error %ld", IoErr());
+    }
+}
+
+static void match(char *name)
+{
+    static struct AnchorPath anchor;
+    LONG error = MatchFirst(name, &anchor);
+
+    if (error)
+        printf(" error %ld", error);
+    else
+        printf(" '%s'", anchor.ap_Info.fib_FileName);
+    MatchEnd(&anchor);
 }
 
 static void which(char *name)
@@ -123,6 +178,16 @@ int main(int argc, char **argv)
             show(name);
         } else if (!strcmp(what, "drop")) {
             drop(name);
+        } else if (!strcmp(what, "readd")) {
+            readd(name);
+        } else if (!strcmp(what, "proc")) {
+            proc(name);
+        } else if (!strcmp(what, "dir")) {
+            dir(name);
+        } else if (!strcmp(what, "match")) {
+            match(name);
+        } else if (!strcmp(what, "delete")) {
+            printf(" %ld", (long)DeleteFile(name));
         } else if (!strcmp(what, "which")) {
             which(name);
         } else if (!strcmp(what, "type")) {

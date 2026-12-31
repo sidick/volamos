@@ -1703,7 +1703,9 @@ impl DosState {
         };
         let code = runner(&request);
         if let Some(vfs) = self.vfs.as_mut() {
-            vfs.adopt_assigns(request.assigns.take());
+            let mut assigns = request.assigns.take();
+            self.command_paths = std::mem::take(&mut assigns.listed);
+            vfs.adopt_assigns(assigns);
         }
         Ok(code)
     }
@@ -2229,6 +2231,7 @@ fn system_tag_list_handler<C: Cpu + 'static>(
                 HashMap::new()
             };
             let code = ctx.dos.system(&command_line, copy_vars, &names);
+            crate::dosdevlist::after_command(ctx.heap, ctx.mem, ctx.dos);
             ctx.disks.notice_changes(ctx.mem, ctx.tasks);
             code
         }
@@ -2661,6 +2664,7 @@ fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
     }
     let names = ctx.dos.local_var_names(ctx.mem);
     let ok = ctx.dos.execute(&command_line, &names);
+    crate::dosdevlist::after_command(ctx.heap, ctx.mem, ctx.dos);
     // A command that ejected a disk causes this runtime's change
     // interrupts as the call returns, not at its next request on the unit.
     ctx.disks.notice_changes(ctx.mem, ctx.tasks);

@@ -547,6 +547,32 @@ static void procs(const char *name)
     }
 }
 
+/* What DeviceProc() gives for `name`: the lock is its IoErr(). */
+static void old_proc(const char *name)
+{
+    struct MsgPort *found = (struct MsgPort *)DeviceProc((STRPTR)name);
+    LONG lock = IoErr();
+    printf("DeviceProc(\"%s\")\n", name);
+    if (found == port && lock)
+        printf("    the handler's, lock%ld\n", ((struct FileLock *)BADDR(lock))->fl_Key);
+    else
+        printf("    %s, %ld\n", found ? "another" : "none", found ? 0 : lock);
+    for (lock = 0; lock < count; lock++)
+        printf("  %s\n", entries[lock].text);
+    count = 0;
+}
+
+/* Takes an assign off the list. */
+static struct DosList *taken(const char *name)
+{
+    struct DosList *list = LockDosList(LDF_ASSIGNS | LDF_WRITE);
+    struct DosList *at = FindDosEntry(list, (STRPTR)name, LDF_ASSIGNS);
+    if (at)
+        RemDosEntry(at);
+    UnLockDosList(LDF_ASSIGNS | LDF_WRITE);
+    return at;
+}
+
 /* Assigns to several directories, and to a path (issue #778). */
 static void assigns(LONG dir, LONG sub)
 {
@@ -679,6 +705,41 @@ static void assigns(LONG dir, LONG sub)
     /* An assign to a path on an assign. */
     DO(AssignPath("HtOther", "HTMANY:"), 0);
     DO(Lock("HTOTHER:deep", SHARED_LOCK), 'l');
+    DO(AssignLock("HtOther", 0), 0);
+    DO(AssignLock("HtMany", 0), 0);
+
+    /* A scan's directory in the second one, then also after one elsewhere. */
+    DO(AssignLock("HtMany", Lock("HTDEV:dir/sub", SHARED_LOCK)), 0);
+    DO(AssignAdd("HtMany", Lock("HTDEV:dir", SHARED_LOCK)), 0);
+    scan("HTMANY:sub/deep", 0, 0, 9, 80);
+    scan("HTMANY:sub/#?", 0, 0, 9, 80);
+    DO(AssignLock("HtMany", Lock("SYS:", SHARED_LOCK)), 0);
+    DO(AssignAdd("HtMany", Lock("HTDEV:dir", SHARED_LOCK)), 0);
+    scan("HTMANY:sub/deep", 0, 0, 9, 80);
+
+    /* Taken off the list by hand, and put back. */
+    lock = DO((LONG)taken("HtMany"), 'p');
+    DO(Lock("HTMANY:a", SHARED_LOCK), 'l');
+    DO(Lock("HTMANY:dircalls", SHARED_LOCK), 'p');
+    entry("HtMany");
+    DO(AddDosEntry((struct DosList *)lock), 0);
+    DO(Lock("HTMANY:a", SHARED_LOCK), 'l');
+    fh = DO(Open("HTMANY:dircalls", MODE_OLDFILE), 'p');
+    DO(Close(fh), 0);
+    entry("HtMany");
+
+    /* A path on an assign that comes to lead elsewhere. */
+    DO(AssignLock("HtMany", Lock("SYS:", SHARED_LOCK)), 0);
+    DO(AssignPath("HtOther", "HTMANY:"), 0);
+    DO(AssignLock("HtMany", Lock("HTDEV:dir", SHARED_LOCK)), 0);
+    DO(Lock("HTOTHER:a", SHARED_LOCK), 'l');
+
+    /* The call from before GetDeviceProc(). */
+    old_proc("HTMANY:a");
+    old_proc("HTOTHER:a");
+    DO(AssignLate("HtOther", "HTDEV:dir"), 0);
+    old_proc("HTOTHER:a");
+    entry("HtOther");
     DO(AssignLock("HtOther", 0), 0);
     DO(AssignLock("HtMany", 0), 0);
 }

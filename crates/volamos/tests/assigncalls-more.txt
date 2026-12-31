@@ -1,0 +1,44 @@
+late L TEST:ty -1
+proc L: TEST:ty
+show L type 1 TEST:ty (on TEST)
+proc L: TEST:ty
+path P TEST:ty -1
+proc P: none, IoErr 218
+lock FOO TEST:tx -1
+add FOO TEST:ty -1
+proc FOO:b TEST:tx
+dir FOO:sub/new TEST:ty/sub/new
+dir FOO:n2 TEST:tx/n2
+dir FOO:none/x error 205
+match FOO:b error 205
+match FOO:sub/f 'f'
+match FOO:sub/#? 'f'
+readd FOO -1 -1
+show FOO type 1 TEST:tx (on TEST) TEST:ty (on TEST)
+type FOO:a 'ax'
+type FOO:b 'by'
+readd P -1 -1
+type P:b 'by'
+show P type 4 'TEST:ty'
+rem PROGDIR PROGDIR: 0, IoErr 77
+rem PROGDIR TEST: 0, IoErr 77
+add PROGDIR TEST:tx 0, IoErr 77
+late Q TEST:none -1
+proc Q: none, IoErr 205
+show Q type 3 'TEST:none'
+late SELF SELF:x -1
+type SELF:y error 218
+proc NOPE: none, IoErr 218
+lock D TEST:ty/d -1
+show D type 1 TEST:ty/d (on TEST)
+delete TEST:ty/d -1
+off D -1
+delete TEST:ty/d 0
+lock A TEST:tx -1
+path B A: -1
+lock A TEST:ty -1
+type B:b 'by'
+late C A: -1
+type C:b 'by'
+lock A TEST:tx -1
+type C:b 'by'

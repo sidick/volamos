@@ -21,10 +21,10 @@
 //! everything that finds a file without asking a handler finds it there. The
 //! lock is freed. What the list has of it is a copy for a program to look at
 //! ([`crate::dosdevlist`]). One of `AssignPath` or `AssignLate` is there as the
-//! path it is given, looked up at each use, the second one too: a real system
-//! keeps a lock on the directory from the first use on, which would only show if
-//! the path led to another one after that. The first handler's directory that is
-//! added makes such an assign a real entry ([`onto_the_list`]).
+//! path it is given, looked up at each use, or for the second only until that
+//! finds a directory. The first handler's directory that is
+//! added makes such an assign a real entry ([`onto_the_list`]), and those to a
+//! path that goes through it as well.
 //!
 //! A command that `System()` runs in a runtime of its own is given the assigns
 //! of the second kind, and what it makes of them is its caller's afterwards
@@ -99,6 +99,15 @@ fn replace<C: Cpu>(
         }
         _ => None,
     };
+    // The new entry is made first: if there is no memory for it, the old assign
+    // stays.
+    let new = match to {
+        Some(AssignTo::Path { path, .. }) if is_own_path(ctx, path) => None,
+        Some(to) if own.is_none() => Some(dosdevlist::new_assign(
+            ctx.heap, ctx.mem, ctx.dos, name, to,
+        )?),
+        _ => None,
+    };
     let mut locks = Vec::new();
     if let Some(old) = old {
         locks = dosdevlist::assigned_locks(ctx.mem, old);
@@ -113,12 +122,15 @@ fn replace<C: Cpu>(
             // longer be used by the calling program".
             ctx.dos.unlock(ctx.heap, addr_from_bptr(lock));
         }
-        (Some(AssignTo::Path { path, late }), _) if is_own_path(ctx, path) => {
+        (Some(AssignTo::Path { path, late }), _) if new.is_none() => {
             let path = guest_name(path);
             let vfs = ctx.dos.vfs.as_mut().expect("there was one above");
             vfs.set_path_assign(name, &path, late);
         }
-        (Some(to), _) => dosdevlist::add_assign(ctx.heap, ctx.mem, ctx.dos, name, to)?,
+        (Some(_), _) => {}
+    }
+    if let Some(new) = new {
+        dosdevlist::list_assign(ctx.heap, ctx.mem, ctx.dos, new);
     }
     Ok(locks)
 }
@@ -152,6 +164,10 @@ fn assign<C: Cpu>(
         for lock in locks {
             free_lock(ctx, what, lock)?;
         }
+        once(ctx, |ctx| {
+            dosdevlist::assigns_changed(ctx.heap, ctx.mem, ctx.dos);
+            (0, 0)
+        })?;
         Ok((DOSTRUE, None))
     })?;
     debug_assert!(handled);
@@ -259,6 +275,7 @@ fn assign_add_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
     let name = read_c_string(ctx.mem, ctx.cpu.data_register(DataRegister(1)));
     let lock = ctx.cpu.data_register(DataRegister(2));
     let added = add(ctx, &guest_name(&name), lock);
+    dosdevlist::assigns_changed(ctx.heap, ctx.mem, ctx.dos);
     ctx.cpu
         .set_data_register(DataRegister(0), if added { DOSTRUE } else { DOSFALSE });
     Ok(())
@@ -329,11 +346,18 @@ fn rem_assign_list_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
         let (entry, own) = once(ctx, |ctx| {
             let entry = listed(ctx, &name).unwrap_or(0);
             let vfs = ctx.dos.vfs.as_ref();
-            let own = entry == 0 && vfs.is_some_and(|vfs| vfs.is_directory_assign(&name));
+            // `PROGDIR:` is only an assign here.
+            let own = entry == 0
+                && !name.eq_ignore_ascii_case("PROGDIR")
+                && vfs.is_some_and(|vfs| vfs.is_directory_assign(&name));
             (entry, own.into())
         })?;
         if own != 0 {
-            let (removed, _) = once(ctx, |ctx| (remove_own(ctx, &name, lock).into(), 0))?;
+            let (removed, _) = once(ctx, |ctx| {
+                let removed = remove_own(ctx, &name, lock);
+                dosdevlist::assigns_changed(ctx.heap, ctx.mem, ctx.dos);
+                (removed.into(), 0)
+            })?;
             return Ok((if removed != 0 { DOSTRUE } else { DOSFALSE }, Some(0)));
         }
         let locks = step(ctx, |ctx| {

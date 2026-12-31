@@ -6175,7 +6175,9 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// from again ([`SharedMounts::assigns`]).
     pub fn give_back_assigns(&self, mounts: &SharedMounts) {
         if let (Some(shared), Some(vfs)) = (&mounts.assigns, &self.dos.vfs) {
-            *shared.borrow_mut() = vfs.assigns();
+            let mut assigns = vfs.assigns();
+            assigns.listed = crate::dosdevlist::listed_paths(&self.mem, &self.dos);
+            *shared.borrow_mut() = assigns;
         }
     }
 

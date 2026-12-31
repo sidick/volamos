@@ -153,6 +153,17 @@ const MAX_DIR_ENTRIES: usize = 1 << 20;
 /// was joined to it, which makes a path relative to the host process's own
 /// directory. A NUL is in no host path, and every host filesystem call
 /// refuses a path with one in it, whatever is joined to it.
+fn in_directory(directory: &str, rest: &str) -> String {
+    if rest.is_empty() || directory.ends_with([':', '/']) {
+        format!("{directory}{rest}")
+    } else {
+        format!("{directory}/{rest}")
+    }
+}
+
+/// How many assigns may lead from one to the next.
+const MAX_ASSIGNS: usize = 8;
+
 fn device_lock_host_path() -> std::path::PathBuf {
     std::path::PathBuf::from("\0volamos-device-volume")
 }
@@ -519,7 +530,9 @@ impl DosState {
     /// search: an assign with several directories leads to its first.
     fn dev_first_target(&self, name: &str) -> Option<(usize, u32, String)> {
         match name.split_once(':') {
-            Some((assign, rest)) if !assign.is_empty() => {
+            Some((assign, rest))
+                if !assign.is_empty() && !assign.eq_ignore_ascii_case("PROGDIR") =>
+            {
                 self.dev_target(&self.dev_assigned(assign, rest, false, 0)?)
             }
             _ => self.dev_target(name),
@@ -539,8 +552,7 @@ impl DosState {
     }
 
     fn dev_assigned(&self, name: &str, rest: &str, search: bool, depth: usize) -> Option<String> {
-        const MAX_DEPTH: usize = 8;
-        if self.dev.volumes.is_empty() || depth > MAX_DEPTH {
+        if self.dev.volumes.is_empty() || depth > MAX_ASSIGNS {
             return None;
         }
         if self.dev_volume_named(name).is_some() {
@@ -552,19 +564,17 @@ impl DosState {
         }
         let targets = vfs.assign_target_list(name)?;
         if vfs.path_assign_is_late(name) == Some(true)
-            && let Some(target) = targets.first()
-            && self.dev_has(target)
+            && let Some((next, rest)) = targets.first().and_then(|target| target.split_once(':'))
+            && let Some(path) = self.dev_assigned(next, rest, search, depth + 1)
+            && self.dev_has(&path)
+            && let Some(directory) = self.dev_canonical_name(&path)
         {
-            vfs.mark_assign_used(name);
+            vfs.bind_assign(name, directory);
         }
         let several = targets.len() > 1;
         let mut first = None;
         for (i, target) in targets.iter().enumerate() {
-            let joined = if rest.is_empty() || target.ends_with([':', '/']) {
-                format!("{target}{rest}")
-            } else {
-                format!("{target}/{rest}")
-            };
+            let joined = in_directory(target, rest);
             let on_image = joined
                 .split_once(':')
                 .and_then(|(next, rest)| self.dev_assigned(next, rest, search, depth + 1));
@@ -586,6 +596,45 @@ impl DosState {
             }
         }
         first
+    }
+
+    /// The path to use for a new object `name`, if that is through an assign with
+    /// several directories: in the first that has the directory the object is to
+    /// be in, on an image or the host. `CreateDir` and `MakeLink` search that way
+    /// (measured on Kickstart 3.1 and 3.2, which go on while the error is 205),
+    /// where `Open` and `Rename` only use the first. `None` if none has it, or
+    /// for any other name.
+    pub(crate) fn where_the_parent_is(&self, name: &str) -> Option<String> {
+        self.parent_search(name, 0)
+    }
+
+    fn parent_search(&self, name: &str, depth: usize) -> Option<String> {
+        let (assign, rest) = name.split_once(':')?;
+        let (parent, _) = rest.trim_end_matches('/').rsplit_once('/')?;
+        let vfs = self.vfs.as_ref()?;
+        if depth > MAX_ASSIGNS
+            || self.dev_volume_named(assign).is_some()
+            || vfs.find_volume(assign).is_some()
+        {
+            return None;
+        }
+        let targets = vfs.assign_target_list(assign)?;
+        let several = targets.len() > 1;
+        targets.iter().find_map(|target| {
+            let path = in_directory(target, rest);
+            let further = self.parent_search(&path, depth + 1);
+            if further.is_some() || !several {
+                return further;
+            }
+            let parent = in_directory(target, parent);
+            let there = match self.dev_target(&parent) {
+                Some(_) => self.dev_has(&parent),
+                None => vfs
+                    .resolve(&parent, crate::vfs::ResolveMode::MustExist)
+                    .is_ok(),
+            };
+            there.then_some(path)
+        })
     }
 
     /// Whether there is an object at `path`, which is on a device volume.

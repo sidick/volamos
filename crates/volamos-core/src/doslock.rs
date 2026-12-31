@@ -396,6 +396,8 @@ impl DosState {
         mem: &mut dyn AddressSpace,
         name: &str,
     ) -> Result<u32, i32> {
+        let found = self.where_the_parent_is(name);
+        let name = found.as_deref().unwrap_or(name);
         if let Some(made) = self.dev_create_dir(heap, mem, name) {
             return made;
         }
@@ -877,6 +879,8 @@ impl DosState {
     /// open lock, or a mapped [`std::io::Error`] if the host
     /// `hard_link` call itself fails.
     pub fn make_link_hard(&mut self, name: &str, dest_lock_addr: u32) -> Result<(), i32> {
+        let found = self.where_the_parent_is(name);
+        let name = found.as_deref().unwrap_or(name);
         if let Some(done) = self.dev_make_link_hard(name, dest_lock_addr) {
             return done;
         }
@@ -938,6 +942,8 @@ impl DosState {
     /// fails with -- see [`make_symlink`]'s doc for the Unix-vs-other-
     /// platforms story.
     pub fn make_link_soft(&mut self, name: &str, dest_amiga_path: &str) -> Result<(), i32> {
+        let found = self.where_the_parent_is(name);
+        let name = found.as_deref().unwrap_or(name);
         if let Some(done) = self.dev_make_link_soft(name, dest_amiga_path) {
             return done;
         }

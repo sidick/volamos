@@ -56,6 +56,7 @@ use crate::dosdevlist::{
 use crate::dosfile::{DosState, ERROR_NO_FREE_STORE};
 use crate::dosguest::{Transfer, exchange};
 use crate::dospipe::{Outcome, Parked, dos_lvo, park_on};
+use crate::dossteps::{Done, Flow, Stop, call, once, step};
 use crate::guestmem::{GuestHeap, addr_from_bptr, bptr_from_addr, read_bstr, write_bstr};
 use crate::memory::AddressSpace;
 use std::collections::{BTreeMap, VecDeque};
@@ -539,18 +540,80 @@ fn unanswered(name: &str, action: u32, flushed: bool) -> String {
 ///
 /// Nothing gives that lock back, so it is not the caller's: a name without a
 /// colon gets the current directory's own, and the runtime keeps one for each
-/// volume or assign ([`shared_lock`]).
+/// volume or assign ([`shared_lock`]). So there is none for an assign to a path,
+/// error 218, but the first use of a `DLT_LATE` one is made here too (measured on
+/// Kickstart 3.1 and 3.2 with `fixtures/assigncalls`).
 pub(crate) fn device_proc_handler<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
     let name = crate::guestmem::read_c_string(ctx.mem, ctx.cpu.data_register(DataRegister(1)));
-    let found = match device_proc(ctx, &name, "DeviceProc")? {
-        Some(Outcome::Switched) => return Ok(()),
+    call(ctx, 0, |ctx| {
+        let done = device_proc_steps(ctx, &name)?;
+        Ok((done.0, Some(done.1 as i32)))
+    })?;
+    Ok(())
+}
+
+fn device_proc_steps<C: Cpu>(ctx: &mut HandlerContext<'_, C>, name: &[u8]) -> Flow<(u32, u32)> {
+    let what = "DeviceProc";
+    if let Some(colon) = name.iter().position(|&c| c == b':') {
+        let (listed, late) = once(ctx, |ctx| path_assign(ctx, &name[..colon]))?;
+        if listed != 0 {
+            let first = crate::dossteps::Search::First;
+            match crate::dossteps::find_dir(ctx, what, &name[..=colon], first, 0) {
+                Ok(Some(target)) => crate::dossteps::release(ctx, what, target)?,
+                Ok(None) | Err(Stop::Host | Stop::Elsewhere(_)) => {}
+                Err(stop) => return Err(stop),
+            }
+        }
+        if late == NONBINDING {
+            return Err(Stop::Dos(ERROR_DEVICE_NOT_MOUNTED));
+        }
+    }
+    step(ctx, |ctx| device_proc_now(ctx, what, name)).map(|done| done.pair())
+}
+
+const NONBINDING: u32 = 1;
+const LATE: u32 = 2;
+
+/// Whether the assign `name` is to a path and on the device list, and then or
+/// otherwise which kind it is, or 0. One of the runtime's own that is late is
+/// looked up for that.
+fn path_assign<C: Cpu>(ctx: &mut HandlerContext<'_, C>, name: &[u8]) -> (u32, u32) {
+    let name = crate::guestmem::guest_name(name);
+    let entry = crate::dosdevlist::entry_for_path(ctx.mem, ctx.dos, &name);
+    if let Some(entry) = entry {
+        return match crate::dosdevlist::assigned_path(ctx.mem, entry) {
+            Some((_, false)) => (1, NONBINDING),
+            Some((_, true)) => (1, LATE),
+            None => (0, 0),
+        };
+    }
+    let vfs = ctx.dos.vfs.as_ref();
+    match vfs.and_then(|vfs| vfs.path_assign_is_late(&name)) {
+        Some(false) => (0, NONBINDING),
+        Some(true) => (0, LATE),
+        None => (0, 0),
+    }
+}
+
+fn device_proc_now<C: Cpu>(ctx: &mut HandlerContext<'_, C>, what: &str, name: &[u8]) -> Flow<Done> {
+    let found = match device_proc(ctx, name, what)? {
+        Some(Outcome::Switched) => return Err(Stop::Parked),
         Some(Outcome::Done(found)) => found.map(|found| (found.port, found.lock)),
         None => {
-            let name = crate::guestmem::guest_name(&name);
+            let name = crate::guestmem::guest_name(name);
             match name.find(':') {
-                Some(colon) => shared_lock(ctx.heap, ctx.mem, ctx.dos, &name[..=colon]),
+                Some(colon) => {
+                    let lock = shared_lock(ctx.heap, ctx.mem, ctx.dos, &name[..=colon]);
+                    // Still late: there is no such directory.
+                    let vfs = ctx.dos.vfs.as_ref();
+                    let late = vfs.and_then(|vfs| vfs.path_assign_is_late(&name[..colon]));
+                    match late {
+                        Some(true) => Err(crate::dosfile::ERROR_OBJECT_NOT_FOUND),
+                        _ => lock,
+                    }
+                }
                 None => {
                     let current_dir = ctx
                         .mem
@@ -562,13 +625,8 @@ pub(crate) fn device_proc_handler<C: Cpu>(
             }
         }
     };
-    let (port, err) = match found {
-        Ok((port, lock)) => (port, lock as i32),
-        Err(code) => (0, code),
-    };
-    ctx.dos.set_io_err(err);
-    ctx.cpu.set_data_register(DataRegister(0), port);
-    Ok(())
+    let (port, lock) = found.map_err(Stop::Dos)?;
+    Ok(Done::Pair(port, lock))
 }
 
 /// The packet port and the one lock `DeviceProc()` gives for `prefix`, a volume

@@ -304,10 +304,6 @@ program that started it, and those it makes or removes are changed for that
 program too. They last until volamos ends; for one that is there every time, use
 `-a` or the [configuration file](Configuration.md).
 
-One difference remains: an assign made with `DEFER` to a host or disk-image
-volume goes on by the path after its first use, where AmigaOS keeps to the
-directory it then found.
-
 ## Setting the initial current directory: `--cwd`
 
 ```sh

@@ -227,10 +227,75 @@ pub(crate) struct ShownAssign {
     path: Option<bool>,
 }
 
+/// Takes the entries of [`show_assigns`] off the list whose assigns are gone or
+/// have changed, and frees their locks.
+fn drop_stale(heap: &mut GuestHeap, mem: &mut dyn AddressSpace, dos: &mut DosState) {
+    let current: Vec<bool> = dos
+        .shown_assigns
+        .iter()
+        .map(|shown| {
+            entry_for_path(mem, dos, &shown.name).is_none()
+                && dos.vfs.as_ref().is_some_and(|vfs| {
+                    vfs.assign_target_list(&shown.name).as_ref() == Some(&shown.targets)
+                        && vfs.path_assign_is_late(&shown.name) == shown.path
+                })
+        })
+        .collect();
+    let mut current = current.into_iter();
+    let (keep, stale): (Vec<_>, Vec<_>) = std::mem::take(&mut dos.shown_assigns)
+        .into_iter()
+        .partition(|_| current.next() == Some(true));
+    dos.shown_assigns = keep;
+    for shown in stale {
+        for lock in assigned_locks(mem, shown.entry) {
+            dos.unlock(heap, addr_from_bptr(lock));
+        }
+        rem_dos_entry(mem, dos.dos_list, shown.entry);
+        free_entry(heap, mem, shown.entry);
+    }
+}
+
+/// After a call that may have changed the runtime's own assigns: what the list
+/// still shows of them must not keep a directory locked. With the list locked it
+/// is left to the next lock on it, as someone may be going through it.
+pub(crate) fn assigns_changed(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    dos: &mut DosState,
+) {
+    if dos.dos_list != 0 && crate::execsem::nest_count(mem, semaphore(dos.dos_list)) == 0 {
+        drop_stale(heap, mem, dos);
+    }
+}
+
+/// The assigns to a path that are on the list, for the program that started
+/// this one.
+pub(crate) fn listed_paths(mem: &dyn AddressSpace, dos: &DosState) -> Vec<crate::vfs::ListedPath> {
+    entries(mem, dos.dos_list)
+        .filter(|&entry| !is_shown(dos, entry))
+        .filter_map(|entry| {
+            let (path, late) = assigned_path(mem, entry)?;
+            Some((entry_name(mem, entry), path, late))
+        })
+        .collect()
+}
+
+/// Takes over what a command made of the assigns, after
+/// [`crate::vfs::Vfs::adopt_assigns`]: those to a path that were on its own
+/// device list. One that doesn't fit the guest heap is lost.
+pub(crate) fn after_command(heap: &mut GuestHeap, mem: &mut dyn AddressSpace, dos: &mut DosState) {
+    for (name, path, late) in std::mem::take(&mut dos.command_paths) {
+        let to = AssignTo::Path { path: &path, late };
+        let _ = add_assign(heap, mem, dos, &name, to);
+    }
+    assigns_changed(heap, mem, dos);
+}
+
 /// Makes the entries for the runtime's own assigns match what they are now. The
 /// caller is the only one with the list locked. One that doesn't fit the guest
 /// heap is left out.
 fn show_assigns(heap: &mut GuestHeap, mem: &mut dyn AddressSpace, dos: &mut DosState) {
+    drop_stale(heap, mem, dos);
     let Some(vfs) = dos.vfs.as_ref() else {
         return;
     };
@@ -242,22 +307,6 @@ fn show_assigns(heap: &mut GuestHeap, mem: &mut dyn AddressSpace, dos: &mut DosS
             (name.to_string(), targets, vfs.path_assign_is_late(name))
         })
         .collect();
-    let (keep, stale): (Vec<_>, Vec<_>) = std::mem::take(&mut dos.shown_assigns)
-        .into_iter()
-        .partition(|shown| {
-            entry_for_path(mem, dos, &shown.name).is_none()
-                && wanted.iter().any(|(name, targets, path)| {
-                    *name == shown.name && *targets == shown.targets && *path == shown.path
-                })
-        });
-    dos.shown_assigns = keep;
-    for shown in stale {
-        for lock in assigned_locks(mem, shown.entry) {
-            dos.unlock(heap, addr_from_bptr(lock));
-        }
-        rem_dos_entry(mem, dos.dos_list, shown.entry);
-        free_entry(heap, mem, shown.entry);
-    }
     for (name, targets, path) in wanted {
         if dos.shown_assigns.iter().any(|shown| shown.name == name)
             || has_entry_named(mem, dos, &name)
@@ -641,6 +690,7 @@ pub(crate) fn assigned_lock(mem: &dyn AddressSpace, entry: u32) -> u32 {
 }
 
 /// What a new assign is to.
+#[derive(Clone, Copy)]
 pub(crate) enum AssignTo<'a> {
     /// The directory of this lock, a BPTR.
     Lock(u32),
@@ -663,11 +713,25 @@ pub(crate) fn add_assign(
     name: &str,
     to: AssignTo<'_>,
 ) -> Result<(), i32> {
-    let full = crate::dosfile::ERROR_NO_FREE_STORE;
-    ensure_list(heap, mem, dos).ok_or(full)?;
     if has_entry_named(mem, dos, name) {
         return Err(crate::dosfile::ERROR_OBJECT_EXISTS);
     }
+    let entry = new_assign(heap, mem, dos, name, to)?;
+    list_assign(heap, mem, dos, entry);
+    Ok(())
+}
+
+/// Makes the entry of an assign, but doesn't put it on the list yet
+/// ([`list_assign`]): an `IoErr()` code if the guest heap is full.
+pub(crate) fn new_assign(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    dos: &mut DosState,
+    name: &str,
+    to: AssignTo<'_>,
+) -> Result<u32, i32> {
+    let full = crate::dosfile::ERROR_NO_FREE_STORE;
+    ensure_list(heap, mem, dos).ok_or(full)?;
     let text = crate::dosdev::latin1_bytes(name);
     let entry = new_entry(heap, mem, &text, DLT_DIRECTORY as u32).ok_or(full)?;
     match to {
@@ -682,12 +746,40 @@ pub(crate) fn add_assign(
             }
         }
     }
+    Ok(entry)
+}
+
+/// Puts an assign on the list, where nothing has its name, in place of one of the
+/// runtime's own.
+pub(crate) fn list_assign(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    dos: &mut DosState,
+    entry: u32,
+) {
+    let name = entry_name(mem, entry);
     if let Some(vfs) = dos.vfs.as_mut() {
-        vfs.remove_assign(name);
+        vfs.remove_assign(&name);
     }
-    add_dos_entry(mem, dos, entry)?;
-    share_assign(mem, dos, entry);
-    Ok(())
+    put_on_list(mem, dos.dos_list, entry);
+    is_on_list(heap, mem, dos, entry);
+}
+
+/// What the assign `entry`, new on the list, changes for the runtime's own: it
+/// has the host directories of it, and an assign of its own to a path that goes
+/// through the new one has to be on the list as well, to be found with the
+/// packets that takes.
+fn is_on_list(heap: &mut GuestHeap, mem: &mut dyn AddressSpace, dos: &mut DosState, entry: u32) {
+    if is_assign(mem, entry) {
+        share_assign(mem, dos, entry);
+    }
+    let name = entry_name(mem, entry);
+    let paths = dos.vfs.as_ref().map(|vfs| vfs.path_assigns_to(&name));
+    for (name, path, late) in paths.unwrap_or_default() {
+        let path = crate::dosdev::latin1_bytes(&path);
+        let to = AssignTo::Path { path: &path, late };
+        let _ = add_assign(heap, mem, dos, &name, to);
+    }
 }
 
 /// Tells [`crate::vfs`] which directories of the assign `entry` are on the
@@ -697,6 +789,7 @@ fn share_assign(mem: &dyn AddressSpace, dos: &mut DosState, entry: u32) {
     let name = entry_name(mem, entry);
     let own: Vec<String> = assigned_locks(mem, entry)
         .into_iter()
+        .filter(|&lock| lock != 0)
         .filter_map(|lock| dos.name_from_lock(addr_from_bptr(lock)).ok())
         .collect();
     if let Some(vfs) = dos.vfs.as_mut() {
@@ -1060,6 +1153,9 @@ fn add_dos_entry_handler<C: Cpu + 'static>(
         return Ok(());
     }
     let added = add_dos_entry(ctx.mem, ctx.dos, entry);
+    if added.is_ok() && is_any_assign(ctx.mem, entry) {
+        is_on_list(ctx.heap, ctx.mem, ctx.dos, entry);
+    }
     release(ctx, list);
     if let Err(code) = added {
         ctx.dos.set_io_err(code);
@@ -1083,10 +1179,10 @@ fn rem_dos_entry_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
     }
     let removed = rem_dos_entry(ctx.mem, list, entry);
     // The entry and its locks are the program's now, as on a real system.
-    if removed && let Some(at) = ctx.dos.shown_assigns.iter().position(|a| a.entry == entry) {
-        let shown = ctx.dos.shown_assigns.remove(at);
+    if removed && is_any_assign(ctx.mem, entry) {
+        ctx.dos.shown_assigns.retain(|shown| shown.entry != entry);
         if let Some(vfs) = ctx.dos.vfs.as_mut() {
-            vfs.remove_assign(&shown.name);
+            vfs.remove_assign(&entry_name(ctx.mem, entry));
         }
     }
     ctx.cpu

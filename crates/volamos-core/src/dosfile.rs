@@ -692,6 +692,8 @@ pub struct DosState {
     /// The entries that show the runtime's own assigns, see
     /// `crate::dosdevlist::show_assigns`.
     pub(crate) shown_assigns: Vec<crate::dosdevlist::ShownAssign>,
+    /// The assigns that a command has left for `crate::dosdevlist::after_command`.
+    pub(crate) command_paths: Vec<crate::vfs::ListedPath>,
     /// The pretend filesystem cache-buffer count `AddBuffers` reports
     /// (see `crate::dosdevlist::add_buffers_handler`) -- one global
     /// count, not per-device (this runtime's VFS has no real cache to
@@ -837,6 +839,7 @@ impl DosState {
             volume_task_ids: HashMap::new(),
             volume_nodes: HashMap::new(),
             shown_assigns: Vec::new(),
+            command_paths: Vec::new(),
             fs_buffers: 30,
             dos_object_filehandles: HashSet::new(),
             pipes: HashMap::new(),
