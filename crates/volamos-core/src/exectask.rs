@@ -1983,6 +1983,9 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
             }
         }
     }
+    // Which may be a change to tell of, and that may be what the other tasks
+    // are waiting for.
+    crate::dosnotify::deliver(ctx)?;
     // The home directory always: "`dos.library` unlocks it when the process
     // dies" (RKRM *AmigaDOS Manual*, `pr_HomeDir`).
     let home = ctx.mem.read_u32(task + PR_HOMEDIR_OFFSET);

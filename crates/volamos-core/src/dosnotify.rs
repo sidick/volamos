@@ -34,6 +34,8 @@
 //! - Told is who watches the object, by any of its hard links, and who watches
 //!   the directory it is in, but nobody further up. A rename is a change of both
 //!   names, so a directory hears of one within it twice.
+//! - A change through a soft link is one of what it leads to; who watches the
+//!   link isn't told.
 //! - With `NRF_WAIT_REPLY`, changes before the reply make one more message after
 //!   it. `NRF_MAGIC` is set meanwhile.
 //!
@@ -123,7 +125,19 @@ pub(crate) struct Place {
 }
 
 impl Place {
-    fn on_host(path: &Path) -> Self {
+    /// Without the links in its directories, and with `follow` the object's own.
+    fn on_host(path: &Path, follow: bool) -> Self {
+        let real = follow.then(|| path.canonicalize().ok()).flatten();
+        let path = real.unwrap_or_else(|| {
+            let there = path
+                .ancestors()
+                .skip(1)
+                .find_map(|dir| Some((dir, dir.canonicalize().ok()?)));
+            match there {
+                Some((dir, real)) => real.join(path.strip_prefix(dir).unwrap_or(path)),
+                None => path.to_path_buf(),
+            }
+        });
         let path = path.to_string_lossy().into_owned();
         Self {
             key: path.replace('\\', "/").to_lowercase(),
@@ -150,6 +164,10 @@ impl Place {
             path,
             image: true,
         }
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        &self.path
     }
 
     /// The key of the directory it is in.
@@ -226,7 +244,7 @@ impl Notify {
         watches.pending.iter().any(|&(to, _)| to == self.runtime)
     }
 
-    fn start(&self, request: u32, place: Place, at_once: bool) {
+    pub(crate) fn start(&self, request: u32, place: Place, at_once: bool) {
         self.end(request);
         let mut watches = self.watches.borrow_mut();
         let runtime = self.runtime;
@@ -254,7 +272,7 @@ impl Notify {
     }
 
     /// The requests to tell of a change, taken off the list.
-    fn take_pending(&self) -> Vec<u32> {
+    pub(crate) fn take_pending(&self) -> Vec<u32> {
         let mut watches = self.watches.borrow_mut();
         let pending = std::mem::take(&mut watches.pending);
         let (own, others): (Vec<_>, Vec<_>) =
@@ -293,14 +311,22 @@ impl DosState {
     /// [`Self::changed`] for a path on the host.
     pub(crate) fn changed_host(&self, path: &Path, links: Links) {
         if self.notify.any() {
-            self.changed(&Some(Place::on_host(path)), links);
+            self.changed(&Some(Place::on_host(path, false)), links);
+        }
+    }
+
+    /// [`Self::changed`] for the object that a path on the host leads to, through
+    /// a soft link too.
+    pub(crate) fn changed_host_object(&self, path: &Path) {
+        if self.notify.any() {
+            self.changed(&Some(Place::on_host(path, true)), Links::Told);
         }
     }
 
     /// [`Self::changed`] for a file by its Amiga path.
     pub(crate) fn changed_name(&self, name: &str) {
         if self.notify.any() {
-            self.changed(&self.place_of(name), Links::Told);
+            self.changed(&self.place_of(name, true), Links::Told);
         }
     }
 
@@ -331,18 +357,21 @@ impl DosState {
             return None;
         }
         match self.handles.get(&addr)? {
-            HostHandle::HostFile { host_path, .. } => Some(Place::on_host(host_path)),
+            HostHandle::HostFile { host_path, .. } => Some(Place::on_host(host_path, true)),
             HostHandle::Device { .. } => Some(Place::on_image(&self.dev_fh_path(addr)?)),
             _ => None,
         }
     }
 
-    /// Where `name` is or would be, whether or not the directories to it exist.
-    /// `None` if it is on no volume.
-    fn place_of(&self, name: &str) -> Option<Place> {
+    /// Where `name` is or would be, whether or not the directories to it exist;
+    /// with `follow`, through a soft link. `None` if it is on no volume.
+    fn place_of(&self, name: &str, follow: bool) -> Option<Place> {
         if let Some(path) = self.dev_canonical_name(name) {
-            return Some(Place::on_image(&path));
+            return Some(self.dev_real_place(&path, follow));
         }
+        // A volume, an assign or the current directory is no link itself,
+        // whatever the host has there.
+        let follow = follow || name.is_empty() || name.ends_with(':');
         let vfs = self.vfs.as_ref()?;
         let mut there = name;
         let mut missing = Vec::new();
@@ -350,7 +379,7 @@ impl DosState {
             match vfs.resolve(there, ResolveMode::ParentMustExist) {
                 Ok(mut path) => {
                     path.extend(missing.iter().rev());
-                    return Some(Place::on_host(&path));
+                    return Some(Place::on_host(&path, follow));
                 }
                 Err(VfsError::UnknownVolume { .. } | VfsError::AssignLoop { .. }) => return None,
                 Err(_) => {
@@ -499,7 +528,10 @@ fn start_here<C: Cpu>(
     {
         return Err(ERROR_ACTION_NOT_KNOWN);
     }
-    let place = ctx.dos.place_of(&text).ok_or(ERROR_DEVICE_NOT_MOUNTED)?;
+    let place = ctx
+        .dos
+        .place_of(&text, false)
+        .ok_or(ERROR_DEVICE_NOT_MOUNTED)?;
     let port = ctx.dos.fs_port_addr(ctx.heap, ctx.mem)?;
     let assign = match volume {
         None => Some(String::new()),
@@ -620,8 +652,9 @@ fn end_notify_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
     if !handled {
         if request != 0 && ctx.dos.notify.is_started(request) {
             ctx.dos.set_io_err(0);
-            ctx.dos.notify.end(request);
             reply_messages(ctx, request);
+            // After that, as a reply can make the next message.
+            ctx.dos.notify.end(request);
             for told in ctx.dos.notify.messages.values_mut() {
                 if *told == request {
                     *told = 0;
@@ -768,7 +801,10 @@ mod tests {
         assert_eq!(Place::on_image("DH0:File").parent(), Some("dh0:"));
         assert_eq!(Place::on_image("DH0:").key, "dh0:");
         assert_eq!(Place::on_image("DH0:").parent(), None);
-        assert_eq!(Place::on_host(Path::new("/a/B")).parent(), Some("/a"));
+        assert_eq!(
+            Place::on_host(Path::new("/a/B"), false).parent(),
+            Some("/a")
+        );
     }
 
     #[test]
@@ -786,6 +822,40 @@ mod tests {
         assert_eq!(parent.notify.take_pending(), [8]);
     }
 
+    /// `A:` is `one` and `two`: a new file goes in `one`, though `two` has one
+    /// of that name.
+    #[test]
+    fn a_new_file_on_an_assign_is_told_of_where_it_is() {
+        let top = std::env::temp_dir().join(format!("volamos-notify-dirs-{}", std::process::id()));
+        for dir in ["one", "two"] {
+            std::fs::create_dir_all(top.join(dir)).unwrap();
+        }
+        std::fs::write(top.join("two/x"), "").unwrap();
+        let vfs = crate::vfs::Vfs::new(crate::vfs::VfsConfig {
+            volumes: vec![("DH0".to_string(), top.clone())],
+            assigns: vec![(
+                "A".to_string(),
+                vec!["DH0:one".to_string(), "DH0:two".to_string()],
+            )],
+            cwd: "DH0:".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut dos = DosState::new(Some(vfs));
+        for (request, dir) in [(8, "DH0:one"), (16, "DH0:two")] {
+            let place = dos.place_of(dir, false).unwrap();
+            dos.notify.start(request, place, false);
+        }
+        let mut mem = FlatMemory::new(0x1_0000);
+        let mut heap = crate::guestmem::GuestHeap::new(0x1000, 0x8000);
+        let file = dos
+            .open(&mut heap, &mut mem, "A:x", crate::dosfile::MODE_READWRITE)
+            .unwrap();
+        dos.close(&mut heap, crate::guestmem::addr_from_bptr(file));
+        assert_eq!(dos.notify.take_pending(), [8]);
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
     /// The file is written without `Open` and `Close`.
     #[test]
     fn a_global_variable_tells_who_watches_env() {
@@ -798,7 +868,7 @@ mod tests {
         })
         .unwrap();
         let mut dos = DosState::new(Some(vfs));
-        let place = dos.place_of("ENV:").unwrap();
+        let place = dos.place_of("ENV:", false).unwrap();
         dos.notify.start(8, place, false);
         let mut mem = FlatMemory::new(0x1000);
         write_c_string(&mut mem, 0x100, b"var");

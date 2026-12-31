@@ -640,10 +640,18 @@ impl DosState {
     }
 
     /// Whether there is an object at `path`, which is on a device volume.
-    pub(crate) fn dev_has(&self, path: &str) -> bool {
-        let Some((vol, base, rest)) = self.dev_target(path) else {
-            return false;
-        };
+    fn dev_has(&self, path: &str) -> bool {
+        self.dev_target(path)
+            .is_some_and(|target| self.dev_has_target(target))
+    }
+
+    /// Whether `name` is there already where a call would make it; `None` if
+    /// that is not on a device volume.
+    pub(crate) fn dev_has_first(&self, name: &str) -> Option<bool> {
+        Some(self.dev_has_target(self.dev_first_target(name)?))
+    }
+
+    fn dev_has_target(&self, (vol, base, rest): (usize, u32, String)) -> bool {
         let mut s = Scratch::new(0);
         let Ok(bptr) = s.put_name(&latin1_bytes(&rest)) else {
             return false;
@@ -662,6 +670,11 @@ impl DosState {
     /// is not on one.
     pub(crate) fn dev_canonical_name(&self, name: &str) -> Option<String> {
         let (vol, base, rest) = self.dev_target(name)?;
+        Some(self.dev_spelled(vol, base, &rest))
+    }
+
+    /// The path (`DH0:sub/x`) of what [`Self::dev_target`] gives.
+    fn dev_spelled(&self, vol: usize, base: u32, rest: &str) -> String {
         let dir = if base == 0 {
             format!("{}:", self.dev.volumes[vol].name)
         } else {
@@ -673,7 +686,7 @@ impl DosState {
             "/"
         };
         // The disk's spelling, as `dev_amiga_path` gives for a lock on it.
-        Some(format!("{dir}{sep}{}", compose_latin1(&rest)))
+        format!("{dir}{sep}{}", compose_latin1(rest))
     }
 
     fn dev_amiga_path(&self, vol: usize, handle: u32) -> String {
@@ -1278,6 +1291,8 @@ impl DosState {
                 return Some(Err(res2 as i32));
             }
             done += n as usize;
+            // Whatever becomes of the rest.
+            self.changed_files.insert(addr);
             if (n as usize) < chunk.len() {
                 break;
             }
@@ -1337,7 +1352,7 @@ impl DosState {
         name: &str,
     ) -> Option<Result<u32, i32>> {
         let (vol, base, rest) = self.dev_first_target(name)?;
-        let place = self.dev_place(name);
+        let place = self.dev_place(vol, base, &rest, false);
         let mut s = Scratch::new(0);
         let bptr = match s.put_name(&latin1_bytes(&rest)) {
             Ok(b) => b,
@@ -1355,7 +1370,7 @@ impl DosState {
     /// `DeleteFile(name)`; `None` if `name` is not on a device volume.
     pub(crate) fn dev_delete(&self, name: &str) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
-        let place = self.dev_place(name);
+        let place = self.dev_place(vol, base, &rest, false);
         let mut s = Scratch::new(0);
         Some(
             s.put_name(&latin1_bytes(&rest))
@@ -1399,7 +1414,10 @@ impl DosState {
                 // Two device volumes, or one end on one and the other not.
                 _ => return Some(Err(ERROR_RENAME_ACROSS_DEVICES)),
             };
-        let places = (self.dev_place(old), self.dev_place(new));
+        let places = (
+            self.dev_place(vol, base, &rest, false),
+            self.dev_place(vol, base2, &rest2, false),
+        );
         let mut s = Scratch::new(0);
         let names = s
             .put_name(&latin1_bytes(&rest))
@@ -1437,7 +1455,7 @@ impl DosState {
             _ => return Some(Err(ERROR_OBJECT_WRONG_TYPE)),
         };
         let dest = dest.expect("matched above");
-        let place = self.dev_place(name);
+        let place = self.dev_place(vol, base, &rest, false);
         let mut s = Scratch::new(0);
         Some(
             s.put_name(&latin1_bytes(&rest))
@@ -1457,7 +1475,7 @@ impl DosState {
     /// written; `None` if `name` is not on a device volume.
     pub(crate) fn dev_make_link_soft(&self, name: &str, target: &str) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_first_target(name)?;
-        let place = self.dev_place(name);
+        let place = self.dev_place(vol, base, &rest, false);
         let target = latin1_bytes(target);
         let mut s = Scratch::new(target.len() + 1);
         s.0[DATA_AT as usize..DATA_AT as usize + target.len()].copy_from_slice(&target);
@@ -1502,7 +1520,7 @@ impl DosState {
     /// `SetProtection(name, mask)`; `None` if `name` is not on a device volume.
     pub(crate) fn dev_set_protection(&self, name: &str, mask: u32) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
-        let place = self.dev_place(name);
+        let place = self.dev_place(vol, base, &rest, true);
         let mut s = Scratch::new(0);
         Some(
             s.put_name(&latin1_bytes(&rest))
@@ -1521,7 +1539,7 @@ impl DosState {
     /// `SetOwner(name, owner)`; `None` if `name` is not on a device volume.
     pub(crate) fn dev_set_owner(&self, name: &str, owner: u32) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
-        let place = self.dev_place(name);
+        let place = self.dev_place(vol, base, &rest, true);
         let mut s = Scratch::new(0);
         Some(
             s.put_name(&latin1_bytes(&rest))
@@ -1540,7 +1558,7 @@ impl DosState {
     /// `SetComment(name, comment)`; `None` if `name` is not on a device volume.
     pub(crate) fn dev_set_comment(&self, name: &str, comment: &[u8]) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
-        let place = self.dev_place(name);
+        let place = self.dev_place(vol, base, &rest, true);
         let mut s = Scratch::new(0);
         let names = s
             .put_name(&latin1_bytes(&rest))
@@ -1568,7 +1586,7 @@ impl DosState {
         date_ptr: u32,
     ) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
-        let place = self.dev_place(name);
+        let place = self.dev_place(vol, base, &rest, true);
         let mut s = Scratch::new(0);
         let bptr = match s.put_name(&latin1_bytes(&rest)) {
             Ok(b) => b,
@@ -1588,12 +1606,31 @@ impl DosState {
         )
     }
 
-    /// The place of `name`, on a device volume, for [`Self::changed`].
-    fn dev_place(&self, name: &str) -> Option<Place> {
+    /// The place of what a call is about to change, as [`Self::dev_target`] or
+    /// [`Self::dev_first_target`] gives it, for [`Self::changed`]. With `follow`
+    /// the call goes through a soft link.
+    fn dev_place(&self, vol: usize, base: u32, rest: &str, follow: bool) -> Option<Place> {
         if !self.notify.any() {
             return None;
         }
-        Some(Place::on_image(&self.dev_canonical_name(name)?))
+        Some(self.dev_real_place(&self.dev_spelled(vol, base, rest), follow))
+    }
+
+    /// The place of `path` (`DH0:dir/file`), without the soft links in it: in
+    /// its directories, and with `follow` the object too.
+    pub(crate) fn dev_real_place(&self, path: &str, follow: bool) -> Place {
+        let place = Place::on_image(path);
+        let Some((volume, rest)) = place.path().split_once(':') else {
+            return place;
+        };
+        let Some(vol) = self.dev_volume_named(volume) else {
+            return place;
+        };
+        let service = self.dev.volumes[vol].vol.clone();
+        let real = service
+            .borrow_mut()
+            .without_links(&latin1_bytes(rest), follow);
+        Place::on_image(&format!("{volume}:{}", latin1_string(&real)))
     }
 
     /// The header block of the object that `path` (`DH0:dir/file`) names, and
@@ -2689,6 +2726,30 @@ mod tests {
         assert_eq!(dos_ro.dev_relabel("DH0:", "Work"), Some(Err(214)));
         assert_eq!(dos_ro.dev_inhibit("DH0:", true), Some(Ok(())));
         assert_eq!(dos_ro.dev_format("DH0:", "X", 0x444F_5301), Some(Err(214)));
+    }
+
+    /// Though the second directory of the assign has something of that name.
+    #[test]
+    fn what_is_made_on_an_assign_is_told_of_where_it_is() {
+        let (mut dos, mut heap, mut mem, _) = mounted(true);
+        for dir in ["DH0:one", "DH0:two", "DH0:two/dir"] {
+            let lock = dos.create_dir(&mut heap, &mut mem, dir).unwrap();
+            dos.unlock(&mut heap, addr_from_bptr(lock));
+        }
+        let make = |dos: &mut DosState, heap: &mut GuestHeap, mem: &mut FlatMemory, name: &str| {
+            let file = dos.open(heap, mem, name, MODE_READWRITE).unwrap();
+            dos.close(heap, addr_from_bptr(file));
+        };
+        make(&mut dos, &mut heap, &mut mem, "DH0:two/file");
+        let targets = vec!["DH0:one".to_string(), "DH0:two".to_string()];
+        dos.vfs.as_mut().unwrap().set_assign("A", targets);
+        for (request, dir) in [(8, "DH0:one"), (16, "DH0:two")] {
+            dos.notify.start(request, Place::on_image(dir), false);
+        }
+        make(&mut dos, &mut heap, &mut mem, "A:file");
+        assert_eq!(dos.notify.take_pending(), [8], "Open");
+        dos.create_dir(&mut heap, &mut mem, "A:dir").unwrap();
+        assert_eq!(dos.notify.take_pending(), [8], "CreateDir");
     }
 
     #[test]

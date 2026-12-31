@@ -106,3 +106,18 @@ after EndNotify: full name 0, handler set
 no flags: -1
 by a command: 1
 woken by a process: yes
+file = Open("soft", MODE_OLDFILE):
+Write(file, "x", 1) == 1:
+Close(file): dir file FILE
+SetProtection("soft", 0): dir file FILE
+file = Open("softdir/deep", MODE_OLDFILE):
+Write(file, "x", 1) == 1:
+Close(file): sub sub/deep
+SetProtection("softdir/deep", 0): sub sub/deep
+file = Open("softdir/new", MODE_NEWFILE):
+Close(file): sub
+DeleteFile("softdir/new"): sub
+Rename("soft", "none"): dir*2
+Rename("none", "soft"): dir*2
+replied after the end: 0 waiting
+woken as a process ends: yes

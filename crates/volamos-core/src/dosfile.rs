@@ -1180,11 +1180,13 @@ impl DosState {
     fn open_makes(&self, name: &str, access_mode: i32) -> bool {
         match access_mode {
             MODE_NEWFILE => true,
-            MODE_READWRITE if self.names_device_volume(name) => !self.dev_has(name),
-            MODE_READWRITE => self
-                .vfs
-                .as_ref()
-                .is_some_and(|vfs| vfs.resolve(name, ResolveMode::MustExist).is_err()),
+            MODE_READWRITE => match self.dev_has_first(name) {
+                Some(there) => !there,
+                None => self.vfs.as_ref().is_some_and(|vfs| {
+                    vfs.resolve(name, ResolveMode::ParentMustExist)
+                        .is_ok_and(|path| !path.exists())
+                }),
+            },
             _ => false,
         }
     }

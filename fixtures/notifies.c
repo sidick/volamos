@@ -304,11 +304,108 @@ static void asleep(void)
     EndNotify(r);
 }
 
+/* Changes through soft links, one to a file and one to a directory. */
+static void through_links(void)
+{
+    int i;
+    empty();
+    for (i = 0; i < WATCHED; i++) {
+        start(&requests[i], names[i], NRF_SEND_MESSAGE);
+        StartNotify(&requests[i]);
+    }
+    DO(file = Open("soft", MODE_OLDFILE));
+    DO(Write(file, "x", 1) == 1);
+    DO(Close(file));
+    DO(SetProtection("soft", 0));
+    DO(file = Open("softdir/deep", MODE_OLDFILE));
+    DO(Write(file, "x", 1) == 1);
+    DO(Close(file));
+    DO(SetProtection("softdir/deep", 0));
+    DO(file = Open("softdir/new", MODE_NEWFILE));
+    DO(Close(file));
+    DO(DeleteFile("softdir/new"));
+    DO(Rename("soft", "none"));
+    DO(Rename("none", "soft"));
+    for (i = 0; i < WATCHED; i++)
+        EndNotify(&requests[i]);
+}
+
+static void idle(void)
+{
+    Delay(10);
+}
+
+/* EndNotify() while a change waits for a reply, and a file that is closed as its
+ * process ends. */
+static void ends(void)
+{
+    struct NotifyRequest *r = &requests[0];
+    struct NotifyMessage *m;
+    BPTR out;
+    empty();
+    start(r, "file", NRF_SEND_MESSAGE | NRF_WAIT_REPLY);
+    StartNotify(r);
+    write_file();
+    write_file();
+    if ((m = (struct NotifyMessage *)GetMsg(port))) {
+        EndNotify(r);
+        ReplyMsg(&m->nm_ExecMessage);
+        Delay(5);
+        printf("replied after the end: %d waiting\n", waiting());
+    }
+    empty();
+    out = Open("file", MODE_NEWFILE);
+    Write(out, "x", 1);
+    start(r, "file", NRF_SEND_MESSAGE);
+    StartNotify(r);
+    CreateNewProcTags(NP_Entry, (ULONG)idle, NP_Output, out, NP_CloseOutput, TRUE, TAG_DONE);
+    WaitPort(port);
+    printf("woken as a process ends: yes\n");
+    empty();
+    EndNotify(r);
+}
+
 static void make(const char *name)
 {
     BPTR f = Open((STRPTR)name, MODE_NEWFILE);
     Write(f, "text", 4);
     Close(f);
+}
+
+static volatile int interrupts;
+static void interrupt(void)
+{
+    interrupts++;
+}
+
+/* With a second argument: what isn't in the comparison with a real filesystem. */
+static void more(void)
+{
+    static struct Interrupt soft;
+    struct NotifyRequest *r = &requests[0];
+    int seen;
+    empty();
+    start(r, "file", NRF_SEND_MESSAGE | NRF_WAIT_REPLY);
+    StartNotify(r);
+    write_file();
+    write_file();
+    printf("due: %d waiting, flags %lx\n", waiting(), r->nr_Flags);
+    EndNotify(r);
+    Delay(5);
+    printf("ended: %d waiting\n", waiting());
+    empty();
+
+    soft.is_Code = (void (*)())interrupt;
+    port->mp_Flags = PA_SOFTINT;
+    port->mp_SigTask = &soft;
+    start(r, "file", NRF_SEND_MESSAGE);
+    StartNotify(r);
+    make("file");
+    seen = interrupts;
+    port->mp_Flags = PA_SIGNAL;
+    port->mp_SigTask = FindTask(0);
+    printf("interrupts by the end of Close: %d\n", seen);
+    EndNotify(r);
 }
 
 int main(int argc, char **argv)
@@ -329,10 +426,17 @@ int main(int argc, char **argv)
     MakeLink("hard", lock, LINK_HARD);
     UnLock(lock);
     MakeLink("soft", (LONG)"file", LINK_SOFT);
-    changes();
+    if (argc > 2)
+        more();
+    else
+        changes();
     MakeLink("softdir", (LONG)"sub", LINK_SOFT);
-    details();
-    asleep();
+    if (argc <= 2) {
+        details();
+        asleep();
+        through_links();
+        ends();
+    }
     DeleteFile("softdir");
     DeleteFile("soft");
     DeleteFile("hard");

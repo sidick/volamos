@@ -7919,6 +7919,15 @@ impl<C: Cpu + 'static> Runtime<C> {
                     if let Some(trace) = trace.as_deref_mut() {
                         trace(&call_info);
                     }
+                    // Before the software interrupts, which a message may
+                    // cause. Not for a task that has just blocked, which a
+                    // signal wouldn't wake yet: with the next call then.
+                    if ctx.dos.notify.pending()
+                        && !ctx.continuations.skip_epilogue
+                        && !ctx.tasks.has_pending_switch()
+                    {
+                        crate::dosnotify::deliver(&mut ctx)?;
+                    }
                     // Issue #463: a message the call delivered to a
                     // `PA_SOFTINT` port (or a timer request it completed
                     // there) queued a software interrupt, which real exec
@@ -7968,11 +7977,6 @@ impl<C: Cpu + 'static> Runtime<C> {
                     // `ContinuationStack::skip_epilogue`'s doc.
                     if self.continuations.take_skip_epilogue() {
                         continue;
-                    }
-                    if self.dos.notify.pending() {
-                        let mut call_detail = None;
-                        let mut ctx = handler_context!(self, out, pc, call_detail);
-                        crate::dosnotify::deliver(&mut ctx)?;
                     }
                     if self.continuations.is_overfull() {
                         return Err(RuntimeError::Dispatch(DispatchError::HandlerFailed {

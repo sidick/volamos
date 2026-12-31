@@ -73,8 +73,7 @@ fn set_comment_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
         };
         dosmeta::write_sidecar_if(sidecars, &host_path, &sidecar_meta)
             .map_err(|e| map_io_error(&e))?;
-        ctx.dos
-            .changed_host(&host_path, crate::dosnotify::Links::Told);
+        ctx.dos.changed_host_object(&host_path);
         Ok(())
     })();
 

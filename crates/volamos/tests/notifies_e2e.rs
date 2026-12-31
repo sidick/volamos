@@ -87,6 +87,18 @@ const DIFFERENCES: &[(usize, &str, &str)] = &[
     ),
 ];
 
+/// The same, but in the part after `details()`.
+const LINK_DIFFERENCES: &[(&str, &str)] = &[
+    (
+        "Rename(\"soft\", \"none\"): dir*2",
+        "Rename(\"soft\", \"none\"): dir*2 none soft",
+    ),
+    (
+        "Rename(\"none\", \"soft\"): dir*2",
+        "Rename(\"none\", \"soft\"): dir*2 none soft",
+    ),
+];
+
 fn expected() -> Vec<String> {
     let mut lines: Vec<String> = include_str!("notifies.txt")
         .lines()
@@ -96,10 +108,18 @@ fn expected() -> Vec<String> {
         assert_eq!(lines[line - 1], *real, "line {line}");
         lines[line - 1] = here.to_string();
     }
+    for (real, here) in LINK_DIFFERENCES {
+        replace(&mut lines, real, here);
+    }
     lines
 }
 
-fn run(dir: &Path, options: &[&str]) -> Vec<String> {
+fn replace(lines: &mut [String], real: &str, here: &str) {
+    let line = lines.iter_mut().rfind(|line| *line == real);
+    *line.expect(real) = here.to_string();
+}
+
+fn run(dir: &Path, options: &[&str], arguments: &[&str]) -> Vec<String> {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
     let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
         .env("HOME", dir)
@@ -108,6 +128,7 @@ fn run(dir: &Path, options: &[&str]) -> Vec<String> {
         .args(options)
         .arg(fixtures.join("notifies"))
         .arg("TEST:")
+        .args(arguments)
         .output()
         .expect("failed to run the volamos binary");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -126,7 +147,7 @@ fn temp_dir(name: &str) -> PathBuf {
 fn a_host_directory_tells_of_changes_as_a_real_ffs_does() {
     let dir = temp_dir("host");
     let volume = format!("TEST:{}", dir.display());
-    assert_same(&run(&dir, &["-V", &volume]), &expected());
+    assert_same(&run(&dir, &["-V", &volume], &[]), &expected());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -146,7 +167,33 @@ fn a_disk_image_tells_of_changes_as_a_real_ffs_does() {
     expected.insert(74, "DeleteFile(\"file\"): IoErr 202".to_string());
     assert_eq!(expected[77], "Close(file): dir file FILE");
     expected[77] = "Close(file): dir file hard FILE".to_string();
-    assert_same(&run(&dir, &["-D", &mount]), &expected);
+    for real in [
+        "Close(file): dir file",
+        "SetProtection(\"soft\", 0): dir file",
+    ] {
+        replace(
+            &mut expected,
+            &format!("{real} FILE"),
+            &format!("{real} hard FILE"),
+        );
+    }
+    assert_same(&run(&dir, &["-D", &mount], &[]), &expected);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A change that waits for a reply is no message any more after `EndNotify`,
+/// and the software interrupt of a `PA_SOFTINT` port has run as `Close` returns.
+#[test]
+fn an_ended_request_and_a_port_with_an_interrupt() {
+    let dir = temp_dir("more");
+    let volume = format!("TEST:{}", dir.display());
+    let output = run(&dir, &["-V", &volume], &["more"]);
+    let expected = [
+        "due: 1 waiting, flags 80000009",
+        "ended: 0 waiting",
+        "interrupts by the end of Close: 1",
+    ];
+    assert_same(&output, &expected.map(str::to_string));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

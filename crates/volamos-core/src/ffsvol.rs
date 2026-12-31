@@ -655,7 +655,12 @@ impl FfsVolume {
     /// names on disk spell it (`a/b/c`; empty for the root). `None` for a
     /// handle that is not a lock.
     pub fn lock_path(&mut self, handle: u32) -> Option<Vec<u8>> {
-        let mut lba = self.object_of(handle)?;
+        let lba = self.object_of(handle)?;
+        self.path_of(lba)
+    }
+
+    /// The path, from the root, of the object with the header block `lba`.
+    fn path_of(&mut self, mut lba: u64) -> Option<Vec<u8>> {
         let root = self.volume().root_lba();
         let mut parts: Vec<Vec<u8>> = Vec::new();
         while lba != root {
@@ -871,6 +876,37 @@ impl FfsVolume {
             }
             _ => Some(entry.lba),
         }
+    }
+
+    /// `path`, from the root, without the soft links in it: in its directories,
+    /// and with `follow` the object itself too. What isn't there stays as it is.
+    pub(crate) fn without_links(&mut self, path: &[u8], follow: bool) -> Vec<u8> {
+        if self.inhibited {
+            return path.to_vec();
+        }
+        let root = self.volume().root_lba();
+        let leaf = path.iter().rposition(|&c| c == b'/');
+        if follow
+            && let Ok(dir) = self.walk(root, &path[..leaf.unwrap_or(0)])
+            && let Ok(Some(entry)) = self
+                .volume()
+                .lookup(dir, &path[leaf.map_or(0, |at| at + 1)..])
+            && entry.kind == EntryKind::SoftLink
+            && let Some(real) = self.walk(root, path).ok().and_then(|lba| self.path_of(lba))
+        {
+            return real;
+        }
+        let mut end = leaf;
+        while let Some(at) = end {
+            let real = self.walk(root, &path[..at]).ok();
+            if let Some(mut real) = real.and_then(|lba| self.path_of(lba)) {
+                let rest = &path[at..];
+                real.extend(if real.is_empty() { &rest[1..] } else { rest });
+                return real;
+            }
+            end = path[..at].iter().rposition(|&c| c == b'/');
+        }
+        path.to_vec()
     }
 
     /// Walks `path` from the directory `start` and returns the header block
