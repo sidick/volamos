@@ -1239,6 +1239,7 @@ fn info_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
     if crate::dosfilepkt::info(ctx)? {
         return Ok(());
     }
+    ctx.dos.set_io_err(0);
     let lock = ctx.cpu.data_register(DataRegister(1));
     let info = ctx.cpu.data_register(DataRegister(2));
     let lock_addr = crate::guestmem::addr_from_bptr(lock);

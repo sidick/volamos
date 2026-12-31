@@ -12,7 +12,7 @@ int main(int argc, char **argv)
 {
     char command[512] = "";
     int i;
-    long rc;
+    long rc, error;
 
     if (argc < 3) {
         printf("usage: sysredir sync|async|execute COMMAND...\n");
@@ -34,15 +34,17 @@ int main(int argc, char **argv)
         tags[1].ti_Tag = TAG_END;
         tags[1].ti_Data = 0;
         rc = SystemTagList(command, tags);
+        error = IoErr(); /* before printf(), whose Write() sets it */
         printf("async rc=%ld\n", rc);
         if (rc != 0)
-            printf("IoErr %ld\n", (long)IoErr());
+            printf("IoErr %ld\n", (long)error);
         Delay(50);
     } else {
         rc = SystemTagList(command, NULL);
+        error = IoErr(); /* before printf(), whose Write() sets it */
         printf("sync rc=%ld\n", rc);
         if (rc < 0)
-            printf("IoErr %ld\n", (long)IoErr());
+            printf("IoErr %ld\n", (long)error);
     }
     return 0;
 }

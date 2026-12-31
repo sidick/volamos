@@ -103,7 +103,9 @@ fn text(bytes: &[u8]) -> String {
 #[test]
 fn a_handler_is_started_as_on_a_real_kickstart() {
     let dir = TempDir::new();
-    let output = run(&dir.0, &[], &[]);
+    // There was an L: without the handler file on the real one.
+    let l = format!("L:{}", dir.0.display());
+    let output = run(&dir.0, &["-V", &l], &[]);
     let stderr = text(&output.stderr);
     assert_eq!(text(&output.stdout), REAL, "stderr: {stderr}");
     assert!(output.status.success(), "stderr: {stderr}");

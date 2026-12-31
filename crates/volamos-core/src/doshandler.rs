@@ -62,8 +62,7 @@ use crate::memory::AddressSpace;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
-/// `ERROR_DEVICE_NOT_MOUNTED` (`<dos/dos.h>`).
-pub(crate) const ERROR_DEVICE_NOT_MOUNTED: i32 = 218;
+pub(crate) use crate::dosfile::ERROR_DEVICE_NOT_MOUNTED;
 
 const ACTION_STARTUP: u32 = 0;
 const ACTION_DIE: u32 = 5;

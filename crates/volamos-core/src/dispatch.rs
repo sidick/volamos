@@ -3471,6 +3471,9 @@ pub struct SharedMounts {
     /// The assigns of the program that started the child, for it to use and
     /// change ([`crate::dosseg::SystemRequest::assigns`]).
     pub assigns: Option<crate::vfs::SharedAssigns>,
+    /// Where the child leaves its `IoErr()` for that program
+    /// ([`crate::dosseg::SystemRequest::io_err`]).
+    pub io_err: std::rc::Rc<std::cell::Cell<i32>>,
 }
 
 /// Ties a [`Cpu`] backend, its guest memory, and a [`LibraryTable`]
@@ -6169,12 +6172,15 @@ impl<C: Cpu + 'static> Runtime<C> {
             cwd: self.dos.dev_cwd(),
             command_dirs: self.dos.command_dirs.clone(),
             assigns: None,
+            io_err: Default::default(),
         }
     }
 
-    /// Puts the assigns as this program leaves them where its caller takes them
-    /// from again ([`SharedMounts::assigns`]).
-    pub fn give_back_assigns(&self, mounts: &SharedMounts) {
+    /// Puts the assigns and `IoErr()` as this program leaves them where its
+    /// caller takes them from ([`SharedMounts::assigns`],
+    /// [`SharedMounts::io_err`]).
+    pub fn give_back(&self, mounts: &SharedMounts) {
+        mounts.io_err.set(self.dos.io_err());
         if let (Some(shared), Some(vfs)) = (&mounts.assigns, &self.dos.vfs) {
             let mut assigns = vfs.assigns();
             assigns.listed = crate::dosdevlist::listed_paths(&self.mem, &self.dos);

@@ -102,7 +102,7 @@ fn global_get(vfs: Option<&Vfs>, name: &[u8]) -> Result<Vec<u8>, i32> {
     let amiga_path = format!("ENV:{}", crate::guestmem::guest_name(name));
     let resolved = vfs
         .resolve_with_amiga_path(&amiga_path, ResolveMode::MustExist)
-        .map_err(|e| map_vfs_error(&e))?;
+        .map_err(|e| file_error(&e))?;
     std::fs::read(&resolved.host_path).map_err(|e| map_io_error(&e))
 }
 
@@ -113,9 +113,9 @@ fn global_set(vfs: Option<&Vfs>, name: &[u8], content: &[u8]) -> Result<(), i32>
     let amiga_path = format!("ENV:{}", crate::guestmem::guest_name(name));
     let resolved = vfs
         .resolve_with_amiga_path(&amiga_path, ResolveMode::ParentMustExist)
-        .map_err(|e| map_vfs_error(&e))?;
+        .map_err(|e| file_error(&e))?;
     vfs.check_writable(&resolved.host_path)
-        .map_err(|e| map_vfs_error(&e))?;
+        .map_err(|e| file_error(&e))?;
     std::fs::write(&resolved.host_path, content).map_err(|e| map_io_error(&e))
 }
 
@@ -133,7 +133,7 @@ fn global_delete(vfs: Option<&Vfs>, name: &[u8]) -> Result<(), i32> {
     // Only once it exists: deleting a missing variable succeeds silently
     // even on a read-only ENV: (issue #455).
     vfs.check_writable(&resolved.host_path)
-        .map_err(|e| map_vfs_error(&e))?;
+        .map_err(|e| file_error(&e))?;
     match std::fs::remove_file(&resolved.host_path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -212,7 +212,9 @@ fn set_var(
 
 /// `GetVar` (`D1` = name, `D2` = buffer, `D3` = buffer capacity in
 /// bytes (including room for a `NUL`), `D4` = flags). `D0` = bytes
-/// copied (excluding any terminator), or `-1` (+ `IoErr()` set).
+/// copied (excluding any terminator), with the size of the whole variable in
+/// `IoErr()`, as the autodoc has it and Kickstart 3.1 and 3.2 do, or `-1`
+/// (+ `IoErr()` set).
 fn get_var_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let buffer_ptr = ctx.cpu.data_register(DataRegister(2));
@@ -220,7 +222,10 @@ fn get_var_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
     let flags = ctx.cpu.data_register(DataRegister(4));
 
     match get_var(ctx.mem, ctx.dos, name_ptr, buffer_ptr, size, flags) {
-        Ok(len) => ctx.cpu.set_data_register(DataRegister(0), len as u32),
+        Ok((copied, whole)) => {
+            ctx.dos.set_io_err(whole);
+            ctx.cpu.set_data_register(DataRegister(0), copied as u32)
+        }
         Err(code) => {
             ctx.dos.set_io_err(code);
             ctx.cpu.set_data_register(DataRegister(0), 0xFFFF_FFFF);
@@ -236,7 +241,7 @@ fn get_var(
     buffer_ptr: u32,
     size: i32,
     flags: u32,
-) -> Result<i32, i32> {
+) -> Result<(i32, i32), i32> {
     if size <= 0 {
         return Err(ERROR_BAD_NUMBER);
     }
@@ -258,6 +263,8 @@ fn get_var(
     };
 
     let binary = flags & GVF_BINARY_VAR != 0;
+    // The size before the cut, too (measured on Kickstart 3.1 and 3.2).
+    let whole = content.len() as i32;
     let mut content: &[u8] = &content;
     if !binary {
         let cut = content
@@ -285,7 +292,16 @@ fn get_var(
         mem.write_u8(addr, 0);
     }
 
-    Ok(copy_len as i32)
+    Ok((copy_len as i32, whole))
+}
+
+/// The error for a variable whose file can't be reached. With no `ENV:` at all
+/// there is no such variable, which is what the caller asked about.
+fn file_error(error: &crate::vfs::VfsError) -> i32 {
+    match error {
+        crate::vfs::VfsError::UnknownVolume { .. } => ERROR_OBJECT_NOT_FOUND,
+        error => map_vfs_error(error),
+    }
 }
 
 /// `DeleteVar` (`D1` = name, `D2` = flags). `D0` = `DOSTRUE`/`DOSFALSE`
@@ -606,6 +622,29 @@ mod tests {
 
     fn setup() -> (FlatMemory, DosState) {
         (FlatMemory::new(0x1000), DosState::new(None))
+    }
+
+    /// How many bytes `GetVar` copied.
+    fn get_var(
+        mem: &mut dyn AddressSpace,
+        dos: &mut DosState,
+        name: u32,
+        buffer: u32,
+        size: i32,
+        flags: u32,
+    ) -> Result<i32, i32> {
+        super::get_var(mem, dos, name, buffer, size, flags).map(|(copied, _)| copied)
+    }
+
+    #[test]
+    fn get_var_gives_the_size_of_the_whole_variable_as_ioerr() {
+        let mut mem = FlatMemory::new(0x1000);
+        let mut dos = DosState::new(None);
+        crate::guestmem::write_c_string(&mut mem, 0x100, b"v");
+        crate::guestmem::write_c_string(&mut mem, 0x200, b"value");
+        set_var(&mem, &mut dos, 0x100, 0x200, -1, GVF_LOCAL_ONLY).unwrap();
+        let got = super::get_var(&mut mem, &mut dos, 0x100, 0x300, 3, GVF_LOCAL_ONLY);
+        assert_eq!(got, Ok((2, 5)));
     }
 
     #[test]

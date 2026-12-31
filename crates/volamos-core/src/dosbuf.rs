@@ -276,7 +276,10 @@ fn fread_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
     while (data.len() as u64) < total_wanted {
         match read_byte(ctx, addr, "FRead")? {
             Byte::Got(Some(byte)) => data.push(byte),
-            Byte::Got(None) => break, // EOF
+            Byte::Got(None) => {
+                ctx.dos.set_io_err(0); // clean EOF, not an error
+                break;
+            }
             Byte::Failed(code) => {
                 ctx.dos.set_io_err(code);
                 break;

@@ -124,3 +124,12 @@ fn a_redirection_that_cannot_be_made_fails_the_call() {
     let (stdout, _) = run(&dir.0, "sync", "redirchild <OUT:nofile");
     assert_eq!(stdout, "sync rc=-1\nIoErr 205\n");
 }
+
+/// The caller's -1 comes with an error, though the command itself had none.
+#[test]
+fn a_command_that_volamos_has_to_stop_is_an_error_for_its_caller() {
+    let dir = Scratch::new("stopped");
+    let (stdout, stderr) = run(&dir.0, "sync", "recurse");
+    // After what `recurse` prints until its stack is full.
+    assert!(stdout.ends_with("sync rc=-1\nIoErr 205\n"), "{stderr}");
+}

@@ -4976,6 +4976,7 @@ fn run_nested_program(
                     cwd: req.device_cwd,
                     command_dirs: req.command_dirs.clone(),
                     assigns: Some(req.assigns.clone()),
+                    io_err: req.io_err.clone(),
                     ..own_mounts.clone()
                 },
                 depth + 1,
@@ -4985,7 +4986,9 @@ fn run_nested_program(
 
     let stdout = io::stdout();
     let mut out = GuestStdout::new(stdout.lock(), flush_each_write);
-    let result = match runtime.run(&mut out, None) {
+    let outcome = runtime.run(&mut out, None);
+    let stopped = outcome.is_err();
+    let result = match outcome {
         // Said here, where the time went; the caller then stops at its
         // own next check and reports too.
         Err(e @ volamos_core::dispatch::RuntimeError::LimitReached { .. }) => {
@@ -4997,7 +5000,14 @@ fn run_nested_program(
         }
         other => other.unwrap_or(-1),
     };
-    runtime.give_back_assigns(mounts);
+    runtime.give_back(mounts);
+    if stopped {
+        // It didn't end: the caller's -1 is not the command's return code, and
+        // needs an error to go with it.
+        mounts
+            .io_err
+            .set(volamos_core::dosfile::ERROR_OBJECT_NOT_FOUND);
+    }
     if runtime.cpu_library_open_failed() {
         eprintln!(
             "volamos: --cpu-library: OpenLibrary failed in the nested run of {}, so it was not run",
@@ -5383,6 +5393,7 @@ fn run(opts: &Options) -> Result<i32, String> {
                 cwd: req.device_cwd,
                 command_dirs: req.command_dirs.clone(),
                 assigns: Some(req.assigns.clone()),
+                io_err: req.io_err.clone(),
                 ..nested_mounts.clone()
             },
             1,

@@ -340,25 +340,6 @@ Open("HTDEV:link/a", MODE_OLDFILE): 0, IoErr 202
     assert_eq!(name.matches("FREE_LOCK").count(), copies, "{output}");
 }
 
-/// `assert_same` for calls that are partly to volumes of the runtime's own, which
-/// differ from a real system in two ways, in any call: a success leaves `IoErr()`
-/// alone (77 here), and a name that is on no volume or assign is error 205.
-fn assert_same_but_own_errors(actual: &str, real: &str) {
-    let own = |line: &str| {
-        let host = ["Lock(\"SYS:\"", "Open(\"HTMANY:dircalls\""];
-        match line.strip_suffix("IoErr 0") {
-            Some(call) if host.iter().any(|name| call.contains(name)) => format!("{call}IoErr 77"),
-            _ => line.replace(" 218", " 205"),
-        }
-    };
-    for (i, (a, r)) in actual.lines().zip(real.lines()).enumerate() {
-        if a != r {
-            assert_eq!(a, own(r), "line {}", i + 1);
-        }
-    }
-    assert_eq!(actual.lines().count(), real.lines().count());
-}
-
 /// A fresh directory with what the assign tests expect on the volume.
 fn assign_dirs(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("volamos-assign-{tag}-{}", std::process::id()));
@@ -389,7 +370,7 @@ fn assigns_on_the_volume_work_as_on_a_real_kickstart() {
     for jit in [&[][..], &["--no-jit"]] {
         let options = [&["-V", &sys], jit].concat();
         let output = output_of(&options, "dircalls", &["assigns"]);
-        assert_same_but_own_errors(&output, include_str!("dircalls-assigns.txt"));
+        assert_same(&output, include_str!("dircalls-assigns.txt"));
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -414,21 +395,18 @@ fn assigns_on_host_directories_work_as_on_a_real_kickstart() {
         lock D TEST:ty/d show D delete TEST:ty/d off D delete TEST:ty/d \
         lock A TEST:tx path B A: lock A TEST:ty type B:b late C A: type C:b \
         lock A TEST:tx type C:b";
-    let more_real = include_str!("assigncalls-more.txt")
-        // An assign that leads to itself is error 217 here.
-        .replace("type SELF:y error 218", "type SELF:y error 217");
     let update = "path P LATER:sub lock LATER TEST:ty scan P:#? scan P:f scan P:none \
         lock A TEST:tx add A TEST:ty update A:a update A:sub/f update A:sub/g update A:b \
         type A:b update A:none/x";
     for (args, real) in [
         (first, include_str!("assigncalls.txt")),
-        (more, &more_real),
+        (more, include_str!("assigncalls-more.txt")),
         (update, include_str!("assigncalls-update.txt")),
     ] {
         let dir = assign_dirs("host");
         let volume = format!("TEST:{}", dir.display());
         let args: Vec<&str> = args.split_whitespace().collect();
-        assert_same_but_own_errors(&output_of(&["-V", &volume], "assigncalls", &args), real);
+        assert_same(&output_of(&["-V", &volume], "assigncalls", &args), real);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -448,7 +426,7 @@ fn a_command_shares_the_assigns_of_its_caller() {
     let expected = format!(
         "lock FOO TEST:tx -1\nlock GONE TEST:ty -1\nrun {run}\ntype FOO:a 'ax'\n\
          add FOO TEST:ty -1\noff GONE -1\nlate L TEST:ty -1\npath P LATER:ty -1\nran 0\ntype FOO:b 'by'\n\
-         type GONE:b error 205\nshow L type 3 'TEST:ty'\nlock LATER TEST: -1\n\
+         type GONE:b error 218\nshow L type 3 'TEST:ty'\nlock LATER TEST: -1\n\
          type P:b 'by'\n"
     );
     assert_same(

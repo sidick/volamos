@@ -263,9 +263,11 @@ fn get_cli_string<C: Cpu>(
         }
         ctx.mem.write_u8(buffer + n as u32, 0);
     }
-    if !fits {
-        ctx.dos.set_io_err(crate::dospattern::ERROR_LINE_TOO_LONG);
-    }
+    ctx.dos.set_io_err(if fits {
+        0
+    } else {
+        crate::dospattern::ERROR_LINE_TOO_LONG
+    });
     ctx.cpu
         .set_data_register(DataRegister(0), if fits { DOSTRUE } else { DOSFALSE });
     Ok(())

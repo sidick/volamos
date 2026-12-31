@@ -34,8 +34,19 @@ use crate::vfs::ResolveMode;
 const DOSTRUE: u32 = 0xFFFF_FFFF;
 const DOSFALSE: u32 = 0;
 
-/// `IsFileSystem` (`D1` = path). `D0` = `DOSTRUE`/`DOSFALSE`. Cannot
-/// fail (no `IoErr()` is set either way, per the RKRM).
+/// Whether `path` is on one of the devices that are here without being a volume.
+fn is_other_device(path: &[u8]) -> bool {
+    let device = path.split(|&b| b == b':').next().unwrap_or_default();
+    path == b"*"
+        || path.contains(&b':')
+            && [&b"CON"[..], b"RAW", b"NIL", b"PIPE", b"PRT"]
+                .iter()
+                .any(|name| device.eq_ignore_ascii_case(name))
+}
+
+/// `IsFileSystem` (`D1` = path). `D0` = `DOSTRUE`/`DOSFALSE`. `IoErr()` is
+/// 0 for one, 209 for a device that is none (`CON:`, `NIL:`, `*`), and 218 for
+/// a name that is on no volume or assign (`fixtures/ioerrs`).
 fn is_file_system_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     if crate::dosfilepkt::is_file_system(ctx)? {
         return Ok(());
@@ -62,6 +73,13 @@ fn is_file_system_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(),
         }
     };
 
+    ctx.dos.set_io_err(if result {
+        0
+    } else if is_other_device(&path) {
+        crate::dosfile::ERROR_ACTION_NOT_KNOWN
+    } else {
+        crate::dosfile::ERROR_DEVICE_NOT_MOUNTED
+    });
     ctx.cpu
         .set_data_register(DataRegister(0), if result { DOSTRUE } else { DOSFALSE });
     Ok(())

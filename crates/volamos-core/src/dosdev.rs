@@ -1239,6 +1239,17 @@ impl DosState {
         }))
     }
 
+    /// Whether `name` begins with one that no volume or assign has.
+    fn on_no_volume(&self, name: &str) -> bool {
+        self.dev_first_target(name).is_none()
+            && self.vfs.as_ref().is_some_and(|vfs| {
+                matches!(
+                    vfs.resolve(name, crate::vfs::ResolveMode::ParentMustExist),
+                    Err(crate::vfs::VfsError::UnknownVolume { .. })
+                )
+            })
+    }
+
     /// `Rename(old, new)`; `None` if neither name is on a device volume. A
     /// rename from one volume to another is `ERROR_RENAME_ACROSS_DEVICES`.
     pub(crate) fn dev_rename(&self, old: &str, new: &str) -> Option<Result<(), i32>> {
@@ -1248,6 +1259,10 @@ impl DosState {
                 (None, None) => return None,
                 (Some((vol, base, rest)), Some((vol2, base2, rest2))) if vol == vol2 => {
                     (vol, base, rest, base2, rest2)
+                }
+                // One is on no volume at all.
+                _ if [old, new].iter().any(|name| self.on_no_volume(name)) => {
+                    return Some(Err(crate::dosfile::ERROR_DEVICE_NOT_MOUNTED));
                 }
                 // Two device volumes, or one end on one and the other not.
                 _ => return Some(Err(ERROR_RENAME_ACROSS_DEVICES)),

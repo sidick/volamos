@@ -279,9 +279,6 @@ pub(crate) enum Search {
 /// How deep paths of assigns that are to paths may be nested.
 const MAX_PATHS: usize = 16;
 
-/// `ERROR_TOO_MANY_LEVELS` (`<dos/dos.h>`).
-const ERROR_TOO_MANY_LEVELS: i32 = 217;
-
 /// The longest name a BSTR holds.
 const MAX_NAME: usize = 255;
 
@@ -462,7 +459,8 @@ fn find_path<C: Cpu>(
     let steps = ctx.dos.handlers.steps.entry(task).or_default();
     steps.paths += 1;
     if steps.paths > MAX_PATHS {
-        return Err(Stop::Dos(ERROR_TOO_MANY_LEVELS));
+        // It leads to itself (a real 3.1 and 3.2 give 218 for it).
+        return Err(Stop::Dos(crate::dosfile::ERROR_DEVICE_NOT_MOUNTED));
     }
     let args = [0, 0, crate::doslock::SHARED_LOCK as u32, 0, 0, 0, 0];
     let locked = following(

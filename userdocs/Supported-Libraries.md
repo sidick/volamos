@@ -31,6 +31,14 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
 
 - File I/O: `Open`/`Read`/`Write`/`Seek`/`Close`/`SetFileSize`,
   `Input`/`Output`, `IoErr`/`SetIoErr`.
+- `IoErr()` after a call that worked is as on Kickstart 3.1 and 3.2: 0 when the
+  filesystem answered it (`Lock`, `Open`, `Read`, `Examine`, `Rename`, ...), the
+  size of the variable after `GetVar`, and whatever it was before when no
+  filesystem was asked (`UnLock`, `CurrentDir`, `FilePart`, ...). The buffered
+  calls (`FGetC`, `FPuts`, ...) leave it alone unless they fail or reach the end
+  of the file. After `SystemTagList` and `Execute` it is what the command left if
+  its return code wasn't 0, and 0 if it was. A name on a volume or assign that doesn't exist is error 218
+  (`ERROR_DEVICE_NOT_MOUNTED`).
 - A [volume held in a disk image](Volumes-and-Assigns.md#disk-image-volumes)
   (`-D IMAGE,mount=NAME`) answers `Lock`/`UnLock`/`DupLock`/`ParentDir`/
   `SameLock`, `Examine`/`ExNext`, `Open`/`Read`/`Write`/`Seek`/`Close`,
