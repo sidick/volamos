@@ -2314,16 +2314,15 @@ impl FfsVolume {
         }
     }
 
-    /// `ACTION_FLUSH`: best-effort `sync_data` on the underlying file.
-    /// Every write already lands on the medium immediately (`amiga-ffs`
-    /// writes through, nothing here buffers), so this has no bookkeeping
-    /// of its own to do; a failed `sync_data` (e.g. a device that does
-    /// not support it) is not reported as a filesystem error, since the
-    /// bytes it would have flushed are already correct on the medium as
-    /// far as this backend's own model of it goes.
+    /// `ACTION_FLUSH`: `sync_data` on the underlying file. Every write
+    /// already lands on it immediately (`amiga-ffs` writes through, nothing
+    /// here buffers), so this has no bookkeeping of its own to do. A failure
+    /// has the code of any other failed transfer (`map_read_error`).
     fn flush(&mut self) -> (u32, u32) {
-        if let Backing::Writable(Some(m)) = &mut self.backing {
-            let _ = m.volume().source_mut().dev.borrow_mut().sync();
+        if let Backing::Writable(Some(m)) = &mut self.backing
+            && m.volume().source_mut().dev.borrow_mut().sync().is_err()
+        {
+            return (DOSFALSE, err::OBJECT_NOT_FOUND);
         }
         (DOSTRUE, 0)
     }

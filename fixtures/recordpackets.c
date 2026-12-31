@@ -4,6 +4,7 @@
  * argument, and deletes it. */
 #include <stdio.h>
 #include <dos/dosextens.h>
+#include <dos/dostags.h>
 #include <dos/record.h>
 #include <proto/dos.h>
 #include <proto/exec.h>
@@ -61,6 +62,14 @@ static void waited(const char *what, struct DateStamp *since)
             result ? "yes" : "no"),                                                           \
      printf(result ? "\n" : " %ld\n", error))
 
+static BPTR other;
+
+/* A process that sends a packet, whose answer is for main(), and ends. */
+static void child(void)
+{
+    send(other, ACTION_LOCK_RECORD, 0, 4, REC_EXCLUSIVE, 500);
+}
+
 int main(int argc, char **argv)
 {
     BPTR dir = Lock((STRPTR)argv[1], SHARED_LOCK), old = CurrentDir(dir), one, two;
@@ -104,6 +113,14 @@ int main(int argc, char **argv)
     printf("answered while it is locked: %s\n", GetMsg(port) ? "yes" : "no");
     UnLockRecord(one, 0, 4);
     waited("once it is unlocked", &before);
+    UnLockRecord(two, 0, 4);
+    LockRecord(one, 0, 4, REC_EXCLUSIVE, 0);
+    DateStamp(&before);
+    other = two;
+    CreateNewProcTags(NP_Entry, (ULONG)child, TAG_DONE);
+    Delay(10);
+    UnLockRecord(one, 0, 4);
+    waited("sent by a process that has ended", &before);
     printf("and it is locked: %s\n", LockRecord(one, 0, 4, REC_SHARED, 0) ? "no" : "yes");
     DateStamp(&before);
     send(one, ACTION_LOCK_RECORD, 0, 4, REC_SHARED, 50);

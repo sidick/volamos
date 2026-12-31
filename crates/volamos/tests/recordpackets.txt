@@ -15,6 +15,7 @@ PutMsg ACTION_FREE_RECORD(two, 0, 2, 0, 0): yes
 UnLockRecord of one from a packet: yes
 answered while it is locked: no
 once it is unlocked: yes 0, at once
+sent by a process that has ended: yes 0, at once
 and it is locked: yes
 never unlocked: no 242, after a second
 once the other file is closed: no 242, after a second

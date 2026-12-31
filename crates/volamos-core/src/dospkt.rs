@@ -1039,10 +1039,7 @@ fn service_action<C: Cpu>(
         // the disk images. Kickstart 3.2's FFS answers DOSTRUE and 0; 3.1's
         // leaves junk in both (measured with `fixtures/recordpackets`). A console has nothing to flush, and
         // does not know the packet.
-        ACTION_FLUSH if !ctx.dos.is_console_port(port) => {
-            ctx.dos.dev_flush();
-            (DOSTRUE, 0)
-        }
+        ACTION_FLUSH if !ctx.dos.is_console_port(port) => bool_result(ctx.dos.dev_flush()),
         // To the console handler, the same packet asks about the console.
         ACTION_DISK_INFO if ctx.dos.is_console_port(port) => {
             let raw = crate::hostterm::stdin_is_raw();
@@ -1187,6 +1184,13 @@ pub fn handle_fs_packet<C: Cpu>(
     ));
     reply_packet(ctx.mem, ctx.tasks, msg, res1, res2);
     Ok(())
+}
+
+/// The task that the answer to the packet of `msg` goes to.
+pub(crate) fn reply_task<M: AddressSpace>(mem: &M, msg: u32) -> u32 {
+    let pkt = mem.read_u32(msg + crate::execlist::LN_NAME);
+    let port = mem.read_u32(pkt + DP_PORT);
+    mem.read_u32(port + crate::execlist::MP_SIGTASK)
 }
 
 /// Answers the packet of `msg`, at its `dp_Port`.

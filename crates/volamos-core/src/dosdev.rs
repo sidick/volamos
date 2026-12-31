@@ -1594,12 +1594,18 @@ impl DosState {
     }
 
     /// `ACTION_FLUSH`: writes every disk image through to the host's disk. The
-    /// volumes share one handler port, so the packet names none of them.
-    pub(crate) fn dev_flush(&self) {
+    /// volumes share one handler port, so the packet names none of them: every
+    /// one is tried, and the error is that of the first that failed.
+    pub(crate) fn dev_flush(&self) -> Result<(), i32> {
+        let mut result = Ok(());
         for vol in 0..self.dev.volumes.len() {
+            let done = self.dev_volume_action(vol, action::FLUSH, [0; 7], &mut Scratch::new(0));
             // An inhibited volume refuses; inhibiting it flushed it.
-            let _ = self.dev_volume_action(vol, action::FLUSH, [0; 7], &mut Scratch::new(0));
+            if done != Err(crate::ffsvol::err::NOT_A_DOS_DISK as i32) {
+                result = result.and(done);
+            }
         }
+        result
     }
 
     /// `Format(name, label, dostype)`: an empty filesystem of `dostype`
@@ -1958,6 +1964,7 @@ mod tests {
 
     #[test]
     fn a_flush_syncs_every_mounted_disk() {
+        /// Counts the syncs, and fails them from the second on.
         struct Counted(MemBlockDevice, Rc<std::cell::Cell<u32>>);
         impl crate::diskimage::BlockDevice for Counted {
             fn total_blocks(&self) -> u64 {
@@ -1974,7 +1981,10 @@ mod tests {
             }
             fn sync(&mut self) -> std::io::Result<()> {
                 self.1.set(self.1.get() + 1);
-                Ok(())
+                match self.1.get() {
+                    1 => Ok(()),
+                    _ => Err(std::io::Error::other("no")),
+                }
             }
         }
         let mut dos = DosState::new(None);
@@ -1989,9 +1999,11 @@ mod tests {
             count.set(0);
             syncs.push(count);
         }
-        dos.dev_flush();
-        assert_eq!(syncs[0].get(), 1);
-        assert_eq!(syncs[1].get(), 1);
+        assert_eq!(dos.dev_flush(), Ok(()));
+        assert_eq!((syncs[0].get(), syncs[1].get()), (1, 1));
+        syncs[1].set(0);
+        assert!(dos.dev_flush().is_err(), "the first disk failed");
+        assert_eq!((syncs[0].get(), syncs[1].get()), (2, 1));
     }
 
     #[test]

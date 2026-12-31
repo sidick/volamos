@@ -3630,8 +3630,8 @@ impl PendingTimers {
         deadline
     }
 
-    /// The packet in `msg`, sent by `task`, waits for its record until
-    /// `deadline`.
+    /// The packet in `msg` waits for its record until `deadline`; `task` is who
+    /// gets the answer.
     pub(crate) fn add_record_packet(&mut self, msg: u32, deadline: std::time::Instant, task: u32) {
         self.entries.push(PendingTimer {
             completion: TimerCompletion::RecordPacket(msg),
@@ -3740,7 +3740,7 @@ impl PendingTimers {
         self.entries.len() != before
     }
 
-    /// Removes every pending request that lies in `[start, start + len)`
+    /// Removes every pending request or packet that lies in `[start, start + len)`
     /// without completing it: memory freed with a request still counting down
     /// in it, whether the block is the request or a larger structure holding
     /// one. Returns whether any was.
@@ -3748,10 +3748,10 @@ impl PendingTimers {
         let end = u64::from(start) + u64::from(len.max(1));
         let before = self.entries.len();
         self.entries.retain(|e| match e.completion {
-            TimerCompletion::Request(ioreq) => {
-                !(u64::from(ioreq) >= u64::from(start) && u64::from(ioreq) < end)
+            TimerCompletion::Request(addr) | TimerCompletion::RecordPacket(addr) => {
+                !(u64::from(addr) >= u64::from(start) && u64::from(addr) < end)
             }
-            _ => true,
+            TimerCompletion::Delay(_) => true,
         });
         self.entries.len() != before
     }
@@ -8331,6 +8331,9 @@ mod tests {
         assert!(timers.request_deadline(0x1540).is_none(), "inside");
         assert!(timers.request_deadline(0x1600).is_some(), "outside");
         assert!(!timers.remove_within(0x1500, 0x80), "nothing left to drop");
+        timers.add_record_packet(0x1520, deadline, 0x1000);
+        assert!(timers.remove_within(0x1500, 0x80));
+        assert!(!timers.has_record_packet(0x1520), "a lock packet too");
     }
 
     #[test]

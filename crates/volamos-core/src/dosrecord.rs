@@ -127,9 +127,12 @@ impl DosState {
         })
     }
 
-    /// Forgets the locks of the handle at `addr`, which is being closed.
+    /// Forgets the locks of the handle at `addr`, which is being closed. A
+    /// packet that waits for one is left to run out of time: the address can be
+    /// the next file's.
     pub(crate) fn forget_records(&mut self, addr: u32) {
         self.record_locks.retain(|lock| lock.owner != addr);
+        self.record_packets.retain(|(_, lock)| lock.owner != addr);
     }
 
     fn unlock_record(&mut self, owner: u32, offset: u32, length: u32) -> Result<(), i32> {
@@ -319,8 +322,10 @@ pub(crate) fn queue_record_packet<C: Cpu>(
     let deadline = ctx.timers.now() + ticks_to_time(ticks);
     ctx.timers.remove_record_packet(msg);
     ctx.dos.record_packets.retain(|(other, _)| *other != msg);
-    ctx.timers
-        .add_record_packet(msg, deadline, ctx.current_task);
+    // The answer is due even if the sender has ended, but not to a port whose
+    // own task has.
+    let reply_task = crate::dospkt::reply_task(ctx.mem, msg);
+    ctx.timers.add_record_packet(msg, deadline, reply_task);
     ctx.dos.record_packets.push((msg, wanted));
     true
 }
@@ -331,8 +336,7 @@ pub(crate) fn grant_waiting_packets<C: Cpu>(ctx: &mut HandlerContext<'_, C>) {
         if !ctx.timers.has_record_packet(msg) {
             continue;
         }
-        // One whose own file was closed is left to run out of time.
-        if no_records(ctx.dos, wanted.owner).is_some() || ctx.dos.collides(&wanted) {
+        if ctx.dos.collides(&wanted) {
             ctx.dos.record_packets.push((msg, wanted));
             continue;
         }
@@ -512,7 +516,16 @@ mod tests {
         let mut dos = DosState::new(None);
         dos.record_locks.push(RecordLock::new(8, 0, 4, 0));
         dos.record_locks.push(RecordLock::new(9, 0, 4, 2));
+        dos.record_packets = vec![
+            (0x100, RecordLock::new(8, 4, 4, 0)),
+            (0x200, RecordLock::new(9, 4, 4, 0)),
+        ];
         dos.forget_records(8);
         assert_eq!(dos.record_locks, [RecordLock::new(9, 0, 4, 2)]);
+        assert_eq!(
+            dos.record_packets,
+            [(0x200, RecordLock::new(9, 4, 4, 0))],
+            "nor does a packet wait for the next file at that address"
+        );
     }
 }
