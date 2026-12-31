@@ -245,6 +245,16 @@ fn they_do_so_without_the_jit_too() {
     assert_same(&output_of(&["--no-jit"], "dircalls", &[]), REAL_DIRS);
 }
 
+#[test]
+fn a_second_scan_without_match_end_forgets_the_first() {
+    let sys = concat!("SYS:", env!("CARGO_MANIFEST_DIR"));
+    let output = output_of(&["-V", sys], "dircalls", &["failures"]);
+    let first = output.find("MatchFirst(\"SYS:#?\", &again): 0,");
+    let again = &output[first.unwrap_or_else(|| panic!("{output}"))..];
+    let next = "MatchNext(&again): 232, IoErr 232\n";
+    assert_eq!(again.matches(next).count(), 2, "{again}");
+}
+
 /// Where a real Kickstart 3.1 says 264 or follows an empty name, and where it
 /// leaves a lock behind.
 #[test]

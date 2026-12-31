@@ -773,7 +773,12 @@ fn match_next(
     result
 }
 
-fn match_end(heap: &mut GuestHeap, mem: &mut dyn AddressSpace, dos: &mut DosState, ap_addr: u32) {
+pub(crate) fn match_end(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    dos: &mut DosState,
+    ap_addr: u32,
+) {
     if let Some(mut state) = dos.anchor_states.remove(&ap_addr) {
         let changed = mem.read_u8(ap_addr + AP_FLAGS_OFFSET) & APF_DIR_CHANGED != 0;
         Scan {

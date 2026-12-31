@@ -8,7 +8,7 @@
 //!
 //! - `ACTION_IS_FILESYSTEM` first if the pattern has a colon. For a handler that
 //!   is none, `MatchFirst` succeeds with the pattern itself as `fib_FileName`
-//!   and no chain.
+//!   and no chain. If the question fails, that is the result.
 //! - The literal prefix is locked by its whole name twice: without its last
 //!   slash for the first node, with it for the second. An object further on is
 //!   locked by its name relative to the `an_Lock` of the node before it.
@@ -27,6 +27,9 @@
 //!
 //! A soft link may lead to one of the runtime's own volumes: the locks of a node
 //! may be those, and each step looks at whose they are.
+//!
+//! As on AmigaOS, and as for a scan of the runtime's own volumes, a process that
+//! ends without `MatchEnd` leaves its scan and the locks of that behind.
 //!
 //! The calls are made of steps ([`crate::dossteps`]): `Scan` is worked on in a
 //! copy, and the guest's structures are written when a call ends.
@@ -122,13 +125,12 @@ fn lock_in<C: Cpu>(
             })?
             .pair();
             if port == 0 {
-                let path = step(ctx, |ctx| {
+                return step(ctx, |ctx| {
                     let dir = ctx.dos.lock_amiga_path(addr_from_bptr(dir));
-                    Ok(Done::Object(dir.unwrap_or_default().into_bytes(), 0))
-                })?
-                .object()
-                .0;
-                return lock_here(ctx, [&with_separator(path)[..], name].concat());
+                    let path = host_path(dir.unwrap_or_default(), name);
+                    lock_host(ctx, &path)
+                })
+                .map(|done| done.pair().0);
             }
             Some(Target { port, lock: dir })
         }
@@ -146,16 +148,26 @@ fn lock_in<C: Cpu>(
     }
 }
 
+/// The path of `name`, as the guest has it, in the directory `dir`. The two may
+/// not be in the same character set, so they are not joined as bytes.
+fn host_path(mut dir: String, name: &[u8]) -> String {
+    if !dir.is_empty() && !dir.ends_with([':', '/']) {
+        dir.push('/');
+    }
+    dir + &guest_name(name)
+}
+
 /// Locks a name on one of the runtime's own volumes.
 fn lock_here<C: Cpu>(ctx: &mut HandlerContext<'_, C>, path: Vec<u8>) -> Flow<u32> {
     let path = guest_name(&path);
-    step(ctx, |ctx| {
-        ctx.dos
-            .lock(ctx.heap, ctx.mem, &path, SHARED_LOCK)
-            .map(|lock| Done::Pair(lock, 0))
-            .map_err(Stop::Dos)
-    })
-    .map(|done| done.pair().0)
+    step(ctx, |ctx| lock_host(ctx, &path)).map(|done| done.pair().0)
+}
+
+fn lock_host<C: Cpu>(ctx: &mut HandlerContext<'_, C>, path: &str) -> Flow<Done> {
+    ctx.dos
+        .lock(ctx.heap, ctx.mem, path, SHARED_LOCK)
+        .map(|lock| Done::Pair(lock, 0))
+        .map_err(Stop::Dos)
 }
 
 impl Scan {
@@ -537,8 +549,21 @@ fn begin<C: Cpu>(
 ) -> Flow<(u32, Option<i32>)> {
     let what = WHAT[0];
     find(ctx, what, pattern)?;
+    // One of the runtime's own volumes that the same `AnchorPath` was used for.
+    step(ctx, |ctx| {
+        crate::dosanchor::match_end(ctx.heap, ctx.mem, ctx.dos, ap);
+        Ok(Done::Pair(0, 0))
+    })?;
     let flags = flags(ctx, ap)? & !(APF_ITSWILD | APF_NOMEMERR | APF_DIR_CHANGED);
-    if pattern.contains(&b':') && file_system(ctx, what, pattern)?.0 == 0 {
+    let (yes, error) = if pattern.contains(&b':') {
+        file_system(ctx, what, pattern)?
+    } else {
+        (1, 0)
+    };
+    if yes == 0 && error != 0 {
+        return Err(Stop::Dos(error as i32));
+    }
+    if yes == 0 {
         ctx.mem.write_u8(ap + AP_FLAGS_OFFSET, flags);
         for i in 0..FIB_SIZE {
             ctx.mem.write_u8(ap + AP_INFO_OFFSET + i, 0);
@@ -587,4 +612,16 @@ pub(crate) fn match_end<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<bool,
         ctx.dos.handlers.scans.remove(&ap);
         Ok((0, None))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_path;
+
+    #[test]
+    fn a_latin1_name_goes_into_a_directory_with_an_accent() {
+        let path = host_path("DH0:\u{e9}".to_string(), b"\xfc");
+        assert_eq!(path, "DH0:\u{e9}/\u{fc}");
+        assert_eq!(host_path("DH0:".to_string(), b"a"), "DH0:a");
+    }
 }

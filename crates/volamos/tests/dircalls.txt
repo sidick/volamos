@@ -982,6 +982,33 @@ IsFileSystem("HTDEV:"): -1, IoErr 0
   IS_FILESYSTEM
   LOCATE_OBJECT nolock 'HTDEV:' -2
   FREE_LOCK lock183
+scan 'HTDEV:file'
+MatchFirst: 202, IoErr 202
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+    flags 0
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:#?'
+MatchFirst: 202, IoErr 202
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+    flags 0
+MatchEnd: 0, IoErr 77
+IsFileSystem("HTDEV:"): 0, IoErr 202
+  IS_FILESYSTEM
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+scan 'HTDEV:file'
+MatchFirst: 202, IoErr 202
+  IS_FILESYSTEM
+    flags 0
+MatchEnd: 0, IoErr 77
+scan 'HTDEV:#?'
+MatchFirst: 202, IoErr 202
+  IS_FILESYSTEM
+    flags 0
+MatchEnd: 0, IoErr 77
+IsFileSystem("HTDEV:"): 0, IoErr 202
+  IS_FILESYSTEM
 scan 'a'
 MatchFirst: 0, IoErr 0
   LOCATE_OBJECT lock2 '' -2

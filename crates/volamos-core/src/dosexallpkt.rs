@@ -404,7 +404,12 @@ pub(crate) fn ex_all_end<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<bool
                 ctx.mem.write_u32(field, nothing);
                 (0, 0)
             })?;
-            code = packet(ctx, what, port, ACTION_EXAMINE_ALL, args, &[])?.1 as i32;
+            code = match packet(ctx, what, port, ACTION_EXAMINE_ALL, args, &[]) {
+                Ok((_, code)) => code as i32,
+                // The control block is the program's again all the same.
+                Err(Stop::Dos(code)) => code,
+                Err(stop) => return Err(stop),
+            };
             let field = control + EAC_MATCHSTRING_OFFSET;
             ctx.mem.write_u32(field, pattern);
             free(ctx, nothing)?;

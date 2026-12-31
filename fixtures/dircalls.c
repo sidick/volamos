@@ -43,7 +43,9 @@ static volatile LONG no_parent;  /* PARENT fails */
 static volatile LONG no_examine; /* EXAMINE_OBJECT fails */
 static volatile LONG no_next;    /* EXAMINE_NEXT fails */
 static volatile LONG no_link;    /* READ_LINK fails: 1 with 0, 2 with -1 */
-static volatile LONG no_system;  /* IS_FILESYSTEM: 1 says no, 2 is not known */
+static volatile LONG no_system;  /* IS_FILESYSTEM: 1 says no, 2 is not known,
+                                  * 3 the same and nothing can be locked,
+                                  * 4 fails */
 
 static LONG new_lock(LONG node, LONG access)
 {
@@ -183,7 +185,7 @@ static void serve(void)
             running = 0;
             break;
         case ACTION_LOCATE_OBJECT:
-            node = find_bstr(p->dp_Arg1, p->dp_Arg2, 1);
+            node = no_system == 3 ? -ERROR_OBJECT_IN_USE : find_bstr(p->dp_Arg1, p->dp_Arg2, 1);
             if (node >= 0)
                 res1 = new_lock(node, p->dp_Arg3);
             break;
@@ -332,8 +334,8 @@ static void serve(void)
         case ACTION_IS_FILESYSTEM:
             if (no_system)
                 res1 = 0;
-            if (no_system == 2)
-                res2 = ERROR_ACTION_NOT_KNOWN;
+            if (no_system >= 2)
+                res2 = no_system == 4 ? ERROR_OBJECT_IN_USE : ERROR_ACTION_NOT_KNOWN;
             break;
         default:
             node = -ERROR_ACTION_NOT_KNOWN;
@@ -367,7 +369,7 @@ static void show_anchor(const char *call, LONG error)
         printf("    '%s' in '%s' type %ld size %ld flags %ld", ap->ap_Info.fib_FileName,
                ap->ap_Strlen ? (char *)ap->ap_Buf : "-", ap->ap_Info.fib_DirEntryType,
                ap->ap_Info.fib_Size, (LONG)(UBYTE)ap->ap_Flags);
-        if (ap->ap_Last && ap->ap_Last->an_Lock && no_system != 1)
+        if (ap->ap_Last && ap->ap_Last->an_Lock && no_system != 1 && no_system < 3)
             printf(" lock%ld", ((struct FileLock *)BADDR(ap->ap_Last->an_Lock))->fl_Key);
         printf("\n");
     } else
@@ -464,6 +466,7 @@ static void all(BPTR lock, LONG size, LONG type, STRPTR match, LONG stop)
  * NameFromLock() leaves a lock behind. */
 static void failures(LONG deep)
 {
+    static struct AnchorPath again __attribute__((aligned(4)));
     static char buf[100];
     LONG result, error;
     no_examine = 1;
@@ -475,6 +478,13 @@ static void failures(LONG deep)
         scan("HTDEV:link/#?", 0, 0, 9, 80);
         scan("HTDEV:l#?/a", 0, 0, 9, 80);
     }
+    no_link = 0;
+    /* An AnchorPath used for a second scan without MatchEnd(). */
+    memset(&again, 0, sizeof(again));
+    DO(MatchFirst("SYS:#?", &again), 0);
+    DO(MatchFirst("HTDEV:file", &again), 0);
+    DO(MatchNext(&again), 0);
+    DO(MatchNext(&again), 0);
 }
 
 int main(int argc, char **argv)
@@ -582,6 +592,11 @@ int main(int argc, char **argv)
     no_system = 2;
     scan("HTDEV:file", 0, 0, 9, 80);
     DO(IsFileSystem("HTDEV:"), 0);
+    for (no_system = 3; no_system <= 4; no_system++) {
+        scan("HTDEV:file", 0, 0, 9, 80);
+        scan("HTDEV:#?", 0, 0, 9, 80);
+        DO(IsFileSystem("HTDEV:"), 0);
+    }
     no_system = 0;
     old = CurrentDir(dir);
     scan("a", 0, 0, 9, 80);
