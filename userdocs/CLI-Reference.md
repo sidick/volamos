@@ -222,7 +222,7 @@ its caller's list, but a `Path ADD` it does is its own: it doesn't reach the
 caller. The `.volamos` key is `PATH`, and a name with a volume in it
 (`SYS:tools/cc`) is never searched for.
 
-## `-D`, `--disk IMAGE[,rw][,unit=N][,removable][,mount=NAME][,part=NAME][,handler[=FILE]][,mountall]` {#-d-disk}
+## `-D`, `--disk IMAGE[,rw][,unit=N][,removable][,mount=NAME][,part=NAME][,handler[=FILE]][,mountall][,commands=GROUPS]` {#-d-disk}
 
 Exposes a raw disk image to the guest as a `scsi.device` unit. `IMAGE`
 is an ADF, HDF or hard-disk image file, or the same compressed with gzip
@@ -295,6 +295,26 @@ volamos -D disk.hdf,rw some-disk-tool 0
   volume or assign) is a `volamos: warning:` on stderr while the rest still
   mount; if none can be, or the disk has no partition table, it is an error
   (exit `98`). It can't be combined with `,mount=`, `,part=` or `,removable`.
+- **`,commands=GROUPS`** limits which commands the unit has, to test how a
+  program or handler copes with a more limited driver, for example with one
+  that has no 64-bit commands. A command that is left out answers
+  `IOERR_NOCMD` and isn't in `NSCMD_DEVICEQUERY`'s list. `GROUPS` is one or
+  more of these, joined by `+` (`,commands=td64+scsi`):
+
+    | Group | Commands |
+    | --- | --- |
+    | `basic` | the 32-bit commands but `TD_GETGEOMETRY`; always there |
+    | `geometry` | `TD_GETGEOMETRY` |
+    | `td64` | `TD_READ64`, `TD_WRITE64`, `TD_SEEK64`, `TD_FORMAT64` |
+    | `nsd` | `NSCMD_DEVICEQUERY` and `NSCMD_TD_*64` |
+    | `scsi` | `HD_SCSICMD` |
+    | `etd` | the `ETD_*` commands, and `NSCMD_ETD_*64` together with `nsd` |
+    | `all` | everything, as without the option |
+    | `ks3.1` | what the `scsi.device` in the Kickstart 3.0 and 3.1 ROMs has: `basic` and `scsi` |
+    | `ks3.2` | what the one in the 3.2 ROM has: `geometry`, `td64`, `nsd` and `scsi` |
+
+    The last two were measured on an A1200 with an IDE disk. They choose only
+    which commands there are: errors and other details stay volamos's own.
 - The `.volamos` key is `DISK`, with the same value; a relative path is
   taken from the config file's directory, and so is a relative `handler=`.
 

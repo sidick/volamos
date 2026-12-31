@@ -40,7 +40,7 @@ Each key mirrors a [CLI Reference](CLI-Reference.md) flag directly:
 | Key | Equivalent flag | Notes |
 |---|---|---|
 | `VOLUME` | `-V`/`--volume` | `NAME:hostdir`, repeatable |
-| `DISK` | `-D`/`--disk` | `IMAGE[,rw][,unit=N][,removable][,mount=NAME][,part=NAME][,handler[=FILE]][,mountall]`, repeatable; a relative `IMAGE` or `FILE` is taken from the config file's directory |
+| `DISK` | `-D`/`--disk` | `IMAGE[,rw][,unit=N][,removable][,mount=NAME][,part=NAME][,handler[=FILE]][,mountall][,commands=GROUPS]`, repeatable; a relative `IMAGE` or `FILE` is taken from the config file's directory |
 | `ASSIGN` | `-a`/`--assign` | `NAME:target[+target...]`, repeatable |
 | `READ_ONLY` | `--read-only` | a volume or assign `NAME`, repeatable; see [Read-only volumes](Volumes-and-Assigns.md#read-only-volumes-read-only) |
 | `NO_SIDECARS` | `--no-sidecars` | a volume or assign `NAME`, or `*` for all, repeatable; see [Metadata sidecars](Volumes-and-Assigns.md#metadata-sidecars-no-sidecars) |

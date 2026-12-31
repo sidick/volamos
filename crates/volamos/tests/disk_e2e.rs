@@ -266,3 +266,39 @@ fn a_gzip_image_cannot_be_opened_with_rw() {
         stderr(&output)
     );
 }
+
+/// `commands=ks3.1` and `ks3.2` give a unit the commands that the `scsi.device` in
+/// those ROMs took (an A1200 with an IDE disk), and no others. Units can differ.
+#[test]
+fn a_kickstart_command_set_takes_what_the_real_driver_takes() {
+    const DISKCOMMANDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/diskcommands");
+    let taken = |text: &str| -> Vec<(String, bool)> {
+        text.lines()
+            .filter(|line| !line.starts_with("type "))
+            .map(|line| {
+                let (name, answer) = line.split_once(": ").unwrap();
+                (name.to_string(), !answer.starts_with("-3"))
+            })
+            .collect()
+    };
+    let dir = TempDir::new("commands");
+    let old = format!("{},rw,commands=ks3.1", make_image(&dir, "a.hdf").display());
+    let new = format!("{},rw,commands=ks3.2", make_image(&dir, "b.hdf").display());
+    for (unit, real) in [
+        ("0", include_str!("diskcommands-3.1.txt")),
+        ("1", include_str!("diskcommands-3.2.txt")),
+    ] {
+        let args = ["-D", &old, "-D", &new, DISKCOMMANDS, "scsi.device", unit];
+        let output = volamos(&dir, &args);
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            taken(&text),
+            taken(real),
+            "unit {unit}: {}",
+            stderr(&output)
+        );
+    }
+    let output = volamos(&dir, &["-D", "a.hdf,commands=td65", SCSITEST, "0"]);
+    assert_eq!(output.status.code(), Some(2), "a clap usage error");
+    assert!(stderr(&output).contains("td65"), "{}", stderr(&output));
+}

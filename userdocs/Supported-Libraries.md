@@ -1221,7 +1221,9 @@ driver.
   `TD_REMCHANGEINT`, `TD_GETGEOMETRY`, `TD_EJECT`, the 64-bit `TD_READ64`/`TD_WRITE64`/`TD_SEEK64`/
   `TD_FORMAT64` and `NSCMD_TD_*64` forms, `NSCMD_DEVICEQUERY` (whose list
   is exactly this set) and `HD_SCSICMD`. Everything else, including
-  `TD_RAWREAD` and `TD_GETDRIVETYPE`, answers `IOERR_NOCMD`.
+  `TD_RAWREAD` and `TD_GETDRIVETYPE`, answers `IOERR_NOCMD`. Real drivers
+  have fewer: [`,commands=`](CLI-Reference.md#-d-disk) gives a unit only some
+  of them, such as those of the Kickstart 3.1 driver.
 - **Removable media** (`,removable`): `TD_EJECT` (`io_Length` 1 ejects, 0
   loads) and `START STOP UNIT` with LOEJ take the media out and put it
   back. Each change adds one to `TD_CHANGENUM`, flips `TD_CHANGESTATE`,

@@ -29,6 +29,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::scsidev::CommandSet;
+
 /// The only block size stage 1 offers, as on every Amiga disk.
 pub const SECTOR_SIZE: u32 = 512;
 
@@ -371,7 +373,8 @@ pub enum HandlerSource {
 }
 
 /// A parsed `-D`/`--disk` argument:
-/// `IMAGE[,rw][,ro][,removable][,unit=N][,mount=NAME][,part=NAME][,handler[=FILE]][,mountall]`.
+/// `IMAGE[,rw][,ro][,removable][,unit=N][,mount=NAME][,part=NAME][,handler[=FILE]][,mountall]
+/// [,commands=GROUPS]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiskImageSpec {
     pub path: PathBuf,
@@ -392,6 +395,8 @@ pub struct DiskImageSpec {
     /// `,mountall`: mount every OFS/FFS partition of the disk's RDB, each
     /// under its own drive name (`DH0:`, `DH1:`, ...).
     pub mount_all: bool,
+    /// `,commands=GROUPS`: which commands the unit has, all by default.
+    pub commands: CommandSet,
 }
 
 /// The highest unit number accepted: `scsi.device` encodes target in the
@@ -417,6 +422,7 @@ impl DiskImageSpec {
         let mut partition = None;
         let mut handler = None;
         let mut mount_all = false;
+        let mut commands = CommandSet::ALL;
         for option in fields {
             match option {
                 "rw" => read_only = false,
@@ -424,6 +430,9 @@ impl DiskImageSpec {
                 "removable" => removable = true,
                 "mountall" => mount_all = true,
                 "handler" => handler = Some(HandlerSource::Disk),
+                _ if option.starts_with("commands=") => {
+                    commands = CommandSet::parse(&option["commands=".len()..])?;
+                }
                 _ if option.starts_with("handler=") => {
                     let file = &option["handler=".len()..];
                     if file.is_empty() {
@@ -448,7 +457,8 @@ impl DiskImageSpec {
                     let number = option.strip_prefix("unit=").ok_or_else(|| {
                         format!(
                             "unknown disk option {option:?} (expected rw, ro, removable, unit=N, \
-                             mount=NAME, part=NAME, handler, handler=FILE or mountall)"
+                             mount=NAME, part=NAME, handler, handler=FILE, mountall or \
+                             commands=GROUPS)"
                         )
                     })?;
                     let number: u32 = number
@@ -497,6 +507,7 @@ impl DiskImageSpec {
             partition,
             handler,
             mount_all,
+            commands,
         })
     }
 }
@@ -521,6 +532,29 @@ mod tests {
         assert!(spec.removable);
         assert!(!DiskImageSpec::parse("a.hdf").unwrap().removable);
         assert!(DiskImageSpec::parse("a.hdf,rw,ro").unwrap().read_only);
+    }
+
+    #[test]
+    fn commands_adds_up_the_groups_it_names() {
+        let commands = |spec: &str| DiskImageSpec::parse(spec).map(|spec| spec.commands);
+        assert_eq!(commands("a.hdf"), Ok(CommandSet::ALL));
+        assert_eq!(commands("a.hdf,commands=basic"), Ok(CommandSet::BASIC));
+        let two = CommandSet {
+            td64: true,
+            scsi: true,
+            ..CommandSet::BASIC
+        };
+        assert_eq!(commands("a.hdf,commands=td64+scsi,rw"), Ok(two));
+        assert_eq!(
+            commands("a.hdf,commands=ks3.1"),
+            commands("a.hdf,commands=scsi")
+        );
+        let modern = commands("a.hdf,commands=geometry+td64+nsd+scsi");
+        assert_eq!(commands("a.hdf,commands=ks3.2"), modern);
+        assert_eq!(commands("a.hdf,commands=etd+ks3.2"), Ok(CommandSet::ALL));
+        for bad in ["", "TD64", "td64+", "td64,nsd"] {
+            assert!(commands(&format!("a.hdf,commands={bad}")).is_err(), "{bad}");
+        }
     }
 
     #[test]
