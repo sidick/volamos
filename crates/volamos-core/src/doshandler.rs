@@ -115,6 +115,8 @@ pub(crate) struct Handlers {
     to_start: VecDeque<String>,
     /// What is still to be sent as the run ends: (entry, action).
     ending: Option<VecDeque<(u32, u32)>>,
+    /// Whether the last handler sent `ACTION_FLUSH` said that it did it.
+    flushed: bool,
     /// When the handlers have to be done with that.
     end_by: Option<std::time::Instant>,
     /// The locks `DeviceProc()` gave out, by the name before the colon.
@@ -487,7 +489,12 @@ pub(crate) fn end_handlers<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<bo
                     "would deadlock",
                 ) {
                     Ok(Outcome::Switched) => return Ok(false),
-                    Ok(Outcome::Done(_)) => true,
+                    Ok(Outcome::Done(reply)) => {
+                        if action == ACTION_FLUSH {
+                            ctx.dos.handlers.flushed = reply.is_ok_and(|reply| reply.res1 != 0);
+                        }
+                        true
+                    }
                     // Nothing can run any more: it will not answer.
                     Err(_) => false,
                 };
@@ -498,21 +505,33 @@ pub(crate) fn end_handlers<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<bo
             queue.retain(|&(other, _)| other != entry);
             ctx.dos.guest_io.abandon(ctx.tasks, task);
             let name = entry_name(ctx.mem, entry);
-            ctx.dos.handlers.problems.push(format!(
-                "the handler of {name}: did not answer {}",
-                if action == ACTION_FLUSH {
-                    "ACTION_FLUSH as the program ended; what it had not written yet is lost"
-                } else {
-                    // PFS3 does not while there is a lock on its volume.
-                    "ACTION_DIE as the program ended, though it did ACTION_FLUSH, so what it \
-                     had cached is written"
-                }
-            ));
+            let report = unanswered(&name, action, ctx.dos.handlers.flushed);
+            ctx.dos.handlers.problems.push(report);
         }
     }
     ctx.timers.remove_delay(task);
     ctx.timers.limit = None;
     Ok(true)
+}
+
+/// The report on a handler that did not answer `action` as the program ended;
+/// `flushed` is whether it did `ACTION_FLUSH` before.
+fn unanswered(name: &str, action: u32, flushed: bool) -> String {
+    let what = match (action, flushed) {
+        (ACTION_FLUSH, _) => {
+            "ACTION_FLUSH as the program ended; what it had not written yet is lost"
+        }
+        // PFS3 does not while there is a lock on its volume.
+        (_, true) => {
+            "ACTION_DIE as the program ended, though it did ACTION_FLUSH, so what it had cached \
+             is written"
+        }
+        (_, false) => {
+            "ACTION_DIE as the program ended, and ACTION_FLUSH failed; what it had not written \
+             yet may be lost"
+        }
+    };
+    format!("the handler of {name}: did not answer {what}")
 }
 
 /// `DeviceProc` (`D1` = name `CString*`), the one from before
@@ -748,6 +767,13 @@ mod tests {
             "every block is in the partition, and no other"
         );
         (env[3], env[5], env[10], env[16])
+    }
+
+    #[test]
+    fn only_a_flush_that_worked_is_said_to_have_written_the_cache() {
+        assert!(unanswered("A", ACTION_DIE, true).ends_with("is written"));
+        assert!(unanswered("A", ACTION_DIE, false).ends_with("may be lost"));
+        assert!(unanswered("A", ACTION_FLUSH, false).ends_with("is lost"));
     }
 
     #[test]

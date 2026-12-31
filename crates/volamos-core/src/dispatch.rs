@@ -5996,6 +5996,8 @@ impl<C: Cpu + 'static> Runtime<C> {
             self.dos
                 .mount_device_volume(name, std::rc::Rc::new(std::cell::RefCell::new(vol)))?;
         }
+        // Its volumes, for a program that looks at the list without a call.
+        crate::dosdevlist::make_list(&mut self.heap, &mut self.mem, &mut self.dos);
         Ok((unit, warnings))
     }
 
@@ -12696,6 +12698,30 @@ mod tests {
         // must not reach two disks.
         let taken = rt.dos.check_mount_name("work").unwrap_err();
         assert!(taken.contains("already mounted"), "{taken}");
+    }
+
+    /// The volume of a disk image is on the list in memory at once, with no
+    /// call that would put it there (issue #115).
+    #[test]
+    fn a_mounted_image_is_on_the_device_list_before_any_call() {
+        let dir = DiskDir::new("listed");
+        let path = formatted_rdb_image(&dir, &[]);
+        let spec = format!("{},mountall", path.display());
+        let mut rt = bare_runtime();
+        rt.add_disk_image(&crate::diskimage::DiskImageSpec::parse(&spec).unwrap())
+            .unwrap();
+        let addr = |bptr| crate::guestmem::addr_from_bptr(bptr);
+        let root = rt.mem.read_u32(DOS_LIBRARY_BASE + 34);
+        let info = addr(rt.mem.read_u32(root + 24));
+        let mut names = Vec::new();
+        let mut entry = addr(rt.mem.read_u32(info + 4));
+        while entry != 0 {
+            names.push(crate::dosdevlist::entry_name(&rt.mem, entry));
+            entry = addr(rt.mem.read_u32(entry));
+        }
+        for name in ["DH0", "DH1"] {
+            assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
+        }
     }
 
     /// `,handler` alone takes the filesystem the RDB has for the partition's
