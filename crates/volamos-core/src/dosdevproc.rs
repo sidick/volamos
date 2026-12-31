@@ -204,7 +204,7 @@ fn directory<C: Cpu>(
             None => {
                 let port = ctx.dos.fs_port_addr(ctx.heap, ctx.mem)?;
                 let lock = addr_from_bptr(lock);
-                (port, ctx.dos.dup_lock(ctx.heap, ctx.mem, lock)?)
+                (port, ctx.dos.dup_any_lock(ctx.heap, ctx.mem, lock)?)
             }
         };
         return Ok(Some(Way {
@@ -244,6 +244,13 @@ fn directory<C: Cpu>(
         temporary: false,
         own_path,
     }))
+}
+
+/// What `GetDeviceProc` answers: when it found a way, Kickstart 3.1 and 3.2
+/// leave `IoErr()` at "device not mounted" (`fixtures/doscalls`).
+fn found_way(addr: u32) -> (u32, Option<i32>) {
+    let error = (addr != 0).then_some(crate::dosfile::ERROR_DEVICE_NOT_MOUNTED);
+    (addr, error)
 }
 
 /// `GetDeviceProc` (`D1` = name `CString*`, `D2` = previous
@@ -303,7 +310,7 @@ fn get_device_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
                     give(ctx, &way, 0)
                 })?
                 .pair();
-                return Ok((addr, None));
+                return Ok(found_way(addr));
             }
         };
         let (addr, _) = step(ctx, |ctx| {
@@ -335,7 +342,7 @@ fn get_device_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
             }
         })?
         .pair();
-        Ok((addr, None))
+        Ok(found_way(addr))
     })?;
     Ok(())
 }

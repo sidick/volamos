@@ -4939,6 +4939,7 @@ fn run_nested_program(
     // at its own next check.
     let flush_each_write = run_limits.stop.is_some();
     runtime.set_run_limits(run_limits);
+    runtime.set_cli_number(depth + 1);
     // The command's shell starts with a copy of the caller's local
     // variables (NP_CopyVars, see SystemRequest::local_vars).
     for (name, value) in local_vars {

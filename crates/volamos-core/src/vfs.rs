@@ -1040,6 +1040,34 @@ impl Vfs {
         self.lookup_assign(name).is_some() && self.path_assign_is_late(name).is_none()
     }
 
+    /// The directories that assigns lead to, `PROGDIR:` among them.
+    pub(crate) fn assigned_directories(&self) -> impl Iterator<Item = &str> {
+        self.config
+            .assigns
+            .iter()
+            .filter(|(name, _)| self.path_assign_is_late(name).is_none())
+            .flat_map(|(_, targets)| targets.iter().map(String::as_str))
+    }
+
+    /// Something was renamed: has the assigns to a directory lead to its new
+    /// name, if `renamed` has one.
+    pub(crate) fn rename_assigned(&mut self, renamed: &dyn Fn(&str) -> Option<String>) {
+        for (name, targets) in &mut self.config.assigns {
+            let to_a_path = self
+                .path_assigns
+                .iter()
+                .any(|path| path.name.eq_ignore_ascii_case(name) && path.bound.get().is_none());
+            if to_a_path {
+                continue;
+            }
+            for target in targets {
+                if let Some(new) = renamed(target) {
+                    *target = new;
+                }
+            }
+        }
+    }
+
     /// How many targets the assign `name:` has: `Some(1)` for a regular
     /// assign, more for a multi-assign, `None` if there is no such assign.
     pub(crate) fn assign_target_count(&self, name: &str) -> Option<usize> {

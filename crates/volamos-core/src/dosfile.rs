@@ -74,6 +74,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use crate::cpu::{Cpu, DataRegister};
 use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
+use crate::dosmeta::{FIBF_DELETE, FIBF_READ, FIBF_WRITE};
 use crate::guestmem::{GuestHeap, addr_from_bptr, bptr_from_addr, read_c_string, write_c_string};
 use crate::lvos::dos::DOS_LVOS;
 use crate::memory::AddressSpace;
@@ -124,6 +125,10 @@ pub const ERROR_OBJECT_WRONG_TYPE: i32 = 212;
 /// implementation handles, or `Open`'s access-mode argument wasn't one
 /// of `MODE_OLDFILE`/`MODE_NEWFILE`/`MODE_READWRITE`.
 pub const ERROR_ACTION_NOT_KNOWN: i32 = 209;
+/// `ERROR_DELETE_PROTECTED`, `<dos/dos.h>`.
+pub const ERROR_DELETE_PROTECTED: i32 = 222;
+/// `ERROR_READ_PROTECTED`, `<dos/dos.h>`.
+pub const ERROR_READ_PROTECTED: i32 = 224;
 /// A path component's syntax is invalid.
 pub const ERROR_INVALID_COMPONENT_NAME: i32 = 210;
 /// `ERROR_RENAME_ACROSS_DEVICES` (`<dos/dos.h>`).
@@ -343,7 +348,10 @@ fn open_host_file_for_mode(
             .truncate(true)
             .open(host_path)
             .map_err(|e| map_io_error(&e))
-    } else if access_mode == MODE_READWRITE {
+    } else if access_mode == MODE_READWRITE
+        && !std::fs::metadata(host_path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().readonly())
+    {
         OpenOptions::new()
             .read(true)
             .write(true)
@@ -382,8 +390,21 @@ fn open_host_file_for_mode(
 fn write_error(vfs: Option<&Vfs>, host_path: &std::path::Path, err: &std::io::Error) -> i32 {
     if vfs.is_some_and(|vfs| vfs.is_read_only(host_path)) {
         ERROR_DISK_WRITE_PROTECTED
+    } else if std::fs::metadata(host_path).is_ok_and(|meta| meta.permissions().readonly()) {
+        crate::dospipe::ERROR_WRITE_PROTECTED
     } else {
         map_io_error(err)
+    }
+}
+
+/// The position that `mode` counts from: any negative one is
+/// `OFFSET_BEGINNING` and any positive one `OFFSET_END`, as on FFS
+/// (`fixtures/doscalls`).
+pub(crate) fn offset_base(mode: i32, current: i64, size: i64) -> i64 {
+    match mode.cmp(&OFFSET_CURRENT) {
+        std::cmp::Ordering::Less => 0,
+        std::cmp::Ordering::Equal => current,
+        std::cmp::Ordering::Greater => size,
     }
 }
 
@@ -412,6 +433,9 @@ pub(crate) enum HostHandle {
         /// `MODE_NEWFILE`, or changed to it by `ChangeMode` -- see
         /// [`crate::doslock`]'s module docs.
         exclusive: bool,
+        /// `FIBF_READ` and `FIBF_WRITE` of its protection when it was opened:
+        /// it opens, but the `Read` or `Write` fails.
+        protection: u32,
     },
     /// The `Input()` default handle: reads come from host stdin.
     Stdin,
@@ -440,13 +464,9 @@ pub(crate) enum HostHandle {
     /// destination when a real console/window isn't available.
     Null,
     /// A file on a volume held on a disk image: the volume's index in
-    /// [`crate::dosdev::DeviceState`], the filesystem service's own handle
-    /// for it, and the Amiga path it was opened by.
-    Device {
-        vol: usize,
-        handle: u32,
-        path: String,
-    },
+    /// [`crate::dosdev::DeviceState`], and the filesystem service's own handle
+    /// for it, which knows its path.
+    Device { vol: usize, handle: u32 },
 }
 
 /// A synchronous `SystemTagList` whose command runs as a process of this
@@ -666,16 +686,17 @@ pub struct DosState {
     /// and unlock every directory lock a scan is still holding.
     pub(crate) anchor_states: HashMap<u32, crate::dosanchor::AnchorMatchState>,
 
-    /// `UnGetC`'s one-byte pushback, keyed by guest `FileHandle*`
-    /// address -- present only while a pushed-back byte (or `ENDSTREAMCH`
-    /// EOF marker) is waiting to be re-delivered by the next `FGetC`.
-    /// See `crate::dosbuf`'s module docs.
-    pub(crate) ungetc_buf: HashMap<u32, i32>,
-    /// The last value `FGetC` actually returned for a handle (a byte
-    /// `0..=255`, or `ENDSTREAMCH` on EOF/error) -- consulted by
-    /// `UnGetC(fh, -1)`, which pushes back "whatever was last read"
-    /// rather than a caller-specified byte.
-    pub(crate) last_getc: HashMap<u32, i32>,
+    /// What `UnGetC` pushed back, by guest `FileHandle*` address: the
+    /// next byte to read is the last one.
+    pub(crate) ungetc_buf: HashMap<u32, Vec<u8>>,
+
+    /// The last bytes that the buffered calls read from a handle, the
+    /// newest last: what `UnGetC` can go back over.
+    pub(crate) last_getc: HashMap<u32, std::collections::VecDeque<u8>>,
+    /// The locked records ([`crate::dosrecord`]).
+    pub(crate) record_locks: Vec<crate::dosrecord::RecordLock>,
+    /// Until when a task waits for a record, by task.
+    pub(crate) record_waits: HashMap<u32, std::time::Instant>,
 
     /// The guest address of the device list's header, or `0` before anything
     /// has asked for the list -- see `crate::dosdevlist`.
@@ -740,6 +761,8 @@ pub struct DosState {
     /// freed when it ends. Only processes `SystemTagList` loaded the
     /// program for; see [`crate::dosseg`].
     pub(crate) process_seglists: HashMap<u32, u32>,
+    /// The CLI processes that `CreateNewProc` made, by their number.
+    pub(crate) cli_processes: std::collections::BTreeMap<u32, u32>,
     /// The head of the resident segment list, as a `BPTR` to the first
     /// `struct Segment` (`0` when empty) -- see [`crate::dosresident`].
     pub(crate) resident_head: u32,
@@ -836,6 +859,8 @@ impl DosState {
             anchor_states: HashMap::new(),
             ungetc_buf: HashMap::new(),
             last_getc: HashMap::new(),
+            record_locks: Vec::new(),
+            record_waits: HashMap::new(),
             dos_list: 0,
             volume_task_ids: HashMap::new(),
             volume_nodes: HashMap::new(),
@@ -851,6 +876,7 @@ impl DosState {
             images: Vec::new(),
             pipe_write_progress: HashMap::new(),
             process_seglists: HashMap::new(),
+            cli_processes: std::collections::BTreeMap::new(),
             resident_head: 0,
             stdio_progress: HashMap::new(),
         }
@@ -1145,13 +1171,62 @@ impl DosState {
         access_mode: i32,
     ) -> Result<HostHandle, i32> {
         let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
-        self.check_not_in_use(&host_path)?;
+        if access_mode == MODE_NEWFILE {
+            self.check_not_held(&host_path, None)?;
+        } else {
+            self.check_not_in_use(&host_path)?;
+        }
+        self.open_unchecked(vfs, host_path, amiga_path, access_mode)
+    }
+
+    /// [`Self::open_host_file`] without looking who else has it.
+    fn open_unchecked(
+        &self,
+        vfs: &Vfs,
+        host_path: std::path::PathBuf,
+        amiga_path: String,
+        access_mode: i32,
+    ) -> Result<HostHandle, i32> {
+        // A sidecar that is there without its file says nothing about the new one.
+        let new = !host_path.exists();
+        let protection = if new {
+            0
+        } else {
+            self.protection_of(&host_path)
+        };
+        // In this order, as FFS (`fixtures/doscalls`).
+        if access_mode == MODE_NEWFILE && !vfs.is_read_only(&host_path) && host_path.is_file() {
+            if protection & FIBF_WRITE != 0 {
+                return Err(crate::dospipe::ERROR_WRITE_PROTECTED);
+            }
+            if protection & FIBF_DELETE != 0 {
+                return Err(ERROR_DELETE_PROTECTED);
+            }
+        }
+        let file = open_host_file_for_mode(vfs, &host_path, access_mode)?;
+        if new && self.sidecars_on(&host_path) {
+            let _ = std::fs::remove_file(crate::dosmeta::sidecar_path(&host_path));
+        }
         Ok(HostHandle::HostFile {
-            file: open_host_file_for_mode(vfs, &host_path, access_mode)?,
+            file,
+            protection,
             amiga_path,
             host_path,
             exclusive: access_mode == MODE_NEWFILE,
         })
+    }
+
+    /// The `FIBF_` bits of the file or directory at `host_path`: its sidecar's,
+    /// and `FIBF_WRITE` for one that the host has made read-only.
+    pub(crate) fn protection_of(&self, host_path: &std::path::Path) -> u32 {
+        let kept = self
+            .sidecars_on(host_path)
+            .then(|| crate::dosmeta::read_sidecar(host_path))
+            .flatten()
+            .map_or(0, |meta| meta.prot);
+        let read_only = std::fs::metadata(host_path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().readonly());
+        kept | if read_only { FIBF_WRITE } else { 0 }
     }
 
     /// Resolves a packet-level `(parent lock, relative name)` pair down
@@ -1318,7 +1393,7 @@ impl DosState {
     /// came to exist at all), so `MODE_NEWFILE`'s create/truncate
     /// semantics would destroy data for no reason a real filesystem
     /// would ever have. This always opens the existing file read+write
-    /// (falling back to read-only) via [`Self::open_resolved`]'s
+    /// (falling back to read-only) via [`Self::open_unchecked`]'s
     /// `MODE_OLDFILE` branch, for both access modes. A handle opened from
     /// an `EXCLUSIVE_LOCK` is exclusive, as a `MODE_NEWFILE` one is, so
     /// the file is in use until it is closed.
@@ -1328,19 +1403,23 @@ impl DosState {
         mem: &mut dyn AddressSpace,
         lock_addr: u32,
     ) -> Result<u32, i32> {
+        if let Some(opened) = self.dev_open_from_lock(heap, mem, lock_addr) {
+            return opened;
+        }
         let entry = self
             .locks
             .get(&lock_addr)
             .ok_or(ERROR_INVALID_LOCK)?
             .clone();
-        let bptr =
-            self.open_resolved(heap, mem, entry.host_path, entry.amiga_path, MODE_OLDFILE)?;
-        if entry.access == crate::doslock::EXCLUSIVE_LOCK
-            && let Some(HostHandle::HostFile { exclusive, .. }) =
-                self.handles.get_mut(&addr_from_bptr(bptr))
-        {
-            *exclusive = true;
+        let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
+        let mut handle =
+            self.open_unchecked(vfs, entry.host_path, entry.amiga_path, MODE_OLDFILE)?;
+        if let HostHandle::HostFile { exclusive, .. } = &mut handle {
+            *exclusive = entry.access == crate::doslock::EXCLUSIVE_LOCK;
         }
+        let addr = self.alloc_file_handle(heap, mem, false)?;
+        self.handles.insert(addr, handle);
+        let bptr = bptr_from_addr(addr);
         self.unlock(heap, lock_addr);
         Ok(bptr)
     }
@@ -1389,6 +1468,7 @@ impl DosState {
                 amiga_path: host_path.to_string_lossy().into_owned(),
                 host_path: host_path.to_path_buf(),
                 exclusive: false,
+                protection: 0,
             },
         );
         Ok(bptr_from_addr(addr))
@@ -1421,6 +1501,10 @@ impl DosState {
         if own.contains(&Some(addr)) {
             return true;
         }
+        // Its address may be the next handle's.
+        self.ungetc_buf.remove(&addr);
+        self.last_getc.remove(&addr);
+        self.forget_records(addr);
         if self.dev_close(heap, addr) {
             return true;
         }
@@ -1445,10 +1529,13 @@ impl DosState {
     }
 
     /// One byte of buffered input from the handle at `addr`, `None` at
-    /// EOF: the rest of [`Self::input_buf`] first when `addr` is the
+    /// EOF: what was pushed back, then the rest of [`Self::input_buf`] when `addr` is the
     /// current `Input()`, then the handle itself. Plain `Read` bypasses
     /// the buffer, as it does on AmigaOS, so it uses [`Self::read`].
     pub fn read_buffered_byte(&mut self, addr: u32) -> Result<Option<u8>, i32> {
+        if let Some(byte) = self.ungetc_buf.get_mut(&addr).and_then(Vec::pop) {
+            return Ok(Some(byte));
+        }
         if let Some(byte) = self.buffered_input_byte(addr) {
             return Ok(Some(byte));
         }
@@ -1544,7 +1631,14 @@ impl DosState {
         match self.handles.get_mut(&addr) {
             Some(HostHandle::Pipe { .. }) => unreachable!("handled above"),
             Some(HostHandle::Device { .. }) => unreachable!("handled above"),
-            Some(HostHandle::HostFile { file: f, .. }) => {
+            Some(HostHandle::HostFile {
+                file: f,
+                protection,
+                ..
+            }) => {
+                if *protection & FIBF_READ != 0 {
+                    return Err(ERROR_READ_PROTECTED);
+                }
                 let mut buf = vec![0u8; len];
                 let n = f.read(&mut buf).map_err(|e| map_io_error(&e))?;
                 buf.truncate(n);
@@ -1594,10 +1688,18 @@ impl DosState {
             Some(HostHandle::Pipe { .. }) => unreachable!("handled above"),
             Some(HostHandle::Device { .. }) => unreachable!("handled above"),
             Some(HostHandle::HostFile {
-                file: f, host_path, ..
-            }) => f
-                .write(data)
-                .map_err(|e| write_error(self.vfs.as_ref(), host_path, &e)),
+                file: f,
+                host_path,
+                protection,
+                ..
+            }) => {
+                let vfs = self.vfs.as_ref();
+                if *protection & FIBF_WRITE != 0 && !vfs.is_some_and(|v| v.is_read_only(host_path))
+                {
+                    return Err(crate::dospipe::ERROR_WRITE_PROTECTED);
+                }
+                f.write(data).map_err(|e| write_error(vfs, host_path, &e))
+            }
             Some(HostHandle::Stdin) | Some(HostHandle::Stdout) => Err(ERROR_ACTION_NOT_KNOWN),
             // NIL: discards the data but reports success, as if every
             // byte were written -- real hardware's null device never
@@ -1639,12 +1741,7 @@ impl DosState {
             Some(HostHandle::HostFile { file: f, .. }) => {
                 let old = f.stream_position().map_err(|_| ERROR_SEEK_ERROR)? as i64;
                 let len = f.metadata().map_err(|_| ERROR_SEEK_ERROR)?.len() as i64;
-                let target = match offset_mode {
-                    OFFSET_BEGINNING => position as i64,
-                    OFFSET_CURRENT => old + position as i64,
-                    OFFSET_END => len + position as i64,
-                    _ => return Err(ERROR_SEEK_ERROR),
-                };
+                let target = position as i64 + offset_base(offset_mode, old, len);
                 // `Seek` speaks 32-bit signed positions; one beyond that has
                 // no honest answer, so it is an error, not a wrapped value.
                 if !(0..=len).contains(&target) || target > i64::from(i32::MAX) {
@@ -1687,12 +1784,7 @@ impl DosState {
             }) => {
                 let old_pos = f.stream_position().map_err(|_| ERROR_SEEK_ERROR)? as i64;
                 let len = f.metadata().map_err(|_| ERROR_SEEK_ERROR)?.len() as i64;
-                let target = match offset_mode {
-                    OFFSET_BEGINNING => offset as i64,
-                    OFFSET_CURRENT => old_pos + offset as i64,
-                    OFFSET_END => len + offset as i64,
-                    _ => return Err(ERROR_SEEK_ERROR),
-                };
+                let target = offset as i64 + offset_base(offset_mode, old_pos, len);
                 // The result is a 32-bit signed length (see `Self::seek`).
                 if !(0..=i64::from(i32::MAX)).contains(&target) {
                     return Err(ERROR_SEEK_ERROR);
@@ -1709,27 +1801,6 @@ impl DosState {
             Some(_) => Err(ERROR_SEEK_ERROR),
             None => Err(ERROR_INVALID_LOCK),
         }
-    }
-
-    /// `LockRecord(fh, offset, length, mode, timeout)` / `UnLockRecord(fh,
-    /// offset, length)`: byte-range record locking within an open file.
-    /// This runtime models no real concurrency between processes
-    /// (cooperative tasks within one run never race on a lock -- see
-    /// [`crate::doslock::DosState::change_mode`]'s doc for the same
-    /// reasoning spelled out in more detail), so there's nothing a
-    /// record lock could actually enforce even if this runtime tracked
-    /// one. `offset`/`length`/`mode`/`timeout` are accepted by the
-    /// handler (so the real register convention is honored) but never
-    /// reach here at all -- there's no equivalent of [`crate::doslock::
-    /// LockEntry::access`]'s "recorded for debuggability only" field a
-    /// record lock could usefully populate, since nothing else in this
-    /// runtime ever inspects per-handle record-lock state either way.
-    /// This just validates that `fh` refers to a currently-open
-    /// filehandle and reports success; the real autodoc's own "may fail
-    /// for implementation specific reasons" already tells callers not
-    /// to rely on this unconditionally anyway.
-    pub fn lock_record(&self, fh_addr: u32) -> bool {
-        self.handles.contains_key(&fh_addr)
     }
 
     /// Whether the handle at `addr` is `NIL:`'s.
@@ -1754,38 +1825,6 @@ impl DosState {
         }
     }
 
-    /// See [`Self::lock_record`]'s doc -- the same validate-only posture
-    /// for `UnLockRecord`.
-    pub fn unlock_record(&self, fh_addr: u32) -> bool {
-        self.handles.contains_key(&fh_addr)
-    }
-
-    /// `LockRecords(recArray, timeout)` / `UnLockRecords(recArray)`:
-    /// like [`Self::lock_record`]/[`Self::unlock_record`] above, no real
-    /// concurrency to enforce -- but unlike those, there's also nothing
-    /// meaningful to validate here. `recArray` is a caller-allocated
-    /// array of individual lock-request records (each naming its own
-    /// filehandle, offset, and length), and there's no single
-    /// `struct RecordLock`-equivalent layout documented across real
-    /// AmigaOS filesystems to walk it by -- the autodoc describes the
-    /// array only loosely, by convention rather than by a fixed struct.
-    /// Rather than guess at a layout purely to perform a validation this
-    /// runtime can't act on anyway (no real concurrency, as above),
-    /// this always reports success unconditionally -- real `LockRecords`/
-    /// `UnLockRecords` are themselves documented as all-or-nothing calls
-    /// (`LockRecords` either locks every record in the array or none of
-    /// them), so "always succeeds" is a faithful enough stand-in for a
-    /// single-process runtime with no actual contention to fail on.
-    pub fn lock_records(&self) -> bool {
-        true
-    }
-
-    /// See [`Self::lock_records`]'s doc -- the same unconditional-success
-    /// posture for `UnLockRecords`.
-    pub fn unlock_records(&self) -> bool {
-        true
-    }
-
     /// `NameFromFH`: the file's absolute name on its volume, as
     /// `NameFromLock` gives it (see [`Self::name_on_volume`]). Fails with
     /// [`ERROR_INVALID_LOCK`] for an unknown handle, or
@@ -1798,7 +1837,7 @@ impl DosState {
                 host_path,
                 ..
             }) => Ok(self.name_on_volume(amiga_path, host_path)),
-            Some(HostHandle::Device { path, .. }) => Ok(path.clone()),
+            Some(HostHandle::Device { .. }) => Ok(self.dev_fh_path(addr).expect("a device file")),
             Some(HostHandle::Stdin)
             | Some(HostHandle::Stdout)
             | Some(HostHandle::Null)
@@ -2113,6 +2152,9 @@ fn seek_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
     let position = ctx.cpu.data_register(DataRegister(2)) as i32;
     let offset_mode = ctx.cpu.data_register(DataRegister(3)) as i32;
     let addr = addr_from_bptr(bptr);
+    // What was pushed back or could be was at the place before.
+    ctx.dos.ungetc_buf.remove(&addr);
+    ctx.dos.last_getc.remove(&addr);
     match ctx.dos.seek(addr, position, offset_mode) {
         Ok(old) => ctx.cpu.set_data_register(DataRegister(0), old as u32),
         Err(code) => {
@@ -2141,63 +2183,6 @@ fn set_file_size_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
             ctx.cpu.set_data_register(DataRegister(0), RESULT_ERROR);
         }
     }
-    Ok(())
-}
-
-/// `LockRecord` (`D1` = fh, `D2` = offset, `D3` = length, `D4` = mode,
-/// `D5` = timeout). `D0` = `DOSTRUE`/`DOSFALSE`. See
-/// [`DosState::lock_record`]'s doc for why `offset`/`length`/`mode`/
-/// `timeout` are read but otherwise unused.
-fn lock_record_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let fh = ctx.cpu.data_register(DataRegister(1));
-    let _offset = ctx.cpu.data_register(DataRegister(2));
-    let _length = ctx.cpu.data_register(DataRegister(3));
-    let _mode = ctx.cpu.data_register(DataRegister(4));
-    let _timeout = ctx.cpu.data_register(DataRegister(5));
-    let addr = addr_from_bptr(fh);
-    let error = ctx.dos.not_a_file(addr);
-    ctx.dos.set_io_err(error.unwrap_or(0));
-    let ok = error.is_none() && ctx.dos.lock_record(addr);
-    ctx.cpu
-        .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
-    Ok(())
-}
-
-/// `LockRecords` (`D1` = recArray, `D2` = timeout). `D0` =
-/// `DOSTRUE`/`DOSFALSE` -- see [`DosState::lock_records`]'s doc for why
-/// this never actually inspects `recArray`/`timeout`.
-fn lock_records_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let _rec_array = ctx.cpu.data_register(DataRegister(1));
-    let _timeout = ctx.cpu.data_register(DataRegister(2));
-    ctx.dos.set_io_err(0);
-    let ok = ctx.dos.lock_records();
-    ctx.cpu
-        .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
-    Ok(())
-}
-
-/// `UnLockRecord` (`D1` = fh, `D2` = offset, `D3` = length). `D0` =
-/// `DOSTRUE`/`DOSFALSE`.
-fn unlock_record_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let fh = ctx.cpu.data_register(DataRegister(1));
-    let _offset = ctx.cpu.data_register(DataRegister(2));
-    let _length = ctx.cpu.data_register(DataRegister(3));
-    let addr = addr_from_bptr(fh);
-    let error = ctx.dos.not_a_file(addr);
-    ctx.dos.set_io_err(error.unwrap_or(0));
-    let ok = error.is_none() && ctx.dos.unlock_record(addr);
-    ctx.cpu
-        .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
-    Ok(())
-}
-
-/// `UnLockRecords` (`D1` = recArray). `D0` = `DOSTRUE`/`DOSFALSE`.
-fn unlock_records_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let _rec_array = ctx.cpu.data_register(DataRegister(1));
-    ctx.dos.set_io_err(0);
-    let ok = ctx.dos.unlock_records();
-    ctx.cpu
-        .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
     Ok(())
 }
 
@@ -2382,6 +2367,15 @@ fn set_mode_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
         )?;
         return Ok(());
     }
+    if matches!(
+        ctx.dos.handles.get(&addr_from_bptr(bptr)),
+        Some(HostHandle::HostFile { .. } | HostHandle::Device { .. })
+    ) {
+        // A filesystem doesn't know the packet.
+        ctx.dos.set_io_err(ERROR_ACTION_NOT_KNOWN);
+        ctx.cpu.set_data_register(DataRegister(0), DOSFALSE);
+        return Ok(());
+    }
     ctx.dos.set_io_err(0);
     let mut result = DOSTRUE;
     if bptr != 0 && ctx.dos.is_host_console(addr_from_bptr(bptr)) {
@@ -2489,17 +2483,35 @@ fn cli_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchEr
     Ok(())
 }
 
-/// `MaxCli` (no args). `D0` = `0` -- consistent with [`cli_handler`]'s
-/// own choice: this runtime never simulates a CLI process table at
-/// all (no `CommandLineInterface`/`rn_CliList`), so honestly reporting
-/// "the table holds zero entries" is the correct answer, not a missing
-/// feature. Found missing while running the real Workbench 3.1.4
-/// `C:/Break` binary, which calls this (under `Forbid()`, per the
-/// RKRM's documented calling convention) to learn the valid CLI-number
-/// range before validating its own numeric argument.
+/// `MaxCli` (no args). `D0` = the highest CLI number there is. The program is
+/// CLI 1, one started by another's `System()` or `Execute()` is the next, and
+/// so are the CLI processes that `CreateNewProc` makes. The real one is the size
+/// of the table, so only an upper bound.
 fn max_cli_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    ctx.cpu.set_data_register(DataRegister(0), 0);
+    let first = main_cli_number(ctx);
+    let last = ctx.dos.cli_processes.keys().next_back().copied();
+    ctx.cpu
+        .set_data_register(DataRegister(0), last.map_or(first, |last| last.max(first)));
     Ok(())
+}
+
+/// `FindCliProc` (`D1` = number). `D0` = the CLI process with it, or `0`.
+/// Leaves `IoErr()` alone (`fixtures/doscalls`).
+fn find_cli_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let number = ctx.cpu.data_register(DataRegister(1));
+    let process = if number != 0 && number == main_cli_number(ctx) {
+        ctx.tasks.main()
+    } else {
+        ctx.dos.cli_processes.get(&number).copied().unwrap_or(0)
+    };
+    ctx.cpu.set_data_register(DataRegister(0), process);
+    Ok(())
+}
+
+/// The CLI number of the program this runtime runs.
+fn main_cli_number<C: Cpu>(ctx: &HandlerContext<'_, C>) -> u32 {
+    ctx.mem
+        .read_u32(ctx.tasks.main() + crate::exectask::PR_TASK_NUM_OFFSET)
 }
 
 /// `GetProgramDir` (no args). `D0` = `pr_HomeDir` verbatim -- a `BPTR`
@@ -3110,6 +3122,8 @@ fn select_input_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), D
     }
     match ctx.dos.select_input(ctx.heap, ctx.mem, new_addr) {
         Ok(old) => {
+            // What is left of the command line is the old handle's.
+            ctx.dos.input_buf_owner.get_or_insert(old);
             ctx.mem.write_u32(pr_cis, bptr);
             ctx.cpu
                 .set_data_register(DataRegister(0), bptr_from_addr(old))
@@ -3217,10 +3231,6 @@ pub fn register_dos_handlers<C: Cpu + 'static>(table: &mut LibraryTable<C>, mem:
     reg!("Write", write_handler::<C>);
     reg!("Seek", seek_handler::<C>);
     reg!("SetFileSize", set_file_size_handler::<C>);
-    reg!("LockRecord", lock_record_handler::<C>);
-    reg!("LockRecords", lock_records_handler::<C>);
-    reg!("UnLockRecord", unlock_record_handler::<C>);
-    reg!("UnLockRecords", unlock_records_handler::<C>);
     reg!("Input", input_handler::<C>);
     reg!("Output", output_handler::<C>);
     reg!("IsInteractive", is_interactive_handler::<C>);
@@ -3228,6 +3238,7 @@ pub fn register_dos_handlers<C: Cpu + 'static>(table: &mut LibraryTable<C>, mem:
     reg!("WaitForChar", wait_for_char_handler::<C>);
     reg!("Cli", cli_handler::<C>);
     reg!("MaxCli", max_cli_handler::<C>);
+    reg!("FindCliProc", find_cli_proc_handler::<C>);
     reg!("GetProgramDir", get_program_dir_handler::<C>);
     reg!("SetProgramDir", set_program_dir_handler::<C>);
     reg!("GetProgramName", get_program_name_handler::<C>);
@@ -4113,45 +4124,6 @@ mod tests {
         );
     }
 
-    // --- LockRecord / UnLockRecord (issue #160) ---
-
-    #[test]
-    fn lock_record_on_an_open_handle_succeeds() {
-        let tmp = TempDir::new("lockrecord-ok");
-        fs::write(tmp.path().join("f.txt"), b"hi").unwrap();
-        let mut heap = GuestHeap::new(0x1000, 0x4000);
-        let mut mem = FlatMemory::new(0x4000);
-        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
-        let fh_bptr = dos
-            .open(&mut heap, &mut mem, "SYS:f.txt", MODE_OLDFILE)
-            .unwrap();
-        let fh_addr = addr_from_bptr(fh_bptr);
-
-        assert!(dos.lock_record(fh_addr));
-        assert!(dos.unlock_record(fh_addr));
-    }
-
-    #[test]
-    fn lock_record_on_an_unknown_handle_is_false() {
-        let dos = DosState::new(None);
-        assert!(!dos.lock_record(0x1234));
-    }
-
-    #[test]
-    fn unlock_record_on_an_unknown_handle_is_false() {
-        let dos = DosState::new(None);
-        assert!(!dos.unlock_record(0x1234));
-    }
-
-    // --- LockRecords / UnLockRecords (issue #160) ---
-
-    #[test]
-    fn lock_records_and_unlock_records_always_succeed() {
-        let dos = DosState::new(None);
-        assert!(dos.lock_records());
-        assert!(dos.unlock_records());
-    }
-
     // --- OpenFromLock (issue #159) ---
 
     #[test]
@@ -4920,15 +4892,12 @@ mod tests {
     }
 
     #[test]
-    fn end_to_end_max_cli_returns_zero() {
+    fn the_program_is_cli_1() {
         let words = [jsr_disp16(6), (-552i16) as u16, RTS]; // jsr MaxCli(a6); rts
         let mut rt = runtime_with_program_and_extra(&words, TRAP_TABLE_END, &[], None);
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
-        assert_eq!(
-            code, 0,
-            "MaxCli() should report an empty table -- no simulated CLI process table"
-        );
+        assert_eq!(code, 1, "MaxCli() is at least the program's own number");
     }
 
     #[test]
@@ -5604,7 +5573,7 @@ mod tests {
         );
     }
 
-    // --- LockRecord / UnLockRecord / LockRecords / UnLockRecords (issue #160) ---
+    // --- LockRecord / UnLockRecord (issue #160) ---
 
     #[test]
     fn end_to_end_lock_record_then_unlock_record_via_trap_dispatch() {
@@ -5686,30 +5655,6 @@ mod tests {
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
         assert_eq!(code, DOSFALSE as i32);
-    }
-
-    #[test]
-    fn end_to_end_lock_records_and_unlock_records_via_trap_dispatch() {
-        let mut words = vec![
-            move_imm_to_d(1), // D1 = recArray (arbitrary, never inspected)
-            0,
-            0x1234,
-            move_imm_to_d(2), // D2 = timeout (arbitrary, never inspected)
-            0,
-            0,
-        ];
-        words.extend_from_slice(&[jsr_disp16(6), (-276i16) as u16]); // LockRecords(a6)
-        words.push(0x2200); // move.l d0,d1 (save LockRecords' result for UnLockRecords' D1)
-        words.extend_from_slice(&[jsr_disp16(6), (-288i16) as u16]); // UnLockRecords(a6)
-        words.push(RTS);
-
-        let mut rt = runtime_with_program_and_extra(&words, TRAP_TABLE_END, &[], None);
-        let mut out = Vec::new();
-        let code = rt.run(&mut out, None).expect("run should succeed");
-        assert_eq!(
-            code, DOSTRUE as i32,
-            "LockRecords and UnLockRecords should both always succeed"
-        );
     }
 
     #[test]

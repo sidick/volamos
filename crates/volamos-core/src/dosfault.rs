@@ -71,47 +71,54 @@ const FAULT_MESSAGES: &[(i32, &str)] = &[
     (-102, "is write protected"),
     (-101, "is not validated"),
     (-100, "Volume"),
-    (103, "Out of memory"),
-    (114, "Bad template"),
-    (115, "Bad number"),
-    (116, "Required argument missing"),
-    (117, "Argument after key needed"),
-    (118, "Too many arguments"),
-    (119, "Unmatched quotes"),
-    (120, "Line too long"),
-    (121, "File is not executable"),
-    (122, "Invalid resident library"),
-    (202, "Object in use"),
-    (203, "Object already exists"),
-    (204, "Directory not found"),
-    (205, "Object not found"),
-    (206, "Invalid window description"),
-    (209, "Action not known"),
-    (210, "Invalid component name"),
-    (211, "Invalid lock"),
-    (212, "Object is not of required type"),
-    (213, "Disk not validated"),
-    (214, "Disk write protected"),
-    (215, "Rename across devices attempted"),
-    (216, "Directory not empty"),
-    (217, "Too many levels"),
-    (218, "Device (or volume) not mounted"),
-    (219, "Seek error"),
-    (220, "Comment too big"),
-    (221, "Disk full"),
-    (222, "File is protected from deletion"),
-    (223, "File is write protected"),
-    (224, "File is read protected"),
-    (225, "Not a valid DOS disk"),
-    (226, "No disk in drive"),
-    (232, "No more entries in directory"),
-    (233, "Object is a soft link"),
-    (234, "Object is linked"),
-    (235, "Bad hunk"),
-    (236, "Not implemented"),
-    (303, "Buffer overflow"),
-    (304, "Break"),
-    (305, "Not executable"),
+    // From here on as Kickstart 3.1 and 3.2 have them (`fixtures/doscalls`).
+    (103, "not enough memory available"),
+    (105, "process table full"),
+    (114, "bad template"),
+    (115, "bad number"),
+    (116, "required argument missing"),
+    (117, "value after keyword missing"),
+    (118, "wrong number of arguments"),
+    (119, "unmatched quotes"),
+    (120, "argument line invalid or too long"),
+    (121, "file is not executable"),
+    (122, "invalid resident library"),
+    (202, "object is in use"),
+    (203, "object already exists"),
+    (204, "directory not found"),
+    (205, "object not found"),
+    (206, "invalid window description"),
+    (207, "object too large"),
+    (209, "packet request type unknown"),
+    (210, "object name invalid"),
+    (211, "invalid object lock"),
+    (212, "object is not of required type"),
+    (213, "disk not validated"),
+    (214, "disk is write-protected"),
+    (215, "rename across devices attempted"),
+    (216, "directory not empty"),
+    (217, "too many levels"),
+    (218, "device (or volume) is not mounted"),
+    (219, "seek failure"),
+    (220, "comment is too long"),
+    (221, "disk is full"),
+    (222, "object is protected from deletion"),
+    (223, "file is write protected"),
+    (224, "file is read protected"),
+    (225, "not a valid DOS disk"),
+    (226, "no disk in drive"),
+    (232, "no more entries in directory"),
+    (233, "object is soft link"),
+    (234, "object is linked"),
+    (235, "bad loadfile hunk"),
+    (236, "function not implemented"),
+    (240, "record not locked"),
+    (241, "record lock collision"),
+    (242, "record lock timeout"),
+    (243, "record unlock error"),
+    (303, "buffer overflow"),
+    (304, "***Break"),
+    (305, "file not executable"),
 ];
 
 /// Looks up the standard message text for `code`, if any.
@@ -122,34 +129,37 @@ fn fault_message(code: i32) -> Option<&'static str> {
         .map(|&(_, msg)| msg)
 }
 
-/// Renders `header: message\n` (or just `message\n` if `header` is
-/// empty), falling back to a generic `"Error N"` if `code` has no known
-/// message -- matching `Fault()`'s own documented fallback.
-fn render_fault(code: i32, header: &[u8]) -> (Vec<u8>, bool) {
-    let mut buf = Vec::new();
-    if !header.is_empty() {
-        buf.extend_from_slice(header);
-        buf.extend_from_slice(b": ");
+/// The message for `code` after `header` (`None` for a null pointer; an empty
+/// one still gets its `": "`), and whether there is one. Without one it is
+/// `Error N`.
+///
+/// `None` in the result is a character that `Fault` counts, both in what it
+/// returns and for the size of the buffer, but doesn't store: two after a
+/// header, and one before the number of an unknown error.
+fn render_fault(code: i32, header: Option<&[u8]>) -> (Vec<Option<u8>>, bool) {
+    let mut out = Vec::new();
+    if let Some(header) = header {
+        out.extend(header.iter().chain(b": ").copied().map(Some));
+        out.extend([None, None]);
     }
-    match fault_message(code) {
-        Some(msg) => {
-            buf.extend_from_slice(msg.as_bytes());
-            (buf, true)
-        }
+    let message = fault_message(code);
+    match message {
+        Some(text) => out.extend(text.bytes().map(Some)),
         None => {
-            buf.extend_from_slice(format!("Error {code}").as_bytes());
-            (buf, false)
+            out.extend(b"Error ".iter().copied().map(Some));
+            out.push(None);
+            out.extend(code.to_string().bytes().map(Some));
         }
     }
+    (out, message.is_some())
 }
 
 /// `Fault` (`D1` = code, `D2` = header, `D3` = buffer, `D4` = buffer
 /// size). Fills `buffer` (truncated to fit `size`, including the `NUL`
 /// terminator) with the rendered message; leaves it untouched if `code`
-/// is 0. `D0` = the number of characters written (0 if `code` was 0) --
-/// real `Fault()`'s own documented return value is unreliable, but this
-/// is the best-effort convention corpus binaries that do check it
-/// expect.
+/// is 0. `D0` = 0 if `code` was 0, else the length as Kickstart 3.1 and 3.2
+/// count it (`fixtures/doscalls`): with the `NUL`, and with the characters of
+/// [`render_fault`] that aren't stored.
 fn fault_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let code = ctx.cpu.data_register(DataRegister(1)) as i32;
     let header_ptr = ctx.cpu.data_register(DataRegister(2));
@@ -161,15 +171,13 @@ fn fault_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
         return Ok(());
     }
 
-    let header = if header_ptr == 0 {
-        Vec::new()
-    } else {
-        read_c_string(ctx.mem, header_ptr)
-    };
-    let (mut rendered, _) = render_fault(code, &header);
+    let header = (header_ptr != 0).then(|| read_c_string(ctx.mem, header_ptr));
+    let (mut rendered, _) = render_fault(code, header.as_deref());
     rendered.truncate(size - 1);
-    let written = write_c_string(ctx.mem, buf_addr, &rendered);
-    ctx.cpu.set_data_register(DataRegister(0), written - 1);
+    let text: Vec<u8> = rendered.iter().copied().flatten().collect();
+    write_c_string(ctx.mem, buf_addr, &text);
+    ctx.cpu
+        .set_data_register(DataRegister(0), rendered.len() as u32 + 1);
     Ok(())
 }
 
@@ -190,12 +198,9 @@ fn print_fault_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     }
     ctx.dos.set_io_err(code);
 
-    let header = if header_ptr == 0 {
-        Vec::new()
-    } else {
-        read_c_string(ctx.mem, header_ptr)
-    };
-    let (mut rendered, found) = render_fault(code, &header);
+    let header = (header_ptr != 0).then(|| read_c_string(ctx.mem, header_ptr));
+    let (rendered, found) = render_fault(code, header.as_deref());
+    let mut rendered: Vec<u8> = rendered.into_iter().flatten().collect();
     rendered.push(b'\n');
 
     let out_addr = match crate::dosfile::current_output_addr(ctx) {
@@ -419,16 +424,20 @@ mod tests {
 
     #[test]
     fn render_fault_known_code_with_header() {
-        let (msg, found) = render_fault(205, b"Type");
+        let (msg, found) = render_fault(205, Some(b"Type"));
         assert!(found);
-        assert_eq!(msg, b"Type: Object not found");
+        assert_eq!(text(&msg), b"Type: object not found");
     }
 
     #[test]
     fn render_fault_unknown_code_falls_back_to_generic_text() {
-        let (msg, found) = render_fault(999999, b"");
+        let (msg, found) = render_fault(999999, None);
         assert!(!found);
-        assert_eq!(msg, b"Error 999999");
+        assert_eq!(text(&msg), b"Error 999999");
+    }
+
+    fn text(rendered: &[Option<u8>]) -> Vec<u8> {
+        rendered.iter().copied().flatten().collect()
     }
 
     #[test]
@@ -463,7 +472,7 @@ mod tests {
             code, DOSTRUE as i32,
             "a known error code should return DOSTRUE"
         );
-        assert_eq!(out, b"TYPE: Object not found\n");
+        assert_eq!(out, b"TYPE: object not found\n");
     }
 
     #[test]
@@ -499,7 +508,7 @@ mod tests {
         push_move_imm_to_d(&mut words, 1, 205); // D1 = code
         push_move_imm_to_d(&mut words, 2, 0); // D2 = no header
         let buf_idx = push_move_imm_to_d(&mut words, 3, 0); // D3 = buffer (patched)
-        push_move_imm_to_d(&mut words, 4, 6); // D4 = size (only room for "Objec\0")
+        push_move_imm_to_d(&mut words, 4, 6); // D4 = size (only room for "objec\0")
         push_jsr(&mut words, 6, -468); // Fault(a6): D0 = chars written
         words.push(RTS);
 
@@ -521,9 +530,9 @@ mod tests {
 
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
-        assert_eq!(code, 5, "5 chars written before the forced NUL");
+        assert_eq!(code, 6, "5 characters and the NUL");
         let filled = read_c_string(rt.memory(), buf_addr);
-        assert_eq!(filled, b"Objec");
+        assert_eq!(filled, b"objec");
     }
 
     #[test]

@@ -233,6 +233,39 @@ fn with_trailing_sep(dir: &str) -> String {
     }
 }
 
+impl AnchorMatchState {
+    /// The Amiga paths the scan goes on from, without a trailing `/`.
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &str> {
+        self.nodes
+            .iter()
+            .flat_map(|node| [node.dir_path.as_str(), node.current.path.as_str()])
+            .map(|path| path.trim_end_matches('/'))
+            .filter(|path| !path.is_empty())
+    }
+
+    /// Something was renamed: puts the new Amiga path or host path, if the
+    /// functions have one, in the place of each.
+    pub(crate) fn rename(
+        &mut self,
+        name: &dyn Fn(&str) -> Option<String>,
+        host: &dyn Fn(&Path) -> Option<PathBuf>,
+    ) {
+        for node in &mut self.nodes {
+            if let Some(new) = name(node.dir_path.trim_end_matches('/')) {
+                node.dir_path = with_trailing_sep(&new);
+            }
+            if let Some(new) = name(node.current.path.trim_end_matches('/')) {
+                node.current.path = new;
+            }
+            for (_, path) in &mut node.names {
+                if let Some(new) = host(path) {
+                    *path = new;
+                }
+            }
+        }
+    }
+}
+
 /// `text` in the encoding of the names of its volume.
 pub(crate) fn encode_name(text: &str, latin1: bool) -> Vec<u8> {
     if latin1 {

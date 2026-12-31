@@ -1802,6 +1802,21 @@ host volumes are not a reference for this, as the values are the filesystem's.
     -o fixtures/ioerrs fixtures/ioerrs.c
 ```
 
+## issue #786 fixture: `doscalls`
+
+Source: `doscalls.c`. What `dos.library` calls do to a file or directory that
+something else has locked or open and to one that is protected, record locks,
+`UnGetC`, `ReadItem`, `ReadLink`, `Fault`, CLI numbers and a few others, with `IoErr()` after
+each call: `doscalls TEST:` works in a new directory on the volume and removes
+it. `crates/volamos/tests/doscalls.txt` is what it printed on a real Kickstart
+3.2 on an FFS partition (A1200 under Copperline).
+
+```sh
+/opt/m68k-amigaos-gcc-16.2/bin/m68k-amigaos-gcc -O1 -m68000 -mcrt=nix20 -s -Wall \
+    -Wno-pointer-sign -Wno-int-conversion -Wno-unused-value \
+    -o fixtures/doscalls fixtures/doscalls.c
+```
+
 ## issue #775 fixture: `diskcommands`
 
 Source: `diskcommands.c`. Sends one request of each command to a disk device

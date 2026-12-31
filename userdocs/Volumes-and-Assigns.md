@@ -36,9 +36,10 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   fails, with error 214.
 - A directory is listed in the order its hash table holds it, which is what a
   real filesystem does, not alphabetically as a host directory is.
-- An object a lock or an open file holds can't be deleted or renamed (error
-  202); a file with its delete or write protection bit set is refused (222, 223).
-  Shared and exclusive locks aren't told apart.
+- [Locks and protection bits](Supported-Libraries.md#doslibrary) count as on an
+  Amiga: an object that is locked or open can't be deleted (error 202), one with
+  an exclusive lock can't be reached by its name at all, and the delete, write
+  and read protection bits are kept to (222, 223, 224).
 - A program can be run from the volume: `LoadSeg`, `System()` and `Execute()`
   (`NAME:C/Dir`, or a bare name while the current directory is on it, and a
   bare name that isn't there goes on to `C:` as usual) read it off the image.
@@ -103,7 +104,7 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   `TOOLS:x` in a link on `DH0:` isn't followed), and a chain of more than 16 soft links is error 217.
   `MakeLink` creates both kinds on a writable image (a hard link needs both
   ends on the one volume, error 212 otherwise), `ReadLink` gives the stored
-  path, and `DeleteFile` and `Rename` act on the link itself.
+  path in the place of the link, and `DeleteFile` and `Rename` act on the link itself.
 - Not here yet: notification (`StartNotify`).
 
 ### Filesystem handlers
@@ -414,7 +415,7 @@ volamos -V WORK:/home/me/project --read-only WORK some-tool
 
 On a read-only volume the program can still open, read, list and
 examine anything. Every call that would change something fails with
-`ERROR_DISK_WRITE_PROTECTED` (214), "Disk write protected", as on a
+`ERROR_DISK_WRITE_PROTECTED` (214), "disk is write-protected", as on a
 write-protected floppy:
 
 - creating, deleting or renaming files, directories and links, and
@@ -465,7 +466,8 @@ keeps, so `SetProtection`, `SetComment` and `SetFileDate` (`Protect`,
 `Filenote`, `Touch`, `Copy CLONE`) write them to a one-line
 `<name>.uaem` file beside the object, the convention FS-UAE, Amiberry and
 Copperline share. `Examine`, `ExNext`, `ExAll` and `MatchFirst` read it back,
-`Delete` removes it and `Rename` moves it. The program never sees the `.uaem`
+`Delete` removes it and `Rename` moves it. The delete, write and read bits
+[are kept to](Supported-Libraries.md#doslibrary). The program never sees the `.uaem`
 files in a directory listing. The format has no field for a file's owner, so
 `SetOwner` to anything but 0 [fails](Supported-Libraries.md#doslibrary) on a host
 volume.

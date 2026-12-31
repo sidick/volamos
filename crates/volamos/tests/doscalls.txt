@@ -1,0 +1,410 @@
+nothing
+  Lock("file", SHARED_LOCK): yes, IoErr 0
+  Lock("file", EXCLUSIVE_LOCK): yes, IoErr 0
+  Open("file", MODE_OLDFILE): yes, IoErr 0
+  Open("file", MODE_READWRITE): yes, IoErr 0
+  Open("file", MODE_NEWFILE): yes, IoErr 0
+  SetProtection("file", 0): -1, IoErr 0
+  SetComment("file", "note"): -1, IoErr 0
+  SetFileDate("file", &date): -1, IoErr 0
+  Rename("file", "file2"): -1, IoErr 0
+  DeleteFile("file"): -1, IoErr 0
+a shared lock
+  Lock("file", SHARED_LOCK): yes, IoErr 0
+  Lock("file", EXCLUSIVE_LOCK): no, IoErr 202
+  Open("file", MODE_OLDFILE): yes, IoErr 0
+  Open("file", MODE_READWRITE): yes, IoErr 0
+  Open("file", MODE_NEWFILE): no, IoErr 202
+  SetProtection("file", 0): -1, IoErr 0
+  SetComment("file", "note"): -1, IoErr 0
+  SetFileDate("file", &date): -1, IoErr 0
+  Rename("file", "file2"): -1, IoErr 0
+  DeleteFile("file"): 0, IoErr 202
+  DupLock(held): yes, IoErr 0
+  ChangeMode(CHANGE_LOCK, held, EXCLUSIVE_LOCK): -1, IoErr 0
+  ChangeMode(CHANGE_LOCK, held, SHARED_LOCK): -1, IoErr 0
+  ChangeMode(CHANGE_LOCK, held, EXCLUSIVE_LOCK): 0, IoErr 202
+an exclusive lock
+  Lock("file", SHARED_LOCK): no, IoErr 202
+  Lock("file", EXCLUSIVE_LOCK): no, IoErr 202
+  Open("file", MODE_OLDFILE): no, IoErr 202
+  Open("file", MODE_READWRITE): no, IoErr 202
+  Open("file", MODE_NEWFILE): no, IoErr 202
+  SetProtection("file", 0): 0, IoErr 202
+  SetComment("file", "note"): 0, IoErr 202
+  SetFileDate("file", &date): 0, IoErr 202
+  Rename("file", "file2"): 0, IoErr 202
+  DeleteFile("file"): 0, IoErr 202
+  DupLock(held): no, IoErr 202
+  ParentDir(held): yes, IoErr 0
+  SameLock(held, held): 0, IoErr 77
+  NameFromLock(held, text, 200) != 0: 0, IoErr 202
+a MODE_OLDFILE handle
+  Lock("file", SHARED_LOCK): yes, IoErr 0
+  Lock("file", EXCLUSIVE_LOCK): no, IoErr 202
+  Open("file", MODE_OLDFILE): yes, IoErr 0
+  Open("file", MODE_READWRITE): yes, IoErr 0
+  Open("file", MODE_NEWFILE): no, IoErr 202
+  SetProtection("file", 0): -1, IoErr 0
+  SetComment("file", "note"): -1, IoErr 0
+  SetFileDate("file", &date): -1, IoErr 0
+  Rename("file", "file2"): -1, IoErr 0
+  DeleteFile("file"): 0, IoErr 202
+  DupLockFromFH(held): yes, IoErr 0
+  ChangeMode(CHANGE_FH, held, EXCLUSIVE_LOCK): -1, IoErr 0
+  Lock("file", SHARED_LOCK): no, IoErr 202
+  Lock("file", EXCLUSIVE_LOCK): no, IoErr 202
+  Open("file", MODE_OLDFILE): no, IoErr 202
+  Open("file", MODE_READWRITE): no, IoErr 202
+  Open("file", MODE_NEWFILE): no, IoErr 202
+  SetProtection("file", 0): 0, IoErr 202
+  SetComment("file", "note"): 0, IoErr 202
+  SetFileDate("file", &date): 0, IoErr 202
+  Rename("file", "file2"): 0, IoErr 202
+  DeleteFile("file"): 0, IoErr 202
+a MODE_READWRITE handle
+  Lock("file", SHARED_LOCK): yes, IoErr 0
+  Lock("file", EXCLUSIVE_LOCK): no, IoErr 202
+  Open("file", MODE_OLDFILE): yes, IoErr 0
+  Open("file", MODE_READWRITE): yes, IoErr 0
+  Open("file", MODE_NEWFILE): no, IoErr 202
+  SetProtection("file", 0): -1, IoErr 0
+  SetComment("file", "note"): -1, IoErr 0
+  SetFileDate("file", &date): -1, IoErr 0
+  Rename("file", "file2"): -1, IoErr 0
+  DeleteFile("file"): 0, IoErr 202
+  DupLockFromFH(held): yes, IoErr 0
+a MODE_NEWFILE handle
+  Lock("file", SHARED_LOCK): no, IoErr 202
+  Lock("file", EXCLUSIVE_LOCK): no, IoErr 202
+  Open("file", MODE_OLDFILE): no, IoErr 202
+  Open("file", MODE_READWRITE): no, IoErr 202
+  Open("file", MODE_NEWFILE): no, IoErr 202
+  SetProtection("file", 0): 0, IoErr 202
+  SetComment("file", "note"): 0, IoErr 202
+  SetFileDate("file", &date): 0, IoErr 202
+  Rename("file", "file2"): 0, IoErr 202
+  DeleteFile("file"): 0, IoErr 202
+  DupLockFromFH(held): no, IoErr 202
+  ParentOfFH(held): yes, IoErr 0
+OpenFromLock
+  OpenFromLock(held): yes, IoErr 0
+  Read(other, text, 1) >= 0: 1, IoErr 0
+  Lock("file", SHARED_LOCK): yes, IoErr 0
+  OpenFromLock(held): yes, IoErr 0
+  Lock("file", SHARED_LOCK): no, IoErr 202
+  OpenFromLock(held): no, IoErr 212
+a shared lock on the directories
+  Lock("dir", SHARED_LOCK): yes, IoErr 0
+  Lock("dir", EXCLUSIVE_LOCK): no, IoErr 202
+  Lock("dir/inside", SHARED_LOCK): yes, IoErr 0
+  Open("dir/new", MODE_NEWFILE): yes, IoErr 0
+  SetProtection("dir", 0): -1, IoErr 0
+  SetComment("dir", "note"): -1, IoErr 0
+  Rename("dir", "dir2"): -1, IoErr 0
+  DeleteFile("dir"): 0, IoErr 216
+  DeleteFile("empty"): 0, IoErr 202
+an exclusive lock on the directories
+  Lock("dir", SHARED_LOCK): no, IoErr 202
+  Lock("dir", EXCLUSIVE_LOCK): no, IoErr 202
+  Lock("dir/inside", SHARED_LOCK): yes, IoErr 0
+  Open("dir/new", MODE_NEWFILE): yes, IoErr 0
+  SetProtection("dir", 0): 0, IoErr 202
+  SetComment("dir", "note"): 0, IoErr 202
+  Rename("dir", "dir2"): 0, IoErr 202
+  DeleteFile("dir"): 0, IoErr 216
+  DeleteFile("empty"): 0, IoErr 202
+  Examine(held, fib): -1, IoErr 0
+  ExNext(held, fib): -1, IoErr 0
+  DupLock(held): no, IoErr 202
+  NameFromLock(held, text, 200) != 0: 0, IoErr 202
+  Lock("inside", SHARED_LOCK): yes, IoErr 0
+  NameFromLock(other, text, 200) != 0: 0, IoErr 202
+  ParentDir(other): no, IoErr 202
+  Lock("", SHARED_LOCK): no, IoErr 202
+CreateDir's lock
+  CreateDir("made"): yes, IoErr 0
+  Lock("made", SHARED_LOCK): no, IoErr 202
+  DeleteFile("made"): 0, IoErr 202
+  DeleteFile("made"): -1, IoErr 0
+the volume
+  Lock(":", EXCLUSIVE_LOCK): no, IoErr 202
+  Lock(":", SHARED_LOCK): yes, IoErr 0
+protected from read
+  Open("file", MODE_OLDFILE): yes, IoErr 0
+  Read(got, text, 3) == 3: 0, IoErr 224
+  Write(got, "x", 1): 1, IoErr -1
+  SetFileSize(got, 2, OFFSET_BEGINNING): 2, IoErr 0
+  Open("file", MODE_READWRITE): yes, IoErr 0
+  Open("file", MODE_NEWFILE): yes, IoErr 0
+  Rename("file", "file2"): -1, IoErr 0
+  SetComment("file", "other"): -1, IoErr 0
+  DeleteFile("file"): -1, IoErr 0
+  DeleteFile("empty"): -1, IoErr 0
+protected from write
+  Open("file", MODE_OLDFILE): yes, IoErr 0
+  Read(got, text, 3) == 3: 1, IoErr -1
+  Write(got, "x", 1): -1, IoErr 223
+  SetFileSize(got, 2, OFFSET_BEGINNING): 2, IoErr 0
+  Open("file", MODE_READWRITE): yes, IoErr 0
+  Open("file", MODE_NEWFILE): no, IoErr 223
+  Rename("file", "file2"): -1, IoErr 0
+  SetComment("file", "other"): -1, IoErr 0
+  DeleteFile("file"): -1, IoErr 0
+  DeleteFile("empty"): -1, IoErr 0
+protected from execute
+  Open("file", MODE_OLDFILE): yes, IoErr 0
+  Read(got, text, 3) == 3: 1, IoErr -1
+  Write(got, "x", 1): 1, IoErr -1
+  SetFileSize(got, 2, OFFSET_BEGINNING): 2, IoErr 0
+  Open("file", MODE_READWRITE): yes, IoErr 0
+  Open("file", MODE_NEWFILE): yes, IoErr 0
+  Rename("file", "file2"): -1, IoErr 0
+  SetComment("file", "other"): -1, IoErr 0
+  DeleteFile("file"): -1, IoErr 0
+  DeleteFile("empty"): -1, IoErr 0
+protected from delete
+  Open("file", MODE_OLDFILE): yes, IoErr 0
+  Read(got, text, 3) == 3: 1, IoErr -1
+  Write(got, "x", 1): 1, IoErr -1
+  SetFileSize(got, 2, OFFSET_BEGINNING): 2, IoErr 0
+  Open("file", MODE_READWRITE): yes, IoErr 0
+  Open("file", MODE_NEWFILE): no, IoErr 222
+  Rename("file", "file2"): -1, IoErr 0
+  SetComment("file", "other"): -1, IoErr 0
+  DeleteFile("file"): 0, IoErr 222
+  DeleteFile("empty"): 0, IoErr 222
+protected from write and delete
+  Open("file", MODE_NEWFILE): no, IoErr 223
+records
+  LockRecord(one, 0, 4, REC_EXCLUSIVE, 0): -1, IoErr 0
+  LockRecord(one, 0, 4, REC_EXCLUSIVE, 0): -1, IoErr 0
+  LockRecord(two, 0, 4, REC_EXCLUSIVE, 0): 0, IoErr 241
+  LockRecord(two, 0, 4, REC_EXCLUSIVE, 10): 0, IoErr 242
+  LockRecord(two, 0, 4, REC_EXCLUSIVE_IMMED, 0): 0, IoErr 241
+  LockRecord(two, 0, 4, REC_SHARED_IMMED, 0): 0, IoErr 241
+  LockRecord(two, 3, 4, REC_SHARED_IMMED, 0): 0, IoErr 241
+  LockRecord(two, 4, 4, REC_SHARED_IMMED, 0): -1, IoErr 0
+  LockRecord(one, 4, 4, REC_SHARED_IMMED, 0): -1, IoErr 0
+  LockRecord(one, 4, 4, REC_EXCLUSIVE_IMMED, 0): 0, IoErr 241
+  LockRecord(one, 100, 0, REC_EXCLUSIVE_IMMED, 0): -1, IoErr 0
+  LockRecord(one, 200, 4, 9, 0): -1, IoErr 0
+  UnLockRecord(two, 0, 4): 0, IoErr 240
+  UnLockRecord(one, 0, 3): 0, IoErr 240
+  UnLockRecord(one, 0, 4): -1, IoErr 240
+  UnLockRecord(one, 0, 4): -1, IoErr 240
+  UnLockRecord(two, 4, 4): -1, IoErr 240
+  UnLockRecord(one, 4, 4): -1, IoErr 240
+  UnLockRecord(one, 100, 0): -1, IoErr 240
+  LockRecord(one, 0, 4, REC_EXCLUSIVE_IMMED, 0): -1, IoErr 0
+  Close(one) != 0: 1, IoErr 77
+  LockRecord(two, 0, 4, REC_EXCLUSIVE_IMMED, 0): 0, IoErr 241
+  UnLockRecord(two, 0, 4): 0, IoErr 240
+  LockRecords(list, 0): -1, IoErr 0
+  LockRecord(two, 2, 1, REC_SHARED_IMMED, 0): 0, IoErr 241
+  UnLockRecords(list): -1, IoErr 241
+  LockRecord(two, 2, 1, REC_SHARED_IMMED, 0): -1, IoErr 0
+  LockRecords(list, 0): 0, IoErr 241
+  LockRecord(two, 0, 1, REC_SHARED_IMMED, 0): -1, IoErr 0
+  UnLockRecords(list): 0, IoErr 240
+  LockRecord(two, 0, 4, REC_EXCLUSIVE_IMMED, 0): -1, IoErr 0
+  LockRecords(list, 0): 0, IoErr 241
+  UnLockRecord(two, 0, 4): -1, IoErr 241
+positions
+  Seek(file, 2, OFFSET_BEGINNING): 0, IoErr 0
+  Seek(file, 1, 5): -1, IoErr 219
+  Seek(file, 1, -2): 2, IoErr 0
+  Seek(file, 0, OFFSET_CURRENT): 1, IoErr 0
+  Seek(file, -5, OFFSET_CURRENT): -1, IoErr 219
+  Seek(file, 100, OFFSET_BEGINNING): -1, IoErr 219
+  Seek(file, 0, OFFSET_CURRENT): 1, IoErr 0
+  SetFileSize(file, -1, OFFSET_BEGINNING): -1, IoErr 219
+  SetFileSize(file, -1, OFFSET_CURRENT): 0, IoErr 0
+  Seek(file, 0, OFFSET_END): 0, IoErr 0
+  SetFileSize(file, 3, 5): 3, IoErr 0
+  Seek(file, 0, OFFSET_END): 0, IoErr 0
+  SetFileSize(file, -100, OFFSET_END): -1, IoErr 221
+  Seek(file, 0, OFFSET_END): 3, IoErr 0
+  SetMode(file, 0): 0, IoErr 209
+  SetMode(file, 1): 0, IoErr 209
+UnGetC
+  UnGetC(file, -1): 0, IoErr 77
+  FGetC(file): 99, IoErr 0
+  UnGetC(file, -1): -1, IoErr 77
+  FGetC(file): 99, IoErr 77
+  UnGetC(file, 'x'): 120, IoErr 77
+  UnGetC(file, 'y'): 0, IoErr 77
+  FGetC(file): 120, IoErr 77
+  FGetC(file): 111, IoErr 77
+  UnGetC(file, 0): 0, IoErr 77
+  FGetC(file): 0, IoErr 77
+  FGetC(file): -1, IoErr 0
+  UnGetC(file, -1): 0, IoErr 77
+  FGetC(file): -1, IoErr 77
+  UnGetC(file, 'x'): 0, IoErr 77
+  FGetC(file): 99, IoErr 0
+  UnGetC(file, 'x'): 120, IoErr 77
+  UnGetC(file, -1): -1, IoErr 77
+  FGetC(file): 111, IoErr 77
+  FGetC(file): 120, IoErr 77
+links
+  ReadLink(proc->dvp_Port, lock, "soft", text, 200): 4, IoErr 233
+    "file"
+  ReadLink(proc->dvp_Port, lock, "abs", text, 200): 14, IoErr 233
+    "RAM:some/where"
+  ReadLink(proc->dvp_Port, lock, "abs", text, 14): 0, IoErr 120
+    "RAM:some/where"
+  ReadLink(proc->dvp_Port, lock, "abs", text, 13): 0, IoErr 120
+    "RAM:some/wher"
+  ReadLink(proc->dvp_Port, lock, "abs", text, 5): 0, IoErr 120
+    "RAM:s"
+  ReadLink(proc->dvp_Port, lock, "softdir/inside", text, 200): 9, IoErr 233
+    "dir/inside"
+  ReadLink(proc->dvp_Port, lock, "dir/deep", text, 200): 10, IoErr 233
+    "dir/inside"
+  ReadLink(proc->dvp_Port, lock, "dir/deep/more", text, 200): 14, IoErr 233
+    "dir/inside/more"
+  ReadLink(proc->dvp_Port, lock, "softdir/deep", text, 200): 7, IoErr 233
+    "dir/deep"
+  ReadLink(proc->dvp_Port, lock, "dir/inside", text, 200): 0, IoErr 205
+    ""
+  ReadLink(proc->dvp_Port, lock, "file", text, 200): 0, IoErr 205
+    ""
+  ReadLink(proc->dvp_Port, lock, "none", text, 200): 0, IoErr 205
+    ""
+other ways to a file
+  MakeLink("hard", other, LINK_HARD): -1, IoErr 0
+  ExamineFH(held, fib): -1, IoErr 0
+    file
+  Lock("soft", SHARED_LOCK): no, IoErr 202
+  Open("soft", MODE_OLDFILE): no, IoErr 202
+  Open("soft", MODE_NEWFILE): no, IoErr 202
+  Open("hard", MODE_OLDFILE): no, IoErr 202
+  Open("hard", MODE_NEWFILE): no, IoErr 202
+  found: 5, IoErr 77
+  code: 232, IoErr 77
+  Rename("soft", "soft2"): -1, IoErr 0
+  DeleteFile("soft2"): -1, IoErr 0
+  DeleteFile("hard"): -1, IoErr 0
+a renamed current directory
+  Rename("/dir", "/dir9"): -1, IoErr 0
+  Open("inside", MODE_OLDFILE): yes, IoErr 0
+  NameFromLock(other, text, 200) != 0: 1, IoErr 0
+    dir9
+  Rename("/dir9", "/dir"): -1, IoErr 0
+ReadItem
+  ReadItem(text, 200, NULL): 1, IoErr 0
+    "word"
+  UnGetC(held, -1): -1, IoErr 77
+  FGetC(held): 32, IoErr 77
+  FGetC(held): 110, IoErr 77
+  UnGetC(held, 'N'): 78, IoErr 77
+  ReadItem(text, 200, NULL): 1, IoErr 77
+    "Next"
+  FGetC(held): 10, IoErr 77
+texts
+  Fault(205, 0, text, 100): 17
+    "object not found"
+  Fault(205, "head", text, 100): 25
+    "head: object not found"
+  Fault(205, "", text, 100): 21
+    ": object not found"
+  Fault(205, 0, text, 10): 10
+    "object no"
+  Fault(205, "head", text, 10): 10
+    "head: o"
+  Fault(205, 0, text, 17): 17
+    "object not found"
+  Fault(205, 0, text, 1): 1
+    ""
+  Fault(0, 0, text, 100): 0
+    ""
+  Fault(0, "head", text, 100): 0
+    ""
+  Fault(999, 0, text, 100): 11
+    "Error 999"
+  Fault(999, "head", text, 100): 19
+    "head: Error 999"
+  Fault(-5, 0, text, 100): 10
+    "Error -5"
+  103: "not enough memory available"
+  105: "process table full"
+  114: "bad template"
+  115: "bad number"
+  116: "required argument missing"
+  117: "value after keyword missing"
+  118: "wrong number of arguments"
+  119: "unmatched quotes"
+  120: "argument line invalid or too long"
+  121: "file is not executable"
+  122: "invalid resident library"
+  202: "object is in use"
+  203: "object already exists"
+  204: "directory not found"
+  205: "object not found"
+  206: "invalid window description"
+  207: "object too large"
+  209: "packet request type unknown"
+  210: "object name invalid"
+  211: "invalid object lock"
+  212: "object is not of required type"
+  213: "disk not validated"
+  214: "disk is write-protected"
+  215: "rename across devices attempted"
+  216: "directory not empty"
+  217: "too many levels"
+  218: "device (or volume) is not mounted"
+  219: "seek failure"
+  220: "comment is too long"
+  221: "disk is full"
+  222: "object is protected from deletion"
+  223: "file is write protected"
+  224: "file is read protected"
+  225: "not a valid DOS disk"
+  226: "no disk in drive"
+  232: "no more entries in directory"
+  233: "object is soft link"
+  234: "object is linked"
+  235: "bad loadfile hunk"
+  236: "function not implemented"
+  240: "record not locked"
+  241: "record lock collision"
+  242: "record lock timeout"
+  243: "record unlock error"
+  303: "buffer overflow"
+  304: "***Break"
+  305: "file not executable"
+patterns
+  ParsePattern("a#?", text, 40): 1, IoErr 114
+  ParsePattern("a", text, 40): 0, IoErr 114
+  ParsePattern("", text, 40): 0, IoErr 114
+  ParsePattern("a#?b", text, 3): -1, IoErr 120
+  ParsePattern("(a", text, 40): -1, IoErr 114
+  ParsePatternNoCase("a#?", text, 40): 1, IoErr 114
+  ParsePatternNoCase("a", text, 40): 0, IoErr 114
+GetDeviceProc
+  GetDeviceProc("dir", NULL): yes, IoErr 218
+  GetDeviceProc(":dir", NULL): yes, IoErr 218
+  GetDeviceProc("", NULL): yes, IoErr 218
+  GetDeviceProc("SYS:", NULL): yes, IoErr 218
+  GetDeviceProc("C:Dir", NULL): yes, IoErr 218
+  GetDeviceProc("NoSuchVolume:", NULL): no, IoErr 218
+processes
+  MaxCli() >= me->pr_TaskNum: 1, IoErr 77
+  me->pr_TaskNum > 0: 1, IoErr 77
+  FindCliProc(me->pr_TaskNum) == me: 1, IoErr 77
+  FindCliProc(0): no, IoErr 77
+  FindCliProc(99): no, IoErr 77
+  FindCliProc(-1): no, IoErr 77
+  cli != NULL: 1, IoErr 77
+two processes
+  number > me->pr_TaskNum: 1, IoErr 77
+  MaxCli() >= number: 1, IoErr 77
+  FindCliProc(number) == other: 1, IoErr 77
+  LockRecord(mine, 0, 4, REC_EXCLUSIVE, 2): 0, IoErr 242
+  LockRecord(mine, 0, 4, REC_EXCLUSIVE, 200): -1, IoErr 0
+  (after.ds_Minute - before.ds_Minute) * 3000 + after.ds_Tick - before.ds_Tick >= 20: 1, IoErr 77
+  UnLockRecord(mine, 0, 4) != 0: 1, IoErr 242
+  FindCliProc(number): no, IoErr 77
+the end
+  DeleteFile("doscalls"): -1, IoErr 0

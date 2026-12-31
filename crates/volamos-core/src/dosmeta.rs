@@ -63,6 +63,13 @@
 use crate::utility::{days_to_ymd, ymd_to_days};
 use std::path::{Path, PathBuf};
 
+/// `FIBF_DELETE`: set means the object may *not* be deleted (`<dos/dos.h>`).
+pub(crate) const FIBF_DELETE: u32 = 1 << 0;
+/// `FIBF_WRITE`: set means the file may *not* be written.
+pub(crate) const FIBF_WRITE: u32 = 1 << 2;
+/// `FIBF_READ`: set means the file may *not* be read.
+pub(crate) const FIBF_READ: u32 = 1 << 3;
+
 /// `(bitmask, lowercase display letter, active_high)` in left-to-right
 /// display order -- taken from `~/src/amisnap`'s independently
 /// reverse-engineered table (itself checked against real captured

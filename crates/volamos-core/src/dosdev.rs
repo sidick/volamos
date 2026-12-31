@@ -752,6 +752,161 @@ impl DosState {
         true
     }
 
+    /// A copy of the service lock `handle` for the runtime itself, which isn't
+    /// in the way of the guest's own.
+    fn dev_runtime_lock(&self, vol: usize, handle: u32) -> Option<u32> {
+        let volume = self.dev.volumes[vol].vol.clone();
+        volume.borrow_mut().runtime_lock(handle)
+    }
+
+    /// A shared copy of the device lock `addr`, even of an exclusive one;
+    /// `None` if it isn't one.
+    pub(crate) fn dev_dup_any_lock(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+        addr: u32,
+    ) -> Option<Result<u32, i32>> {
+        let lock = *self.dev.locks.get(&addr)?;
+        let volume = self.dev.volumes[lock.vol].vol.clone();
+        let copy = volume.borrow_mut().copy_any_lock(lock.handle)?;
+        Some(self.dev_new_lock(heap, mem, lock.vol, copy, SHARED_LOCK))
+    }
+
+    /// Whether `NameFromLock` can lock its way up from the device lock `addr`.
+    pub(crate) fn dev_way_up_is_free(&self, addr: u32) -> Option<bool> {
+        let lock = *self.dev.locks.get(&addr)?;
+        let volume = self.dev.volumes[lock.vol].vol.clone();
+        Some(volume.borrow_mut().way_up_is_free(lock.handle))
+    }
+
+    /// `ChangeMode`; `None` if `addr` is no lock or file on a device volume.
+    pub(crate) fn dev_change_mode(
+        &mut self,
+        change_type: i32,
+        addr: u32,
+        exclusive: bool,
+    ) -> Option<Result<(), i32>> {
+        let (vol, handle) = match change_type {
+            crate::doslock::CHANGE_LOCK => {
+                let lock = self.dev.locks.get(&addr)?;
+                (lock.vol, lock.handle)
+            }
+            crate::doslock::CHANGE_FH => self.dev_file(addr)?,
+            _ => return None,
+        };
+        let volume = self.dev.volumes[vol].vol.clone();
+        let done = volume.borrow_mut().change_mode(handle, exclusive);
+        Some(done.map_err(|code| code as i32))
+    }
+
+    /// `OpenFromLock`: the open file made of the device lock `addr`, which is
+    /// gone then; `None` if it isn't one.
+    pub(crate) fn dev_open_from_lock(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+        addr: u32,
+    ) -> Option<Result<u32, i32>> {
+        let lock = *self.dev.locks.get(&addr)?;
+        let fh = match self.alloc_file_handle(heap, mem, false) {
+            Ok(fh) => fh,
+            Err(code) => return Some(Err(code)),
+        };
+        let volume = self.dev.volumes[lock.vol].vol.clone();
+        let opened = volume.borrow_mut().open_from_lock(lock.handle);
+        let handle = match opened {
+            Ok(handle) => handle,
+            Err(code) => {
+                let _ = heap.free(crate::dosfile::file_handle_block(fh));
+                return Some(Err(code as i32));
+            }
+        };
+        // The service's lock is gone already.
+        self.dev.locks.remove(&addr);
+        self.locks.remove(&addr);
+        self.exnext.remove(&addr);
+        let _ = heap.free(addr);
+        self.handles.insert(
+            fh,
+            HostHandle::Device {
+                vol: lock.vol,
+                handle,
+            },
+        );
+        Some(Ok(crate::guestmem::bptr_from_addr(fh)))
+    }
+
+    /// Whether two device files are open on the same one.
+    pub(crate) fn dev_same_file(&self, a: u32, b: u32) -> bool {
+        let object = |addr| {
+            let (vol, handle) = self.dev_file(addr)?;
+            let volume = self.dev.volumes[vol].vol.clone();
+            let lba = volume.borrow_mut().object_of(handle)?;
+            Some((vol, lba))
+        };
+        object(a).is_some_and(|a| Some(a) == object(b))
+    }
+
+    /// Gives the locks on `vol`, and the `MatchFirst` scans of the directories
+    /// they are on, their names again after a `Rename` there.
+    fn dev_refresh_names(&mut self, vol: usize) {
+        let locks: Vec<(u32, u32)> = self
+            .dev
+            .locks
+            .iter()
+            .filter(|(_, lock)| lock.vol == vol)
+            .map(|(addr, lock)| (*addr, lock.handle))
+            .collect();
+        let mut renamed = HashMap::new();
+        for (addr, handle) in locks {
+            let path = self.dev_amiga_path(vol, handle);
+            if let Some(entry) = self.locks.get_mut(&addr)
+                && entry.amiga_path != path
+            {
+                let old = std::mem::replace(&mut entry.amiga_path, path.clone());
+                renamed.insert(old, path);
+            }
+        }
+        if !renamed.is_empty() {
+            for scan in self.anchor_states.values_mut() {
+                scan.rename(&|name| renamed.get(name).cloned(), &|_| None);
+            }
+        }
+    }
+
+    /// Takes in what a command that ran in a runtime of its own renamed on the
+    /// volumes it shares with this one.
+    pub(crate) fn dev_after_command(&mut self) {
+        for vol in 0..self.dev.volumes.len() {
+            self.dev_refresh_names(vol);
+        }
+    }
+
+    /// Frees all locks and files that this runtime has on the volumes, which it
+    /// shares with the one that started it: the program has ended.
+    pub(crate) fn dev_release_all(&mut self) {
+        let files: Vec<u32> = self
+            .handles
+            .iter()
+            .filter(|(_, open)| matches!(open, HostHandle::Device { .. }))
+            .map(|(addr, _)| *addr)
+            .collect();
+        for addr in files {
+            self.dev_end(addr);
+        }
+        let mut locks: Vec<DevLock> = self.dev.locks.drain().map(|(_, lock)| lock).collect();
+        let (cwd, progdir) = self.dev_take_process_dirs();
+        locks.extend(cwd.into_iter().chain(progdir));
+        for process in self.parked_procs.values_mut() {
+            locks.extend(process.dev_cwd.take());
+            locks.extend(process.dev_progdir.take());
+        }
+        for lock in locks {
+            self.dev_release_lock(lock);
+        }
+    }
+
     /// `DupLock`; `None` if `addr` is not a device lock.
     pub(crate) fn dev_dup_lock(
         &mut self,
@@ -845,16 +1000,9 @@ impl DosState {
     /// a device directory for a host one is [`Self::dev_leave_cwd`].
     pub(crate) fn dev_current_dir(&mut self, addr: u32) -> Option<Result<u32, i32>> {
         let lock = *self.dev.locks.get(&addr)?;
-        let mut s = Scratch::new(0);
-        let (copy, res2) = self.dev_call(
-            lock.vol,
-            action::COPY_DIR,
-            [lock.handle, 0, 0, 0, 0, 0, 0],
-            &mut s,
-        );
-        if res2 != 0 {
-            return Some(Err(res2 as i32));
-        }
+        let Some(copy) = self.dev_runtime_lock(lock.vol, lock.handle) else {
+            return Some(Err(crate::dosfile::ERROR_OBJECT_NOT_FOUND));
+        };
         self.dev_leave_cwd();
         self.dev_set_cwd(Some(DevLock {
             vol: lock.vol,
@@ -869,17 +1017,11 @@ impl DosState {
     /// process to hold as its own; `None` if `addr` isn't a device lock.
     pub(crate) fn dev_copy_lock_of(&self, addr: u32) -> Option<DevLock> {
         let lock = *self.dev.locks.get(&addr)?;
-        let mut s = Scratch::new(0);
-        let (copy, res2) = self.dev_call(
-            lock.vol,
-            action::COPY_DIR,
-            [lock.handle, 0, 0, 0, 0, 0, 0],
-            &mut s,
-        );
-        (res2 == 0).then_some(DevLock {
-            vol: lock.vol,
-            handle: copy,
-        })
+        self.dev_runtime_lock(lock.vol, lock.handle)
+            .map(|handle| DevLock {
+                vol: lock.vol,
+                handle,
+            })
     }
 
     /// The running process's device current directory and `PROGDIR:`, taken
@@ -920,16 +1062,9 @@ impl DosState {
         let Some(lock) = self.dev.locks.get(&lock_addr).copied() else {
             return false;
         };
-        let mut s = Scratch::new(0);
-        let (copy, res2) = self.dev_call(
-            lock.vol,
-            action::COPY_DIR,
-            [lock.handle, 0, 0, 0, 0, 0, 0],
-            &mut s,
-        );
-        if res2 != 0 {
+        let Some(copy) = self.dev_runtime_lock(lock.vol, lock.handle) else {
             return false;
-        }
+        };
         if let Some(old) = self.dev.progdir.replace(DevLock {
             vol: lock.vol,
             handle: copy,
@@ -966,9 +1101,7 @@ impl DosState {
     /// Makes the current directory a copy of the parent runtime's lock, which
     /// a `System()`/`Execute()` child inherits as it would on an Amiga.
     pub(crate) fn dev_adopt_cwd(&mut self, vol: usize, handle: u32) {
-        let mut s = Scratch::new(0);
-        let (copy, res2) = self.dev_call(vol, action::COPY_DIR, [handle, 0, 0, 0, 0, 0, 0], &mut s);
-        if res2 == 0 {
+        if let Some(copy) = self.dev_runtime_lock(vol, handle) {
             self.dev_set_cwd(Some(DevLock { vol, handle: copy }));
         }
     }
@@ -1017,7 +1150,7 @@ impl DosState {
         let addr = match self.alloc_file_handle(heap, mem, false) {
             Ok(a) => a,
             Err(code) => {
-                if let HostHandle::Device { vol, handle, .. } = opened {
+                if let HostHandle::Device { vol, handle } = opened {
                     let mut s = Scratch::new(0);
                     self.dev_call(vol, action::END, [handle, 0, 0, 0, 0, 0, 0], &mut s);
                 }
@@ -1056,17 +1189,7 @@ impl DosState {
         if res1 != DOSTRUE {
             return Some(Err(res2 as i32));
         }
-        let handle = res2;
-        let path = {
-            let dir = self.dev_amiga_path(vol, base);
-            let sep = if dir.ends_with(':') || dir.ends_with('/') || rest.is_empty() {
-                ""
-            } else {
-                "/"
-            };
-            format!("{dir}{sep}{rest}")
-        };
-        Some(Ok(HostHandle::Device { vol, handle, path }))
+        Some(Ok(HostHandle::Device { vol, handle: res2 }))
     }
 
     /// Closes the device file open under `addr`, if there is one, leaving the
@@ -1078,6 +1201,7 @@ impl DosState {
             return false;
         };
         self.handles.remove(&addr);
+        self.forget_records(addr);
         let mut s = Scratch::new(0);
         self.dev_call(vol, action::END, [handle, 0, 0, 0, 0, 0, 0], &mut s);
         true
@@ -1098,7 +1222,7 @@ impl DosState {
 
     fn dev_file(&self, addr: u32) -> Option<(usize, u32)> {
         match self.handles.get(&addr) {
-            Some(HostHandle::Device { vol, handle, .. }) => Some((*vol, *handle)),
+            Some(HostHandle::Device { vol, handle }) => Some((*vol, *handle)),
             _ => None,
         }
     }
@@ -1252,7 +1376,7 @@ impl DosState {
 
     /// `Rename(old, new)`; `None` if neither name is on a device volume. A
     /// rename from one volume to another is `ERROR_RENAME_ACROSS_DEVICES`.
-    pub(crate) fn dev_rename(&self, old: &str, new: &str) -> Option<Result<(), i32>> {
+    pub(crate) fn dev_rename(&mut self, old: &str, new: &str) -> Option<Result<(), i32>> {
         use crate::dosfile::ERROR_RENAME_ACROSS_DEVICES;
         let (vol, base, rest, base2, rest2) =
             match (self.dev_first_target(old), self.dev_first_target(new)) {
@@ -1271,14 +1395,18 @@ impl DosState {
         let names = s
             .put_name(&latin1_bytes(&rest))
             .and_then(|a| Ok((a, s.put_name2(&latin1_bytes(&rest2))?)));
-        Some(names.and_then(|(from_name, to_name)| {
+        let renamed = names.and_then(|(from_name, to_name)| {
             done(self.dev_call(
                 vol,
                 action::RENAME_OBJECT,
                 [base, from_name, base2, to_name, 0, 0, 0],
                 &mut s,
             ))
-        }))
+        });
+        if renamed.is_ok() {
+            self.dev_refresh_names(vol);
+        }
+        Some(renamed)
     }
 
     /// `MakeLink(name, lock, FALSE)`: a hard link to the object `dest` locks.
@@ -1500,13 +1628,12 @@ impl DosState {
         self.dev.locks.contains_key(&addr)
     }
 
-    /// The Amiga path an open device file was opened by; `None` if `fh_addr`
-    /// is not one.
-    fn dev_fh_path(&self, fh_addr: u32) -> Option<String> {
-        match self.handles.get(&fh_addr) {
-            Some(HostHandle::Device { path, .. }) => Some(path.clone()),
-            _ => None,
-        }
+    /// The Amiga path of an open device file, as it is now: it, or a directory
+    /// above it, may have been renamed since, by another runtime that shares the
+    /// volume too. `None` if `fh_addr` is not one.
+    pub(crate) fn dev_fh_path(&self, fh_addr: u32) -> Option<String> {
+        let (vol, handle) = self.dev_file(fh_addr)?;
+        Some(self.dev_amiga_path(vol, handle))
     }
 
     /// `DupLockFromFH`; `None` if `fh_addr` is not a device file. `0` on
@@ -1518,11 +1645,11 @@ impl DosState {
         fh_addr: u32,
     ) -> Option<u32> {
         let path = self.dev_fh_path(fh_addr)?;
-        Some(
-            self.dev_lock(heap, mem, &path, SHARED_LOCK)
-                .and_then(Result::ok)
-                .unwrap_or(0),
-        )
+        let lock = self.dev_lock(heap, mem, &path, SHARED_LOCK)?;
+        Some(lock.unwrap_or_else(|code| {
+            self.set_io_err(code);
+            0
+        }))
     }
 
     /// `ParentOfFH`; `None` if `fh_addr` is not a device file. `0` for a
@@ -1549,30 +1676,19 @@ impl DosState {
         )
     }
 
-    /// `ExamineFH`; `None` if `fh_addr` is not a device file. The object is
-    /// found by the path the file was opened by.
+    /// `ExamineFH`; `None` if `fh_addr` is not a device file. Works on a file
+    /// that is open exclusively, by this handle.
     pub(crate) fn dev_examine_fh(
         &self,
         mem: &mut dyn AddressSpace,
         fh_addr: u32,
         fib_addr: u32,
     ) -> Option<Result<(), i32>> {
-        let path = self.dev_fh_path(fh_addr)?;
-        let (vol, base, rest) = self.dev_target(&path)?;
-        let mut s = Scratch::new(0);
-        let bptr = match s.put_name(&latin1_bytes(&rest)) {
-            Ok(b) => b,
-            Err(code) => return Some(Err(code)),
+        let (vol, handle) = self.dev_file(fh_addr)?;
+        let Some(lock) = self.dev_runtime_lock(vol, handle) else {
+            return Some(Err(crate::dosfile::ERROR_OBJECT_NOT_FOUND));
         };
-        let (lock, res2) = self.dev_call(
-            vol,
-            action::LOCATE_OBJECT,
-            [base, bptr, 0, 0, 0, 0, 0],
-            &mut s,
-        );
-        if res2 != 0 {
-            return Some(Err(res2 as i32));
-        }
+        let mut s = Scratch::new(0);
         let (res1, res2) = self.dev_call(
             vol,
             action::EXAMINE_OBJECT,
@@ -1656,21 +1772,18 @@ impl DosState {
         let mut target = lock.handle;
         let mut found = None;
         if let Some(entry) = entry {
-            let bptr = match s.put_name(&latin1_bytes(entry)) {
-                Ok(b) => b,
-                Err(code) => return Some(Err(code)),
-            };
-            let (res1, res2) = self.dev_call(
-                lock.vol,
-                action::LOCATE_OBJECT,
-                [lock.handle, bptr, 0, 0, 0, 0, 0],
-                &mut s,
-            );
-            if res2 != 0 {
-                return Some(Err(res2 as i32));
+            // An entry that is locked exclusively is listed all the same.
+            let volume = self.dev.volumes[lock.vol].vol.clone();
+            let located = volume
+                .borrow_mut()
+                .runtime_locate(lock.handle, &latin1_bytes(entry));
+            match located {
+                Ok(handle) => {
+                    target = handle;
+                    found = Some(handle);
+                }
+                Err(code) => return Some(Err(code as i32)),
             }
-            target = res1;
-            found = Some(res1);
         }
         let (res1, res2) = self.dev_call(
             lock.vol,
@@ -2347,7 +2460,7 @@ mod tests {
             "DH0:espan\u{303}a.country",
             MODE_NEWFILE,
         );
-        assert!(made.is_ok(), "{made:?}");
+        dos.close(&mut heap, addr_from_bptr(made.expect("made")));
         assert!(
             dos.lock(&mut heap, &mut mem, "DH0:espa\u{f1}a.country", SHARED_LOCK)
                 .is_ok()
@@ -2735,7 +2848,7 @@ mod tests {
         assert_eq!(dos.read_link(dir, "via").unwrap(), b"nested.txt");
         assert_eq!(
             dos.read_link(dir, "nested.txt"),
-            Err(crate::dosfile::ERROR_OBJECT_WRONG_TYPE)
+            Err(crate::dosfile::ERROR_OBJECT_NOT_FOUND)
         );
         // Deleting it takes the link, not the file.
         dos.delete_file("DH0:sub/via").unwrap();

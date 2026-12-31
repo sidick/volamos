@@ -128,7 +128,7 @@ impl DosState {
         mem: &mut dyn AddressSpace,
         addr: u32,
     ) -> Option<u32> {
-        self.dup_lock(heap, mem, addr)
+        self.dup_any_lock(heap, mem, addr)
             .ok()
             .map(addr_from_bptr)
             .filter(|&addr| addr != 0)
@@ -244,7 +244,16 @@ impl DosState {
             self.parked_procs.insert(outgoing, current);
         }
         match self.parked_procs.remove(&incoming) {
-            Some(next) => self.load_process(next),
+            Some(next) => {
+                if outgoing_exited {
+                    // Or its directories on an image stay in use.
+                    let (cwd, progdir) = self.dev_take_process_dirs();
+                    for lock in [cwd, progdir].into_iter().flatten() {
+                        self.dev_release_lock(lock);
+                    }
+                }
+                self.load_process(next);
+            }
             // A task nothing parked state for (`spawn_process` always
             // does, so this is a task made some other way): a clean
             // `IoErr()` and no local variables, but the directories and
@@ -273,7 +282,7 @@ mod tests {
         );
         let vol = crate::ffsvol::FfsVolume::open(
             std::rc::Rc::new(std::cell::RefCell::new(disk)),
-            false,
+            true,
             None,
         )
         .unwrap();
@@ -334,6 +343,67 @@ mod tests {
             "its own lock, not the caller's"
         );
         assert!(state.dev_progdir.is_some());
+    }
+
+    /// A command that `System()` starts has a runtime of its own.
+    #[test]
+    fn a_command_renames_and_leaves_files_on_its_callers_volume() {
+        let (mut dos, mut heap, mut mem) = with_device_volume();
+        let volume = dos.device_volumes()[0].vol.clone();
+        let file = dos
+            .open(&mut heap, &mut mem, "DH0:readme.txt", 1005)
+            .unwrap();
+        let sub = dos
+            .lock(&mut heap, &mut mem, "DH0:sub", crate::doslock::SHARED_LOCK)
+            .unwrap();
+        let open = volume.borrow().open_handles();
+
+        let mut command = DosState::new(None);
+        command.mount_device_volume("DH0", volume.clone()).unwrap();
+        for (old, new) in [("DH0:readme.txt", "DH0:new.txt"), ("DH0:sub", "DH0:moved")] {
+            command.rename(old, new).unwrap();
+        }
+        command
+            .open(&mut heap, &mut mem, "DH0:new.txt", 1005)
+            .unwrap();
+        let left = command
+            .lock(
+                &mut heap,
+                &mut mem,
+                "DH0:moved",
+                crate::doslock::SHARED_LOCK,
+            )
+            .unwrap();
+        assert!(command.dev_set_progdir(addr_from_bptr(left)));
+        command.dev_adopt_cwd_of(addr_from_bptr(left));
+        command.dev_release_all();
+        assert_eq!(volume.borrow().open_handles(), open);
+
+        dos.dev_after_command();
+        assert_eq!(
+            dos.name_from_fh(addr_from_bptr(file)).unwrap(),
+            "DH0:new.txt"
+        );
+        assert_eq!(
+            dos.name_from_lock(addr_from_bptr(sub)).unwrap(),
+            "DH0:moved"
+        );
+    }
+
+    #[test]
+    fn the_directories_of_a_process_that_ended_are_not_in_use() {
+        let (mut dos, mut heap, mut mem) = with_device_volume();
+        let sub = dos
+            .lock(&mut heap, &mut mem, "DH0:sub", crate::doslock::SHARED_LOCK)
+            .unwrap();
+        dos.switch_process(1, false, 2);
+        assert!(dos.dev_set_progdir(addr_from_bptr(sub)));
+        dos.dev_adopt_cwd_of(addr_from_bptr(sub));
+        dos.unlock(&mut heap, addr_from_bptr(sub));
+        let volume = dos.device_volumes()[0].vol.clone();
+        let open = volume.borrow().open_handles();
+        dos.switch_process(2, true, 1);
+        assert_eq!(volume.borrow().open_handles(), open - 2);
     }
 
     #[test]

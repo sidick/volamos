@@ -801,6 +801,9 @@ fn parse_pattern(
         mem.write_u8(addr, b);
         addr = addr.wrapping_add(1);
     }
+    // What Kickstart 3.1 and 3.2 leave there although it worked
+    // (`fixtures/doscalls`).
+    dos.set_io_err(crate::dosargs::ERROR_BAD_TEMPLATE);
     i32::from(has_wildcard)
 }
 
