@@ -339,3 +339,95 @@ Open("HTDEV:link/a", MODE_OLDFILE): 0, IoErr 202
     let copies = name.matches("COPY_DIR").count() + name.matches("  PARENT").count();
     assert_eq!(name.matches("FREE_LOCK").count(), copies, "{output}");
 }
+
+/// What the runtime does otherwise than a real system for its own volumes, in
+/// any call, and where that first shows: a success leaves `IoErr()` alone, and a name that is on no volume or
+/// assign is error 205.
+fn with_own_errors(real: &str, own: &[(&str, &str)]) -> String {
+    own.iter().fold(real.to_string(), |text, (from, to)| {
+        assert!(text.contains(from), "{from}");
+        text.replacen(from, to, 1)
+    })
+}
+
+/// A fresh directory with what the assign tests expect on the volume.
+fn assign_dirs(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("volamos-assign-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("tx")).unwrap();
+    std::fs::create_dir_all(dir.join("ty/d")).unwrap();
+    std::fs::write(dir.join("tx/a"), "ax\n").unwrap();
+    std::fs::write(dir.join("ty/a"), "ay\n").unwrap();
+    std::fs::write(dir.join("ty/b"), "by\n").unwrap();
+    for name in ["dircalls", "assigncalls"] {
+        let from = format!("{}/../../fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::copy(from, dir.join(name)).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn assigns_on_the_volume_work_as_on_a_real_kickstart() {
+    let dir = assign_dirs("handler");
+    let sys = format!("SYS:{}", dir.display());
+    let own = [
+        r#"AssignLock("HtMany", Lock("SYS:", SHARED_LOCK)): -1, IoErr "#,
+        r#"Open("HTMANY:dircalls", MODE_OLDFILE): yes, IoErr "#,
+        r#"AssignAdd("HtMany", Lock("SYS:", SHARED_LOCK)): -1, IoErr "#,
+    ]
+    .map(|line| (format!("{line}0\n"), format!("{line}77\n")));
+    let own = own.each_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+    let expected = with_own_errors(include_str!("dircalls-assigns.txt"), &own);
+    for jit in [&[][..], &["--no-jit"]] {
+        let options = [&["-V", &sys], jit].concat();
+        assert_same(&output_of(&options, "dircalls", &["assigns"]), &expected);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The same calls on volumes of the runtime's own, compared with a real 3.1 and
+/// 3.2 on a filesystem of theirs.
+#[test]
+fn assigns_on_host_directories_work_as_on_a_real_kickstart() {
+    let dir = assign_dirs("host");
+    let volume = format!("TEST:{}", dir.display());
+    let own = [
+        ("type FOO:a error 218", "type FOO:a error 205"),
+        ("type P:b error 218", "type P:b error 205"),
+    ];
+    let expected = with_own_errors(include_str!("assigncalls.txt"), &own);
+    let args = "lock FOO TEST:tx add FOO TEST:ty show FOO type FOO:a type FOO:b new FOO:n \
+        type TEST:tx/n which FOO:b rem FOO TEST:ty/d rem FOO TEST:tx type FOO:a \
+        add NONE TEST:tx add TEST TEST:tx lock TEST TEST:tx \
+        lock ANAMEOFMORETHANTHIRTYCHARACTERS TEST:tx rem FOO TEST:ty show FOO type FOO:a \
+        path P TEST:ty add P TEST:tx show P type P:b which P:b show P \
+        late L TEST:ty add L TEST:tx show L type L:b show L add L TEST:tx type L:n show L \
+        drop L show L off P type P:b late G NOWHERE:x show G";
+    let args: Vec<&str> = args.split_whitespace().collect();
+    let options = ["-V", &volume];
+    assert_same(&output_of(&options, "assigncalls", &args), &expected);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// On an Amiga there is one device list, so what a command makes of the assigns
+/// is there for the program that started it.
+#[test]
+fn a_command_shares_the_assigns_of_its_caller() {
+    let dir = assign_dirs("child");
+    let volume = format!("TEST:{}", dir.display());
+    let run = "TEST:assigncalls type FOO:a add FOO TEST:ty off GONE late L TEST:ty";
+    let args = [
+        "lock", "FOO", "TEST:tx", "lock", "GONE", "TEST:ty", "run", run, "type", "FOO:b", "type",
+        "GONE:b", "show", "L",
+    ];
+    let expected = format!(
+        "lock FOO TEST:tx -1\nlock GONE TEST:ty -1\nrun {run}\ntype FOO:a 'ax'\n\
+         add FOO TEST:ty -1\noff GONE -1\nlate L TEST:ty -1\nran 0\ntype FOO:b 'by'\n\
+         type GONE:b error 205\nshow L type 3 'TEST:ty'\n"
+    );
+    assert_same(
+        &output_of(&["-V", &volume], "assigncalls", &args),
+        &expected,
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

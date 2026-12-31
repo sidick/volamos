@@ -190,6 +190,8 @@ static void serve(void)
                 res1 = new_lock(node, p->dp_Arg3);
             break;
         case ACTION_FINDINPUT:
+        case ACTION_FINDUPDATE:
+        case ACTION_FINDOUTPUT:
             node = find_bstr(p->dp_Arg2, p->dp_Arg3, 1);
             if (node >= 0)
                 ((struct FileHandle *)BADDR(p->dp_Arg1))->fh_Arg1 = node;
@@ -487,6 +489,200 @@ static void failures(LONG deep)
     DO(MatchNext(&again), 0);
 }
 
+/* What the device list has for the assign `name`. */
+static void entry(const char *name)
+{
+    struct DosList *list = LockDosList(LDF_ASSIGNS | LDF_READ);
+    struct DosList *at = FindDosEntry(list, (STRPTR)name, LDF_ASSIGNS);
+    if (!at) {
+        printf("    no entry\n");
+    } else {
+        struct AssignList *more;
+        LONG path = at->dol_Type == DLT_LATE || at->dol_Type == DLT_NONBINDING;
+        printf("    type %ld, port %s,", at->dol_Type,
+               !at->dol_Task ? "none" : at->dol_Task == port ? "the handler's" : "another");
+        if (at->dol_Lock && at->dol_Task == port)
+            printf(" lock%ld", ((struct FileLock *)BADDR(at->dol_Lock))->fl_Key);
+        else
+            printf(at->dol_Lock ? " a lock" : " no lock");
+        if (path)
+            printf(", path '%s'", at->dol_misc.dol_assign.dol_AssignName);
+        for (more = at->dol_misc.dol_assign.dol_List; more; more = more->al_Next) {
+            struct FileLock *l = (struct FileLock *)BADDR(more->al_Lock);
+            if (l->fl_Task == port)
+                printf(" + lock%ld", l->fl_Key);
+            else
+                printf(" + a lock");
+        }
+        printf("\n");
+    }
+    UnLockDosList(LDF_ASSIGNS | LDF_READ);
+}
+
+/* What GetDeviceProc() gives for `name`, one time after the other. */
+static void procs(const char *name)
+{
+    struct DevProc *proc = NULL;
+    LONG i, n;
+    printf("GetDeviceProc(\"%s\")\n", name);
+    for (n = 0; n < 5; n++) {
+        SetIoErr(77);
+        proc = GetDeviceProc((STRPTR)name, proc);
+        if (!proc)
+            break;
+        printf("    port %s, ", proc->dvp_Port == port ? "the handler's" : "another");
+        if (proc->dvp_Port == port && proc->dvp_Lock)
+            printf("lock%ld, ", ((struct FileLock *)BADDR(proc->dvp_Lock))->fl_Key);
+        else
+            printf(proc->dvp_Lock ? "a lock, " : "no lock, ");
+        printf("flags %ld, entry %s\n", proc->dvp_Flags, proc->dvp_DevNode ? "yes" : "no");
+        for (i = 0; i < count; i++)
+            printf("  %s\n", entries[i].text);
+        count = 0;
+    }
+    show("    then", (LONG)proc, IoErr(), 0);
+    if (proc) {
+        FreeDeviceProc(proc);
+        show("    FreeDeviceProc", 0, 0, 0);
+    }
+}
+
+/* Assigns to several directories, and to a path (issue #778). */
+static void assigns(LONG dir, LONG sub)
+{
+    LONG result, error, fh, lock;
+    static char buf[100];
+
+    DO(AssignLock("HtMany", Lock("HTDEV:dir", SHARED_LOCK)), 0);
+    entry("HtMany");
+    procs("HTMANY:x");
+    DO(AssignAdd("HtMany", Lock("HTDEV:dir/sub", SHARED_LOCK)), 0);
+    entry("HtMany");
+    procs("HTMANY:x");
+    DO(Lock("HTMANY:a", SHARED_LOCK), 'l');
+    DO(Lock("HTMANY:deep", SHARED_LOCK), 'l');
+    DO(Lock("HTMANY:none", SHARED_LOCK), 'l');
+    DO(Lock("HTMANY:up", SHARED_LOCK), 'l');
+    fh = DO(Open("HTMANY:deep", MODE_OLDFILE), 'p');
+    DO(Close(fh), 0);
+    DO(Open("HTMANY:none", MODE_OLDFILE), 'p');
+    DO(Open("HTMANY:deep", MODE_NEWFILE), 'p');
+    DO(Open("HTMANY:deep", MODE_READWRITE), 'p');
+    DO(CreateDir("HTMANY:deep"), 'l');
+    DO(DeleteFile("HTMANY:deep"), 0);
+    DO(DeleteFile("HTMANY:none"), 0);
+    DO(SetProtection("HTMANY:deep", 5), 0);
+    DO(MakeLink("HTMANY:deep", (LONG)"text", LINK_SOFT), 0);
+    DO(Rename("HTMANY:deep", "HTDEV:file"), 0);
+    DO(Rename("HTMANY:a", "HTMANY:deep"), 0);
+    DO(Rename("HTDEV:file", "HTMANY:deep"), 0);
+    DO(Rename("HTMANY:none", "HTDEV:file"), 0);
+    scan("HTMANY:deep", 0, 0, 9, 80);
+    scan("HTMANY:#?", 0, 0, 9, 80);
+    DO(IsFileSystem("HTMANY:"), 0);
+    lock = DO(Lock("HTMANY:deep", SHARED_LOCK), 'l');
+    DO(NameFromLock(lock, buf, 100), 0);
+    printf("    '%s'\n", buf);
+
+    DO(RemAssignList("HtMany", sub), 0);
+    entry("HtMany");
+    DO(Lock("HTMANY:deep", SHARED_LOCK), 'l');
+    DO(RemAssignList("HtMany", sub), 0);
+    DO(AssignAdd("HtMany", Lock("HTDEV:dir/sub", SHARED_LOCK)), 0);
+    DO(AssignAdd("HtMany", Lock("HTDEV:", SHARED_LOCK)), 0);
+    entry("HtMany");
+    DO(RemAssignList("HtMany", dir), 0);
+    entry("HtMany");
+    DO(Lock("HTMANY:file", SHARED_LOCK), 'l');
+    DO(AssignLock("HtMany", 0), 0);
+    entry("HtMany");
+    /* The only directory. */
+    DO(AssignLock("HtMany", Lock("HTDEV:dir", SHARED_LOCK)), 0);
+    DO(RemAssignList("HtMany", dir), 0);
+    entry("HtMany");
+    /* The same directory twice. */
+    DO(AssignLock("HtMany", Lock("HTDEV:dir", SHARED_LOCK)), 0);
+    DO(AssignAdd("HtMany", Lock("HTDEV:dir", SHARED_LOCK)), 0);
+    DO(RemAssignList("HtMany", dir), 0);
+    entry("HtMany");
+    DO(AssignLock("HtMany", 0), 0);
+
+    /* What is no assign. */
+    DO(AssignAdd("HtNone", 0), 0);
+    DO(AssignAdd("HtVol", dir), 0);
+    DO(AssignAdd("HtDev", dir), 0);
+    DO(RemAssignList("HtNone", dir), 0);
+    DO(RemAssignList("HtVol", dir), 0);
+    DO(AssignPath("HtVol", "HTDEV:dir"), 0);
+    DO(AssignLate("HtDev", "HTDEV:dir"), 0);
+    DO(AssignPath("ANameThatHasMoreThanThirtyCharacters", "HTDEV:dir"), 0);
+    DO(AssignAdd("ANameThatHasMoreThanThirtyCharacters", 0), 0);
+    DO(AssignPath("HtMany", ""), 0);
+    entry("HtMany");
+    DO(AssignLock("HtMany", 0), 0);
+
+    /* The first directory on another volume than the second. */
+    DO(AssignLock("HtMany", Lock("SYS:", SHARED_LOCK)), 0);
+    DO(AssignAdd("HtMany", Lock("HTDEV:dir", SHARED_LOCK)), 0);
+    entry("HtMany");
+    DO(Lock("HTMANY:sub", SHARED_LOCK), 'l');
+    DO(Lock("HTMANY:none", SHARED_LOCK), 'p');
+    fh = DO(Open("HTMANY:a", MODE_OLDFILE), 'p');
+    DO(Close(fh), 0);
+    fh = DO(Open("HTMANY:dircalls", MODE_OLDFILE), 'p');
+    DO(Close(fh), 0);
+    DO(Open("HTMANY:none/x", MODE_NEWFILE), 'p');
+    DO(Open("HTMANY:none/x", MODE_READWRITE), 'p');
+    DO(CreateDir("HTMANY:sub/deep"), 'l');
+    DO(RemAssignList("HtMany", dir), 0);
+    entry("HtMany");
+    DO(AssignLock("HtMany", 0), 0);
+    DO(AssignLock("HtMany", Lock("HTDEV:dir", SHARED_LOCK)), 0);
+    DO(AssignAdd("HtMany", Lock("SYS:", SHARED_LOCK)), 0);
+    fh = DO(Open("HTMANY:dircalls", MODE_OLDFILE), 'p');
+    DO(Close(fh), 0);
+    DO(AssignLock("HtMany", 0), 0);
+
+    /* A path, looked up each time or the first time. */
+    DO(AssignPath("HtMany", "HTDEV:dir"), 0);
+    entry("HtMany");
+    DO(Lock("HTMANY:a", SHARED_LOCK), 'l');
+    DO(Lock("HTMANY:none", SHARED_LOCK), 'l');
+    fh = DO(Open("HTMANY:a", MODE_OLDFILE), 'p');
+    DO(Close(fh), 0);
+    DO(DeleteFile("HTMANY:a"), 0);
+    DO(Rename("HTMANY:a", "HTMANY:b"), 0);
+    procs("HTMANY:a");
+    scan("HTMANY:a", 0, 0, 9, 80);
+    entry("HtMany");
+    DO(AssignAdd("HtMany", sub), 0);
+    DO(RemAssignList("HtMany", dir), 0);
+    DO(AssignPath("HtMany", "HTDEV:none"), 0);
+    DO(Lock("HTMANY:a", SHARED_LOCK), 'l');
+    DO(AssignPath("HtMany", "HTNONE:x"), 0);
+    DO(Lock("HTMANY:a", SHARED_LOCK), 'l');
+    DO(AssignLate("HtMany", "HTDEV:none"), 0);
+    entry("HtMany");
+    DO(Lock("HTMANY:a", SHARED_LOCK), 'l');
+    entry("HtMany");
+    DO(AssignLate("HtMany", "HTDEV:dir"), 0);
+    DO(AssignAdd("HtMany", sub), 0);
+    DO(RemAssignList("HtMany", dir), 0);
+    entry("HtMany");
+    procs("HTMANY:x");
+    entry("HtMany");
+    DO(Lock("HTMANY:a", SHARED_LOCK), 'l');
+    DO(AssignAdd("HtMany", Lock("HTDEV:dir/sub", SHARED_LOCK)), 0);
+    DO(Lock("HTMANY:deep", SHARED_LOCK), 'l');
+    DO(AssignPath("HtMany", "HTDEV:dir/sub"), 0);
+    entry("HtMany");
+    /* An assign to a path on an assign. */
+    DO(AssignPath("HtOther", "HTMANY:"), 0);
+    DO(Lock("HTOTHER:deep", SHARED_LOCK), 'l');
+    DO(AssignLock("HtOther", 0), 0);
+    DO(AssignLock("HtMany", 0), 0);
+}
+
 int main(int argc, char **argv)
 {
     struct Process *me = (struct Process *)FindTask(NULL);
@@ -513,7 +709,10 @@ int main(int argc, char **argv)
     deep = DO(Lock("HTDEV:dir/sub/deep", SHARED_LOCK), 'l');
 
     if (argc > 1) {
-        failures(deep);
+        if (!strcmp(argv[1], "assigns"))
+            assigns(dir, sub);
+        else
+            failures(deep);
         goto end;
     }
 

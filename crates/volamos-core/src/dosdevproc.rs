@@ -36,18 +36,22 @@
 //! the root lock is what carries it. The path itself is not checked:
 //! `GetDeviceProc` finds the handler, not the file (issue #362).
 //!
-//! Multi-assign iteration (`GetDeviceProc` called again with a
-//! previous, non-`NULL` result to advance to the next directory of a
-//! multi-assign) isn't supported -- this runtime's assigns are always
-//! single-directory (see `crate::vfs`'s module docs) -- so a non-`NULL`
-//! `prevDevProc` always ends the iteration (`NULL`, after releasing
-//! `prevDevProc`'s resources), as a real one does where there is one
-//! directory.
+//! # More than one directory
+//!
+//! Called again with what it gave before, `GetDeviceProc` goes on to the next
+//! directory of an assign, and gives `NULL` after the last, or at once for any
+//! other name; what it gave before is freed either way. `dvp_Flags` has
+//! `DVPF_ASSIGN` while there is another directory to come. For an assign to a
+//! path the lock is made for the caller, with `DVPF_UNLOCK`, and freed with the
+//! `DevProc` (all measured on Kickstart 3.1 and 3.2, `fixtures/dircalls
+//! assigns`).
 
 use crate::cpu::{Cpu, DataRegister};
 use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
 use crate::dosfile::DosState;
+use crate::dosfilepkt::free_lock;
 use crate::doslock::SHARED_LOCK;
+use crate::dossteps::{Done, Flow, Search, Stop, call, find_dir, once, step};
 use crate::guestmem::{GuestHeap, addr_from_bptr, read_c_string};
 use crate::lvos::dos::DOS_LVOS;
 use crate::memory::AddressSpace;
@@ -57,6 +61,10 @@ const DVP_LOCK_OFFSET: u32 = 4;
 const DVP_FLAGS_OFFSET: u32 = 8;
 const DVP_DEVNODE_OFFSET: u32 = 12;
 const DEVPROC_SIZE: u32 = 16;
+
+/// `dvp_Flags` (NDK `dos/dosextens.h`).
+const DVPF_UNLOCK: u32 = 1;
+const DVPF_ASSIGN: u32 = 2;
 
 /// Releases a `DevProc` at `addr` (its `dvp_Lock`, then the struct
 /// itself). Used by both `FreeDeviceProc` and `GetDeviceProc`'s own
@@ -76,22 +84,6 @@ fn free_device_proc(
     let lock_bptr = mem.read_u32(addr + DVP_LOCK_OFFSET);
     dos.unlock(heap, addr_from_bptr(lock_bptr));
     let _ = heap.free(addr);
-}
-
-/// Core of `GetDeviceProc`: the lock `name` is relative to (see the
-/// comment in the body), locked ([`SHARED_LOCK`]) and wrapped in a
-/// heap-allocated `DevProc`.
-fn get_device_proc(
-    heap: &mut GuestHeap,
-    mem: &mut dyn AddressSpace,
-    dos: &mut DosState,
-    name: &str,
-) -> Result<u32, i32> {
-    let (port, lock) = port_and_lock(heap, mem, dos, name)?;
-    new_devproc(heap, mem, port, lock, 0).ok_or_else(|| {
-        dos.unlock(heap, addr_from_bptr(lock));
-        crate::dosfile::ERROR_NO_FREE_STORE
-    })
 }
 
 /// A `DevProc` with these fields; `None` if the guest heap is full.
@@ -167,50 +159,255 @@ pub(crate) fn port_and_lock(
     Ok((port, lock_bptr))
 }
 
-/// `GetDeviceProc` (`D1` = name `CString*`, `D2` = previous
-/// `DevProc*`). `D0` = a new `DevProc*`, or `0` if `name` doesn't
-/// resolve (or a previous `DevProc` was passed in -- see the module
-/// docs' "no multi-assign iteration" note). A name on a device or volume
-/// that a handler serves is [`crate::doshandler`]'s.
-fn get_device_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let name_ptr = ctx.cpu.data_register(DataRegister(1));
-    let prev = ctx.cpu.data_register(DataRegister(2));
-    if prev != 0 {
-        // The end of the iteration. `IoErr()` is left alone, as on Kickstart
-        // 3.1 and 3.2 (for a volume, a device, an assign to one directory and
-        // a relative name), where the autodoc has ERROR_NO_MORE_ENTRIES.
-        free_device_proc(ctx.heap, ctx.mem, ctx.dos, prev);
-        ctx.cpu.set_data_register(DataRegister(0), 0);
-        return Ok(());
-    }
-    let name = read_c_string(ctx.mem, name_ptr);
-    let found = match crate::doshandler::device_proc(ctx, &name, "GetDeviceProc")? {
-        Some(crate::dospipe::Outcome::Switched) => return Ok(()),
-        Some(crate::dospipe::Outcome::Done(found)) => found.and_then(|found| {
-            // `dvp_Lock` stays its owner's, and `FreeDeviceProc()` leaves a
-            // handler's lock alone. It frees one of the runtime's own, which an
-            // assign the program made may have: that gets a copy.
-            let lock = addr_from_bptr(found.lock);
-            let lock = if ctx.dos.locks.contains_key(&lock) || ctx.dos.is_device_lock(lock) {
-                ctx.dos.dup_lock(ctx.heap, ctx.mem, lock)?
-            } else {
-                found.lock
-            };
-            new_devproc(ctx.heap, ctx.mem, found.port, lock, found.entry)
-                .ok_or(crate::dosfile::ERROR_NO_FREE_STORE)
-        }),
-        None => {
-            let name = crate::guestmem::guest_name(&name);
-            get_device_proc(ctx.heap, ctx.mem, ctx.dos, &name)
-        }
-    };
+/// What `GetDeviceProc` gave, for the call after it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Given {
+    /// Which directory of an assign it was, and whether there is another.
+    dir: usize,
+    more: bool,
+    /// Whether `dvp_Lock` is a handler's lock that was made for it.
+    temporary: bool,
+}
 
-    match found {
-        Ok(addr) => ctx.cpu.set_data_register(DataRegister(0), addr),
-        Err(code) => {
-            ctx.dos.set_io_err(code);
-            ctx.cpu.set_data_register(DataRegister(0), 0);
+/// Where a name leads: the fields of a `DevProc`.
+struct Way {
+    port: u32,
+    lock: u32,
+    entry: u32,
+    more: bool,
+    temporary: bool,
+    /// Whether it is an assign's to a path, one of the runtime's own.
+    own_path: bool,
+}
+
+/// Makes the `DevProc` for directory `dir` of an assign, or for any other name;
+/// as part of a step. `None` if the assign has no such directory.
+fn directory<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    name: &[u8],
+    dir: usize,
+) -> Result<Option<Way>, i32> {
+    let text = crate::guestmem::guest_name(name);
+    let volume = text.split_once(':').map_or("", |(volume, _)| volume);
+    if let Some(entry) = crate::dosdevlist::entry_for_path(ctx.mem, ctx.dos, volume)
+        .filter(|&entry| crate::dosdevlist::is_assign(ctx.mem, entry))
+    {
+        let locks = crate::dosdevlist::assigned_locks(ctx.mem, entry);
+        let Some(&lock) = locks.get(dir) else {
+            return Ok(None);
+        };
+        // `dvp_Lock` stays its owner's, and `FreeDeviceProc()` leaves a
+        // handler's lock alone. It frees one of the runtime's own, which so
+        // gets a copy.
+        let (port, lock) = match crate::dosfilepkt::lock_port(ctx.dos, ctx.mem, lock) {
+            Some(port) => (port, lock),
+            None => {
+                let port = ctx.dos.fs_port_addr(ctx.heap, ctx.mem)?;
+                let lock = addr_from_bptr(lock);
+                (port, ctx.dos.dup_lock(ctx.heap, ctx.mem, lock)?)
+            }
+        };
+        return Ok(Some(Way {
+            port,
+            lock,
+            entry,
+            more: dir + 1 < locks.len(),
+            temporary: false,
+            own_path: false,
+        }));
+    }
+    // An assign of the runtime's own, or none.
+    let targets = match ctx.dos.vfs.as_ref() {
+        Some(vfs) if vfs.is_assign_name(volume) => {
+            vfs.assign_target_list(volume).unwrap_or_default()
         }
+        _ => Vec::new(),
+    };
+    let vfs = ctx.dos.vfs.as_ref();
+    let own_path = vfs.is_some_and(|vfs| vfs.path_assign_is_late(volume) == Some(false));
+    let more = dir + 1 < targets.len();
+    let (port, lock) = if dir == 0 {
+        port_and_lock(ctx.heap, ctx.mem, ctx.dos, &text)?
+    } else {
+        let Some(target) = targets.get(dir) else {
+            return Ok(None);
+        };
+        let port = ctx.dos.fs_port_addr(ctx.heap, ctx.mem)?;
+        let lock = ctx.dos.lock(ctx.heap, ctx.mem, target, SHARED_LOCK)?;
+        (port, lock)
+    };
+    Ok(Some(Way {
+        port,
+        lock,
+        entry: 0,
+        more,
+        temporary: false,
+        own_path,
+    }))
+}
+
+/// `GetDeviceProc` (`D1` = name `CString*`, `D2` = previous
+/// `DevProc*`). `D0` = a new `DevProc*`, or `0` if `name` doesn't resolve or
+/// there is no other directory after the previous one. A name on a device or
+/// volume that a handler serves is [`crate::doshandler`]'s.
+fn get_device_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let what = "GetDeviceProc";
+    let name = read_c_string(ctx.mem, ctx.cpu.data_register(DataRegister(1)));
+    let prev = ctx.cpu.data_register(DataRegister(2));
+    call(ctx, 0, |ctx| {
+        let mut dir = 0;
+        if prev != 0 {
+            let (next, more) = once(ctx, |ctx| {
+                let given = ctx.dos.handlers.dev_procs.get(&prev);
+                given.map_or((0, 0), |given| (given.dir as u32 + 1, given.more.into()))
+            })?;
+            give_back(ctx, what, prev)?;
+            if more == 0 {
+                // The end of the iteration. `IoErr()` is left alone, as on
+                // Kickstart 3.1 and 3.2, where the autodoc has
+                // ERROR_NO_MORE_ENTRIES.
+                return Ok((0, None));
+            }
+            dir = next as usize;
+        }
+        // An assign to a path, which is locked anew: only its name, as the lock
+        // is to be on that directory.
+        let colon = name.iter().position(|&c| c == b':').map_or(0, |at| at + 1);
+        let (to_path, _) = once(ctx, |ctx| {
+            let volume = crate::guestmem::guest_name(&name[..colon.saturating_sub(1)]);
+            let entry = crate::dosdevlist::entry_for_path(ctx.mem, ctx.dos, &volume);
+            let path = entry.and_then(|entry| crate::dosdevlist::assigned_path(ctx.mem, entry));
+            (path.is_some().into(), 0)
+        })?;
+        let found = if to_path != 0 {
+            find_dir(ctx, what, &name[..colon], Search::First, 0).map(|target| {
+                target.map(|target| Way {
+                    port: target.port,
+                    lock: target.lock,
+                    entry: target.entry,
+                    more: false,
+                    temporary: target.temporary,
+                    own_path: false,
+                })
+            })
+        } else {
+            device(ctx, what, &name)
+        };
+        let elsewhere = match found {
+            Err(Stop::Elsewhere(path)) => Some(path),
+            Err(Stop::Host) => None,
+            Err(stop) => return Err(stop),
+            Ok(way) => {
+                let (addr, _) = step(ctx, |ctx| {
+                    let way = way.ok_or(Stop::Dos(crate::dosfile::ERROR_OBJECT_NOT_FOUND))?;
+                    give(ctx, &way, 0)
+                })?
+                .pair();
+                return Ok((addr, None));
+            }
+        };
+        let (addr, _) = step(ctx, |ctx| {
+            let way = match &elsewhere {
+                Some(path) => {
+                    let path = crate::guestmem::guest_name(path);
+                    let port = ctx.dos.fs_port_addr(ctx.heap, ctx.mem);
+                    let lock = ctx.dos.lock(ctx.heap, ctx.mem, &path, SHARED_LOCK);
+                    Some(Way {
+                        port: port.map_err(Stop::Dos)?,
+                        lock: lock.map_err(Stop::Dos)?,
+                        entry: 0,
+                        more: false,
+                        temporary: false,
+                        own_path: false,
+                    })
+                }
+                // One that isn't there is passed over, unless it is the first.
+                None => loop {
+                    match directory(ctx, &name, dir) {
+                        Err(_) if dir > 0 => dir += 1,
+                        way => break way.map_err(Stop::Dos)?,
+                    }
+                },
+            };
+            match way {
+                Some(way) => give(ctx, &way, dir),
+                None => Ok(Done::Pair(0, 0)),
+            }
+        })?
+        .pair();
+        Ok((addr, None))
+    })?;
+    Ok(())
+}
+
+/// The handler of a name that is not in an assign; [`Stop::Host`] for the rest.
+fn device<C: Cpu>(ctx: &mut HandlerContext<'_, C>, what: &str, name: &[u8]) -> Flow<Option<Way>> {
+    let found = step(ctx, |ctx| {
+        use crate::dospipe::Outcome;
+        let volume = name.iter().position(|&c| c == b':');
+        let volume = crate::guestmem::guest_name(&name[..volume.unwrap_or(0)]);
+        let assign = crate::dosdevlist::entry_for_path(ctx.mem, ctx.dos, &volume)
+            .is_some_and(|entry| crate::dosdevlist::is_assign(ctx.mem, entry));
+        if assign && !volume.eq_ignore_ascii_case("PROGDIR") {
+            return Err(Stop::Host);
+        }
+        match crate::doshandler::device_proc(ctx, name, what)? {
+            None => Err(Stop::Host),
+            Some(Outcome::Switched) => Err(Stop::Parked),
+            Some(Outcome::Done(Err(code))) => Err(Stop::Dos(code)),
+            Some(Outcome::Done(Ok(found))) => {
+                Ok(Done::Locks(vec![found.port, found.lock, found.entry]))
+            }
+        }
+    })?
+    .locks();
+    let [port, lock, entry] = found[..] else {
+        return Err(Stop::Host);
+    };
+    Ok(Some(Way {
+        port,
+        lock,
+        entry,
+        more: false,
+        temporary: false,
+        own_path: false,
+    }))
+}
+
+/// Makes the `DevProc`, as part of a step.
+fn give<C: Cpu>(ctx: &mut HandlerContext<'_, C>, way: &Way, dir: usize) -> Flow<Done> {
+    let made = new_devproc(ctx.heap, ctx.mem, way.port, way.lock, way.entry);
+    let Some(addr) = made else {
+        ctx.dos.unlock(ctx.heap, addr_from_bptr(way.lock));
+        return Err(Stop::Dos(crate::dosfile::ERROR_NO_FREE_STORE));
+    };
+    // As measured: the last directory has no DVPF_ASSIGN.
+    let flags = match (way.more, way.temporary || way.own_path) {
+        (true, _) => DVPF_ASSIGN,
+        (false, true) => DVPF_UNLOCK,
+        (false, false) => 0,
+    };
+    ctx.mem.write_u32(addr + DVP_FLAGS_OFFSET, flags);
+    let given = Given {
+        dir,
+        more: way.more,
+        temporary: way.temporary,
+    };
+    ctx.dos.handlers.dev_procs.insert(addr, given);
+    Ok(Done::Pair(addr, 0))
+}
+
+/// Frees a `DevProc`, and its lock if that was made for it.
+fn give_back<C: Cpu>(ctx: &mut HandlerContext<'_, C>, what: &str, addr: u32) -> Flow<()> {
+    let (lock, _) = once(ctx, |ctx| {
+        let given = ctx.dos.handlers.dev_procs.remove(&addr);
+        let temporary = given.is_some_and(|given| given.temporary);
+        let lock = ctx.mem.read_u32(addr.wrapping_add(DVP_LOCK_OFFSET));
+        free_device_proc(ctx.heap, ctx.mem, ctx.dos, addr);
+        (if temporary { lock } else { 0 }, 0)
+    })?;
+    if lock != 0 {
+        free_lock(ctx, what, lock)?;
     }
     Ok(())
 }
@@ -218,7 +415,11 @@ fn get_device_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
 /// `FreeDeviceProc` (`D1` = `DevProc*`). No return value.
 fn free_device_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let addr = ctx.cpu.data_register(DataRegister(1));
-    free_device_proc(ctx.heap, ctx.mem, ctx.dos, addr);
+    let d0 = ctx.cpu.data_register(DataRegister(0));
+    call(ctx, d0, |ctx| {
+        give_back(ctx, "FreeDeviceProc", addr)?;
+        Ok((d0, None))
+    })?;
     Ok(())
 }
 
@@ -252,6 +453,22 @@ pub fn register_dosdevproc_handlers<C: Cpu + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Core of `GetDeviceProc`: the lock `name` is relative to (see the
+    /// comment in the body), locked ([`SHARED_LOCK`]) and wrapped in a
+    /// heap-allocated `DevProc`.
+    fn get_device_proc(
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+        dos: &mut DosState,
+        name: &str,
+    ) -> Result<u32, i32> {
+        let (port, lock) = port_and_lock(heap, mem, dos, name)?;
+        new_devproc(heap, mem, port, lock, 0).ok_or_else(|| {
+            dos.unlock(heap, addr_from_bptr(lock));
+            crate::dosfile::ERROR_NO_FREE_STORE
+        })
+    }
     use crate::backend::{M68kCpu, TRAP_TABLE_END};
     use crate::dispatch::{Runtime, StartConfig};
     use crate::guestmem::write_c_string;

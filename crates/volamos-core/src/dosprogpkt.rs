@@ -39,10 +39,13 @@ use crate::dosfile::{
 };
 use crate::dosfilepkt::{
     ACTION_COPY_DIR, ACTION_END, ACTION_LOCATE_OBJECT, ACTION_READ, ACTION_SEEK, FH_ARG1,
-    OpenedFile, forget_handle, lock_port, open_file,
+    OpenedFile, forget_handle, lock_port, open_file, open_search,
 };
 use crate::dosseg::Look;
-use crate::dossteps::{Done, Flow, Stop, Target, caught, find, once, packet, packet_with, step};
+use crate::dossteps::{
+    Done, Flow, Search, Stop, Target, caught, find, once, packet, packet_with, release,
+    released_if_failed, step,
+};
 use crate::guestmem::{addr_from_bptr, bptr_from_addr, guest_name};
 use crate::memory::AddressSpace;
 
@@ -63,7 +66,8 @@ pub(crate) struct Program {
 /// `LoadSeg(name)`: the seglist. [`Stop::Host`] if `name` is not on a handler's
 /// volume.
 pub(crate) fn load_seg<C: Cpu>(ctx: &mut HandlerContext<'_, C>, name: &[u8]) -> Flow<u32> {
-    let (seglist, _) = load(ctx, "LoadSeg", name, None)?;
+    let (seglist, file) = load(ctx, "LoadSeg", name, None)?;
+    release(ctx, "LoadSeg", file.target)?;
     seglist.map_err(|bad| {
         Stop::Dos(match bad {
             Bad::NotAProgram => ERROR_OBJECT_WRONG_TYPE,
@@ -86,9 +90,17 @@ pub(crate) fn load_library<C: Cpu>(
     }
     for path in paths {
         match caught(load(ctx, "LoadSeg", &path, None)) {
-            Ok(Ok((Ok(seglist), _))) => return Ok(Some(seglist)),
-            Ok(Ok((Err(Bad::NotAProgram), _))) => return Err(Stop::Dos(ERROR_FILE_NOT_OBJECT)),
-            Ok(Ok((Err(Bad::Error(code)), _))) => return Err(Stop::Dos(code)),
+            Ok(Ok((Ok(seglist), file))) => {
+                release(ctx, "LoadSeg", file.target)?;
+                return Ok(Some(seglist));
+            }
+            Ok(Ok((Err(bad), file))) => {
+                release(ctx, "LoadSeg", file.target)?;
+                return Err(Stop::Dos(match bad {
+                    Bad::NotAProgram => ERROR_FILE_NOT_OBJECT,
+                    Bad::Error(code) => code,
+                }));
+            }
             // Not there.
             Ok(Err(_)) => {}
             // A link from there to a volume of the runtime's own.
@@ -130,7 +142,7 @@ enum Bad {
 }
 
 /// Loads the program `name`, which is relative to `target` if that is given: its
-/// seglist, and where it was found. An error to open it is the call's; the inner
+/// seglist, and where it was found, which is the caller's to [`release`]. An error to open it is the call's; the inner
 /// one is a file that is no program or can't be read.
 fn load<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
@@ -246,7 +258,8 @@ fn command_at<C: Cpu>(
             Bad::NotAProgram => ERROR_FILE_NOT_OBJECT,
             Bad::Error(code) => code,
         })
-    })?;
+    });
+    let seglist = released_if_failed(ctx, what, file.target, seglist)?;
     let args = [
         file.target.lock,
         0,
@@ -259,6 +272,7 @@ fn command_at<C: Cpu>(
     let names: &[(usize, &[u8])] = &[(1, directory(&file.path))];
     let port = file.target.port;
     let home = caught(packet(ctx, what, port, ACTION_LOCATE_OBJECT, args, names))?;
+    release(ctx, what, file.target)?;
     Ok(Ok(Program {
         seglist,
         home: home.map_or(0, |(lock, _)| lock),
@@ -322,7 +336,7 @@ pub(crate) fn command<C: Cpu>(
     if !program.contains('/') {
         for lock in command_path(ctx)? {
             let found = match port_of(ctx, lock)? {
-                Some(port) => command_at(ctx, what, &name, Some(Target { port, lock })),
+                Some(port) => command_at(ctx, what, &name, Some(Target::at(port, lock))),
                 None => host_command(ctx, program, Look::In(lock)),
             };
             // One that can't be used is passed over, as the Shell does.
@@ -444,12 +458,15 @@ pub(crate) fn open_stream<C: Cpu>(
     append: bool,
 ) -> Flow<u32> {
     let path = crate::dosdev::latin1_bytes(name);
-    let elsewhere = match place_of(ctx, what, &path)? {
-        None => name.to_string(),
-        Some(target) => match open_file(ctx, what, &path, Some(target), mode as u32) {
+    let elsewhere = match place_of(ctx, what, &path, open_search(mode as u32)) {
+        Err(Stop::Elsewhere(name)) => guest_name(&name),
+        Err(stop) => return Err(stop),
+        Ok(None) => name.to_string(),
+        Ok(Some(target)) => match open_file(ctx, what, &path, Some(target), mode as u32) {
             Err(Stop::Elsewhere(name)) => guest_name(&name),
             Err(stop) => return Err(stop),
             Ok(file) => {
+                release(ctx, what, file.target)?;
                 if append {
                     let sought = seek(ctx, what, file.handle, 0, OFFSET_END);
                     if let Err(code) = caught(sought)? {
@@ -481,11 +498,12 @@ fn place_of<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     what: &str,
     path: &[u8],
+    search: Search,
 ) -> Flow<Option<Target>> {
     if path == b"*" {
         return Ok(None);
     }
-    match find(ctx, what, path) {
+    match find(ctx, what, path, search) {
         Ok(target) => Ok(Some(target)),
         Err(Stop::Host) => Ok(None),
         Err(stop) => Err(stop),

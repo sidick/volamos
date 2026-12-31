@@ -1,0 +1,304 @@
+Lock("HTDEV:", SHARED_LOCK): lock1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+Lock("HTDEV:dir", SHARED_LOCK): lock2, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+Lock("HTDEV:dir/sub", SHARED_LOCK): lock3, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir/sub' -2
+Lock("HTDEV:dir/sub/deep", SHARED_LOCK): lock4, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir/sub/deep' -2
+AssignLock("HtMany", Lock("HTDEV:dir", SHARED_LOCK)): -1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+    type 1, port the handler's, lock5
+GetDeviceProc("HTMANY:x")
+    port the handler's, lock5, flags 0, entry yes
+    then: 0, IoErr 77
+AssignAdd("HtMany", Lock("HTDEV:dir/sub", SHARED_LOCK)): -1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir/sub' -2
+    type 1, port the handler's, lock5 + lock6
+GetDeviceProc("HTMANY:x")
+    port the handler's, lock5, flags 2, entry yes
+    port the handler's, lock6, flags 0, entry yes
+    then: 0, IoErr 77
+Lock("HTMANY:a", SHARED_LOCK): lock7, IoErr 0
+  LOCATE_OBJECT lock5 'HTMANY:a' -2
+Lock("HTMANY:deep", SHARED_LOCK): lock8, IoErr 0
+  LOCATE_OBJECT lock5 'HTMANY:deep' -2
+  LOCATE_OBJECT lock6 'HTMANY:deep' -2
+Lock("HTMANY:none", SHARED_LOCK): 0, IoErr 205
+  LOCATE_OBJECT lock5 'HTMANY:none' -2
+  LOCATE_OBJECT lock6 'HTMANY:none' -2
+Lock("HTMANY:up", SHARED_LOCK): lock9, IoErr 0
+  LOCATE_OBJECT lock5 'HTMANY:up' -2
+  LOCATE_OBJECT lock6 'HTMANY:up' -2
+  READ_LINK lock6 'HTMANY:up' - 256
+  LOCATE_OBJECT lock5 'HTMANY:/a' -2
+  LOCATE_OBJECT lock6 'HTMANY:/a' -2
+Open("HTMANY:deep", MODE_OLDFILE): yes, IoErr 0
+  FINDINPUT handle, port set, lock5 'HTMANY:deep'
+  FINDINPUT handle, port set, lock6 'HTMANY:deep'
+Close(fh): -1, IoErr 77
+  END file12
+Open("HTMANY:none", MODE_OLDFILE): 0, IoErr 205
+  FINDINPUT handle, port set, lock5 'HTMANY:none'
+  FINDINPUT handle, port set, lock6 'HTMANY:none'
+Open("HTMANY:deep", MODE_NEWFILE): 0, IoErr 205
+  FINDOUTPUT handle, port set, lock5 'HTMANY:deep'
+Open("HTMANY:deep", MODE_READWRITE): yes, IoErr 0
+  FINDUPDATE handle, port set, lock5 'HTMANY:deep'
+  FINDUPDATE handle, port set, lock6 'HTMANY:deep'
+CreateDir("HTMANY:deep"): lock10, IoErr 0
+  CREATE_DIR lock5 'HTMANY:deep'
+  CREATE_DIR lock6 'HTMANY:deep'
+DeleteFile("HTMANY:deep"): -1, IoErr 0
+  DELETE_OBJECT lock5 'HTMANY:deep'
+  DELETE_OBJECT lock6 'HTMANY:deep'
+DeleteFile("HTMANY:none"): 0, IoErr 205
+  DELETE_OBJECT lock5 'HTMANY:none'
+  DELETE_OBJECT lock6 'HTMANY:none'
+SetProtection("HTMANY:deep", 5): -1, IoErr 0
+  SET_PROTECT 0 lock5 'HTMANY:deep' 5
+  SET_PROTECT 0 lock6 'HTMANY:deep' 5
+MakeLink("HTMANY:deep", (LONG)"text", LINK_SOFT): -1, IoErr 0
+  MAKE_LINK lock5 'HTMANY:deep' 'text' 1
+  MAKE_LINK lock6 'HTMANY:deep' 'text' 1
+Rename("HTMANY:deep", "HTDEV:file"): 0, IoErr 205
+  RENAME_OBJECT lock5 'HTMANY:deep' nolock 'HTDEV:file'
+Rename("HTMANY:a", "HTMANY:deep"): 0, IoErr 205
+  RENAME_OBJECT lock5 'HTMANY:a' lock5 'HTMANY:deep'
+Rename("HTDEV:file", "HTMANY:deep"): 0, IoErr 205
+  RENAME_OBJECT nolock 'HTDEV:file' lock5 'HTMANY:deep'
+Rename("HTMANY:none", "HTDEV:file"): 0, IoErr 205
+  RENAME_OBJECT lock5 'HTMANY:none' nolock 'HTDEV:file'
+scan 'HTMANY:deep'
+MatchFirst: 205, IoErr 205
+  IS_FILESYSTEM
+  LOCATE_OBJECT lock5 'HTMANY:' -2
+  LOCATE_OBJECT lock5 'HTMANY:' -2
+  EXAMINE_OBJECT lock12 -
+  EXAMINE_OBJECT lock12 -
+  LOCATE_OBJECT lock12 'deep' -2
+  FREE_LOCK lock11
+  FREE_LOCK lock12
+    flags 64
+MatchEnd: 0, IoErr 77
+scan 'HTMANY:#?'
+MatchFirst: 0, IoErr 0
+  IS_FILESYSTEM
+  LOCATE_OBJECT lock5 'HTMANY:' -2
+  LOCATE_OBJECT lock5 'HTMANY:' -2
+  EXAMINE_OBJECT lock14 -
+  EXAMINE_OBJECT lock14 -
+  EXAMINE_NEXT lock14 -
+    'a' in 'HTMANY:a' type -3 size 1009 flags 66 lock14
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock14 -
+    'sub' in 'HTMANY:sub' type 2 size 0 flags 2 lock14
+MatchNext: 0, IoErr 0
+  EXAMINE_NEXT lock14 -
+    'b' in 'HTMANY:b' type -3 size 1011 flags 2 lock14
+MatchNext: 232, IoErr 232
+  EXAMINE_NEXT lock14 -
+  FREE_LOCK lock14
+  FREE_LOCK lock13
+    flags 66
+MatchEnd: 0, IoErr 77
+IsFileSystem("HTMANY:"): -1, IoErr 0
+  IS_FILESYSTEM
+Lock("HTMANY:deep", SHARED_LOCK): lock15, IoErr 0
+  LOCATE_OBJECT lock5 'HTMANY:deep' -2
+  LOCATE_OBJECT lock6 'HTMANY:deep' -2
+NameFromLock(lock, buf, 100): -1, IoErr 0
+  COPY_DIR lock15
+  PARENT lock16
+  EXAMINE_OBJECT lock16 -
+  FREE_LOCK lock16
+  PARENT lock17
+  EXAMINE_OBJECT lock17 -
+  FREE_LOCK lock17
+  PARENT lock18
+  EXAMINE_OBJECT lock18 -
+  FREE_LOCK lock18
+  PARENT lock19
+  FREE_LOCK lock19
+    'HtVol:dir/sub/deep'
+RemAssignList("HtMany", sub): -1, IoErr 0
+  SAME_LOCK lock5 lock3
+  SAME_LOCK lock6 lock3
+  FREE_LOCK lock6
+    type 1, port the handler's, lock5
+Lock("HTMANY:deep", SHARED_LOCK): 0, IoErr 205
+  LOCATE_OBJECT lock5 'HTMANY:deep' -2
+RemAssignList("HtMany", sub): 0, IoErr 0
+  SAME_LOCK lock5 lock3
+AssignAdd("HtMany", Lock("HTDEV:dir/sub", SHARED_LOCK)): -1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir/sub' -2
+AssignAdd("HtMany", Lock("HTDEV:", SHARED_LOCK)): -1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+    type 1, port the handler's, lock5 + lock20 + lock21
+RemAssignList("HtMany", dir): -1, IoErr 0
+  SAME_LOCK lock5 lock2
+  FREE_LOCK lock5
+    type 1, port the handler's, lock20 + lock21
+Lock("HTMANY:file", SHARED_LOCK): lock22, IoErr 0
+  LOCATE_OBJECT lock20 'HTMANY:file' -2
+  LOCATE_OBJECT lock21 'HTMANY:file' -2
+AssignLock("HtMany", 0): -1, IoErr 77
+  FREE_LOCK lock20
+  FREE_LOCK lock21
+    no entry
+AssignLock("HtMany", Lock("HTDEV:dir", SHARED_LOCK)): -1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+RemAssignList("HtMany", dir): -1, IoErr 0
+  SAME_LOCK lock23 lock2
+  FREE_LOCK lock23
+    no entry
+AssignLock("HtMany", Lock("HTDEV:dir", SHARED_LOCK)): -1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+AssignAdd("HtMany", Lock("HTDEV:dir", SHARED_LOCK)): -1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+RemAssignList("HtMany", dir): -1, IoErr 0
+  SAME_LOCK lock24 lock2
+  FREE_LOCK lock24
+    type 1, port the handler's, lock25
+AssignLock("HtMany", 0): -1, IoErr 77
+  FREE_LOCK lock25
+AssignAdd("HtNone", 0): 0, IoErr 77
+AssignAdd("HtVol", dir): 0, IoErr 77
+AssignAdd("HtDev", dir): 0, IoErr 77
+RemAssignList("HtNone", dir): 0, IoErr 77
+RemAssignList("HtVol", dir): 0, IoErr 77
+AssignPath("HtVol", "HTDEV:dir"): 0, IoErr 203
+AssignLate("HtDev", "HTDEV:dir"): 0, IoErr 203
+AssignPath("ANameThatHasMoreThanThirtyCharacters", "HTDEV:dir"): 0, IoErr 210
+AssignAdd("ANameThatHasMoreThanThirtyCharacters", 0): 0, IoErr 77
+AssignPath("HtMany", ""): -1, IoErr 77
+    type 4, port none, no lock, path ''
+AssignLock("HtMany", 0): -1, IoErr 77
+AssignLock("HtMany", Lock("SYS:", SHARED_LOCK)): -1, IoErr 0
+AssignAdd("HtMany", Lock("HTDEV:dir", SHARED_LOCK)): -1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+    type 1, port another, a lock + lock26
+Lock("HTMANY:sub", SHARED_LOCK): lock27, IoErr 0
+  LOCATE_OBJECT lock26 'HTMANY:sub' -2
+Lock("HTMANY:none", SHARED_LOCK): 0, IoErr 205
+  LOCATE_OBJECT lock26 'HTMANY:none' -2
+Open("HTMANY:a", MODE_OLDFILE): yes, IoErr 0
+  FINDINPUT handle, port set, lock26 'HTMANY:a'
+Close(fh): -1, IoErr 77
+  END file9
+Open("HTMANY:dircalls", MODE_OLDFILE): yes, IoErr 0
+Close(fh): -1, IoErr 77
+Open("HTMANY:none/x", MODE_NEWFILE): 0, IoErr 205
+Open("HTMANY:none/x", MODE_READWRITE): 0, IoErr 205
+  FINDUPDATE handle, port set, lock26 'HTMANY:none/x'
+CreateDir("HTMANY:sub/deep"): lock28, IoErr 0
+  CREATE_DIR lock26 'HTMANY:sub/deep'
+RemAssignList("HtMany", dir): -1, IoErr 0
+  SAME_LOCK lock26 lock2
+  FREE_LOCK lock26
+    type 1, port another, a lock
+AssignLock("HtMany", 0): -1, IoErr 77
+AssignLock("HtMany", Lock("HTDEV:dir", SHARED_LOCK)): -1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+AssignAdd("HtMany", Lock("SYS:", SHARED_LOCK)): -1, IoErr 0
+Open("HTMANY:dircalls", MODE_OLDFILE): yes, IoErr 0
+  FINDINPUT handle, port set, lock29 'HTMANY:dircalls'
+Close(fh): -1, IoErr 77
+AssignLock("HtMany", 0): -1, IoErr 77
+  FREE_LOCK lock29
+AssignPath("HtMany", "HTDEV:dir"): -1, IoErr 77
+    type 4, port none, no lock, path 'HTDEV:dir'
+Lock("HTMANY:a", SHARED_LOCK): lock31, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  LOCATE_OBJECT lock30 'HTMANY:a' -2
+  FREE_LOCK lock30
+Lock("HTMANY:none", SHARED_LOCK): 0, IoErr 205
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  LOCATE_OBJECT lock32 'HTMANY:none' -2
+  FREE_LOCK lock32
+Open("HTMANY:a", MODE_OLDFILE): yes, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  FINDINPUT handle, port set, lock33 'HTMANY:a'
+  FREE_LOCK lock33
+Close(fh): -1, IoErr 77
+  END file9
+DeleteFile("HTMANY:a"): -1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  DELETE_OBJECT lock34 'HTMANY:a'
+  FREE_LOCK lock34
+Rename("HTMANY:a", "HTMANY:b"): -1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  RENAME_OBJECT lock35 'HTMANY:a' lock36 'HTMANY:b'
+  FREE_LOCK lock35
+  FREE_LOCK lock36
+GetDeviceProc("HTMANY:a")
+    port the handler's, lock37, flags 1, entry yes
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+    then: 0, IoErr 77
+  FREE_LOCK lock37
+scan 'HTMANY:a'
+MatchFirst: 0, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  IS_FILESYSTEM
+  FREE_LOCK lock38
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  LOCATE_OBJECT lock39 'HTMANY:' -2
+  FREE_LOCK lock39
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  LOCATE_OBJECT lock41 'HTMANY:' -2
+  FREE_LOCK lock41
+  EXAMINE_OBJECT lock42 -
+  EXAMINE_OBJECT lock42 -
+  LOCATE_OBJECT lock42 'a' -2
+  EXAMINE_OBJECT lock43 -
+  FREE_LOCK lock43
+    'a' in 'HTMANY:a' type -3 size 1009 flags 64 lock42
+MatchNext: 232, IoErr 232
+  FREE_LOCK lock42
+  FREE_LOCK lock40
+    flags 64
+MatchEnd: 0, IoErr 77
+    type 4, port none, no lock, path 'HTDEV:dir'
+AssignAdd("HtMany", sub): 0, IoErr 77
+RemAssignList("HtMany", dir): 0, IoErr 77
+AssignPath("HtMany", "HTDEV:none"): -1, IoErr 77
+Lock("HTMANY:a", SHARED_LOCK): 0, IoErr 205
+  LOCATE_OBJECT nolock 'HTDEV:none' -2
+AssignPath("HtMany", "HTNONE:x"): -1, IoErr 77
+Lock("HTMANY:a", SHARED_LOCK): 0, IoErr 218
+AssignLate("HtMany", "HTDEV:none"): -1, IoErr 77
+    type 3, port none, no lock, path 'HTDEV:none'
+Lock("HTMANY:a", SHARED_LOCK): 0, IoErr 205
+  LOCATE_OBJECT nolock 'HTDEV:none' -2
+    type 3, port none, no lock, path 'HTDEV:none'
+AssignLate("HtMany", "HTDEV:dir"): -1, IoErr 77
+AssignAdd("HtMany", sub): 0, IoErr 77
+RemAssignList("HtMany", dir): 0, IoErr 77
+    type 3, port none, no lock, path 'HTDEV:dir'
+GetDeviceProc("HTMANY:x")
+    port the handler's, lock44, flags 0, entry yes
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+    then: 0, IoErr 77
+    type 1, port the handler's, lock44
+Lock("HTMANY:a", SHARED_LOCK): lock45, IoErr 0
+  LOCATE_OBJECT lock44 'HTMANY:a' -2
+AssignAdd("HtMany", Lock("HTDEV:dir/sub", SHARED_LOCK)): -1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir/sub' -2
+Lock("HTMANY:deep", SHARED_LOCK): lock47, IoErr 0
+  LOCATE_OBJECT lock44 'HTMANY:deep' -2
+  LOCATE_OBJECT lock46 'HTMANY:deep' -2
+AssignPath("HtMany", "HTDEV:dir/sub"): -1, IoErr 77
+  FREE_LOCK lock44
+  FREE_LOCK lock46
+    type 4, port none, no lock, path 'HTDEV:dir/sub'
+AssignPath("HtOther", "HTMANY:"): -1, IoErr 77
+Lock("HTOTHER:deep", SHARED_LOCK): lock50, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:dir/sub' -2
+  LOCATE_OBJECT lock48 'HTMANY:' -2
+  FREE_LOCK lock48
+  LOCATE_OBJECT lock49 'HTOTHER:deep' -2
+  FREE_LOCK lock49
+AssignLock("HtOther", 0): -1, IoErr 77
+AssignLock("HtMany", 0): -1, IoErr 77
+done

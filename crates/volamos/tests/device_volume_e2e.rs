@@ -546,3 +546,89 @@ fn a_program_that_runs_itself_ends_in_a_failed_system_not_a_crash() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// An assign with directories on an image and on the host is searched in order,
+/// and a new file goes to the first. A command sees and changes it.
+#[test]
+fn assigns_to_an_image_and_the_host_are_searched_in_order() {
+    const ASSIGNCALLS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/assigncalls");
+    let dir = TempDir::new("assign");
+    let image = make_adf(&dir, "vol.adf");
+    let host = dir.path().join("host");
+    fs::create_dir(&host).unwrap();
+    fs::write(host.join("alpha.txt"), "host\n").unwrap();
+    fs::write(host.join("own.txt"), "own\n").unwrap();
+    fs::copy(ASSIGNCALLS, host.join("assigncalls")).unwrap();
+    let run = "H:assigncalls type A:beta.txt off B path P TEST:dir";
+    let args = [
+        "lock",
+        "A",
+        "TEST:dir",
+        "add",
+        "A",
+        "H:",
+        "lock",
+        "B",
+        "H:",
+        "show",
+        "A",
+        "type",
+        "A:alpha.txt",
+        "type",
+        "A:own.txt",
+        "type",
+        "A:none",
+        "which",
+        "A:",
+        "new",
+        "A:new",
+        "type",
+        "TEST:dir/new",
+        "run",
+        run,
+        "show",
+        "B",
+        "type",
+        "P:beta.txt",
+        "rem",
+        "A",
+        "TEST:dir",
+        "type",
+        "A:alpha.txt",
+        "add",
+        "A",
+        "TEST:dir",
+        "type",
+        "A:beta.txt",
+        "late",
+        "L",
+        "TEST:dir",
+        "show",
+        "L",
+        "type",
+        "L:beta.txt",
+        "show",
+        "L",
+    ];
+    let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .args(["-V", &format!("H:{}", host.display())])
+        .args(["-D", &format!("{},rw,mount=TEST", image.display())])
+        .arg(ASSIGNCALLS)
+        .args(args)
+        .output()
+        .expect("failed to run the volamos binary");
+    let expected = format!(
+        "lock A TEST:dir -1\nadd A H: -1\nlock B H: -1\n\
+         show A type 1 TEST:dir (on TEST) H: (on H)\ntype A:alpha.txt 'first'\n\
+         type A:own.txt 'own'\ntype A:none error 205\n\
+         which A: [flags 2] TEST:dir [flags 0] H:\nnew A:new made\ntype TEST:dir/new 'new'\n\
+         run {run}\ntype A:beta.txt 'second'\noff B -1\npath P TEST:dir -1\nran 0\n\
+         show B none\ntype P:beta.txt 'second'\nrem A TEST:dir -1\ntype A:alpha.txt 'host'\n\
+         add A TEST:dir -1\ntype A:beta.txt 'second'\nlate L TEST:dir -1\n\
+         show L type 3 'TEST:dir'\ntype L:beta.txt 'second'\nshow L type 1 TEST:dir (on TEST)\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+}

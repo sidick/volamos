@@ -348,13 +348,20 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
 - The device list (`DosList`): `LockDosList`/`AttemptLockDosList`/
   `UnLockDosList`, `NextDosEntry`/`FindDosEntry`, and `MakeDosEntry`/
   `AddDosEntry`/`RemDosEntry`/`FreeDosEntry` for entries of the program's own.
-  It is one list for the whole run, with volamos's volumes on it (assigns are
-  not). Locking and which names clash are as measured on real Kickstart 3.1
+  It is one list for the whole run, with volamos's volumes on it, and its
+  assigns but for `PROGDIR:`. The assigns are brought up to date when a program
+  locks the list for `LDF_ASSIGNS`; to change one, use the calls below, though
+  `RemDosEntry` ends it too. Locking and which names clash are as measured on real Kickstart 3.1
   and 3.2: one lock covers the whole list, and `AttemptLockDosList` fails
   while anyone else has it, even for reading.
   A program that follows `dl_Root`, `rn_Info` and `di_DevInfo` instead finds
   the same list there; of the `RootNode`, only `rn_Info` and `rn_Time` (when the
   run began) are filled in.
+- Assigns: `AssignLock`, `AssignAdd`, `AssignPath`, `AssignLate` and
+  `RemAssignList`, as measured on real Kickstart 3.1 and 3.2, and
+  `GetDeviceProc` goes through an assign's directories one call after the other.
+  See [Assigns that a program
+  makes](Volumes-and-Assigns.md#assigns-that-a-program-makes).
 - Handler processes: `GetDeviceProc` and `DeviceProc` start the handler of a
   `DLT_DEVICE` entry (`GlobVec` -1 or -2; a BCPL handler is an error), and
   `DoPkt`, `SendPkt` and `WaitPkt` talk to it. `AbortPkt` does nothing, as on

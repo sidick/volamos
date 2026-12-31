@@ -1583,9 +1583,21 @@ The same for the calls that go through directories and names: `NameFromLock`,
 `Inhibit`, `Format`, `Relabel` and `AddBuffers`. Its handler has a small tree of
 directories, files and soft links. `crates/volamos/tests/dircalls.txt` is what it
 printed on real Kickstart 3.1 and 3.2, and what
-`crates/volamos/tests/handler_files_e2e.rs` expects. With any argument it runs
+`crates/volamos/tests/handler_files_e2e.rs` expects. With `assigns` it makes
+assigns to the volume's directories and paths with all of the assign calls, and
+uses them (`dircalls-assigns.txt`, printed on both too; `SYS:` has to hold
+`dircalls` and no `sub`). With any other argument it runs
 the few cases in which volamos differs from a real system on purpose. Source of
 truth: `dircalls.c` and `packetlog.h`, built by `fixtures/build_testhandler.sh`.
+
+## Assign fixture: `assigncalls`
+
+A program that does what its arguments say, one after the other: the assign
+calls, looking for an assign on the device list, `GetDeviceProc`, reading and
+making a file, and starting a command. The comment in `assigncalls.c` has the
+list. `crates/volamos/tests/assigncalls.txt` is what it printed on real Kickstart
+3.1 and 3.2 for the arguments in `handler_files_e2e.rs`; `device_volume_e2e.rs`
+uses it with an image. Built by `fixtures/build_testhandler.sh`.
 
 ## Guest-handler fixture: `guesthandler`
 

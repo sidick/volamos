@@ -92,9 +92,9 @@ pub(crate) struct Handlers {
     /// The file handles `Open()` made for files of handlers
     /// ([`crate::dosfilepkt`]).
     pub(crate) files: std::collections::BTreeSet<u32>,
-    /// Where the old name of a `Rename()` is, by the task whose call waits for
-    /// the handler of the new one.
-    pub(crate) renames: BTreeMap<u32, Option<crate::dosfilepkt::Place>>,
+    /// Where `GetDeviceProc()` got to, by the `DevProc` it gave
+    /// ([`crate::dosdevproc`]).
+    pub(crate) dev_procs: BTreeMap<u32, crate::dosdevproc::Given>,
     /// What the calls of several packets have done, by task
     /// ([`crate::dossteps`]).
     pub(crate) steps: BTreeMap<u32, crate::dossteps::Steps>,
@@ -142,7 +142,6 @@ impl Handlers {
 
     /// Forgets the start `task` was in, which has ended.
     pub(crate) fn abandon(&mut self, tasks: &mut crate::taskswitch::TaskScheduler, task: u32) {
-        self.renames.remove(&task);
         self.steps.remove(&task);
         self.loads.remove(&task);
         self.listings.retain(|_, listing| !listing.at_work(task));

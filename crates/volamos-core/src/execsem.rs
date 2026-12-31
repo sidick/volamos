@@ -79,6 +79,11 @@ use crate::memory::AddressSpace;
 /// each, `ln_Type`/`ln_Pri` 1 each, `ln_Name` 4 -- same layout
 /// `crate::execlist`'s `LN_*` constants already describe).
 const SS_LINK_TYPE: u32 = 8; // ln_Type, per crate::execlist::LN_TYPE
+/// How many times a semaphore is held, by one task or, shared, by several.
+pub(crate) fn nest_count(mem: &dyn AddressSpace, sem: u32) -> u16 {
+    mem.read_u16(sem + SS_NEST_COUNT)
+}
+
 /// `ss_NestCount`: `WORD`, offset 14.
 const SS_NEST_COUNT: u32 = 14;
 /// `ss_WaitQueue`: `struct MinList` (`mlh_Head`/`mlh_Tail`/

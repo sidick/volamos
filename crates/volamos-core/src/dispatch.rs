@@ -3468,6 +3468,9 @@ pub struct SharedMounts {
     /// The command path (`cli_CommandDir`) a child's CLI starts with, as
     /// Amiga paths ([`crate::dosseg::SystemRequest::command_dirs`]).
     pub command_dirs: Vec<String>,
+    /// The assigns of the program that started the child, for it to use and
+    /// change ([`crate::dosseg::SystemRequest::assigns`]).
+    pub assigns: Option<crate::vfs::SharedAssigns>,
 }
 
 /// Ties a [`Cpu`] backend, its guest memory, and a [`LibraryTable`]
@@ -6164,6 +6167,15 @@ impl<C: Cpu + 'static> Runtime<C> {
             volumes: self.dos.device_volumes(),
             cwd: self.dos.dev_cwd(),
             command_dirs: self.dos.command_dirs.clone(),
+            assigns: None,
+        }
+    }
+
+    /// Puts the assigns as this program leaves them where its caller takes them
+    /// from again ([`SharedMounts::assigns`]).
+    pub fn give_back_assigns(&self, mounts: &SharedMounts) {
+        if let (Some(shared), Some(vfs)) = (&mounts.assigns, &self.dos.vfs) {
+            *shared.borrow_mut() = vfs.assigns();
         }
     }
 
@@ -6173,6 +6185,10 @@ impl<C: Cpu + 'static> Runtime<C> {
         self.attach_shared_disks(&mounts.disks)?;
         for v in &mounts.volumes {
             self.dos.mount_device_volume(&v.name, v.vol.clone())?;
+        }
+        // After the volumes, whose names may not be an assign's.
+        if let (Some(shared), Some(vfs)) = (&mounts.assigns, self.dos.vfs.as_mut()) {
+            vfs.adopt_assigns(shared.borrow().clone());
         }
         if let Some((vol, handle)) = mounts.cwd {
             self.dos.dev_adopt_cwd(vol, handle);

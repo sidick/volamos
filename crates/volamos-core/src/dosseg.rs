@@ -894,6 +894,9 @@ pub struct SystemRequest {
     /// paths, for the command's own CLI to start with, as a shell's command
     /// inherits its path.
     pub command_dirs: Vec<String>,
+    /// The calling process's assigns, which the runner gives the command and
+    /// puts back as they are when it has ended.
+    pub assigns: crate::vfs::SharedAssigns,
 }
 
 /// The host-side `System()`/`Execute()` runner callback's type -- what
@@ -1692,8 +1695,17 @@ impl DosState {
             },
             device_cwd,
             command_dirs: self.command_dirs.clone(),
+            assigns: self
+                .vfs
+                .as_ref()
+                .map(|vfs| std::cell::RefCell::new(vfs.assigns()).into())
+                .unwrap_or_default(),
         };
-        Ok(runner(&request))
+        let code = runner(&request);
+        if let Some(vfs) = self.vfs.as_mut() {
+            vfs.adopt_assigns(request.assigns.take());
+        }
+        Ok(code)
     }
 
     /// `System()`/`SystemTagList()`: returns the invoked command's exit
