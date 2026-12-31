@@ -72,6 +72,7 @@ use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTa
 use crate::dosfile::{
     ERROR_ACTION_NOT_KNOWN, ERROR_OBJECT_NOT_FOUND, MODE_NEWFILE, MODE_OLDFILE, MODE_READWRITE,
 };
+use crate::dospipe::Outcome;
 use crate::guestmem::{addr_from_bptr, bptr_from_addr, read_bstr, read_c_string};
 use crate::lvos::dos::DOS_LVOS;
 use crate::memory::AddressSpace;
@@ -141,6 +142,7 @@ const LINK_SOFT: u32 = 1;
 /// done -- per the RKRM's `direct-packet-communication.md`, "the reply
 /// port of the message in `mn_ReplyPort` is *not* used; instead, the
 /// message carrying the packet is sent back to `dp_Port`".
+const DP_LINK: u32 = 0;
 const DP_PORT: u32 = 4;
 const DP_TYPE: u32 = 8;
 const DP_RES1: u32 = 12;
@@ -525,28 +527,21 @@ fn done_to_result(done: Result<(), i32>) -> (u32, u32) {
     }
 }
 
-/// `DoPkt` (`D1` = port, `D2` = action, `D3`-`D7` = `arg1`-`arg5`).
+/// A packet for one of the ports the host answers: a volume's `dol_Task`
+/// (`crate::dosdevlist::volume_for_task_id`), the filesystem's or the
+/// console's. `None` if `port` is none of them.
 ///
-/// The volume-info actions are answered here, gated on the port
-/// naming a volume this runtime knows (see
-/// `crate::dosdevlist::volume_for_task_id`); everything else is
-/// handed to [`service_action`], the same dispatch a hand-built
-/// packet reaches via `PutMsg`. Before issue #288 the fall-through
-/// was a flat `ERROR_ACTION_NOT_KNOWN`, which made
-/// `DoPkt(ACTION_LOCATE_OBJECT)` -- clib2's `lstat()` -- fail on every
-/// file.
-/// `D0` = `dp_Res1`; `IoErr()` set to `dp_Res2`.
-fn do_pkt_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let port = ctx.cpu.data_register(DataRegister(1));
-    let action = ctx.cpu.data_register(DataRegister(2));
-    let arg1 = ctx.cpu.data_register(DataRegister(3));
-    let arg2 = ctx.cpu.data_register(DataRegister(4));
-
-    let arg3 = ctx.cpu.data_register(DataRegister(5));
-    // D7 would be dp_Arg5, which no action this runtime services reads
-    // (see action_reads_arg4), so it is deliberately not forwarded.
-    let arg4 = ctx.cpu.data_register(DataRegister(6));
-
+/// The volume-info actions are answered here; everything else is handed to
+/// [`service_action`]. Before issue #288 the fall-through was a flat
+/// `ERROR_ACTION_NOT_KNOWN`, which made `DoPkt(ACTION_LOCATE_OBJECT)` --
+/// clib2's `lstat()` -- fail on every file.
+fn host_packet<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    port: u32,
+    action: u32,
+    args: [u32; 4],
+) -> Result<Option<ActionOutcome>, DispatchError> {
+    let [arg1, arg2, ..] = args;
     let known_volume = crate::dosdevlist::volume_for_task_id(ctx.dos, port).is_some();
     let (res1, res2) = match action {
         ACTION_DISK_INFO if known_volume => volume_info(ctx, port, addr_from_bptr(arg1)),
@@ -590,7 +585,7 @@ fn do_pkt_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
             // result (a new lock, for ACTION_LOCATE_OBJECT) is
             // independent of it.
             let mut root_lock = None;
-            let mut args = [arg1, arg2, arg3, arg4];
+            let mut args = args;
             let lock_arg = match action {
                 ACTION_SET_PROTECT | ACTION_SET_DATE | ACTION_SET_OWNER => Some(1),
                 // dp_Arg1 is the FileHandle, dp_Arg2 the lock.
@@ -626,19 +621,61 @@ fn do_pkt_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
             if let Some(addr) = root_lock {
                 ctx.dos.unlock(ctx.heap, addr);
             }
-            match outcome? {
-                ActionOutcome::Done(res1, res2) => (res1, res2),
-                // The action blocked this task (a PIPE: read with
-                // nothing in it). Registers belong to whatever runs
-                // next, and this very DoPkt call is re-entered on
-                // resume -- same contract as every other blocking
-                // handler, so leave D0 alone.
-                ActionOutcome::Switched => return Ok(()),
+            return outcome.map(Some);
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(ActionOutcome::Done(res1, res2)))
+}
+
+/// Whether [`host_packet`] answers at `port`.
+pub(crate) fn is_host_port(dos: &crate::dosfile::DosState, port: u32) -> bool {
+    dos.is_host_handler_port(port) || crate::dosdevlist::volume_for_task_id(dos, port).is_some()
+}
+
+/// `DoPkt` (`D1` = port, `D2` = action, `D3`-`D7` = `arg1`-`arg5`): the host
+/// answers at its own ports ([`host_packet`]), and at any other the program or
+/// handler process it belongs to does ([`crate::dosguest`]), the caller
+/// waiting for it. Something that isn't a port gets
+/// `ERROR_ACTION_NOT_KNOWN`. `D0` = `dp_Res1`; `IoErr()` set to `dp_Res2`, which
+/// is not in `D1` too, as the autodoc says (measured on Kickstart 3.1).
+fn do_pkt_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let port = ctx.cpu.data_register(DataRegister(1));
+    let action = ctx.cpu.data_register(DataRegister(2));
+    let mut args = [0; 7];
+    for (i, arg) in args.iter_mut().take(5).enumerate() {
+        *arg = ctx.cpu.data_register(DataRegister(3 + i as u8));
+    }
+    // dp_Arg5 is one no action the host services reads (see
+    // action_reads_arg4), so it is not forwarded there.
+    let host_args = [args[0], args[1], args[2], args[3]];
+    let (res1, res2) = match host_packet(ctx, port, action, host_args)? {
+        Some(ActionOutcome::Done(res1, res2)) => (res1, res2),
+        // The action blocked this task (a PIPE: read with nothing in
+        // it). Registers belong to whatever runs next, and this very
+        // DoPkt call is re-entered on resume -- same contract as every
+        // other blocking handler, so leave D0 alone.
+        Some(ActionOutcome::Switched) => return Ok(()),
+        None if crate::dosguest::is_guest_port(&*ctx.mem, port) => {
+            let outcome = crate::dosguest::exchange(
+                ctx,
+                port,
+                action,
+                args,
+                crate::dosguest::Transfer::None,
+                crate::dospipe::dos_lvo("DoPkt"),
+                "DoPkt",
+                "would deadlock: whoever has the port has not answered the packet, no other \
+                 task is runnable and no pending timer could ever change that",
+            )?;
+            match outcome {
+                Outcome::Switched => return Ok(()),
+                Outcome::Done(Ok(reply)) => (reply.res1, reply.res2),
+                Outcome::Done(Err(code)) => (DOSFALSE, code as u32),
             }
         }
-        _ => (DOSFALSE, ERROR_ACTION_NOT_KNOWN as u32),
+        None => (DOSFALSE, ERROR_ACTION_NOT_KNOWN as u32),
     };
-
     ctx.dos.set_io_err(res2 as i32);
     ctx.cpu.set_data_register(DataRegister(0), res1);
     Ok(())
@@ -1108,9 +1145,10 @@ pub fn handle_fs_packet<C: Cpu>(
         },
     ];
     let arg1 = args[0];
-    let (res1, res2) = match service_action(ctx, port, action, args)? {
-        ActionOutcome::Done(res1, res2) => (res1, res2),
-        ActionOutcome::Switched => return Ok(()),
+    let (res1, res2) = match host_packet(ctx, port, action, args)? {
+        Some(ActionOutcome::Done(res1, res2)) => (res1, res2),
+        Some(ActionOutcome::Switched) => return Ok(()),
+        None => (DOSFALSE, ERROR_ACTION_NOT_KNOWN as u32),
     };
 
     ctx.mem.write_u32(pkt + DP_RES1, res1);
@@ -1135,7 +1173,6 @@ pub fn handle_fs_packet<C: Cpu>(
 /// replier's own process port, as the real call does so the receiver can
 /// tell who answered and reply in turn. `D0` is the port it was sent to.
 fn reply_pkt_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    const DP_LINK: u32 = 0;
     let pkt = ctx.cpu.data_register(DataRegister(1));
     let res1 = ctx.cpu.data_register(DataRegister(2));
     let res2 = ctx.cpu.data_register(DataRegister(3));
@@ -1154,6 +1191,42 @@ fn reply_pkt_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
         crate::execlist::signal_port_task(ctx.mem, ctx.tasks, reply_port);
     }
     ctx.cpu.set_data_register(DataRegister(0), reply_port);
+    Ok(())
+}
+
+/// `SendPkt` (`D1` = `struct DosPacket*`, `D2` = port, `D3` = the port the
+/// answer is to come to): sends the packet and does not wait. No return value;
+/// `IoErr()` is left alone.
+fn send_pkt_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let pkt = ctx.cpu.data_register(DataRegister(1));
+    let port = ctx.cpu.data_register(DataRegister(2));
+    let reply_port = ctx.cpu.data_register(DataRegister(3));
+    let msg = ctx.mem.read_u32(pkt + DP_LINK);
+    ctx.mem.write_u32(msg + crate::execlist::LN_NAME, pkt);
+    ctx.mem.write_u32(pkt + DP_PORT, reply_port);
+    crate::execlist::send_message(ctx, port, msg, crate::execlist::NT_MESSAGE)
+}
+
+/// `WaitPkt`: waits for a message at the process's own `pr_MsgPort`, takes it,
+/// and returns the packet it carries (`D0`). `IoErr()` is left alone. (A
+/// `pr_PktWait` of the program's is not called.)
+fn wait_pkt_handler<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    let port = ctx.current_task + crate::exectask::PR_MSGPORT_OFFSET;
+    let Some(msg) = crate::execlist::wait_port(ctx, port, "WaitPkt")? else {
+        return Ok(());
+    };
+    crate::execlist::take_msg_impl(ctx.mem, port, msg);
+    let pkt = ctx.mem.read_u32(msg + crate::execlist::LN_NAME);
+    ctx.cpu.set_data_register(DataRegister(0), pkt);
+    Ok(())
+}
+
+/// `AbortPkt` (`D1` = port, `D2` = packet): does nothing, as in every
+/// `dos.library` so far (the AmigaDOS Manual, and measured on Kickstart 3.1
+/// and 3.2: the packet is still answered).
+fn abort_pkt_handler<C: Cpu>(_ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     Ok(())
 }
 
@@ -1181,43 +1254,33 @@ fn info_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
     Ok(())
 }
 
-/// Registers `DoPkt` and `Info` onto [`DOS_LIBRARY_BASE`], looked up by name
-/// through [`DOS_LVOS`]. Called from [`crate::dispatch::Runtime::new`]
+/// Registers the packet calls and `Info` onto [`DOS_LIBRARY_BASE`], looked up
+/// by name through [`DOS_LVOS`]. Called from [`crate::dispatch::Runtime::new`]
 /// alongside the other `dos.library` registrations.
 pub fn register_dospkt_handlers<C: Cpu + 'static>(
     table: &mut LibraryTable<C>,
     mem: &mut C::Memory,
 ) {
-    table
-        .register_by_name(
-            mem,
-            DOS_LIBRARY_BASE,
-            DOS_LVOS,
-            "dos.library",
-            "DoPkt",
-            do_pkt_handler::<C>,
-        )
-        .unwrap_or_else(|e| panic!("DoPkt should be in DOS_LVOS: {e}"));
-    table
-        .register_by_name(
-            mem,
-            DOS_LIBRARY_BASE,
-            DOS_LVOS,
-            "dos.library",
-            "Info",
-            info_handler::<C>,
-        )
-        .unwrap_or_else(|e| panic!("Info should be in DOS_LVOS: {e}"));
-    table
-        .register_by_name(
-            mem,
-            DOS_LIBRARY_BASE,
-            DOS_LVOS,
-            "dos.library",
-            "ReplyPkt",
-            reply_pkt_handler::<C>,
-        )
-        .unwrap_or_else(|e| panic!("ReplyPkt should be in DOS_LVOS: {e}"));
+    macro_rules! reg {
+        ($name:literal, $handler:expr) => {
+            table
+                .register_by_name(
+                    mem,
+                    DOS_LIBRARY_BASE,
+                    DOS_LVOS,
+                    "dos.library",
+                    $name,
+                    $handler,
+                )
+                .unwrap_or_else(|e| panic!("{} should be in DOS_LVOS: {e}", $name));
+        };
+    }
+    reg!("DoPkt", do_pkt_handler::<C>);
+    reg!("SendPkt", send_pkt_handler::<C>);
+    reg!("WaitPkt", wait_pkt_handler::<C>);
+    reg!("AbortPkt", abort_pkt_handler::<C>);
+    reg!("ReplyPkt", reply_pkt_handler::<C>);
+    reg!("Info", info_handler::<C>);
 }
 
 #[cfg(test)]

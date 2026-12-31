@@ -1246,6 +1246,8 @@ impl TaskScheduler {
     /// [`crate::exectask::PendingTimers`] once a `Delay`-blocked
     /// task's own deadline is reached, the same way
     /// [`Self::grant_semaphore`] reacts to `ReleaseSemaphore`.
+    /// Also for a wait that has such an entry as its time limit (one on a
+    /// packet's answer, [`crate::doshandler::end_handlers`]).
     /// A no-op if `target` isn't currently `BlockedOnDelay` (it may
     /// already be `Ready`, or blocked on something else entirely, or
     /// not a known task at all) -- callers don't need to check first.
@@ -1253,6 +1255,7 @@ impl TaskScheduler {
         let state = self.others.get(&target).map(|record| record.state);
         if let Some(
             state @ (TaskState::BlockedOnDelay
+            | TaskState::BlockedOnPipe { .. }
             | TaskState::BlockedOnSelect { .. }
             | TaskState::BlockedOnSemaphore { timed: true, .. }),
         ) = state

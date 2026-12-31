@@ -38,6 +38,10 @@
 //! The handler being the caller's own task, or no other task being able to
 //! run, is a deadlock, reported as one, as for a pipe.
 //!
+//! [`exchange`] is the general form, for a packet of any kind to any port:
+//! `DoPkt()`, and a handler process's startup packet
+//! ([`crate::doshandler`]).
+//!
 //! # Limits
 //!
 //! - `Seek`, `Flush` and the rest are not sent: a guest handler's reads and
@@ -71,8 +75,7 @@ const DP_TYPE: u32 = 8;
 const DP_RES1: u32 = 12;
 const DP_RES2: u32 = 16;
 const DP_ARG1: u32 = 20;
-const DP_ARG2: u32 = 24;
-const DP_ARG3: u32 = 28;
+const DP_ARG4: u32 = 32;
 /// `sizeof(struct Message)`: a `Node` (14), `mn_ReplyPort` (4), `mn_Length` (2).
 const MESSAGE_SIZE: u32 = 20;
 const MN_REPLYPORT: u32 = 14;
@@ -98,6 +101,9 @@ struct Request {
     buffer: u32,
     /// The reply port named in the packet: the process's `pr_MsgPort`.
     reply_port: u32,
+    /// Whether the port was made for this request, by a task that is not a
+    /// process and has none.
+    own_port: bool,
     /// What the parked task waits on ([`crate::dospipe::park_on_pipe`]).
     wait_id: u32,
     /// The bytes asked for ([`Transfer::Read`]), to bound the copy back.
@@ -126,6 +132,9 @@ pub(crate) enum Transfer<'a> {
 pub(crate) struct Reply {
     pub res1: u32,
     pub res2: u32,
+    /// `dp_Arg4` as it came back: the port a starting handler wants its packets
+    /// at.
+    pub arg4: u32,
     /// What a [`Transfer::Read`] buffer held after the reply, up to
     /// `dp_Res1` bytes.
     pub data: Vec<u8>,
@@ -142,6 +151,11 @@ pub(crate) fn handler_port<C: Cpu>(ctx: &HandlerContext<'_, C>, addr: u32) -> Op
 }
 
 impl GuestIo {
+    /// Whether `task` has a request in flight.
+    pub(crate) fn waiting(&self, task: u32) -> bool {
+        self.requests.contains_key(&task)
+    }
+
     /// Forgets the request of `task`, which has ended with it in flight. The
     /// packet and buffer are left allocated: the handler still holds them and
     /// may yet write there.
@@ -161,16 +175,16 @@ impl DosState {
             return None;
         }
         let port = mem.read_u32(addr.wrapping_add(FH_TYPE));
-        if port == 0
-            || self.is_host_handler_port(port)
-            || crate::dosdevlist::volume_for_task_id(self, port).is_some()
-            || !mem.is_mapped(port, MSGPORT_SIZE)
-            || mem.read_u8(port.wrapping_add(LN_TYPE)) != NT_MSGPORT
-        {
-            return None;
-        }
-        Some(port)
+        (!crate::dospkt::is_host_port(self, port) && is_guest_port(mem, port)).then_some(port)
     }
+}
+
+/// Whether there is a `MsgPort` at `port`. One the host answers at is not for
+/// this module; see [`crate::dospkt::is_host_port`].
+pub(crate) fn is_guest_port(mem: &dyn AddressSpace, port: u32) -> bool {
+    port != 0
+        && mem.is_mapped(port, MSGPORT_SIZE)
+        && mem.read_u8(port.wrapping_add(LN_TYPE)) == NT_MSGPORT
 }
 
 /// Sends `action` with `args` (`dp_Arg1`..) to the handler at `port` for
@@ -189,10 +203,34 @@ pub(crate) fn transact<C: Cpu>(
     lvo: i32,
     what: &str,
 ) -> Result<Outcome<Reply>, DispatchError> {
+    // The handler knows the stream by `fh_Arg1`.
+    let arg1 = arg1.unwrap_or_else(|| ctx.mem.read_u32(addr.wrapping_add(FH_ARG1)));
+    let args = [arg1, 0, 0, 0, 0, 0, 0];
+    let reason = "on a handle the program is the handler for would deadlock: the handler \
+                  has not answered, no other task is runnable and no pending timer \
+                  could ever change that (the handler cannot be the task that asked)";
+    exchange(ctx, port, action, args, transfer, lvo, what, reason)
+}
+
+/// Sends `action` with `args` (`dp_Arg1`..) to `port` and waits for the
+/// answer, as [`transact`] does. A [`Transfer`] with a buffer replaces
+/// `dp_Arg2` and `dp_Arg3`. `reason` completes the deadlock message after
+/// `what`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exchange<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    port: u32,
+    action: u32,
+    args: [u32; 7],
+    transfer: Transfer<'_>,
+    lvo: i32,
+    what: &str,
+    reason: &str,
+) -> Result<Outcome<Reply>, DispatchError> {
     let task = ctx.current_task;
     let request = match ctx.dos.guest_io.requests.get(&task).copied() {
         Some(request) => request,
-        None => match start(ctx, addr, port, action, arg1, &transfer, task) {
+        None => match start(ctx, port, action, args, &transfer, task) {
             Ok(request) => request,
             Err(code) => return Ok(Outcome::Done(Err(code))),
         },
@@ -204,9 +242,6 @@ pub(crate) fn transact<C: Cpu>(
         }
         ctx.tasks
             .watch_reply_port(request.reply_port, request.wait_id);
-        let reason = "on a handle the program is the handler for would deadlock: the handler \
-                      has not answered, no other task is runnable and no pending timer \
-                      could ever change that (the handler cannot be the task that asked)";
         match park_on(ctx, request.wait_id, lvo, what, reason)? {
             Parked::Switched => return Ok(Outcome::Switched),
             Parked::Retry => {}
@@ -217,14 +252,13 @@ pub(crate) fn transact<C: Cpu>(
 /// Builds the packet, queues it on the handler's port and records it.
 fn start<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
-    addr: u32,
     port: u32,
     action: u32,
-    arg1: Option<u32>,
+    mut args: [u32; 7],
     transfer: &Transfer<'_>,
     task: u32,
 ) -> Result<Request, i32> {
-    let reply_port = task + crate::exectask::PR_MSGPORT_OFFSET;
+    let own_port = ctx.mem.read_u8(task + LN_TYPE) != crate::exectask::NT_PROCESS;
     let (buffer, len) = match transfer {
         Transfer::None => (0, 0),
         Transfer::Read(len) => (alloc(ctx, *len)?, *len),
@@ -245,6 +279,26 @@ fn start<C: Cpu>(
             return Err(crate::dosfile::ERROR_NO_FREE_STORE);
         }
     };
+    let reply_port = if own_port {
+        // As DoPkt() is documented to do for a task (not confirmed: on a real
+        // Kickstart 3.1 `handlerstart task` crashed). It is woken through the
+        // scheduler, so the port needs no signal.
+        let Ok(port) = ctx.heap.alloc(&mut *ctx.mem, MSGPORT_SIZE) else {
+            let _ = ctx.heap.free(block);
+            if buffer != 0 {
+                let _ = ctx.heap.free(buffer);
+            }
+            return Err(crate::dosfile::ERROR_NO_FREE_STORE);
+        };
+        crate::execlist::init_msg_port_fields(ctx.mem, port, task);
+        port
+    } else {
+        task + crate::exectask::PR_MSGPORT_OFFSET
+    };
+    if !matches!(transfer, Transfer::None) {
+        args[1] = buffer;
+        args[2] = len;
+    }
     for i in 0..PACKET_BLOCK_SIZE {
         ctx.mem.write_u8(block + i, 0);
     }
@@ -256,11 +310,9 @@ fn start<C: Cpu>(
     ctx.mem.write_u32(pkt + DP_LINK, msg);
     ctx.mem.write_u32(pkt + DP_PORT, reply_port);
     ctx.mem.write_u32(pkt + DP_TYPE, action);
-    // The handler knows the stream by `fh_Arg1`.
-    let fh_arg1 = arg1.unwrap_or_else(|| ctx.mem.read_u32(addr.wrapping_add(FH_ARG1)));
-    ctx.mem.write_u32(pkt + DP_ARG1, fh_arg1);
-    ctx.mem.write_u32(pkt + DP_ARG2, buffer);
-    ctx.mem.write_u32(pkt + DP_ARG3, len);
+    for (i, &arg) in args.iter().enumerate() {
+        ctx.mem.write_u32(pkt + DP_ARG1 + i as u32 * 4, arg);
+    }
     crate::execlist::put_msg_impl(ctx.mem, port, msg, NT_MESSAGE);
     crate::execlist::signal_port_task(ctx.mem, ctx.tasks, port);
     let wait_id = ctx.dos.next_pipe_id;
@@ -269,6 +321,7 @@ fn start<C: Cpu>(
         block,
         buffer,
         reply_port,
+        own_port,
         wait_id,
         len,
     };
@@ -295,6 +348,7 @@ fn finish<C: Cpu>(
     let pkt = request.block + MESSAGE_SIZE;
     let res1 = ctx.mem.read_u32(pkt + DP_RES1);
     let res2 = ctx.mem.read_u32(pkt + DP_RES2);
+    let arg4 = ctx.mem.read_u32(pkt + DP_ARG4);
     let mut data = Vec::new();
     if matches!(transfer, Transfer::Read(_)) && (res1 as i32) > 0 {
         let n = res1.min(request.len);
@@ -308,7 +362,15 @@ fn finish<C: Cpu>(
         let _ = ctx.heap.free(request.buffer);
     }
     let _ = ctx.heap.free(request.block);
-    Reply { res1, res2, data }
+    if request.own_port {
+        let _ = ctx.heap.free(request.reply_port);
+    }
+    Reply {
+        res1,
+        res2,
+        arg4,
+        data,
+    }
 }
 
 /// `Read` on a guest handler's handle: `ACTION_READ`, up to `len` bytes.

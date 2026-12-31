@@ -365,11 +365,8 @@ fn fib_out(mem: &mut dyn AddressSpace, fib_addr: u32, scratch: &Scratch) {
 }
 
 impl DosState {
-    /// Mounts `vol` as `NAME:`. A name already mounted is an error, and so
-    /// is the name of a host volume or assign (see the module docs' "Calls
-    /// that do not come here"). The host names are those of the `Vfs` set
-    /// when this is called, so volumes are mounted after it is.
-    pub fn mount_device_volume(&mut self, name: &str, vol: SharedVolume) -> Result<(), String> {
+    /// Whether a disk can be mounted as `NAME:`, or why not.
+    pub(crate) fn check_mount_name(&self, name: &str) -> Result<(), String> {
         if self
             .dev
             .volumes
@@ -378,11 +375,23 @@ impl DosState {
         {
             return Err(format!("{name}: is already mounted"));
         }
+        if self.handlers.has_mounted(name) {
+            return Err(format!("{name}: is already mounted, with a handler"));
+        }
         if self.vfs.as_ref().is_some_and(|vfs| vfs.claims_name(name)) {
             return Err(format!(
                 "{name}: is already a volume or assign; mount the disk under another name"
             ));
         }
+        Ok(())
+    }
+
+    /// Mounts `vol` as `NAME:`. A name already mounted is an error, and so
+    /// is the name of a host volume or assign (see the module docs' "Calls
+    /// that do not come here"). The host names are those of the `Vfs` set
+    /// when this is called, so volumes are mounted after it is.
+    pub fn mount_device_volume(&mut self, name: &str, vol: SharedVolume) -> Result<(), String> {
+        self.check_mount_name(name)?;
         vol.borrow_mut().set_mount_name(name);
         self.dev.volumes.push(DeviceVolume {
             name: name.to_string(),

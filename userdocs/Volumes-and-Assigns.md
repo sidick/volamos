@@ -79,7 +79,7 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   parent's directory on it, but handles it leaves open stay open for the rest
   of the run (and so keep the object from being deleted or renamed).
 - Several partitions of one disk can be mounted at once, with `,mountall` or
-  one `-D` per partition (`,mount=WORK,part=DH1`). Each is a volume on the
+  one `-D` per partition (`,mount=DATA,part=DH1`). Each is a volume on the
   `DosList`, so `Info` and `LockDosList` list it, and `Info` reports its own
   size and name.
 - `Inhibit`, `Format` and `Relabel` act on the whole volume (`Inhibit("DH0:",
@@ -108,6 +108,26 @@ so a floppy or a hard-disk image you have on hand can be listed, read and (with
   ends on the one volume, error 212 otherwise), `ReadLink` gives the stored
   path, and `DeleteFile` and `Rename` act on the link itself.
 - Not here yet: notification (`StartNotify`).
+
+### Filesystem handlers
+
+`-D disk.hdf,rw,mount=TEST,handler=myfs` makes `TEST:` a device that the Amiga
+filesystem in the host file `myfs` serves, for developing or testing one. A
+program can also put a `DLT_DEVICE` entry with a handler on the device list
+itself (`MakeDosEntry`, `AddDosEntry`).
+
+- The handler is started when `GetDeviceProc("TEST:", NULL)` or `DeviceProc`
+  first asks for it, as a process of its own that gets the usual startup packet,
+  and opens the disk as `scsi.device`.
+- **Only packets reach it so far**: `DoPkt`, `SendPkt` and `WaitPkt` to the port
+  `GetDeviceProc` gives. `Lock`, `Open`, `Examine` and the other calls do not go
+  to a handler yet, and don't find `TEST:`.
+- When the program ends, volamos sends each handler it started `ACTION_FLUSH`
+  and `ACTION_DIE`, so that what it has cached is written to the image, and
+  waits up to 10 seconds in all (less if nothing more can happen). One that doesn't answer is reported on stderr.
+  A run that ends in an error, with Ctrl-C or at a limit doesn't do this.
+- A program started with `System()` or `Execute()` does not see its parent's
+  handlers.
 
 ## Names with accents
 

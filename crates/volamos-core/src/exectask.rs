@@ -615,6 +615,8 @@ pub(crate) const CLI_STANDARD_OUTPUT_OFFSET: u32 = 56;
 /// (`pr_Task` 92 + `pr_MsgPort` 34 + `pr_Pad` 2). Entry 3 holds the
 /// running program's seglist; a Shell moves its own to entry 4.
 pub(crate) const PR_SEGLIST_OFFSET: u32 = 128;
+/// `pr_StackSize`, in bytes.
+const PR_STACKSIZE_OFFSET: u32 = 132;
 /// `cli_DefaultStack`: `LONG`, offset 52 within `struct
 /// CommandLineInterface` (`cli_StandardInput` 28, `cli_CurrentInput` 4,
 /// `cli_CommandFile` 4, `cli_Interactive` 4, `cli_Background` 4,
@@ -1074,7 +1076,7 @@ pub fn create_current_task<M: AddressSpace>(
 
     // pr_MsgPort: a real, valid (if perpetually empty) MsgPort owned by
     // this task -- see PR_MSGPORT_OFFSET's doc.
-    init_msg_port_fields(mem, task + PR_MSGPORT_OFFSET, task);
+    init_process_port(mem, task);
 
     // pr_CIS/pr_COS: the same handles Input()/Output() return;
     // pr_ConsoleTask: the handler port those handles name.
@@ -1260,28 +1262,23 @@ fn create_task<M: AddressSpace>(
     mem.write_u32(task + TC_TRAPCODE, trap_code);
     mem.write_u32(task + TC_SPLOWER, sp_lower);
     mem.write_u32(task + TC_SPUPPER, sp_upper);
-    init_msg_port_fields(mem, task + PR_MSGPORT_OFFSET, task);
-    give_process_port_a_signal(mem, task);
+    init_process_port(mem, task);
 
     Some(task)
 }
 
-/// Gives a new process's `pr_MsgPort` a real signal bit (the highest free
-/// one, as `AllocSignal(-1)` picks; which bit real dos.library picks is not
-/// verified, and nothing but "a bit a `PutMsg` can raise" is relied on):
-/// a process that waits on its own port, as ARI's `ahi.device` puller does
-/// (`1 << pr_MsgPort.mp_SigBit` in its `Wait`, a `PutMsg` to
-/// `&process->pr_MsgPort` from its opener), needs a bit that a `PutMsg` can
-/// signal. Left as the placeholder if no bit is free.
-fn give_process_port_a_signal<M: AddressSpace>(mem: &mut M, task: u32) {
-    let alloc = mem.read_u32(task + TC_SIGALLOC);
-    if let Some(bit) = (0..32u32).rev().find(|&bit| alloc & (1 << bit) == 0) {
-        mem.write_u32(task + TC_SIGALLOC, alloc | (1 << bit));
-        mem.write_u8(
-            task + PR_MSGPORT_OFFSET + crate::execlist::MP_SIGBIT,
-            bit as u8,
-        );
-    }
+/// `SIGB_DOS` (`<exec/tasks.h>`).
+const SIGB_DOS: u8 = 8;
+
+/// Makes the `pr_MsgPort` of the process at `task`. Its signal is `SIGB_DOS`,
+/// one of the bits every task has allocated from the start: measured on
+/// Kickstart 3.1 and 3.2, for a command and for a `CreateNewProc()` child. A
+/// process waits on it in `WaitPkt()`, or itself, as ARI's `ahi.device` puller
+/// and every handler do.
+fn init_process_port<M: AddressSpace>(mem: &mut M, task: u32) {
+    let port = task + PR_MSGPORT_OFFSET;
+    init_msg_port_fields(mem, port, task);
+    mem.write_u8(port + crate::execlist::MP_SIGBIT, SIGB_DOS);
 }
 
 /// The `ti_Data` of tag `id` in the tag list at `tags`, if it is there.
@@ -1617,6 +1614,7 @@ pub(crate) fn spawn_process<C: Cpu>(
     ctx.mem
         .write_u32(task + PR_RETURNADDR_OFFSET, return_addr_footer);
     ctx.mem.write_u32(task + PR_EXITCODE_OFFSET, spec.exit_code);
+    ctx.mem.write_u32(task + PR_STACKSIZE_OFFSET, stack_size);
     ctx.mem.write_u32(task + PR_EXITDATA_OFFSET, spec.exit_data);
     if let Some(command_name) = &spec.cli_command_name {
         let cli = ctx.heap.alloc(ctx.mem, CLI_STRUCT_SIZE).ok()?;
@@ -2837,6 +2835,7 @@ pub(crate) fn end_from_outside<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u3
     // One that is no longer its own is no matter for a task that ends.
     let _ = leave_semaphores(ctx, task);
     ctx.dos.guest_io.abandon(ctx.tasks, task);
+    ctx.dos.handlers.abandon(ctx.tasks, task);
     ctx.tasks.softints.forget_task(task);
     ctx.timers.remove_owned_by(task);
     ctx.continuations.drop_owned_by(task);
@@ -2857,6 +2856,7 @@ fn end_dos_waits_on(
     code: i32,
 ) {
     dos.guest_io.abandon(tasks, task);
+    dos.handlers.abandon(tasks, task);
     dos.system_waits.remove(&task);
     let mut woken = Vec::new();
     for wait in dos.system_waits.values_mut() {
@@ -3403,6 +3403,9 @@ pub struct PendingTimers {
     /// request, by the request they wait on (issue #295; issue #461 for
     /// other devices, see `crate::execio`'s "Blocking inside a call").
     io_waiters: std::collections::HashMap<u32, u32>,
+    /// The task whose `Delay` entry is only the time limit of another wait
+    /// ([`crate::doshandler::end_handlers`]).
+    pub(crate) limit: Option<u32>,
 }
 
 /// What firing a [`PendingTimer`] actually does -- a real guest
@@ -3475,6 +3478,7 @@ impl PendingTimers {
             clock: crate::runclock::RunClock::host(),
             entries: Vec::new(),
             io_waiters: std::collections::HashMap::new(),
+            limit: None,
         }
     }
 
@@ -3786,7 +3790,14 @@ impl PendingTimers {
         {
             return false;
         }
-        self.sleep_until(deadline);
+        // A time limit on a wait is no event: with nothing else pending, nothing
+        // will happen before it, and there is no point in sitting it out.
+        let only_the_limit = self
+            .limit
+            .is_some_and(|task| self.earliest_deadline_but_delay_of(task).is_none());
+        if !only_the_limit {
+            self.sleep_until(deadline);
+        }
         // A fired `Delay` entry stays, flagged -- see [`PendingTimer::
         // elapsed`]'s doc. A completed `Request` goes, as always.
         let completion = match self.entries[idx].completion {
@@ -5479,21 +5490,17 @@ mod tests {
         );
     }
 
-    /// A child process's own port gets a signal bit a `PutMsg` can raise (the
-    /// highest one the task has free): ARI's `ahi.device` puller waits on
-    /// `1 << pr_MsgPort.mp_SigBit` and its opener `PutMsg`s to the port.
+    /// Measured on Kickstart 3.1 and 3.2: `SIGB_DOS`, and no bit is allocated
+    /// for it.
     #[test]
-    fn a_new_process_port_gets_a_real_signal_bit() {
-        let mut mem = FlatMemory::new(0x1000);
-        let task = 0x100;
-        mem.write_u32(task + TC_SIGALLOC, SIG_SYSTEM_RESERVED);
-        init_msg_port_fields(&mut mem, task + PR_MSGPORT_OFFSET, task);
-        give_process_port_a_signal(&mut mem, task);
+    fn a_process_port_signals_with_sigb_dos() {
+        let rt = runtime_with_program(&[RTS]);
+        let task = rt.current_task();
         let port = task + PR_MSGPORT_OFFSET;
-        assert_eq!(mem.read_u8(port + crate::execlist::MP_SIGBIT), 31);
+        assert_eq!(rt.memory().read_u8(port + crate::execlist::MP_SIGBIT), 8);
         assert_eq!(
-            mem.read_u32(task + TC_SIGALLOC),
-            SIG_SYSTEM_RESERVED | (1 << 31)
+            rt.memory().read_u32(task + TC_SIGALLOC),
+            SIG_SYSTEM_RESERVED
         );
     }
 

@@ -18,9 +18,10 @@
 //!
 //! The assigns are not on it: they resolve inside [`crate::vfs`] without
 //! ever producing an addressable object, so a scan with `LDF_ASSIGNS`
-//! finds only what a program added. Nor does an entry a program adds lead
-//! anywhere yet: no handler is started for a `DLT_DEVICE`, and a path on it
-//! is not found.
+//! finds only what a program added. `GetDeviceProc` starts the handler of a
+//! `DLT_DEVICE` a program added ([`crate::doshandler`]), and packets can be
+//! sent to it, but `Lock`, `Open` and the rest do not go there yet: a path on
+//! it is not found.
 //!
 //! # Locking
 //!
@@ -86,8 +87,15 @@ pub const LDF_ASSIGNS: u32 = 1 << 4;
 const ID_DOS_DISK: u32 = 0x444F_5300;
 
 const DOL_NEXT_OFFSET: u32 = 0;
-const DOL_TYPE_OFFSET: u32 = 4;
-const DOL_TASK_OFFSET: u32 = 8;
+pub(crate) const DOL_TYPE_OFFSET: u32 = 4;
+pub(crate) const DOL_TASK_OFFSET: u32 = 8;
+/// `dol_handler`'s fields, for a `DLT_DEVICE`.
+pub(crate) const DOL_HANDLER_OFFSET: u32 = 16;
+pub(crate) const DOL_STACKSIZE_OFFSET: u32 = 20;
+pub(crate) const DOL_PRIORITY_OFFSET: u32 = 24;
+pub(crate) const DOL_STARTUP_OFFSET: u32 = 28;
+pub(crate) const DOL_SEGLIST_OFFSET: u32 = 32;
+pub(crate) const DOL_GLOBVEC_OFFSET: u32 = 36;
 /// `dol_VolumeDate`, a `struct DateStamp`: 12 bytes.
 const DOL_VOLUMEDATE_OFFSET: u32 = 16;
 const DOL_DISKTYPE_OFFSET: u32 = 32;
@@ -317,9 +325,41 @@ fn rem_dos_entry(mem: &mut dyn AddressSpace, list: u32, entry: u32) -> bool {
 /// The name of `entry` as text, to compare with another: a volume's own is
 /// UTF-8 like its paths, where a program may well give it in Latin-1
 /// ([`guest_name`] reads both).
-fn entry_name(mem: &dyn AddressSpace, entry: u32) -> String {
+pub(crate) fn entry_name(mem: &dyn AddressSpace, entry: u32) -> String {
     let bptr = mem.read_u32(entry.wrapping_add(DOL_NAME_OFFSET));
     guest_name(&crate::guestmem::read_bstr(mem, addr_from_bptr(bptr)))
+}
+
+/// The entry a path that starts with `name` and a colon is for: the first
+/// device or volume of that name on the list, unless it is one of the
+/// runtime's own volumes, which [`crate::vfs`] serves.
+pub(crate) fn entry_for_path(mem: &dyn AddressSpace, dos: &DosState, name: &str) -> Option<u32> {
+    entries(mem, dos.dos_list)
+        .find(|&addr| {
+            let kind = mem.read_u32(addr.wrapping_add(DOL_TYPE_OFFSET)) as i32;
+            matches!(kind, DLT_DEVICE | DLT_VOLUME)
+                && entry_name(mem, addr).eq_ignore_ascii_case(name)
+        })
+        .filter(|entry| !dos.volume_nodes.values().any(|node| node == entry))
+}
+
+/// Whether `entry` is on the list.
+pub(crate) fn is_listed(mem: &dyn AddressSpace, dos: &DosState, entry: u32) -> bool {
+    entries(mem, dos.dos_list).any(|addr| addr == entry)
+}
+
+/// Makes a `DLT_DEVICE` entry called `name` and puts it on the list, which is
+/// known not to have the name. `None` if the guest heap is full.
+pub(crate) fn add_device(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    dos: &mut DosState,
+    name: &str,
+) -> Option<u32> {
+    ensure_list(heap, mem, dos)?;
+    let entry = new_entry(heap, mem, name.as_bytes(), DLT_DEVICE as u32)?;
+    add_dos_entry(mem, dos, entry).ok()?;
+    Some(entry)
 }
 
 /// Whether anything on the list has this name, which `AssignLock` then refuses
@@ -565,12 +605,16 @@ fn add_dos_entry_handler<C: Cpu + 'static>(
 
 /// `RemDosEntry` (`D1` = the entry). `D0` = whether it was on the list;
 /// `IoErr()` is left alone. The caller has to have the list locked, which is
-/// not checked.
+/// not checked. An entry whose handler is being started stays until it has
+/// answered, as measured on Kickstart 3.1 and 3.2.
 fn rem_dos_entry_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let entry = ctx.cpu.data_register(DataRegister(1));
     let Some(list) = list_or_no_memory(ctx) else {
         return Ok(());
     };
+    if !crate::doshandler::wait_for_start(ctx, entry, "RemDosEntry")? {
+        return Ok(());
+    }
     let removed = rem_dos_entry(ctx.mem, list, entry);
     ctx.cpu
         .set_data_register(DataRegister(0), if removed { DOSTRUE } else { 0 });

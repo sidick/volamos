@@ -9,8 +9,9 @@
 //!
 //! Real `GetDeviceProc` returns a `struct DevProc` whose `dvp_Port` is
 //! the real `MsgPort` of the handler/file-system process responsible
-//! for the path, and callers go on to send `DosPacket`s to it. This
-//! runtime has no handler processes, but it has one filesystem packet
+//! for the path, and callers go on to send `DosPacket`s to it. For a device
+//! that has such a handler that is what it is ([`crate::doshandler`]). The
+//! runtime's own volumes have no handler processes, but one filesystem packet
 //! port ([`crate::dosfile::DosState::fs_port_addr`]) whose `PutMsg` is
 //! answered host-side by [`crate::dospkt::handle_fs_packet`] (issue
 //! #186); every lock's `fl_Task` and every open file's `fh_Type` already
@@ -40,8 +41,8 @@
 //! multi-assign) isn't supported -- this runtime's assigns are always
 //! single-directory (see `crate::vfs`'s module docs) -- so a non-`NULL`
 //! `prevDevProc` always ends the iteration (`NULL`, after releasing
-//! `prevDevProc`'s resources), matching real `GetDeviceProc`'s own
-//! "no more matches" contract.
+//! `prevDevProc`'s resources), as a real one does where there is one
+//! directory.
 
 use crate::cpu::{Cpu, DataRegister};
 use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTable};
@@ -79,25 +80,44 @@ fn free_device_proc(
 
 /// Core of `GetDeviceProc`: the lock `name` is relative to (see the
 /// comment in the body), locked ([`SHARED_LOCK`]) and wrapped in a
-/// heap-allocated `DevProc`. Returns
-/// `Err(ERROR_NO_MORE_ENTRIES)` for the "no more matches" `prev != 0`
-/// case, per the module docs.
+/// heap-allocated `DevProc`.
 fn get_device_proc(
     heap: &mut GuestHeap,
     mem: &mut dyn AddressSpace,
     dos: &mut DosState,
     name: &str,
-    prev: u32,
 ) -> Result<u32, i32> {
-    if prev != 0 {
-        free_device_proc(heap, mem, dos, prev);
-        // The NDK autodoc: passing the previous DevProc back "will either
-        // return a modified devproc structure, or NULL (with
-        // ERROR_NO_MORE_ENTRIES in IoErr())". Multi-assign iteration isn't
-        // supported, so it is always the latter.
-        return Err(crate::doslock::ERROR_NO_MORE_ENTRIES);
-    }
+    let (port, lock) = port_and_lock(heap, mem, dos, name)?;
+    new_devproc(heap, mem, port, lock, 0).ok_or_else(|| {
+        dos.unlock(heap, addr_from_bptr(lock));
+        crate::dosfile::ERROR_NO_FREE_STORE
+    })
+}
 
+/// A `DevProc` with these fields; `None` if the guest heap is full.
+fn new_devproc(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    port: u32,
+    lock: u32,
+    entry: u32,
+) -> Option<u32> {
+    let addr = heap.alloc(&mut *mem, DEVPROC_SIZE).ok()?;
+    mem.write_u32(addr + DVP_PORT_OFFSET, port);
+    mem.write_u32(addr + DVP_LOCK_OFFSET, lock);
+    mem.write_u32(addr + DVP_FLAGS_OFFSET, 0);
+    mem.write_u32(addr + DVP_DEVNODE_OFFSET, entry);
+    Some(addr)
+}
+
+/// The packet port and a new lock for a name on one of the runtime's own
+/// volumes.
+pub(crate) fn port_and_lock(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    dos: &mut DosState,
+    name: &str,
+) -> Result<(u32, u32), i32> {
     // `dvp_Lock` is what the caller's packet names are relative to (RKRM:
     // the part of `name` after the colon, or the whole name if there is
     // none, is "a path relative to dvp_Lock"). So:
@@ -125,7 +145,16 @@ fn get_device_proc(
             .unwrap_or_default(),
     };
 
-    let lock_bptr = dos.lock(heap, mem, &lock_path, SHARED_LOCK)?;
+    let lock_bptr = dos
+        .lock(heap, mem, &lock_path, SHARED_LOCK)
+        .map_err(|code| {
+            if code == crate::dosfile::ERROR_OBJECT_NOT_FOUND && name.contains(':') {
+                // No such device: what Kickstart 3.1 and 3.2 say.
+                crate::doshandler::ERROR_DEVICE_NOT_MOUNTED
+            } else {
+                code
+            }
+        })?;
     // The packet port every lock's fl_Task and file's fh_Type name:
     // see the module docs.
     let port = match dos.fs_port_addr(heap, mem) {
@@ -135,31 +164,39 @@ fn get_device_proc(
             return Err(code);
         }
     };
-    match heap.alloc(&mut *mem, DEVPROC_SIZE) {
-        Ok(addr) => {
-            mem.write_u32(addr + DVP_PORT_OFFSET, port);
-            mem.write_u32(addr + DVP_LOCK_OFFSET, lock_bptr);
-            mem.write_u32(addr + DVP_FLAGS_OFFSET, 0);
-            mem.write_u32(addr + DVP_DEVNODE_OFFSET, 0);
-            Ok(addr)
-        }
-        Err(_) => {
-            dos.unlock(heap, addr_from_bptr(lock_bptr));
-            Err(crate::dosfile::ERROR_NO_FREE_STORE)
-        }
-    }
+    Ok((port, lock_bptr))
 }
 
 /// `GetDeviceProc` (`D1` = name `CString*`, `D2` = previous
 /// `DevProc*`). `D0` = a new `DevProc*`, or `0` if `name` doesn't
 /// resolve (or a previous `DevProc` was passed in -- see the module
-/// docs' "no multi-assign iteration" note).
+/// docs' "no multi-assign iteration" note). A name on a device or volume
+/// that a handler serves is [`crate::doshandler`]'s.
 fn get_device_proc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let name_ptr = ctx.cpu.data_register(DataRegister(1));
     let prev = ctx.cpu.data_register(DataRegister(2));
-    let name = crate::guestmem::guest_name(&read_c_string(ctx.mem, name_ptr));
+    if prev != 0 {
+        // The end of the iteration. `IoErr()` is left alone, as on Kickstart
+        // 3.1 and 3.2 (for a volume, a device, an assign to one directory and
+        // a relative name), where the autodoc has ERROR_NO_MORE_ENTRIES.
+        free_device_proc(ctx.heap, ctx.mem, ctx.dos, prev);
+        ctx.cpu.set_data_register(DataRegister(0), 0);
+        return Ok(());
+    }
+    let name = read_c_string(ctx.mem, name_ptr);
+    let found = match crate::doshandler::device_proc(ctx, &name, "GetDeviceProc")? {
+        Some(crate::dospipe::Outcome::Switched) => return Ok(()),
+        Some(crate::dospipe::Outcome::Done(found)) => found.and_then(|found| {
+            new_devproc(ctx.heap, ctx.mem, found.port, 0, found.entry)
+                .ok_or(crate::dosfile::ERROR_NO_FREE_STORE)
+        }),
+        None => {
+            let name = crate::guestmem::guest_name(&name);
+            get_device_proc(ctx.heap, ctx.mem, ctx.dos, &name)
+        }
+    };
 
-    match get_device_proc(ctx.heap, ctx.mem, ctx.dos, &name, prev) {
+    match found {
         Ok(addr) => ctx.cpu.set_data_register(DataRegister(0), addr),
         Err(code) => {
             ctx.dos.set_io_err(code);
@@ -200,6 +237,7 @@ pub fn register_dosdevproc_handlers<C: Cpu + 'static>(
     }
     reg!("GetDeviceProc", get_device_proc_handler::<C>);
     reg!("FreeDeviceProc", free_device_proc_handler::<C>);
+    reg!("DeviceProc", crate::doshandler::device_proc_handler::<C>);
 }
 
 #[cfg(test)]
@@ -267,7 +305,7 @@ mod tests {
         let (mut heap, mut mem, mut dos) = setup(tmp.path());
 
         // A qualified name: the volume root (the caller sends `work/f.txt`).
-        let addr = get_device_proc(&mut heap, &mut mem, &mut dos, "SYS:work/f.txt", 0).unwrap();
+        let addr = get_device_proc(&mut heap, &mut mem, &mut dos, "SYS:work/f.txt").unwrap();
         assert_ne!(addr, 0);
         let port = mem.read_u32(addr + DVP_PORT_OFFSET);
         assert_eq!(
@@ -284,7 +322,7 @@ mod tests {
 
         // A bare name at the volume root used to try to lock `SYS:/` (the
         // parent of the root) and fail.
-        let addr = get_device_proc(&mut heap, &mut mem, &mut dos, "f.txt", 0).unwrap();
+        let addr = get_device_proc(&mut heap, &mut mem, &mut dos, "f.txt").unwrap();
         let lock_addr = addr_from_bptr(mem.read_u32(addr + DVP_LOCK_OFFSET));
         assert_eq!(dos.locks.get(&lock_addr).unwrap().host_path, tmp.path());
 
@@ -292,7 +330,7 @@ mod tests {
         // 3.1 returns the cwd lock for `sub/f.txt` and for a bare name).
         dos.vfs.as_mut().unwrap().set_cwd("SYS:work").unwrap();
         for name in ["f.txt", "sub/f.txt"] {
-            let addr = get_device_proc(&mut heap, &mut mem, &mut dos, name, 0).unwrap();
+            let addr = get_device_proc(&mut heap, &mut mem, &mut dos, name).unwrap();
             let lock_addr = addr_from_bptr(mem.read_u32(addr + DVP_LOCK_OFFSET));
             assert_eq!(
                 dos.locks.get(&lock_addr).unwrap().host_path,
@@ -307,31 +345,8 @@ mod tests {
         let tmp = TempDir::new("unit-missing");
         let (mut heap, mut mem, mut dos) = setup(tmp.path());
         // The path under the volume need not exist; the volume must.
-        assert!(get_device_proc(&mut heap, &mut mem, &mut dos, "SYS:nope/f.txt", 0).is_ok());
-        assert!(get_device_proc(&mut heap, &mut mem, &mut dos, "NOPE:f.txt", 0).is_err());
-    }
-
-    #[test]
-    fn get_device_proc_with_a_previous_devproc_ends_iteration_and_frees_it() {
-        let tmp = TempDir::new("unit-iterate");
-        fs::write(tmp.path().join("f.txt"), b"hi").unwrap();
-        let (mut heap, mut mem, mut dos) = setup(tmp.path());
-
-        let first = get_device_proc(&mut heap, &mut mem, &mut dos, "SYS:f.txt", 0).unwrap();
-        let lock_bptr = mem.read_u32(first + DVP_LOCK_OFFSET);
-        let lock_addr = addr_from_bptr(lock_bptr);
-        assert!(dos.locks.contains_key(&lock_addr));
-
-        let second = get_device_proc(&mut heap, &mut mem, &mut dos, "SYS:f.txt", first);
-        assert_eq!(
-            second,
-            Err(crate::doslock::ERROR_NO_MORE_ENTRIES),
-            "no multi-assign iteration -> end of matches, with IoErr set"
-        );
-        assert!(
-            !dos.locks.contains_key(&lock_addr),
-            "the previous DevProc's lock should have been released"
-        );
+        assert!(get_device_proc(&mut heap, &mut mem, &mut dos, "SYS:nope/f.txt").is_ok());
+        assert!(get_device_proc(&mut heap, &mut mem, &mut dos, "NOPE:f.txt").is_err());
     }
 
     #[test]
@@ -350,7 +365,7 @@ mod tests {
             .expect("fs port should be allocatable");
         let free_before = heap.free_bytes();
 
-        let addr = get_device_proc(&mut heap, &mut mem, &mut dos, "SYS:f.txt", 0).unwrap();
+        let addr = get_device_proc(&mut heap, &mut mem, &mut dos, "SYS:f.txt").unwrap();
         assert!(heap.free_bytes() < free_before);
         let lock_bptr = mem.read_u32(addr + DVP_LOCK_OFFSET);
         let lock_addr = addr_from_bptr(lock_bptr);

@@ -1,0 +1,650 @@
+//! Handler processes: starting the one behind a `DLT_DEVICE` entry of the
+//! device list, and ending those still there when the program does (issue
+//! #115).
+//!
+//! # Starting
+//!
+//! `GetDeviceProc()` of a path on a device ([`device_proc`]) gives the port in
+//! `dol_Task`, or starts a handler if that is NULL: `dol_Handler` is loaded
+//! into `dol_SegList` if there is none, a process with the entry's name, stack
+//! and priority runs it from its first byte, and the startup packet
+//! (`dp_Type` 0, `dp_Arg1` the whole path as a BSTR, `dp_Arg2` `dol_Startup`,
+//! `dp_Arg3` the entry) goes to its `pr_MsgPort`. The caller waits for the
+//! answer. `dp_Res1` 0 is a failure with `dp_Res2` as `IoErr()`; else the
+//! handler's port is the one it put in `dp_Arg4`, or else in `dol_Task`, or
+//! else its `pr_MsgPort`. Setting
+//! `dol_Task`, so that the next caller gets the same process, is the handler's
+//! own doing.
+//!
+//! All of it as `fixtures/handlerstart` measured on real Kickstart 3.1 (A1200)
+//! and 3.2 in Copperline, which includes what the process starts with: no CLI,
+//! no current or home directory, and no standard handles.
+//!
+//! # Two at once
+//!
+//! With `dol_GlobVec` -1, a second process that wants the device while its
+//! handler starts waits, and gets the same port; with -2 it starts one of its
+//! own. (Measured too. The AmigaDOS Manual says the device list is locked
+//! exclusively or shared meanwhile. It is not: the handler can add its volume
+//! to it. What is held is the lock `LDF_ENTRY` or `LDF_DELETE` stands for, and
+//! `RemDosEntry()` waits for it.) Here both are per entry, where a real system
+//! has one such lock for all.
+//!
+//! Any other `dol_GlobVec` is a BCPL handler, which wants a Global Vector this
+//! runtime has not got: an error that ends the run.
+//!
+//! # Ending
+//!
+//! A real system goes on after a program ends, and a filesystem writes what it
+//! has cached a moment later. Here the run ends with the program, so each
+//! handler this module started that is still in its entry's `dol_Task` is sent
+//! `ACTION_FLUSH` and `ACTION_DIE` first ([`end_handlers`]), with
+//! [`END_LIMIT`] for all of them. What they answer does not matter; one that
+//! does not answer is reported. A run that ends in an error, or by Ctrl-C or a
+//! limit, does not do this, as a machine that crashes doesn't.
+
+use crate::cpu::{Cpu, DataRegister};
+use crate::dispatch::{DispatchError, HandlerContext};
+use crate::dosdevlist::{
+    DLT_DEVICE, DOL_GLOBVEC_OFFSET, DOL_HANDLER_OFFSET, DOL_PRIORITY_OFFSET, DOL_SEGLIST_OFFSET,
+    DOL_STACKSIZE_OFFSET, DOL_STARTUP_OFFSET, DOL_TASK_OFFSET, DOL_TYPE_OFFSET, entry_name,
+};
+use crate::dosfile::{DosState, ERROR_NO_FREE_STORE};
+use crate::dosguest::{Transfer, exchange};
+use crate::dospipe::{Outcome, Parked, dos_lvo, park_on};
+use crate::guestmem::{GuestHeap, addr_from_bptr, bptr_from_addr, read_bstr, write_bstr};
+use crate::memory::AddressSpace;
+use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
+
+/// `ERROR_DEVICE_NOT_MOUNTED` (`<dos/dos.h>`).
+pub(crate) const ERROR_DEVICE_NOT_MOUNTED: i32 = 218;
+
+const ACTION_STARTUP: u32 = 0;
+const ACTION_DIE: u32 = 5;
+const ACTION_FLUSH: u32 = 27;
+
+/// How long the handlers have, all together, to answer as the run ends.
+const END_LIMIT: Duration = Duration::from_secs(10);
+
+/// A handler being started, by the task that wants it.
+#[derive(Debug, Clone, Copy)]
+struct Start {
+    entry: u32,
+    /// The new process.
+    process: u32,
+    /// The heap block of the path in `dp_Arg1`.
+    path: u32,
+    /// What a task that waits for this start is parked on.
+    wait_id: u32,
+}
+
+/// The handler processes of a run.
+#[derive(Debug, Default)]
+pub(crate) struct Handlers {
+    starts: BTreeMap<u32, Start>,
+    /// The entries whose handler was started here.
+    started: Vec<u32>,
+    /// The devices of `-D ...,handler=`.
+    mounted: Vec<String>,
+    /// What is still to be sent as the run ends: (entry, action).
+    ending: Option<VecDeque<(u32, u32)>>,
+    /// When the handlers have to be done with that.
+    end_by: Option<std::time::Instant>,
+    /// The locks `DeviceProc()` gave out, by the name before the colon.
+    device_proc_locks: BTreeMap<String, u32>,
+    /// What went wrong while ending.
+    pub(crate) problems: Vec<String>,
+}
+
+impl Handlers {
+    /// Whether `-D ...,handler=` made a device `name`.
+    pub(crate) fn has_mounted(&self, name: &str) -> bool {
+        self.mounted.iter().any(|m| m.eq_ignore_ascii_case(name))
+    }
+
+    /// Forgets the start `task` was in, which has ended.
+    pub(crate) fn abandon(&mut self, tasks: &mut crate::taskswitch::TaskScheduler, task: u32) {
+        if let Some(start) = self.starts.remove(&task) {
+            tasks.wake_pipe(start.wait_id);
+        }
+    }
+
+    /// What to wait on for the start of `entry`'s handler by a task other than
+    /// `task`, if one is going on.
+    fn starting(&self, entry: u32, task: u32) -> Option<u32> {
+        self.starts
+            .iter()
+            .find(|&(&other, start)| other != task && start.entry == entry)
+            .map(|(_, start)| start.wait_id)
+    }
+}
+
+/// A handler for a path: `GetDeviceProc()`'s `dvp_Port` and `dvp_DevNode`.
+pub(crate) struct Found {
+    pub port: u32,
+    pub entry: u32,
+}
+
+/// Waits while another task is starting the handler of `entry`; `false` if the
+/// caller has to return and is entered again.
+pub(crate) fn wait_for_start<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    entry: u32,
+    what: &str,
+) -> Result<bool, DispatchError> {
+    while let Some(wait_id) = ctx.dos.handlers.starting(entry, ctx.current_task) {
+        let reason = "on a device whose handler is being started would deadlock: the handler \
+                      has not answered its startup packet, and no other task is runnable";
+        if let Parked::Switched = park_on(ctx, wait_id, dos_lvo(what), what, reason)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The handler for `path`, if the part before its colon is the name of a
+/// device or volume a program or `-D ...,handler=` put on the list; `None` if
+/// it is not, and the path is for the runtime's own volumes.
+///
+/// Its handler is started if need be, for the call `what`, which is parked
+/// and entered again ([`Outcome::Switched`]) until it has answered.
+pub(crate) fn device_proc<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    path: &[u8],
+    what: &str,
+) -> Result<Option<Outcome<Found>>, DispatchError> {
+    let task = ctx.current_task;
+    if let Some(start) = ctx.dos.handlers.starts.get(&task).copied() {
+        return finish_start(ctx, start, what).map(Some);
+    }
+    let Some(colon) = path.iter().position(|&c| c == b':') else {
+        return Ok(None);
+    };
+    let name = crate::guestmem::guest_name(&path[..colon]);
+    let Some(entry) = crate::dosdevlist::entry_for_path(ctx.mem, ctx.dos, &name) else {
+        return Ok(None);
+    };
+    let global_vector = ctx.mem.read_u32(entry + DOL_GLOBVEC_OFFSET) as i32;
+    let is_device = ctx.mem.read_u32(entry + DOL_TYPE_OFFSET) as i32 == DLT_DEVICE;
+    if is_device && global_vector == -1 && !wait_for_start(ctx, entry, what)? {
+        return Ok(Some(Outcome::Switched));
+    }
+    let port = ctx.mem.read_u32(entry + DOL_TASK_OFFSET);
+    if port != 0 {
+        return Ok(Some(Outcome::Done(Ok(Found { port, entry }))));
+    }
+    if !is_device {
+        // A volume that is not in a drive. A real system asks for it with a
+        // requester, and this is what is left when that is cancelled.
+        return Ok(Some(Outcome::Done(Err(ERROR_DEVICE_NOT_MOUNTED))));
+    }
+    if global_vector != -1 && global_vector != -2 {
+        return Err(DispatchError::HandlerFailed {
+            library: "dos.library".to_string(),
+            lvo: dos_lvo(what),
+            handler_name: what.to_string(),
+            message: format!(
+                "{what}: the handler of {name}: is a BCPL one (dol_GlobVec is {global_vector}), \
+                 which can't be run: only C and assembler handlers can (GlobVec = -1 or -2)"
+            ),
+        });
+    }
+    match begin_start(ctx, entry, &name, path) {
+        Ok(start) => finish_start(ctx, start, what).map(Some),
+        Err(code) => Ok(Some(Outcome::Done(Err(code)))),
+    }
+}
+
+/// Loads the handler of `entry` if it is not yet, and creates its process.
+fn begin_start<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    entry: u32,
+    name: &str,
+    path: &[u8],
+) -> Result<Start, i32> {
+    let mut seglist = ctx.mem.read_u32(entry + DOL_SEGLIST_OFFSET);
+    if seglist == 0 {
+        let file = addr_from_bptr(ctx.mem.read_u32(entry + DOL_HANDLER_OFFSET));
+        if file == 0 {
+            return Err(ERROR_DEVICE_NOT_MOUNTED);
+        }
+        let file = crate::guestmem::guest_name(&read_bstr(ctx.mem, file));
+        seglist = ctx.dos.load_seg(ctx.heap, ctx.mem, &file)?;
+        ctx.mem.write_u32(entry + DOL_SEGLIST_OFFSET, seglist);
+    }
+    let path = &path[..path.len().min(255)];
+    let path_block = ctx
+        .heap
+        .alloc(&mut *ctx.mem, path.len() as u32 + 2)
+        .map_err(|_| ERROR_NO_FREE_STORE)?;
+    write_bstr(ctx.mem, path_block, path);
+    let list_name = entry_name(ctx.mem, entry);
+    let spec = crate::exectask::SpawnSpec {
+        entry: addr_from_bptr(seglist) + 4,
+        name: if list_name.is_empty() {
+            name.to_string()
+        } else {
+            list_name
+        },
+        priority: ctx.mem.read_u32(entry + DOL_PRIORITY_OFFSET) as i8,
+        stack_size: ctx.mem.read_u32(entry + DOL_STACKSIZE_OFFSET),
+        args: None,
+        input: Some(0),
+        output: Some(0),
+        error: 0,
+        flags: 0,
+        console: None,
+        window: None,
+        exit_code: 0,
+        exit_data: 0,
+        current_dir: Some(0),
+        home_dir: Some(0),
+        copy_vars: false,
+        cli_command_name: None,
+        // The entry's, for the next start: not unloaded with the process.
+        seglist: 0,
+    };
+    let Some(process) = crate::exectask::spawn_process(ctx, spec) else {
+        let _ = ctx.heap.free(path_block);
+        return Err(ERROR_NO_FREE_STORE);
+    };
+    let wait_id = ctx.dos.next_pipe_id;
+    ctx.dos.next_pipe_id += 1;
+    let start = Start {
+        entry,
+        process,
+        path: path_block,
+        wait_id,
+    };
+    ctx.dos.handlers.starts.insert(ctx.current_task, start);
+    // Already here: the handler runs on if the task that wanted it is removed
+    // before it answers, and has to be ended all the same.
+    if !ctx.dos.handlers.started.contains(&entry) {
+        ctx.dos.handlers.started.push(entry);
+    }
+    Ok(start)
+}
+
+/// Sends the startup packet, or takes the answer to it.
+fn finish_start<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    start: Start,
+    what: &str,
+) -> Result<Outcome<Found>, DispatchError> {
+    let own_port = start.process + crate::exectask::PR_MSGPORT_OFFSET;
+    let startup = ctx.mem.read_u32(start.entry + DOL_STARTUP_OFFSET);
+    let args = [
+        bptr_from_addr(start.path),
+        startup,
+        bptr_from_addr(start.entry),
+        0,
+        0,
+        0,
+        0,
+    ];
+    let reason = "would deadlock: the handler it started has not answered its startup packet, \
+                  and no other task is runnable";
+    let reply = match exchange(
+        ctx,
+        own_port,
+        ACTION_STARTUP,
+        args,
+        Transfer::None,
+        dos_lvo(what),
+        what,
+        reason,
+    )? {
+        Outcome::Switched => return Ok(Outcome::Switched),
+        Outcome::Done(reply) => reply,
+    };
+    ctx.dos.handlers.abandon(ctx.tasks, ctx.current_task);
+    let _ = ctx.heap.free(start.path);
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(code) => return Ok(Outcome::Done(Err(code))),
+    };
+    if reply.res1 == 0 {
+        if ctx.mem.read_u32(start.entry + DOL_TASK_OFFSET) == own_port {
+            // It set `dol_Task` and gave up: there is nobody to end.
+            ctx.dos.handlers.started.retain(|&e| e != start.entry);
+        }
+        return Ok(Outcome::Done(Err(reply.res2 as i32)));
+    }
+    ctx.dos.set_io_err(reply.res2 as i32);
+    let listed_port = ctx.mem.read_u32(start.entry + DOL_TASK_OFFSET);
+    Ok(Outcome::Done(Ok(Found {
+        port: [reply.arg4, listed_port, own_port]
+            .into_iter()
+            .find(|&port| port != 0)
+            .expect("the last is never 0"),
+        entry: start.entry,
+    })))
+}
+
+/// Ends the handlers that are still running, as the program has: see the
+/// module docs. For the task whose program ended, from the exit stub, which is
+/// entered again while there is something to wait for; `true` when done.
+pub(crate) fn end_handlers<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<bool, DispatchError> {
+    let task = ctx.current_task;
+    if ctx.dos.handlers.ending.is_none() {
+        let queue: VecDeque<_> = ctx
+            .dos
+            .handlers
+            .started
+            .iter()
+            .flat_map(|&entry| [(entry, ACTION_FLUSH), (entry, ACTION_DIE)])
+            .collect();
+        if queue.is_empty() {
+            return Ok(true);
+        }
+        ctx.dos.handlers.ending = Some(queue);
+        ctx.dos.handlers.end_by = Some(ctx.timers.now() + END_LIMIT);
+        ctx.timers.remove_delay(task);
+        ctx.timers.limit = Some(task);
+        // Above any handler, so that one that never waits doesn't keep the
+        // run from ending when the time is up.
+        ctx.mem.write_u8(task + crate::execlist::LN_PRI, 127);
+    }
+    let deadline = ctx.dos.handlers.end_by.expect("set with the queue");
+    while let Some((entry, action)) = ctx
+        .dos
+        .handlers
+        .ending
+        .as_ref()
+        .and_then(|queue| queue.front().copied())
+    {
+        let in_flight = ctx.dos.guest_io.waiting(task);
+        if !in_flight {
+            // A timer entry of this task's, so that waiting ends with the time.
+            // A new one for each packet: the last may have been spent early,
+            // on a handler that could not answer any more.
+            ctx.timers.remove_delay(task);
+            let left = deadline.saturating_duration_since(ctx.timers.now());
+            ctx.timers.delay_deadline(task, left);
+        }
+        // One the program took off the list may be freed, and one with no
+        // `dol_Task` has ended.
+        let port = if crate::dosdevlist::is_listed(ctx.mem, ctx.dos, entry) {
+            ctx.mem.read_u32(entry + DOL_TASK_OFFSET)
+        } else {
+            0
+        };
+        let mut answered = true;
+        if in_flight || port != 0 {
+            let out_of_time = ctx.timers.now() >= deadline;
+            answered = !out_of_time
+                && match exchange(
+                    ctx,
+                    port,
+                    action,
+                    [0; 7],
+                    Transfer::None,
+                    0,
+                    "exit",
+                    "would deadlock",
+                ) {
+                    Ok(Outcome::Switched) => return Ok(false),
+                    Ok(Outcome::Done(_)) => true,
+                    // Nothing can run any more: it will not answer.
+                    Err(_) => false,
+                };
+        }
+        let queue = ctx.dos.handlers.ending.as_mut().expect("set above");
+        queue.pop_front();
+        if !answered {
+            queue.retain(|&(other, _)| other != entry);
+            ctx.dos.guest_io.abandon(ctx.tasks, task);
+            let name = entry_name(ctx.mem, entry);
+            ctx.dos.handlers.problems.push(format!(
+                "the handler of {name}: did not answer {} as the program ended; what it had not \
+                 written yet is lost",
+                if action == ACTION_FLUSH {
+                    "ACTION_FLUSH"
+                } else {
+                    "ACTION_DIE"
+                }
+            ));
+        }
+    }
+    ctx.timers.remove_delay(task);
+    ctx.timers.limit = None;
+    Ok(true)
+}
+
+/// `DeviceProc` (`D1` = name `CString*`), the one from before
+/// `GetDeviceProc()`: `D0` = the port, `IoErr()` = the lock the name is
+/// relative to, 0 for a device. NULL with an error code if there is none.
+///
+/// Nothing gives that lock back, so it is not the caller's: a name without a
+/// colon gets the current directory's own, and the runtime keeps one for each
+/// volume or assign ([`shared_lock`]).
+pub(crate) fn device_proc_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    let name = crate::guestmem::read_c_string(ctx.mem, ctx.cpu.data_register(DataRegister(1)));
+    let found = match device_proc(ctx, &name, "DeviceProc")? {
+        Some(Outcome::Switched) => return Ok(()),
+        Some(Outcome::Done(found)) => found.map(|found| (found.port, 0)),
+        None => {
+            let name = crate::guestmem::guest_name(&name);
+            match name.find(':') {
+                Some(colon) => shared_lock(ctx.heap, ctx.mem, ctx.dos, &name[..=colon]),
+                None => {
+                    let current_dir = ctx
+                        .mem
+                        .read_u32(ctx.current_task + crate::exectask::PR_CURRENT_DIR_OFFSET);
+                    ctx.dos
+                        .fs_port_addr(ctx.heap, ctx.mem)
+                        .map(|port| (port, current_dir))
+                }
+            }
+        }
+    };
+    let (port, err) = match found {
+        Ok((port, lock)) => (port, lock as i32),
+        Err(code) => (0, code),
+    };
+    ctx.dos.set_io_err(err);
+    ctx.cpu.set_data_register(DataRegister(0), port);
+    Ok(())
+}
+
+/// The packet port and the one lock `DeviceProc()` gives for `prefix`, a volume
+/// or assign with its colon. An assign that has been changed since gets a new
+/// one, and the old goes, as an assign's own lock does.
+fn shared_lock(
+    heap: &mut GuestHeap,
+    mem: &mut dyn AddressSpace,
+    dos: &mut DosState,
+    prefix: &str,
+) -> Result<(u32, u32), i32> {
+    let (port, lock) = crate::dosdevproc::port_and_lock(heap, mem, dos, prefix)?;
+    let key = prefix.to_ascii_uppercase();
+    if let Some(&kept) = dos.handlers.device_proc_locks.get(&key) {
+        let (kept_addr, lock_addr) = (addr_from_bptr(kept), addr_from_bptr(lock));
+        if dos.same_lock(kept_addr, lock_addr) == crate::doslock::LOCK_SAME {
+            dos.unlock(heap, lock_addr);
+            return Ok((port, kept));
+        }
+        dos.unlock(heap, kept_addr);
+    }
+    dos.handlers.device_proc_locks.insert(key, lock);
+    Ok((port, lock))
+}
+
+/// Where a handler's partition is, as a `DosEnvec`.
+pub(crate) struct Mount<'a> {
+    pub unit: u32,
+    /// The `DosEnvec`'s longwords, `de_TableSize` first.
+    pub environment: &'a [u32],
+    pub handler: &'a std::path::Path,
+}
+
+/// The stack and priority a handler named with `-D ...,handler=` gets: a
+/// mountlist's are not to be had, and these are what hard disk partitions
+/// commonly have or more.
+const MOUNT_STACK: u32 = 16 * 1024;
+const MOUNT_PRIORITY: u32 = 10;
+
+impl DosState {
+    /// Puts the device `name` on the list, to be served by the handler in a
+    /// host file (`-D ...,mount=NAME,handler=FILE`): what the `Mount` command
+    /// makes of a mountlist entry with a `Device`. The file is loaded here, so
+    /// that a bad one is an error before the program starts.
+    pub(crate) fn mount_handler(
+        &mut self,
+        heap: &mut GuestHeap,
+        mem: &mut dyn AddressSpace,
+        name: &str,
+        mount: &Mount<'_>,
+    ) -> Result<(), String> {
+        let full = || "the guest heap is full".to_string();
+        self.check_mount_name(name)?;
+        if crate::dosdevlist::has_entry_named(mem, self, name) {
+            return Err(format!("{name}: is already mounted"));
+        }
+        let seglist = self
+            .load_seg_from_host_path(heap, mem, mount.handler)
+            .map_err(|code| {
+                let why = match code {
+                    crate::dosfile::ERROR_FILE_NOT_OBJECT => "not an Amiga executable".to_string(),
+                    crate::dosfile::ERROR_OBJECT_NOT_FOUND => "no such file".to_string(),
+                    code => format!("DOS error {code}"),
+                };
+                format!("can't load the handler {}: {why}", mount.handler.display())
+            })?;
+        let mut block = |size: u32| {
+            let addr = heap.alloc(&mut *mem, size).map_err(|_| full())?;
+            for i in 0..size {
+                mem.write_u8(addr + i, 0);
+            }
+            Ok::<u32, String>(addr)
+        };
+        let device_name = b"scsi.device";
+        let file = mount
+            .handler
+            .file_name()
+            .map(|f| crate::dosdev::latin1_bytes(&f.to_string_lossy()))
+            .unwrap_or_default();
+        let file = &file[..file.len().min(255)];
+        // `struct FileSysStartupMsg`: fssm_Unit, fssm_Device, fssm_Environ,
+        // fssm_Flags. The names have a NUL behind them, as `Mount` gives them:
+        // handlers pass the text to OpenDevice() as it is.
+        let fssm = block(16)?;
+        let environment = block(mount.environment.len() as u32 * 4)?;
+        let device = block(device_name.len() as u32 + 2)?;
+        let handler = block(file.len() as u32 + 2)?;
+        write_bstr(mem, device, device_name);
+        write_bstr(mem, handler, file);
+        for (i, &value) in mount.environment.iter().enumerate() {
+            mem.write_u32(environment + i as u32 * 4, value);
+        }
+        mem.write_u32(fssm, mount.unit);
+        mem.write_u32(fssm + 4, bptr_from_addr(device));
+        mem.write_u32(fssm + 8, bptr_from_addr(environment));
+        let entry = crate::dosdevlist::add_device(heap, mem, self, name).ok_or_else(full)?;
+        for (offset, value) in [
+            (DOL_HANDLER_OFFSET, bptr_from_addr(handler)),
+            (DOL_STACKSIZE_OFFSET, MOUNT_STACK),
+            (DOL_PRIORITY_OFFSET, MOUNT_PRIORITY),
+            (DOL_STARTUP_OFFSET, bptr_from_addr(fssm)),
+            (DOL_SEGLIST_OFFSET, seglist),
+            (DOL_GLOBVEC_OFFSET, -1i32 as u32),
+        ] {
+            mem.write_u32(entry + offset, value);
+        }
+        self.handlers.mounted.push(name.to_string());
+        Ok(())
+    }
+}
+
+/// The `DosEnvec` for a disk of `sectors` blocks with no partition table: one
+/// partition from its first block to its last, in cylinders that come out
+/// even. `dos_type` is the first longword of the disk.
+pub(crate) fn whole_disk_environment(sectors: u64, dos_type: u32) -> Vec<u32> {
+    let geometry = crate::diskimage::Geometry::for_sectors(sectors);
+    let (surfaces, track) = if geometry.heads == 2 {
+        (2, geometry.track_sectors)
+    } else if sectors.is_multiple_of(32) {
+        // What a hardfile in UAE has by default.
+        (1, 32)
+    } else {
+        (1, 1)
+    };
+    let cylinders = u32::try_from(sectors / u64::from(surfaces * track)).unwrap_or(u32::MAX);
+    // `DOS\0` for a disk that says nothing.
+    let dos_type = if dos_type >> 8 == 0 {
+        0x444F_5300
+    } else {
+        dos_type
+    };
+    vec![
+        16,  // de_TableSize: up to de_DosType
+        128, // de_SizeBlock
+        0,   // de_SecOrg
+        surfaces,
+        1, // de_SectorPerBlock
+        track,
+        2, // de_Reserved
+        0, // de_PreAlloc
+        0, // de_Interleave
+        0, // de_LowCyl
+        cylinders.saturating_sub(1),
+        30,          // de_NumBuffers
+        0,           // de_BufMemType: MEMF_ANY
+        0x7FFF_FFFF, // de_MaxTransfer
+        0xFFFF_FFFE, // de_Mask
+        0,           // de_BootPri
+        dos_type,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (surfaces, blocks per track, last cylinder, DOS type).
+    fn shape(sectors: u64, dos_type: u32) -> (u32, u32, u32, u32) {
+        let env = whole_disk_environment(sectors, dos_type);
+        assert_eq!(env.len() as u32, env[0] + 1, "de_TableSize");
+        assert_eq!(
+            u64::from(env[3]) * u64::from(env[5]) * u64::from(env[10] + 1),
+            sectors,
+            "every block is in the partition, and no other"
+        );
+        (env[3], env[5], env[10], env[16])
+    }
+
+    #[test]
+    fn device_proc_keeps_one_lock_for_a_volume() {
+        let dir = std::env::temp_dir().join(format!("volamos-deviceproc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut heap = GuestHeap::new(0x1000, 0x40000);
+        let mut mem = crate::memory::FlatMemory::new(0x40000);
+        let vfs = crate::vfs::Vfs::new(crate::vfs::VfsConfig {
+            volumes: vec![("SYS".to_string(), dir.clone())],
+            cwd: "SYS:".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut dos = DosState::new(Some(vfs));
+        let first = shared_lock(&mut heap, &mut mem, &mut dos, "SYS:").unwrap();
+        let locks = dos.locks.len();
+        for _ in 0..3 {
+            assert_eq!(
+                shared_lock(&mut heap, &mut mem, &mut dos, "sys:").unwrap(),
+                first
+            );
+        }
+        assert_eq!(dos.locks.len(), locks);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_disk_without_a_partition_table_is_one_partition_of_exactly_its_size() {
+        assert_eq!(shape(1760, 0x444F_5301), (2, 11, 79, 0x444F_5301));
+        assert_eq!(shape(2048, 0x5046_5303), (1, 32, 63, 0x5046_5303));
+        assert_eq!(shape(2049, 0), (1, 1, 2048, 0x444F_5300));
+    }
+}
