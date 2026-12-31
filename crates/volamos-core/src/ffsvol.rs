@@ -852,6 +852,27 @@ impl FfsVolume {
         }
     }
 
+    /// The header block of what `path`, from the root, names, through a hard
+    /// link. `None` if it is not there or is a soft link.
+    pub(crate) fn object_named(&mut self, path: &[u8]) -> Option<u64> {
+        if self.inhibited {
+            return None;
+        }
+        let root = self.volume().root_lba();
+        let (dir, leaf) = match path.iter().rposition(|&c| c == b'/') {
+            Some(at) => (self.walk(root, &path[..at]).ok()?, &path[at + 1..]),
+            None => (root, path),
+        };
+        let entry = self.volume().lookup(dir, leaf).ok()??;
+        match entry.kind {
+            EntryKind::SoftLink => None,
+            EntryKind::LinkFile | EntryKind::LinkDir => {
+                Some(self.volume().resolve_link(&entry).ok()?.lba)
+            }
+            _ => Some(entry.lba),
+        }
+    }
+
     /// Walks `path` from the directory `start` and returns the header block
     /// it names, which may be the root. AmigaDOS path syntax: a leading `:`
     /// is the volume root; an empty component other than a trailing one is

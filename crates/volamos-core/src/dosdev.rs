@@ -85,6 +85,7 @@ use std::rc::Rc;
 
 use crate::dosfile::{DosState, HostHandle, MODE_NEWFILE, MODE_OLDFILE, MODE_READWRITE};
 use crate::doslock::{ERROR_NO_MORE_ENTRIES, SHARED_LOCK};
+use crate::dosnotify::{Links, Place};
 use crate::dospattern::ERROR_LINE_TOO_LONG;
 use crate::ffsvol::{DOSFALSE, DOSTRUE, FfsVolume, GuestMemory, PacketBackend, action, err};
 use crate::guestmem::{GuestHeap, addr_from_bptr};
@@ -639,7 +640,7 @@ impl DosState {
     }
 
     /// Whether there is an object at `path`, which is on a device volume.
-    fn dev_has(&self, path: &str) -> bool {
+    pub(crate) fn dev_has(&self, path: &str) -> bool {
         let Some((vol, base, rest)) = self.dev_target(path) else {
             return false;
         };
@@ -1336,6 +1337,7 @@ impl DosState {
         name: &str,
     ) -> Option<Result<u32, i32>> {
         let (vol, base, rest) = self.dev_first_target(name)?;
+        let place = self.dev_place(name);
         let mut s = Scratch::new(0);
         let bptr = match s.put_name(&latin1_bytes(&rest)) {
             Ok(b) => b,
@@ -1346,21 +1348,27 @@ impl DosState {
         if res2 != 0 {
             return Some(Err(res2 as i32));
         }
+        self.changed(&place, Links::Ignored);
         Some(self.dev_new_lock(heap, mem, vol, res1, crate::doslock::EXCLUSIVE_LOCK))
     }
 
     /// `DeleteFile(name)`; `None` if `name` is not on a device volume.
     pub(crate) fn dev_delete(&self, name: &str) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
+        let place = self.dev_place(name);
         let mut s = Scratch::new(0);
-        Some(s.put_name(&latin1_bytes(&rest)).and_then(|bptr| {
-            done(self.dev_call(
-                vol,
-                action::DELETE_OBJECT,
-                [base, bptr, 0, 0, 0, 0, 0],
-                &mut s,
-            ))
-        }))
+        Some(
+            s.put_name(&latin1_bytes(&rest))
+                .and_then(|bptr| {
+                    done(self.dev_call(
+                        vol,
+                        action::DELETE_OBJECT,
+                        [base, bptr, 0, 0, 0, 0, 0],
+                        &mut s,
+                    ))
+                })
+                .inspect(|()| self.changed(&place, Links::Ignored)),
+        )
     }
 
     /// Whether `name` begins with one that no volume or assign has.
@@ -1391,6 +1399,7 @@ impl DosState {
                 // Two device volumes, or one end on one and the other not.
                 _ => return Some(Err(ERROR_RENAME_ACROSS_DEVICES)),
             };
+        let places = (self.dev_place(old), self.dev_place(new));
         let mut s = Scratch::new(0);
         let names = s
             .put_name(&latin1_bytes(&rest))
@@ -1405,6 +1414,8 @@ impl DosState {
         });
         if renamed.is_ok() {
             self.dev_refresh_names(vol);
+            self.changed(&places.0, Links::Ignored);
+            self.changed(&places.1, Links::Told);
         }
         Some(renamed)
     }
@@ -1426,32 +1437,42 @@ impl DosState {
             _ => return Some(Err(ERROR_OBJECT_WRONG_TYPE)),
         };
         let dest = dest.expect("matched above");
+        let place = self.dev_place(name);
         let mut s = Scratch::new(0);
-        Some(s.put_name(&latin1_bytes(&rest)).and_then(|bptr| {
-            done(self.dev_call(
-                vol,
-                action::MAKE_LINK,
-                [base, bptr, dest.handle, 0, 0, 0, 0],
-                &mut s,
-            ))
-        }))
+        Some(
+            s.put_name(&latin1_bytes(&rest))
+                .and_then(|bptr| {
+                    done(self.dev_call(
+                        vol,
+                        action::MAKE_LINK,
+                        [base, bptr, dest.handle, 0, 0, 0, 0],
+                        &mut s,
+                    ))
+                })
+                .inspect(|()| self.changed(&place, Links::Ignored)),
+        )
     }
 
     /// `MakeLink(name, path, TRUE)`: a soft link holding `target` as it is
     /// written; `None` if `name` is not on a device volume.
     pub(crate) fn dev_make_link_soft(&self, name: &str, target: &str) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_first_target(name)?;
+        let place = self.dev_place(name);
         let target = latin1_bytes(target);
         let mut s = Scratch::new(target.len() + 1);
         s.0[DATA_AT as usize..DATA_AT as usize + target.len()].copy_from_slice(&target);
-        Some(s.put_name(&latin1_bytes(&rest)).and_then(|bptr| {
-            done(self.dev_call(
-                vol,
-                action::MAKE_LINK,
-                [base, bptr, DATA_AT, 1, 0, 0, 0],
-                &mut s,
-            ))
-        }))
+        Some(
+            s.put_name(&latin1_bytes(&rest))
+                .and_then(|bptr| {
+                    done(self.dev_call(
+                        vol,
+                        action::MAKE_LINK,
+                        [base, bptr, DATA_AT, 1, 0, 0, 0],
+                        &mut s,
+                    ))
+                })
+                .inspect(|()| self.changed(&place, Links::Ignored)),
+        )
     }
 
     /// `ReadLink`: the path the soft link `path` (from the directory
@@ -1481,46 +1502,61 @@ impl DosState {
     /// `SetProtection(name, mask)`; `None` if `name` is not on a device volume.
     pub(crate) fn dev_set_protection(&self, name: &str, mask: u32) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
+        let place = self.dev_place(name);
         let mut s = Scratch::new(0);
-        Some(s.put_name(&latin1_bytes(&rest)).and_then(|bptr| {
-            done(self.dev_call(
-                vol,
-                action::SET_PROTECT,
-                [0, base, bptr, mask, 0, 0, 0],
-                &mut s,
-            ))
-        }))
+        Some(
+            s.put_name(&latin1_bytes(&rest))
+                .and_then(|bptr| {
+                    done(self.dev_call(
+                        vol,
+                        action::SET_PROTECT,
+                        [0, base, bptr, mask, 0, 0, 0],
+                        &mut s,
+                    ))
+                })
+                .inspect(|()| self.changed(&place, Links::Told)),
+        )
     }
 
     /// `SetOwner(name, owner)`; `None` if `name` is not on a device volume.
     pub(crate) fn dev_set_owner(&self, name: &str, owner: u32) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
+        let place = self.dev_place(name);
         let mut s = Scratch::new(0);
-        Some(s.put_name(&latin1_bytes(&rest)).and_then(|bptr| {
-            done(self.dev_call(
-                vol,
-                action::SET_OWNER,
-                [0, base, bptr, owner, 0, 0, 0],
-                &mut s,
-            ))
-        }))
+        Some(
+            s.put_name(&latin1_bytes(&rest))
+                .and_then(|bptr| {
+                    done(self.dev_call(
+                        vol,
+                        action::SET_OWNER,
+                        [0, base, bptr, owner, 0, 0, 0],
+                        &mut s,
+                    ))
+                })
+                .inspect(|()| self.changed(&place, Links::Told)),
+        )
     }
 
     /// `SetComment(name, comment)`; `None` if `name` is not on a device volume.
     pub(crate) fn dev_set_comment(&self, name: &str, comment: &[u8]) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
+        let place = self.dev_place(name);
         let mut s = Scratch::new(0);
         let names = s
             .put_name(&latin1_bytes(&rest))
             .and_then(|a| Ok((a, s.put_name2(comment)?)));
-        Some(names.and_then(|(name_bptr, comment_bptr)| {
-            done(self.dev_call(
-                vol,
-                action::SET_COMMENT,
-                [0, base, name_bptr, comment_bptr, 0, 0, 0],
-                &mut s,
-            ))
-        }))
+        Some(
+            names
+                .and_then(|(name_bptr, comment_bptr)| {
+                    done(self.dev_call(
+                        vol,
+                        action::SET_COMMENT,
+                        [0, base, name_bptr, comment_bptr, 0, 0, 0],
+                        &mut s,
+                    ))
+                })
+                .inspect(|()| self.changed(&place, Links::Told)),
+        )
     }
 
     /// `SetFileDate(name, date)`, with the `struct DateStamp` at `date_ptr`;
@@ -1532,6 +1568,7 @@ impl DosState {
         date_ptr: u32,
     ) -> Option<Result<(), i32>> {
         let (vol, base, rest) = self.dev_target(name)?;
+        let place = self.dev_place(name);
         let mut s = Scratch::new(0);
         let bptr = match s.put_name(&latin1_bytes(&rest)) {
             Ok(b) => b,
@@ -1540,12 +1577,33 @@ impl DosState {
         for i in 0..12 {
             s.0[DATE_AT as usize + i as usize] = mem.read_u8(date_ptr.wrapping_add(i));
         }
-        Some(done(self.dev_call(
-            vol,
-            action::SET_DATE,
-            [0, base, bptr, DATE_AT, 0, 0, 0],
-            &mut s,
-        )))
+        Some(
+            done(self.dev_call(
+                vol,
+                action::SET_DATE,
+                [0, base, bptr, DATE_AT, 0, 0, 0],
+                &mut s,
+            ))
+            .inspect(|()| self.changed(&place, Links::Told)),
+        )
+    }
+
+    /// The place of `name`, on a device volume, for [`Self::changed`].
+    fn dev_place(&self, name: &str) -> Option<Place> {
+        if !self.notify.any() {
+            return None;
+        }
+        Some(Place::on_image(&self.dev_canonical_name(name)?))
+    }
+
+    /// The header block of the object that `path` (`DH0:dir/file`) names, and
+    /// its volume, for telling hard links to one object. `None` for a soft link.
+    pub(crate) fn dev_object_at(&self, path: &str) -> Option<(usize, u64)> {
+        let (volume, rest) = path.split_once(':')?;
+        let vol = self.dev_volume_named(volume)?;
+        let volume = self.dev.volumes[vol].vol.clone();
+        let object = volume.borrow_mut().object_named(&latin1_bytes(rest))?;
+        Some((vol, object))
     }
 
     /// Whether `name` is on a volume held in a disk image: names one, or has

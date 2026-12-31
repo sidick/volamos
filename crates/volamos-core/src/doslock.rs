@@ -157,6 +157,7 @@ use crate::dosfile::{
     map_io_error, map_vfs_error,
 };
 use crate::dosmeta;
+use crate::dosnotify::Links;
 use crate::guestmem::{GuestHeap, addr_from_bptr, bptr_from_addr, read_c_string, write_c_string};
 use crate::lvos::dos::DOS_LVOS;
 use crate::memory::AddressSpace;
@@ -579,6 +580,7 @@ impl DosState {
         vfs.check_writable(&resolved.host_path)
             .map_err(|e| map_vfs_error(&e))?;
         std::fs::create_dir(&resolved.host_path).map_err(|e| map_io_error(&e))?;
+        self.changed_host(&resolved.host_path, Links::Ignored);
         self.new_lock(
             heap,
             mem,
@@ -647,6 +649,7 @@ impl DosState {
         if self.sidecars_on(&host_path) {
             let _ = std::fs::remove_file(dosmeta::sidecar_path(&host_path));
         }
+        self.changed_host(&host_path, Links::Ignored);
         Ok(())
     }
 
@@ -743,6 +746,8 @@ impl DosState {
         if let Some(name) = renamed {
             self.move_holders(&old_path, &new_path, &name, &names);
         }
+        self.changed_host(&old_path, Links::Ignored);
+        self.changed_host(&new_path, Links::Told);
         Ok(())
     }
 
@@ -1140,7 +1145,9 @@ impl DosState {
         // (issue #455): nothing on the host can tell the two apart later.
         vfs.check_movable(&dest_host_path)
             .map_err(|e| map_vfs_error(&e))?;
-        std::fs::hard_link(&dest_host_path, &resolved.host_path).map_err(|e| map_io_error(&e))
+        std::fs::hard_link(&dest_host_path, &resolved.host_path).map_err(|e| map_io_error(&e))?;
+        self.changed_host(&resolved.host_path, Links::Ignored);
+        Ok(())
     }
 
     /// `MakeLink(name, dest, soft != FALSE)`'s soft-link half: `dest` is
@@ -1196,7 +1203,9 @@ impl DosState {
         let target_host_path = vfs
             .resolve(dest_amiga_path, ResolveMode::ParentMustExist)
             .map_err(|e| map_vfs_error(&e))?;
-        make_symlink(&target_host_path, &resolved.host_path)
+        make_symlink(&target_host_path, &resolved.host_path)?;
+        self.changed_host(&resolved.host_path, Links::Ignored);
+        Ok(())
     }
 
     /// `ReadLink(port, lock, path, buffer, size)`'s underlying value:

@@ -3453,6 +3453,9 @@ pub struct SharedMounts {
     /// Where the child leaves its `IoErr()` for that program
     /// ([`crate::dosseg::SystemRequest::io_err`]).
     pub io_err: std::rc::Rc<std::cell::Cell<i32>>,
+    /// What the program that started the child has to be told of
+    /// ([`crate::dosnotify`]).
+    pub notify: crate::dosnotify::SharedWatches,
 }
 
 /// Ties a [`Cpu`] backend, its guest memory, and a [`LibraryTable`]
@@ -6160,6 +6163,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             command_dirs: self.dos.command_dirs.clone(),
             assigns: None,
             io_err: Default::default(),
+            notify: self.dos.notify.shared(),
         }
     }
 
@@ -6181,6 +6185,7 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// same filesystem service for each device volume.
     pub fn attach_shared_mounts(&mut self, mounts: &SharedMounts) -> Result<(), String> {
         self.attach_shared_disks(&mounts.disks)?;
+        self.dos.notify.join(&mounts.notify);
         for v in &mounts.volumes {
             self.dos.mount_device_volume(&v.name, v.vol.clone())?;
         }
@@ -7485,6 +7490,9 @@ impl<C: Cpu + 'static> Runtime<C> {
         let mut call_detail = None;
         let mut ctx = handler_context!(self, out, stub, call_detail);
         call.call(&mut ctx)?;
+        if ctx.dos.notify.pending() {
+            crate::dosnotify::deliver(&mut ctx)?;
+        }
         if let (Some(info), Some((_, true))) = (&mut ppc, signature)
             && !self.tasks.has_pending_switch()
             && self.in_powerpc_code()
@@ -7960,6 +7968,11 @@ impl<C: Cpu + 'static> Runtime<C> {
                     // `ContinuationStack::skip_epilogue`'s doc.
                     if self.continuations.take_skip_epilogue() {
                         continue;
+                    }
+                    if self.dos.notify.pending() {
+                        let mut call_detail = None;
+                        let mut ctx = handler_context!(self, out, pc, call_detail);
+                        crate::dosnotify::deliver(&mut ctx)?;
                     }
                     if self.continuations.is_overfull() {
                         return Err(RuntimeError::Dispatch(DispatchError::HandlerFailed {

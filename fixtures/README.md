@@ -1818,6 +1818,20 @@ it. `crates/volamos/tests/doscalls.txt` is what it printed on a real Kickstart
     -o fixtures/doscalls fixtures/doscalls.c
 ```
 
+## issue #523 fixture: `notifies`
+
+Source: `notifies.c`. Which changes `StartNotify` tells of, and how: `notifies
+TEST:` works in a new directory on the volume and removes it. After each call it
+prints who was told, of a directory, files in it that exist or not, links to one
+and so on. `crates/volamos/tests/notifies.txt` is what it printed on a real
+Kickstart 3.2 on an FFS partition (A1200 under Copperline). 3.1's FFS tells a
+directory less, and nobody of protection bits, comments and dates.
+
+```sh
+/opt/m68k-amigaos-gcc-16.2/bin/m68k-amigaos-gcc -O1 -m68000 -mcrt=nix20 -s \
+    -Wno-int-conversion -Wno-pointer-sign -o fixtures/notifies fixtures/notifies.c
+```
+
 ## issue #554 fixture: `recordpackets`
 
 Source: `recordpackets.c`. Sends `ACTION_FLUSH`, `ACTION_LOCK_RECORD` and

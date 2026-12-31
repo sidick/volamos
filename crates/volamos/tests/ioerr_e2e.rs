@@ -21,9 +21,6 @@ const DIFFERENCES: &[(&str, &str)] = &[
         "ReadLink(proc->dvp_Port, lock, \"soft\", text, 256): 4, IoErr 233",
         "16, IoErr 233",
     ),
-    // There is no notification.
-    ("StartNotify(&notify): -1, IoErr 0", "0, IoErr 209"),
-    ("EndNotify(&notify): IoErr 0", "IoErr 77"),
     // `SYS:` is a volume here, not an assign.
     (
         "FindDosEntry(list, \"SYS\", LDF_ASSIGNS): yes, IoErr 77",

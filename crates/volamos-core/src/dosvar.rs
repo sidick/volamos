@@ -96,10 +96,15 @@ const GVF_LOCAL_ONLY: u32 = 0x0200;
 const GVF_BINARY_VAR: u32 = 0x0400;
 const GVF_DONT_NULL_TERM: u32 = 0x0800;
 
+/// The file of global variable `name`.
+fn global_path(name: &[u8]) -> String {
+    format!("ENV:{}", crate::guestmem::guest_name(name))
+}
+
 /// Reads global variable `name`'s content from `ENV:name` on `vfs`.
 fn global_get(vfs: Option<&Vfs>, name: &[u8]) -> Result<Vec<u8>, i32> {
     let vfs = vfs.ok_or(ERROR_OBJECT_NOT_FOUND)?;
-    let amiga_path = format!("ENV:{}", crate::guestmem::guest_name(name));
+    let amiga_path = global_path(name);
     let resolved = vfs
         .resolve_with_amiga_path(&amiga_path, ResolveMode::MustExist)
         .map_err(|e| file_error(&e))?;
@@ -110,7 +115,7 @@ fn global_get(vfs: Option<&Vfs>, name: &[u8]) -> Result<Vec<u8>, i32> {
 /// creating or overwriting the file.
 fn global_set(vfs: Option<&Vfs>, name: &[u8], content: &[u8]) -> Result<(), i32> {
     let vfs = vfs.ok_or(ERROR_OBJECT_NOT_FOUND)?;
-    let amiga_path = format!("ENV:{}", crate::guestmem::guest_name(name));
+    let amiga_path = global_path(name);
     let resolved = vfs
         .resolve_with_amiga_path(&amiga_path, ResolveMode::ParentMustExist)
         .map_err(|e| file_error(&e))?;
@@ -125,7 +130,7 @@ fn global_set(vfs: Option<&Vfs>, name: &[u8], content: &[u8]) -> Result<(), i32>
 /// is not an error here.
 fn global_delete(vfs: Option<&Vfs>, name: &[u8]) -> Result<(), i32> {
     let vfs = vfs.ok_or(ERROR_OBJECT_NOT_FOUND)?;
-    let amiga_path = format!("ENV:{}", crate::guestmem::guest_name(name));
+    let amiga_path = global_path(name);
     let resolved = match vfs.resolve_with_amiga_path(&amiga_path, ResolveMode::MustExist) {
         Ok(resolved) => resolved,
         Err(_) => return Ok(()),
@@ -169,7 +174,7 @@ fn set_var_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
     Ok(())
 }
 
-fn set_var(
+pub(crate) fn set_var(
     mem: &dyn AddressSpace,
     dos: &mut DosState,
     name_ptr: u32,
@@ -185,7 +190,12 @@ fn set_var(
 
     if buffer_ptr == 0 {
         return if global {
-            global_delete(dos.vfs.as_ref(), &raw_name)
+            let there = global_get(dos.vfs.as_ref(), &raw_name).is_ok();
+            global_delete(dos.vfs.as_ref(), &raw_name)?;
+            if there {
+                dos.changed_name(&global_path(&raw_name));
+            }
+            Ok(())
         } else {
             let key = local_key(&raw_name);
             dos.local_vars.remove(&key);
@@ -202,7 +212,9 @@ fn set_var(
     };
 
     if global {
-        global_set(dos.vfs.as_ref(), &raw_name, &content)
+        global_set(dos.vfs.as_ref(), &raw_name, &content)?;
+        dos.changed_name(&global_path(&raw_name));
+        Ok(())
     } else {
         let key = local_key(&raw_name);
         dos.local_vars.insert(key, content);

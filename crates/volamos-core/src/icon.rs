@@ -354,7 +354,9 @@ fn store_icon(
         .map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             crate::dosfile::map_io_error(&e)
-        })
+        })?;
+    ctx.dos.changed_name(path);
+    Ok(())
 }
 
 /// The guest `DiskObject` at `obj`, or the run failing in `handler`: a
