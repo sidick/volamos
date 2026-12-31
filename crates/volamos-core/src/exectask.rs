@@ -3097,12 +3097,17 @@ const SFB_SAR: u16 = 1 << 15;
 /// `tc_TDNestCnt`/`tc_IDNestCnt` are written only for a `tc_Launch` hook
 /// ([`crate::execlaunch`]).
 fn forbid_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    forbid(ctx);
+    Ok(())
+}
+
+/// `Forbid()`, for a call of the library's own that includes one.
+pub(crate) fn forbid<C: Cpu>(ctx: &mut HandlerContext<'_, C>) {
     ctx.tasks.enter_forbid();
     // The idiom for walking `ExecBase.MemList` is Forbid()..Permit():
     // bring the MemHeader chunk chains up to date first (a no-op unless
     // the free list changed -- see `GuestHeap::sync_memlist`).
     ctx.heap.sync_memlist(&mut *ctx.mem);
-    Ok(())
 }
 
 /// `exec.library`'s `Permit` (LVO -138, no args, no return value). See

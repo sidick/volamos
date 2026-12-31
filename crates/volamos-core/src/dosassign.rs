@@ -21,9 +21,7 @@
 //!
 //! # Implementation: a plain `Vfs` assign, not a `DosList` entry
 //!
-//! Real `AssignLock` builds and links a genuine `DosList` entry (like
-//! `crate::dosdevlist::lock_dos_list` does for `LDF_VOLUMES`, but
-//! persisted past a single `LockDosList`/`UnLockDosList` session).
+//! Real `AssignLock` builds and links a genuine `DosList` entry.
 //! This runtime instead reuses its existing [`crate::vfs::Vfs`] assign
 //! model directly ([`crate::vfs::Vfs::set_assign`]/`remove_assign`,
 //! keyed on the *Amiga path string* the target lock resolved to, per
@@ -34,7 +32,7 @@
 //! process, which is the only thing that matters for a corpus binary;
 //! it does *not* show up in a subsequent `LockDosList(LDF_ASSIGNS)`
 //! walk, since `crate::dosdevlist` doesn't materialize assign-type
-//! `DosList` entries at all (see that module's "Scope: volumes only"
+//! `DosList` entries at all (see that module's "What is on it"
 //! docs) -- a real gap if a future binary needs to *enumerate*
 //! assigns it created, not just use them.
 
@@ -81,6 +79,9 @@ fn assign_lock_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
             .map(|entry| entry.amiga_path.clone())
             .ok_or(ERROR_INVALID_LOCK)?;
 
+        if crate::dosdevlist::has_entry_named(ctx.mem, ctx.dos, &name) {
+            return Err(ERROR_OBJECT_EXISTS);
+        }
         let vfs = ctx.dos.vfs.as_mut().ok_or(ERROR_OBJECT_NOT_FOUND)?;
         if vfs
             .volumes()

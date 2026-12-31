@@ -1343,7 +1343,7 @@ mod tests {
         // (8,A0),D1 (dol_Task is at struct offset 8 -- see
         // crate::dosdevlist's module docs).
         let mut words = Vec::new();
-        push_move_imm_to_d(&mut words, 1, 0x8); // LDF_VOLUMES
+        push_move_imm_to_d(&mut words, 1, 0x9); // LDF_VOLUMES | LDF_READ
         push_jsr(&mut words, 6, -654); // LockDosList(a6)
         words.push(MOVE_L_D0_D1); // D1 = header
         push_move_imm_to_d(&mut words, 2, 0x8); // LDF_VOLUMES
@@ -1497,7 +1497,7 @@ mod tests {
         let mut words = Vec::new();
         // D1 = the volume handler's port, via the DosList (same walk
         // the ACTION_DISK_INFO test above uses).
-        push_move_imm_to_d(&mut words, 1, 0x8); // LDF_VOLUMES
+        push_move_imm_to_d(&mut words, 1, 0x9); // LDF_VOLUMES | LDF_READ
         push_jsr(&mut words, 6, -654); // LockDosList
         words.push(MOVE_L_D0_D1);
         push_move_imm_to_d(&mut words, 2, 0x8);
@@ -1604,7 +1604,7 @@ mod tests {
         let push_long = |words: &mut Vec<u16>, opcode: u16, addr: u32| {
             words.extend_from_slice(&[opcode, (addr >> 16) as u16, addr as u16]);
         };
-        push_move_imm_to_d(&mut words, 1, 0x8); // LDF_VOLUMES
+        push_move_imm_to_d(&mut words, 1, 0x9); // LDF_VOLUMES | LDF_READ
         push_jsr(&mut words, 6, -654); // LockDosList
         for _ in 0..if on_disk { 2 } else { 1 } {
             words.push(MOVE_L_D0_D1);
@@ -1958,7 +1958,7 @@ mod tests {
         // LockDosList(LDF_VOLUMES) -> D0 = header; NextDosEntry -> D0 =
         // entry; D1 = dol_Task (offset 8); D2 = ACTION_IS_FILESYSTEM.
         let mut words = Vec::new();
-        push_move_imm_to_d(&mut words, 1, 0x8); // LDF_VOLUMES
+        push_move_imm_to_d(&mut words, 1, 0x9); // LDF_VOLUMES | LDF_READ
         push_jsr(&mut words, 6, -654); // LockDosList(a6)
         words.push(MOVE_L_D0_D1); // D1 = header
         push_move_imm_to_d(&mut words, 2, 0x8); // LDF_VOLUMES

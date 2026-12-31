@@ -345,8 +345,16 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   argument, as on real Kickstart 3.1, which is also what the checked
   behaviour of `%X`/`%O` (zero-padded, low digits kept, hex uppercase)
   and `%I`/`%U` (space-padded, never truncated) comes from.
-- The `DosList`: `LockDosList` and `AttemptLockDosList` (which nest, as on AmigaOS; the list is never busy here)/`UnLockDosList`/
-  `FindDosEntry`/`Info`.
+- The device list (`DosList`): `LockDosList`/`AttemptLockDosList`/
+  `UnLockDosList`, `NextDosEntry`/`FindDosEntry`, and `MakeDosEntry`/
+  `AddDosEntry`/`RemDosEntry`/`FreeDosEntry` for entries of the program's own.
+  It is one list for the whole run, with volamos's volumes on it (assigns are
+  not). Locking and which names clash are as measured on real Kickstart 3.1
+  and 3.2: one lock covers the whole list, and `AttemptLockDosList` fails
+  while anyone else has it, even for reading. A `DLT_DEVICE` entry can be
+  added and found, but no handler is started for it, so a path on it is not
+  found.
+- `Info`.
   `Info` and `ACTION_DISK_INFO`/`ACTION_INFO` report the real size and
   free space of the host filesystem behind the volume (in 512-byte
   blocks, larger when a huge disk would overflow a 32-bit block count),
