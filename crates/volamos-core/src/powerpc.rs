@@ -77,8 +77,9 @@ pub const DEFAULT_CLOCK_HZ: f64 = 400_000_000.0;
 ///
 /// The one place for a value that differs between them. The Emu68 ones are
 /// from its source before its first release
-/// (`github.com/michalsc/powerpc.library`, commit `ea8e04f`), so they may have
-/// to follow it.
+/// (`github.com/michalsc/powerpc.library`, commit `e2cd20b`, where the version
+/// went from 17.15 to 20.1 with the same functions), so they may have to follow
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Personality {
     /// `lib_Version`.
@@ -95,8 +96,8 @@ impl Personality {
     /// PiStorm's library, for Emu68's PowerPC emulation: a G3, with Emu68's
     /// own bit beside the "one specific bit" the autodoc promises.
     pub const EMU68: Self = Self {
-        version: 17,
-        revision: 15,
+        version: 20,
+        revision: 1,
         cpu: CPUF_EMU68 | CPUF_G3,
         // Emu68's own version number, in the half that says which processor.
         pvr: 0xEE68_0000,
@@ -379,7 +380,7 @@ mod tests {
     #[test]
     fn opens_up_to_its_own_version_with_a_complete_base() {
         let base_in_d0 = [0x200E, RTS]; // move.l a6,d0
-        for (personality, version) in [(Personality::EMU68, 17), (Personality::WARPOS, 16)] {
+        for (personality, version) in [(Personality::EMU68, 20), (Personality::WARPOS, 16)] {
             assert_eq!(
                 run(&mut program(personality, version + 1, &base_in_d0)),
                 0,

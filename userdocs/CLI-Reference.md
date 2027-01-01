@@ -3111,7 +3111,7 @@ volamos: dsi: unexpected CPU stop at 0x08002bc4: in PowerPC code: it reads from 
 ```
 
 - `--ppc`, `--ppc=emu68`: looks like PiStorm's library (Emu68): version
-  17.15, a G3.
+  20.1, a G3.
 - `--ppc=warpos`: looks like WarpOS on a PowerPC card: version 16.1, a 604e.
 - `--ppc=off`: the default. Opening the library fails, as on an Amiga with no
   PowerPC, so a program that also has 68k code uses that. On the command line
