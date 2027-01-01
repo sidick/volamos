@@ -44,6 +44,11 @@ static void sleep_for_ever(void)
     Wait(0);
 }
 
+static void end_soon(void)
+{
+    Delay(5);
+}
+
 static void crash_late(void)
 {
     Delay(20);
@@ -88,6 +93,25 @@ static int command(const char *mode)
     if (!strcmp(mode, "addtask")) {
         add_task(crash);
         Wait(SIGBREAKF_CTRL_E);
+    }
+    if (!strcmp(mode, "ended")) {
+        /* Nobody is left to wake it then. */
+        process(end_soon);
+        Wait(SIGBREAKF_CTRL_E);
+    }
+    if (!strcmp(mode, "delay"))
+        Delay(100);
+    if (!strcmp(mode, "static")) {
+        /* Its structure is in the program, and it gets no more time. */
+        static struct Task task;
+        static long stack[500];
+
+        task.tc_Node.ln_Type = NT_TASK;
+        task.tc_Node.ln_Pri = -1;
+        task.tc_SPLower = stack;
+        task.tc_SPUpper = task.tc_SPReg = stack + 500;
+        AddTask(&task, (APTR)sleep_for_ever, 0);
+        crash();
     }
     if (!strcmp(mode, "asleep")) {
         process(sleep_for_ever);
@@ -135,6 +159,9 @@ int main(int argc, char **argv)
     sprintf(line, "%s run %s", argv[1], argv[2]);
     printf("start\n");
     fflush(stdout);
+    if (!strcmp(argv[2], "lines"))
+        /* In a Shell process, because of the directory. */
+        sprintf(line, "SYS:\n%s run late\n%s run delay", argv[1], argv[1]);
     tags[0].ti_Data = strcmp(argv[2], "input") ? nil : Input();
     code = SystemTagList((STRPTR)line, tags);
     error = IoErr();

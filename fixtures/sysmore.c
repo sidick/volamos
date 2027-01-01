@@ -125,7 +125,7 @@ int main(int argc, char **argv)
     static const char *const redirected[] = {
         "none >RAM:keep",     "none >>RAM:keep", "# >RAM:keep",  "none >RAM:none/x",
         "# >RAM:none/x",      "none <RAM:none",  "RAM: >RAM:keep", "RAM: >RAM:none/x",
-        "* ret 10 >>RAM:keep", "none >",
+        "* ret 10 >>RAM:keep", "none >", "RAM: >",
     };
     static const char *const runs[] = {
         "Run * say a",
@@ -136,6 +136,10 @@ int main(int argc, char **argv)
         "Run * say a>RAM:line",
         "Run >NIL: * say a",
         "Run <NIL: * say a",
+        "Run <# * say a",
+        "Run * say a <#",
+        "Run <RAM:none * say a",
+        "Run >RAM:line +\n* say a",
         "Run >NIL: <NIL: * say a",
         "Run >RAM:line <NIL: * say a",
         "Run * say a <NIL:",

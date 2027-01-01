@@ -55,6 +55,12 @@ RAM:given has <none: Unknown command
 none failed returncode 10
 >
 RAM:keep has <old>
+[RAM: >]
+result 20 error 118
+RAM:given has <wrong number of arguments
+CD failed returncode 20
+>
+RAM:keep has <old>
 [Run * say a]
 result 0 error 0
 RAM:given has <[CLI 3]
@@ -99,6 +105,28 @@ RAM:log has <input NIL:, output NIL:>
 [Run <NIL: * say a]
 result 0 error 0
 RAM:given has <[CLI 3]
+>
+RAM:log has <input NIL:, output console>
+[Run <# * say a]
+result 0 error 0
+RAM:given has <[CLI 3]
+>
+RAM:log has <input NIL:, output console>
+[Run * say a <#]
+result 0 error 0
+RAM:given has <[CLI 3]
+>
+RAM:log has <input file, output console>
+[Run <RAM:none * say a]
+result 10 error 0
+RAM:given has <Run: unable to open redirection file
+Run failed returncode 10
+>
+[Run >RAM:line +
+* say a]
+result 0 error 0
+RAM:given has <>
+RAM:line has <[CLI 3]
 >
 RAM:log has <input NIL:, output console>
 [Run >NIL: <NIL: * say a]

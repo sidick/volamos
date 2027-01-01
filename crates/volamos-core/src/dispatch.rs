@@ -7150,13 +7150,7 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// them is in PowerPC code.
     fn end_failed_command(&mut self, error: &RuntimeError) -> bool {
         let task = self.tasks.current();
-        let waits = &self.dos.system_waits;
-        let Some((command, wait_id)) = self.tasks.lineage(task).find_map(|task| {
-            waits
-                .values()
-                .find(|wait| wait.child == task && wait.end.is_none())
-                .map(|wait| (task, wait.wait_id))
-        }) else {
+        let Some((command, wait_id)) = exectask::command_of(&self.dos, &self.tasks) else {
             return false;
         };
         let mut with_it = self.tasks.started_by(command);

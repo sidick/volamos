@@ -159,7 +159,8 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `Run` prints the number of the new process, `[CLI 2]`, to the output of the call, or
   to where `Run` itself is redirected (`Run >file command`). The command's own output is
   the console, or what it is redirected to after its name (`Run command >file`), and
-  `NIL:` for `Run >NIL: command`. Its input is `NIL:`. What is wrong with the command is
+  `NIL:` for `Run >NIL: command`. Its input is `NIL:`, unless it is redirected after
+  the command's name. What is wrong with the command is
   said on its console, and `System()` is 0 all the same. A line that ends with ` +` has
   the next one run by the same process after it, and `Run` without a command is fine.
 - A directory as a command (`System("SYS:Tools\nprog")`) is the current directory of the

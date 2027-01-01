@@ -1928,7 +1928,9 @@ fn parse_run_line(line: &[u8]) -> Result<Option<RunLine>, i32> {
     };
     let (mut input, mut output) = (Redirect::Default, Redirect::Default);
     loop {
-        i += line[i..].len() - line[i..].trim_ascii_start().len();
+        while matches!(line.get(i), Some(b' ' | b'\t')) {
+            i += 1;
+        }
         let given = match line.get(i) {
             Some(b'>') if output == Redirect::Default => &mut output,
             Some(b'<') if input == Redirect::Default => &mut input,
@@ -1962,7 +1964,9 @@ struct Redirected {
 /// ends a name without quotes goes with the name. Only the first of each stream is
 /// one, and the next an argument. `Ok(None)` if there is none, `Err` with
 /// `IoErr` [`crate::dosargs::ERROR_REQUIRED_ARG_MISSING`] if an operator has
-/// no name after it. `NIL:` is [`Redirect::Nil`].
+/// no name after it: the Shell then takes none off, and looks for a command of the
+/// name the line begins with, be that `>file` (`fixtures/sysmore`). `NIL:` is
+/// [`Redirect::Nil`].
 fn strip_redirections(line: &[u8]) -> Result<Option<Redirected>, i32> {
     let mut kept = Vec::with_capacity(line.len());
     let (mut input, mut output) = (Redirect::Default, Redirect::Default);
@@ -2000,7 +2004,8 @@ fn strip_redirections(line: &[u8]) -> Result<Option<Redirected>, i32> {
 }
 
 /// The redirection whose operator is at `line[i]`, and where the rest of the line is,
-/// which may be one past its end.
+/// which may be one past its end. A name also ends where the line does, if there are
+/// more ([`command_lines`]).
 fn redirection_at(line: &[u8], mut i: usize) -> Result<(Redirect, usize), i32> {
     let is_blank = |i: usize| matches!(line.get(i), Some(b' ' | b'\t'));
     let is_input = line[i] == b'<';
@@ -2011,7 +2016,7 @@ fn redirection_at(line: &[u8], mut i: usize) -> Result<(Redirect, usize), i32> {
     }
     let rest = &line[i..];
     let name = match rest.first() {
-        None | Some(b'>' | b'<') => return Err(crate::dosargs::ERROR_REQUIRED_ARG_MISSING),
+        None | Some(b'>' | b'<' | b'\n') => return Err(crate::dosargs::ERROR_REQUIRED_ARG_MISSING),
         // Read as `ReadItem` reads one (its `*` escapes undone), as the
         // command's own name is.
         Some(b'"') => {
@@ -2022,9 +2027,9 @@ fn redirection_at(line: &[u8], mut i: usize) -> Result<(Redirect, usize), i32> {
         }
         Some(_) => {
             let used = (0..rest.len())
-                .find(|&at| is_blank(i + at))
+                .find(|&at| is_blank(i + at) || rest[at] == b'\n')
                 .unwrap_or(rest.len());
-            i += used + 1;
+            i += used + usize::from(rest.get(used) != Some(&b'\n'));
             guest_name(&rest[..used])
         }
     };
@@ -2051,7 +2056,8 @@ fn redirection_at(line: &[u8], mut i: usize) -> Result<(Redirect, usize), i32> {
 ///   command, or the output of the call. It is not the command's.
 /// - The command's output is the console, unless it is redirected after its name, or
 ///   `Run` itself is to `NIL:`. What the Shell says about it goes there too.
-/// - Its input is `NIL:`, also if `Run` is given a file.
+/// - Its input is `NIL:`, also if `Run` is given a file, unless that is after the
+///   command's name.
 /// - It is 0, whatever becomes of the command, unless a redirection of `Run`'s own can't
 ///   be opened.
 fn run_builtin<C: Cpu>(
@@ -2854,7 +2860,8 @@ fn enter_directory<C: Cpu>(
     let lines = lines.filter(|lines| lines.len() > 1 && !is_shell).cloned();
     if let Some(lines) = lines {
         crate::dosprogpkt::unlock(ctx, what, lock)?;
-        let streams = given_streams(ctx, call.tags, call.output, false);
+        let streams = guest_handler_streams(ctx, call.tags)
+            .unwrap_or_else(|| given_streams(ctx, call.tags, call.output, false));
         let spec = ShellSpec {
             lines,
             streams,
@@ -5608,6 +5615,12 @@ mod tests {
         };
         assert_eq!(lines("Run a +\nb +\nc\nd"), ["Run a\nb\nc", "d"]);
         assert_eq!(run_lines_of("Run a\nb\nc"), ["a", "b", "c"]);
+        // `Run`'s own redirections end with its line.
+        let line = "Run >NIL: +\na >b";
+        let run = command_lines(line.as_bytes());
+        let run = parse_run_line(&run[0]).unwrap().unwrap();
+        assert_eq!(run.output, Redirect::Nil);
+        assert_eq!(run.lines, [b"a >b".to_vec()]);
         // Nothing of the kind for other commands.
         assert_eq!(lines("a +\nb"), ["a +", "b"]);
         assert_eq!(lines("Run a +"), ["Run a"]);

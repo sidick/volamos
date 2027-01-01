@@ -63,6 +63,9 @@ fn a_crash_or_a_hang_in_a_process_of_a_command_ends_the_command() {
         ("process", "illegal instruction"),
         ("two", "illegal instruction"),
         ("addtask", "illegal instruction"),
+        ("static", "illegal instruction"),
+        ("lines", "illegal instruction"),
+        ("ended", "blocked on a signal"),
         ("asleep", "would deadlock"),
     ] {
         let (out, err) = finish(start(mode));
