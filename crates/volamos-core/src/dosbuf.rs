@@ -75,6 +75,16 @@ pub(crate) struct Fill {
     /// How many more bytes come from it.
     left: u32,
     end: End,
+    /// Whether it was read from since it was opened or flushed.
+    reading: bool,
+}
+
+/// What a program had of its input when it started another.
+pub(crate) struct ReadBuffer {
+    addr: u32,
+    pushed: Option<Vec<u8>>,
+    history: Option<std::collections::VecDeque<u8>>,
+    fill: Option<(u32, End)>,
 }
 
 /// Where a handle is as to the end of its file.
@@ -94,6 +104,7 @@ impl Default for Fill {
             unbuffered: false,
             left: 0,
             end: End::No,
+            reading: false,
         }
     }
 }
@@ -137,6 +148,7 @@ pub(crate) fn next_byte<C: Cpu>(
     addr: u32,
     call: &str,
 ) -> Result<Byte, DispatchError> {
+    ctx.dos.read_fills.entry(addr).or_default().reading = true;
     if let Some(pushed) = ctx.dos.ungetc_buf.get_mut(&addr).and_then(Vec::pop) {
         return Ok(Byte::Got(Some(pushed)));
     }
@@ -189,13 +201,78 @@ impl crate::dosfile::DosState {
         history.push_back(byte);
     }
 
-    /// Has the next buffered read of `addr` start at the handle's own place.
+    /// Whether [`Self::input_buf`] is in the buffer of `addr`, as far as `Flush` and
+    /// `Seek` go. A console opened by name is the `Output()` handle here, where a
+    /// real one is another: the arguments stay when that is flushed, since it may be
+    /// for what was written.
+    fn arguments_are_at(&self, addr: u32) -> bool {
+        self.current_input_is(addr) && !self.is_stdout(addr)
+    }
+
+    /// Empties the buffer of the input for a program to be started with its arguments
+    /// there, and gives what it was for [`Self::restore_read_buffer`].
+    pub(crate) fn take_read_buffer(&mut self, addr: u32) -> ReadBuffer {
+        ReadBuffer {
+            addr,
+            pushed: self.ungetc_buf.remove(&addr),
+            history: self.last_getc.remove(&addr),
+            fill: self.read_fills.get_mut(&addr).map(|fill| {
+                let left = std::mem::take(&mut fill.left);
+                (left, std::mem::replace(&mut fill.end, End::No))
+            }),
+        }
+    }
+
+    /// Whether it is being read from stays as it is: a real one doesn't keep that.
+    /// Nothing is put back if the program closed the handle.
+    pub(crate) fn restore_read_buffer(&mut self, was: ReadBuffer) {
+        if was.fill.is_some() && !self.read_fills.contains_key(&was.addr) {
+            return;
+        }
+        self.ungetc_buf.remove(&was.addr);
+        self.last_getc.remove(&was.addr);
+        if let Some(pushed) = was.pushed {
+            self.ungetc_buf.insert(was.addr, pushed);
+        }
+        if let Some(history) = was.history {
+            self.last_getc.insert(was.addr, history);
+        }
+        if let Some(fill) = self.read_fills.get_mut(&was.addr) {
+            (fill.left, fill.end) = was.fill.unwrap_or((0, End::No));
+        }
+    }
+
+    /// How many bytes the buffer of `addr` has that were not read, or were put back,
+    /// with what is left of the arguments. `None` if there is nothing to go back over:
+    /// it was not read from yet, or the last read met the end. That a caller of
+    /// `RunCommand` read from it counts, so the command's first `Flush` goes back by
+    /// all of its arguments then (measured on Kickstart 3.1, `fixtures/flushargs`).
+    pub(crate) fn unread_bytes(&self, addr: u32) -> Option<usize> {
+        let mut unread = self.ungetc_buf.get(&addr).map_or(0, Vec::len);
+        let mut reading = unread != 0;
+        if self.arguments_are_at(addr) {
+            reading |= self.input_pos != 0;
+            unread += self.input_buf.len().saturating_sub(self.input_pos);
+        }
+        let fill = self.read_fills.get(&addr);
+        reading |= fill.is_some_and(|fill| fill.reading);
+        let at_end = fill.is_some_and(|fill| fill.end != End::No);
+        (reading && (unread != 0 || !at_end)).then_some(unread)
+    }
+
+    /// Has the next buffered read of `addr` start at the handle's own place: what
+    /// was put back is gone, and the arguments if it is `Input()`.
     pub(crate) fn empty_read_buffer(&mut self, addr: u32) {
+        if self.arguments_are_at(addr) {
+            self.input_buf.clear();
+            self.input_pos = 0;
+        }
         self.ungetc_buf.remove(&addr);
         self.last_getc.remove(&addr);
         if let Some(fill) = self.read_fills.get_mut(&addr) {
             fill.left = 0;
             fill.end = End::No;
+            fill.reading = false;
         }
     }
 
@@ -213,7 +290,7 @@ impl crate::dosfile::DosState {
     /// Puts back `bytes`, which were read from `addr` but not used.
     pub(crate) fn unread(&mut self, addr: u32, bytes: &[u8]) {
         let pushed = self.ungetc_buf.entry(addr).or_default();
-        if pushed.is_empty() && self.current_input_is(addr) {
+        if pushed.is_empty() && !self.input_buf.is_empty() && self.current_input_is(addr) {
             // Where `ReadArgs` finds them too.
             self.push_back_input(bytes);
         } else {
@@ -251,10 +328,9 @@ pub(crate) enum Line {
     /// The line, with its `\n` unless the stream ended first (empty at
     /// once at end of file, or on a read error).
     Got(Vec<u8>),
-    /// The read blocked on an empty `PIPE:` and the task was switched away
-    /// from: the handler must return at once. (Bytes of the line read before
-    /// that are lost, so a handler that can be re-entered reads nothing it
-    /// cannot read again.)
+    /// The read blocked, on an empty `PIPE:` or a handler, and the task was
+    /// switched away from: the handler must return at once. What was read of the
+    /// line is kept for when the call runs again.
     Switched,
 }
 
@@ -265,7 +341,9 @@ pub(crate) fn read_line<C: Cpu>(
     addr: u32,
     call: &str,
 ) -> Result<Line, DispatchError> {
-    let mut line = Vec::new();
+    // What an earlier, blocked attempt already took.
+    let key = (ctx.current_task, addr);
+    let mut line = ctx.dos.stdio_progress.remove(&key).unwrap_or_default();
     loop {
         match read_byte(ctx, addr, call)? {
             Byte::Got(Some(byte)) => {
@@ -275,7 +353,10 @@ pub(crate) fn read_line<C: Cpu>(
                 }
             }
             Byte::Got(None) | Byte::Failed(_) => break,
-            Byte::Switched => return Ok(Line::Switched),
+            Byte::Switched => {
+                ctx.dos.stdio_progress.insert(key, line);
+                return Ok(Line::Switched);
+            }
         }
     }
     Ok(Line::Got(line))
@@ -580,28 +661,25 @@ fn write_chars_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// `Flush` (`D1` = `BPTR`). `D0` = `DOSTRUE`, always. Nothing that was written has to
 /// be (see the module docs), but what was read ahead goes back to the file: what
 /// `UnGetC` and `ReadItem` put back is read from there again, and `UnGetC` has
-/// nothing to go back over. `IoErr()` is 0 if there was any (measured on Kickstart
-/// 3.1, `fixtures/buffills`). Where there is no going back, as on a console, it is
-/// gone.
+/// nothing to go back over. `IoErr()` is that of the `Seek` that does it, which there
+/// is none of before the first buffered read (measured on Kickstart 3.1,
+/// `fixtures/buffills`). Where there is no going back, as on a console, it is gone.
+///
+/// The arguments a program was started with are in the buffer of its `Input()`, so
+/// they are dropped with the rest of it (issue #796). A real `Flush` cannot tell them
+/// from what it read of the file, so once a part of them has been read the file moves
+/// back by as many bytes as are left, if there are that many before its position
+/// (`fixtures/flushargs`, the same). On `NIL:` it does nothing, and they stay.
 fn flush_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::flush(ctx)? {
+        return Ok(());
+    }
     let file = ctx.cpu.data_register(DataRegister(1));
     let addr = addr_from_bptr(file);
-    let pushed = ctx.dos.ungetc_buf.get(&addr).map_or(0, Vec::len);
-    if ctx.dos.current_input_is(addr) && !ctx.dos.input_buf.is_empty() {
-        // That may be of the command line, and not of the file.
-    } else {
-        if pushed != 0 {
-            match crate::dosfilepkt::seek_back(ctx, "Flush", file, pushed)? {
-                None => return Ok(()),
-                Some(true) => {}
-                Some(false) => {
-                    let back = -(pushed as i32);
-                    let _ = ctx.dos.seek(addr, back, crate::dosfile::OFFSET_CURRENT);
-                }
-            }
-        }
-        if pushed != 0 || ctx.dos.read_fills.get(&addr).is_some_and(|f| f.left != 0) {
-            ctx.dos.set_io_err(0);
+    if !crate::dosfilepkt::is_nil(ctx, file) {
+        if let Some(unread) = ctx.dos.unread_bytes(addr) {
+            let error = ctx.dos.seek_back(addr, unread).err();
+            ctx.dos.set_io_err(error.unwrap_or(0));
         }
         ctx.dos.empty_read_buffer(addr);
     }

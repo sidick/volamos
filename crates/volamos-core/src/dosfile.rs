@@ -763,6 +763,11 @@ pub struct DosState {
     /// Callers of a synchronous `SystemTagList` waiting for a command that runs
     /// in this runtime, by the calling task.
     pub(crate) system_waits: HashMap<u32, SystemWait>,
+    /// What was read ahead on the input of a command its caller waits for, by the
+    /// command's task: the caller gets that back.
+    pub(crate) kept_read_buffers: HashMap<u32, crate::dosbuf::ReadBuffer>,
+    /// The tasks in a `ReadArgs` that read its line from `Input()` itself.
+    pub(crate) fetched_lines: HashSet<u32>,
     /// Programs, libraries and devices `LoadSeg` loaded, newest last, kept to
     /// name a PC in a report ([`crate::dosseg::LoadedImage`]).
     pub(crate) images: Vec<crate::dosseg::LoadedImage>,
@@ -891,6 +896,8 @@ impl DosState {
             guest_io: crate::dosguest::GuestIo::default(),
             handlers: crate::doshandler::Handlers::default(),
             system_waits: HashMap::new(),
+            kept_read_buffers: HashMap::new(),
+            fetched_lines: HashSet::new(),
             images: Vec::new(),
             pipe_write_progress: HashMap::new(),
             process_seglists: HashMap::new(),
@@ -1612,6 +1619,12 @@ impl DosState {
     /// Whether `addr` is the current `Input()` handle (the one
     /// [`Self::input_buf`] belongs to).
     pub(crate) fn current_input_is(&self, addr: u32) -> bool {
+        addr == self.input_buffer_addr()
+            || Some(addr) == self.input_buf_owner.or(self.current_input)
+    }
+
+    /// The handle [`Self::input_buf`] belongs to, 0 if there is none yet.
+    pub(crate) fn input_buffer_addr(&self) -> u32 {
         let input = self.input_buf_owner.or(self.current_input);
         // A `*` that `SelectInput` got may stand for the `Output()` handle,
         // which `addr` is by now.
@@ -1619,7 +1632,7 @@ impl DosState {
             Some(input) if self.console_handle == Some(input) => self.output_handle,
             input => input,
         };
-        current == Some(addr) || input == Some(addr)
+        current.unwrap_or(0)
     }
 
     /// Puts `bytes` back in front of the unread part of [`Self::input_buf`],
@@ -1821,6 +1834,29 @@ impl DosState {
             Some(_) => Err(ERROR_SEEK_ERROR),
             None => Err(ERROR_INVALID_LOCK),
         }
+    }
+
+    /// Moves the file at `addr` back by `count` bytes, as `Flush` does for what was
+    /// read ahead. A console doesn't know the packet for that (measured on Kickstart
+    /// 3.1, `fixtures/flushargs`), and neither, as far as is known, does `PIPE:`.
+    pub(crate) fn seek_back(&mut self, addr: u32, count: usize) -> Result<(), i32> {
+        if matches!(
+            self.handles.get(&addr),
+            Some(HostHandle::Stdin | HostHandle::Stdout | HostHandle::Pipe { .. })
+        ) {
+            return Err(ERROR_ACTION_NOT_KNOWN);
+        }
+        self.seek(addr, -(count as i32), OFFSET_CURRENT).map(|_| ())
+    }
+
+    /// Whether `addr` is the `Output()` default handle.
+    pub(crate) fn is_stdout(&self, addr: u32) -> bool {
+        matches!(self.handles.get(&addr), Some(HostHandle::Stdout))
+    }
+
+    /// Whether `addr` is a handle on the runtime's own `NIL:`.
+    pub(crate) fn is_null(&self, addr: u32) -> bool {
+        matches!(self.handles.get(&addr), Some(HostHandle::Null))
     }
 
     /// `SetFileSize`: truncates or extends the file at `addr` to a new
@@ -2211,6 +2247,13 @@ fn write_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
 /// `Seek` (`D1` = BPTR, `D2` = position, `D3` = offset mode). `D0` = old
 /// position or -1.
 fn seek_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::is_nil(ctx, ctx.cpu.data_register(DataRegister(1))) {
+        // Nothing is moved, and the arguments stay (measured on Kickstart 3.1,
+        // `fixtures/flushargs`).
+        ctx.dos.set_io_err(0);
+        ctx.cpu.set_data_register(DataRegister(0), 0);
+        return Ok(());
+    }
     if crate::dosfilepkt::seek(ctx)? {
         return Ok(());
     }
@@ -2219,7 +2262,10 @@ fn seek_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
     let position = ctx.cpu.data_register(DataRegister(2)) as i32;
     let offset_mode = ctx.cpu.data_register(DataRegister(3)) as i32;
     let addr = addr_from_bptr(bptr);
-    // What was pushed back or could be was at the place before.
+    // From where the program has read to, like `Flush` (`fixtures/flushargs`).
+    if let Some(unread @ 1..) = ctx.dos.unread_bytes(addr) {
+        let _ = ctx.dos.seek_back(addr, unread);
+    }
     ctx.dos.empty_read_buffer(addr);
     match ctx.dos.seek(addr, position, offset_mode) {
         Ok(old) => ctx.cpu.set_data_register(DataRegister(0), old as u32),
@@ -4391,6 +4437,30 @@ mod tests {
         dos.push_back_input(b"x");
         assert!(dos.current_input_is(output));
         assert_eq!(dos.buffered_input_byte(output), Some(b'x'));
+
+        // Flushing that one may be for what was written: the arguments stay.
+        dos.input_buf = b"an argument\n".to_vec();
+        dos.input_pos = 0;
+        dos.empty_read_buffer(output);
+        assert_eq!(dos.buffered_input_byte(output), Some(b'a'));
+        assert_eq!(dos.unread_bytes(output), None);
+    }
+
+    #[test]
+    fn flush_empties_the_buffer_of_input_but_not_for_another_handle() {
+        let mut heap = GuestHeap::new(0x1000, 0x2000);
+        let mut mem = FlatMemory::new(0x2000);
+        let mut dos = DosState::new(None);
+        let output = dos.output_addr(&mut heap, &mut mem).unwrap();
+        let input = dos.input_addr(&mut heap, &mut mem).unwrap();
+        dos.input_buf = b"an argument\n".to_vec();
+        dos.empty_read_buffer(output);
+        assert_eq!(dos.unread_bytes(input), None);
+        assert_eq!(dos.buffered_input_byte(input), Some(b'a'));
+        assert_eq!(dos.unread_bytes(input), Some(11));
+        dos.empty_read_buffer(input);
+        assert_eq!(dos.unread_bytes(input), None);
+        assert_eq!(dos.buffered_input_byte(input), None);
     }
 
     #[test]

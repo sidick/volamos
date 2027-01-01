@@ -1737,7 +1737,8 @@ pub(crate) fn spawn_process<C: Cpu>(
     if let Some(bytes) = &spec.args {
         child_state.input_buf = bytes.clone();
         let input = crate::guestmem::addr_from_bptr(input);
-        child_state.input_buf_owner = Some(ctx.dos.resolve_copied_handle(&*ctx.mem, input));
+        let input = ctx.dos.resolve_copied_handle(&*ctx.mem, input);
+        child_state.input_buf_owner = Some(input);
     }
     // The child's `pr_LocalVars`: a node of its own for each variable it
     // got, named as the caller spelled it. If the heap is full, the child's
@@ -2937,12 +2938,19 @@ fn end_dos_waits_on(
     dos.guest_io.abandon(tasks, task);
     dos.handlers.abandon(tasks, task);
     dos.system_waits.remove(&task);
+    dos.fetched_lines.remove(&task);
     let mut woken = Vec::new();
     for wait in dos.system_waits.values_mut() {
         if wait.child == task {
             wait.end = Some(end);
             woken.push(wait.wait_id);
         }
+    }
+    // As measured on Kickstart 3.1, `fixtures/flushargs`.
+    if let Some(ahead) = dos.kept_read_buffers.remove(&task)
+        && !woken.is_empty()
+    {
+        dos.restore_read_buffer(ahead);
     }
     for wait_id in woken {
         tasks.wake_pipe(wait_id);

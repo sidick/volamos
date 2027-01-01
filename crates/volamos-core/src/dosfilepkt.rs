@@ -52,8 +52,8 @@ use crate::dosguest::{Reply, Transfer, exchange, handler_port, is_guest_port, po
 use crate::doslock::{LOCK_DIFFERENT, LOCK_SAME, LOCK_SAME_VOLUME};
 use crate::dospipe::{Outcome, dos_lvo};
 use crate::dossteps::{
-    Done, ERROR_IS_SOFT_LINK, Flow, Search, Stop, Target, alloc, call, find, following, once,
-    packet, release, released_if_failed, step,
+    Done, ERROR_IS_SOFT_LINK, Flow, Search, Stop, Target, alloc, call, caught, find, following,
+    once, packet, release, released_if_failed, step,
 };
 use crate::guestmem::{addr_from_bptr, bptr_from_addr, guest_name, read_c_string, write_c_string};
 use crate::memory::AddressSpace;
@@ -1187,7 +1187,7 @@ fn finish_open<C: Cpu>(ctx: &mut HandlerContext<'_, C>, answer: Answer, unsent: 
 /// guest's.
 pub(crate) fn close<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
     let file = reg(ctx, 1);
-    if !in_flight(ctx) && is_nil(ctx, file) {
+    if !in_flight(ctx) && is_handlers_nil(ctx, file) {
         forget_handle(ctx, addr_from_bptr(file));
         ctx.cpu.set_data_register(DataRegister(0), DOSTRUE);
         return Ok(true);
@@ -1208,10 +1208,15 @@ pub(crate) fn close<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
     Ok(true)
 }
 
-/// Whether the handle is one [`open`] made whose handler set `fh_Type` to NULL:
-/// that makes it one on `NIL:` (*AmigaDOS Manual*, `struct FileHandle`), which
-/// reads as empty and takes any data.
-fn is_nil<C: Cpu>(ctx: &HandlerContext<'_, C>, file: u32) -> bool {
+/// Whether the handle is on `NIL:`, which reads as empty and takes any data: the
+/// runtime's own, or one [`open`] made whose handler set `fh_Type` to NULL
+/// (*AmigaDOS Manual*, `struct FileHandle`).
+pub(crate) fn is_nil<C: Cpu>(ctx: &HandlerContext<'_, C>, file: u32) -> bool {
+    ctx.dos.is_null(addr_from_bptr(file)) || is_handlers_nil(ctx, file)
+}
+
+/// [`is_nil`] of a handle [`open`] made.
+fn is_handlers_nil<C: Cpu>(ctx: &HandlerContext<'_, C>, file: u32) -> bool {
     let addr = addr_from_bptr(file);
     ctx.dos.handlers.files.contains(&addr) && ctx.mem.read_u32(addr + FH_TYPE) == 0
 }
@@ -1256,29 +1261,73 @@ pub(crate) fn write<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
     file_call(ctx, "Write", ACTION_WRITE)
 }
 
-/// `Seek(file, position, mode)`.
+/// `Seek(file, position, mode)`: from where the program has read to, as far as
+/// going back gets there.
 pub(crate) fn seek<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
-    file_call(ctx, "Seek", ACTION_SEEK)
+    let (file, to) = (reg(ctx, 1), [reg(ctx, 2), reg(ctx, 3)]);
+    let addr = addr_from_bptr(file);
+    if !under_way(ctx) && handler_port(ctx, addr).is_none() {
+        return Ok(false);
+    }
+    call(ctx, u32::MAX, |ctx| {
+        let unread = unread_step(ctx, addr)?.unwrap_or(0);
+        if unread != 0 {
+            let _ = caught(seek_step(ctx, file, back(unread)))?;
+        }
+        let done = caught(seek_step(ctx, file, to))?;
+        ctx.dos.empty_read_buffer(addr);
+        let (res1, res2) = done.map_err(Stop::Dos)?;
+        Ok((res1, Some(res2 as i32)))
+    })
 }
 
-/// Moves a handler's file back by `count` bytes, whether that works or not, for
-/// `Flush`. `None`: the task is parked, and the call is entered again; else whether
-/// the file is a handler's.
-pub(crate) fn seek_back<C: Cpu>(
-    ctx: &mut HandlerContext<'_, C>,
-    what: &str,
-    file: u32,
-    count: usize,
-) -> Result<Option<bool>, DispatchError> {
-    let args = [
-        (count as u32).wrapping_neg(),
-        crate::dosfile::OFFSET_CURRENT as u32,
-    ];
-    Ok(match on_file(ctx, what, file, ACTION_SEEK, args)? {
-        Answer::Parked => None,
-        Answer::Host => Some(false),
-        Answer::Failed(_) | Answer::Reply(_) => Some(true),
+/// An `ACTION_SEEK` as a step: `dp_Res1` and `dp_Res2`.
+fn seek_step<C: Cpu>(ctx: &mut HandlerContext<'_, C>, file: u32, to: [u32; 2]) -> Flow<(u32, u32)> {
+    step(ctx, |ctx| {
+        match on_file(ctx, "Seek", file, ACTION_SEEK, to)? {
+            Answer::Host => Err(Stop::Host),
+            Answer::Parked => Err(Stop::Parked),
+            Answer::Failed(code) => Err(Stop::Dos(code)),
+            Answer::Reply(reply) => Ok(Done::Pair(reply.res1, reply.res2)),
+        }
     })
+    .map(Done::pair)
+}
+
+/// The arguments of a `Seek` back by `count` bytes.
+fn back(count: u32) -> [u32; 2] {
+    [count.wrapping_neg(), crate::dosfile::OFFSET_CURRENT as u32]
+}
+
+/// `Flush(file)`, where it may have to go back.
+pub(crate) fn flush<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
+    let file = reg(ctx, 1);
+    let addr = addr_from_bptr(file);
+    if !under_way(ctx) && handler_port(ctx, addr).is_none() {
+        return Ok(false);
+    }
+    call(ctx, u32::MAX, |ctx| {
+        let error = match unread_step(ctx, addr)? {
+            None => None,
+            Some(unread) => Some(match caught(seek_step(ctx, file, back(unread)))? {
+                Ok((u32::MAX, error)) => error as i32,
+                Ok(_) => 0,
+                Err(error) => error,
+            }),
+        };
+        ctx.dos.empty_read_buffer(addr);
+        Ok((DOSTRUE, error))
+    })
+}
+
+/// [`crate::dosfile::DosState::unread_bytes`] as a step: another task may read from the
+/// handle while this one waits.
+fn unread_step<C: Cpu>(ctx: &mut HandlerContext<'_, C>, addr: u32) -> Flow<Option<u32>> {
+    let (read, unread) = once(ctx, |ctx| match ctx.dos.unread_bytes(addr) {
+        Some(unread) => (1, unread as u32),
+        None => (0, 0),
+    })?;
+    Ok((read != 0).then_some(unread))
 }
 
 /// `SetFileSize(file, position, mode)`.
@@ -1291,19 +1340,14 @@ pub(crate) fn set_file_size<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled 
 fn file_call<C: Cpu>(ctx: &mut HandlerContext<'_, C>, what: &str, action: u32) -> Handled {
     let file = reg(ctx, 1);
     let args = [reg(ctx, 2), reg(ctx, 3)];
-    if matches!(action, ACTION_READ | ACTION_WRITE) && !in_flight(ctx) && is_nil(ctx, file) {
+    if matches!(action, ACTION_READ | ACTION_WRITE) && !in_flight(ctx) && is_handlers_nil(ctx, file)
+    {
         let done = if action == ACTION_READ { 0 } else { args[1] };
         ctx.cpu.set_data_register(DataRegister(0), done);
         return Ok(true);
     }
     let answer = on_file(ctx, what, file, action, args)?;
-    let done = finish(ctx, &answer, u32::MAX);
-    if done && action == ACTION_SEEK && !matches!(answer, Answer::Parked) {
-        // Pushed back with UnGetC(), at the place before.
-        let addr = addr_from_bptr(file);
-        ctx.dos.empty_read_buffer(addr);
-    }
-    Ok(done)
+    Ok(finish(ctx, &answer, u32::MAX))
 }
 
 /// `DupLockFromFH(file)`.

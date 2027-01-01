@@ -6,7 +6,8 @@
  * has no files. Whatever is asked for is there, unless its name has "none" in
  * it; each lock has a number, given out in order, so that the log can say which
  * one a packet was about. main() prints each call, its result, IoErr() (77 if
- * the call left it alone), and the packets it took.
+ * the call left it alone), and the packets it took. With an argument it does so only
+ * for what was put back, see unread().
  *
  * Built with m68k-amigaos-gcc by build_testhandler.sh. The output on a real
  * Kickstart 3.1 is what tests/handler_files_e2e.rs expects. */
@@ -196,7 +197,28 @@ static void child(void)
     child_done = me->pr_CurrentDir ? ((struct FileLock *)BADDR(me->pr_CurrentDir))->fl_Key : -1;
 }
 
-int main(void)
+/* What goes back to the file when something is put back. A real system reads ahead,
+ * so all that is there is read first. */
+static void unread(void)
+{
+    LONG i, result, error;
+    BPTR f = Open("HTDEV:f", MODE_OLDFILE);
+
+    for (i = 0; i < 5; i++)
+        FGetC(f);
+    UnGetC(f, -1);
+    count = 0;
+    DO(Seek(f, 10, OFFSET_BEGINNING), 0);
+    for (i = 0; i < 5; i++)
+        FGetC(f);
+    UnGetC(f, -1);
+    count = 0;
+    DO(Flush(f), 0);
+    DO(Seek(f, 99, OFFSET_BEGINNING), 0);
+    DO(Close(f), 0);
+}
+
+int main(int argc, char **argv)
 {
     struct Process *me = (struct Process *)FindTask(NULL);
     struct DosList *dev = MakeDosEntry("HtDev", DLT_DEVICE);
@@ -218,6 +240,11 @@ int main(void)
     dev->dol_Task = volume->dol_Task = (struct MsgPort *)port;
     AddDosEntry(dev);
     AddDosEntry(volume);
+
+    if (argc > 1) {
+        unread();
+        goto end;
+    }
 
     /* Locks. */
     root = DO(Lock("HTDEV:", SHARED_LOCK), 'l');
@@ -380,6 +407,7 @@ int main(void)
     UnLock(a);
     UnLock(host);
 
+end:
     RemDosEntry(dev);
     RemDosEntry(volume);
     DoPkt((struct MsgPort *)port, ACTION_QUIT, 0, 0, 0, 0, 0);

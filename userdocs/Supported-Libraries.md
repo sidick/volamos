@@ -258,7 +258,13 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   is `ERROR_TOO_MANY_ARGS`, both checked against real Kickstart 3.1);
   `ReadArgs(NULL)`
   reads the command line from the process's `Input()` buffer, the way
-  `RunCommand` actually populates it.
+  `RunCommand` actually populates it, with the newline at its end.
+  `Flush(Input())` or a `Seek` drops what is left of it, so that `FGets`,
+  `FGetC` and `ReadArgs` read the program's input next. As on Kickstart 3.1, a `Flush` after
+  a part of it was read, or when the program's caller had read from the same file
+  handle, also moves an input file back by as many bytes as were left, and does
+  nothing on `NIL:`. If a command's input is the console opened by name (`*`,
+  `CON:`), which is the same handle as `Output()` here, its arguments stay.
   A command line of a single `?` prints the template and `: ` to `Output()`
   and reads a new command line from `Input()` (asking again for another
   `?`; an empty answer or end of input fails a required argument with error
