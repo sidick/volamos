@@ -17,8 +17,8 @@
 //! bytes go to and come from the same places in the same order. What does
 //! show is `IoErr()`: a real read sets it when it fills the buffer, and not
 //! otherwise. So [`Fill`] counts when that would be, by the size given to
-//! `SetVBuf` (which always reports success). `Flush` starts that count again and
-//! has nothing to flush; it always reports `DOSTRUE`, as the real function is
+//! `SetVBuf` (which always reports success). `Flush` starts that count again
+//! and has nothing to write; it always reports `DOSTRUE`, as the real function is
 //! documented to.
 //!
 //! # Blocking on a `PIPE:`
@@ -577,12 +577,33 @@ fn write_chars_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
     Ok(())
 }
 
-/// `Flush` (`D1` = `BPTR`). `D0` = `DOSTRUE`, always -- see the module
-/// docs' "no real internal buffer" section.
+/// `Flush` (`D1` = `BPTR`). `D0` = `DOSTRUE`, always. Nothing that was written has to
+/// be (see the module docs), but what was read ahead goes back to the file: what
+/// `UnGetC` and `ReadItem` put back is read from there again, and `UnGetC` has
+/// nothing to go back over. `IoErr()` is 0 if there was any (measured on Kickstart
+/// 3.1, `fixtures/buffills`). Where there is no going back, as on a console, it is
+/// gone.
 fn flush_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let addr = addr_from_bptr(ctx.cpu.data_register(DataRegister(1)));
-    if let Some(fill) = ctx.dos.read_fills.get_mut(&addr) {
-        fill.left = 0;
+    let file = ctx.cpu.data_register(DataRegister(1));
+    let addr = addr_from_bptr(file);
+    let pushed = ctx.dos.ungetc_buf.get(&addr).map_or(0, Vec::len);
+    if ctx.dos.current_input_is(addr) && !ctx.dos.input_buf.is_empty() {
+        // That may be of the command line, and not of the file.
+    } else {
+        if pushed != 0 {
+            match crate::dosfilepkt::seek_back(ctx, "Flush", file, pushed)? {
+                None => return Ok(()),
+                Some(true) => {}
+                Some(false) => {
+                    let back = -(pushed as i32);
+                    let _ = ctx.dos.seek(addr, back, crate::dosfile::OFFSET_CURRENT);
+                }
+            }
+        }
+        if pushed != 0 || ctx.dos.read_fills.get(&addr).is_some_and(|f| f.left != 0) {
+            ctx.dos.set_io_err(0);
+        }
+        ctx.dos.empty_read_buffer(addr);
     }
     ctx.cpu.set_data_register(DataRegister(0), DOSTRUE);
     Ok(())

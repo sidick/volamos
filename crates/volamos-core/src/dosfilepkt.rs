@@ -1261,6 +1261,26 @@ pub(crate) fn seek<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
     file_call(ctx, "Seek", ACTION_SEEK)
 }
 
+/// Moves a handler's file back by `count` bytes, whether that works or not, for
+/// `Flush`. `None`: the task is parked, and the call is entered again; else whether
+/// the file is a handler's.
+pub(crate) fn seek_back<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    file: u32,
+    count: usize,
+) -> Result<Option<bool>, DispatchError> {
+    let args = [
+        (count as u32).wrapping_neg(),
+        crate::dosfile::OFFSET_CURRENT as u32,
+    ];
+    Ok(match on_file(ctx, what, file, ACTION_SEEK, args)? {
+        Answer::Parked => None,
+        Answer::Host => Some(false),
+        Answer::Failed(_) | Answer::Reply(_) => Some(true),
+    })
+}
+
 /// `SetFileSize(file, position, mode)`.
 pub(crate) fn set_file_size<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
     file_call(ctx, "SetFileSize", ACTION_SET_FILE_SIZE)

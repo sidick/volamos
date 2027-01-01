@@ -2997,6 +2997,9 @@ fn free_dos_object_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
             let place = ctx.dos.take_change(addr);
             ctx.dos.dev_end(addr);
             ctx.dos.handles.remove(&addr);
+            // A guest that closed it with a packet of its own has left these.
+            ctx.dos.empty_read_buffer(addr);
+            ctx.dos.read_fills.remove(&addr);
             ctx.dos.changed(&place, Links::Told);
             free_dos_block_at(ctx, file_handle_block(addr), addr)
         }
@@ -5834,6 +5837,9 @@ mod tests {
         push_move_imm_to_d(&mut words, 2, 0);
         push_jsr(&mut words, 6, -228); // AllocDosObject() -> the struct
         words.push(0x2600); // move.l d0,d3
+        words.extend_from_slice(&[0x2200, 0xE489]); // move.l d0,d1 ; lsr.l #2,d1
+        push_move_imm_to_d(&mut words, 4, 512);
+        push_jsr(&mut words, 6, -366); // SetVBuf(file, 0, 0, 512)
         words.push(0x2403); // move.l d3,d2 (FreeDosObject's object)
         push_move_imm_to_d(&mut words, 1, 0);
         push_jsr(&mut words, 6, -234); // FreeDosObject(DOS_FILEHANDLE, obj)
@@ -5842,5 +5848,7 @@ mod tests {
         let mut out = Vec::new();
         rt.run(&mut out, None)
             .expect("freeing a handle AllocDosObject made works");
+        // The next handle there has a buffer of its own.
+        assert!(rt.dos.read_fills.is_empty());
     }
 }

@@ -54,7 +54,7 @@ static void again(LONG position)
 int main(int argc, char **argv)
 {
     LONG i;
-    BPTR old, dir = Lock(argv[1], SHARED_LOCK);
+    BPTR more, old, dir = Lock(argv[1], SHARED_LOCK);
 
     if (!dir)
         return 20;
@@ -153,6 +153,34 @@ int main(int argc, char **argv)
     NUMBER(ReadItem(text, 200, NULL));
     NUMBER(FGetC(file));
     NUMBER(FGetC(file));
+    printf("Flush\n");
+    more = Open("fills", MODE_OLDFILE);
+    Seek(more, 0, OFFSET_END);
+    NUMBER(ReadItem(text, 200, NULL));
+    Write(more, "abcdef", 6);
+    NUMBER(Flush(file));
+    NUMBER(FGetC(file));
+    NUMBER(FGetC(file));
+    NUMBER(Flush(file));
+    NUMBER(UnGetC(file, -1));
+    NUMBER(FGetC(file));
+    NUMBER(UnGetC(file, 'x'));
+    NUMBER(Flush(file));
+    NUMBER(FGetC(file));
+    NUMBER(FGetC(file));
+    NUMBER(FGetC(file));
+    NUMBER(FGetC(file));
+    NUMBER(FGetC(file));
+    NUMBER(Flush(file));
+    NUMBER(UnGetC(file, -1));
+    NUMBER(UnGetC(file, 'x'));
+    NUMBER(FGetC(file));
+    NUMBER(FGetC(file));
+    NUMBER(UnGetC(file, -1));
+    Write(more, "gh", 2);
+    NUMBER(FGetC(file));
+    NUMBER(FGetC(file));
+    Close(more);
     SelectInput(0);
     Close(file);
     DeleteFile("fills");

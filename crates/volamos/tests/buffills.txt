@@ -74,3 +74,26 @@ ReadItem
   ReadItem(text, 200, NULL): 0, IoErr 77
   FGetC(file): -1, IoErr 77
   FGetC(file): -1, IoErr 0
+Flush
+  ReadItem(text, 200, NULL): 0, IoErr 0
+  Flush(file): -1, IoErr 77
+  FGetC(file): 97, IoErr 0
+  FGetC(file): 98, IoErr 77
+  Flush(file): -1, IoErr 0
+  UnGetC(file, -1): 0, IoErr 77
+  FGetC(file): 99, IoErr 0
+  UnGetC(file, 'x'): 120, IoErr 77
+  Flush(file): -1, IoErr 0
+  FGetC(file): 99, IoErr 0
+  FGetC(file): 100, IoErr 77
+  FGetC(file): 101, IoErr 77
+  FGetC(file): 102, IoErr 77
+  FGetC(file): -1, IoErr 0
+  Flush(file): -1, IoErr 77
+  UnGetC(file, -1): 0, IoErr 77
+  UnGetC(file, 'x'): 0, IoErr 77
+  FGetC(file): -1, IoErr 0
+  FGetC(file): -1, IoErr 0
+  UnGetC(file, -1): 0, IoErr 77
+  FGetC(file): -1, IoErr 77
+  FGetC(file): 103, IoErr 0
