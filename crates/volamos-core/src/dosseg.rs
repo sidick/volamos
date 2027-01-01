@@ -205,24 +205,13 @@
 //!   command as a process inside the *calling* runtime instead, with real
 //!   `SYS_Input`/`SYS_Output`/`SYS_Error` redirection and `NP_ExitCode`
 //!   -- see [`start_system_child`]. The two paths differ because a pipe
-//!   shared with the command must live in one address space. The scope
-//!   cut below still holds for the synchronous path.
-//! - **Input/output redirection**: `Execute`'s `D2`/`D3` (input/output
-//!   `BPTR`s) and `SystemTagList`'s tag list (`D2`, e.g. `SYS_Input`/
-//!   `SYS_Output`) are read off the guest registers (so a well-behaved
-//!   caller's calling convention isn't violated) but never acted on. A
-//!   nested program's output goes to the same place the *parent* CLI
-//!   process's own stdout goes (`std::io::stdout()`, opened fresh inside
-//!   the runner closure) -- not to whatever `out` sink the *parent guest
-//!   program's* `Runtime::run` call happened to be given (e.g. a `Vec<u8>`
-//!   a test is capturing into), since the runner closure has no access to
-//!   that mid-run borrow. For the CLI's normal case (`out` *is*
-//!   `stdout()`), this is behaviourally identical to real redirection-less
-//!   `System()`; the only place it's observably different is a test that
-//!   captures a parent run's output into an in-memory buffer and expects
-//!   a nested program's output to show up there too -- it won't. Revisit
-//!   if a corpus binary needs real `SYS_Input`/`SYS_Output`/`Execute`
-//!   redirection.
+//!   shared with the command must live in one address space. The
+//!   synchronous path runs there too when the command's streams are not the
+//!   host's own ([`has_host_streams`], issue #799).
+//! - **A nested run's output** goes to `std::io::stdout()`, opened fresh inside
+//!   the runner closure, not to the `out` the parent's `Runtime::run` was given: a
+//!   test that captures that in memory does not see it.
+//! - **`Execute`'s `D2`**, a file with more commands, is not read.
 //! - **`System()`'s exit code vs. `Execute()`'s success flag**: real
 //!   `System()` returns the invoked command's own return code (or a
 //!   negative value on failure to invoke it at all); real `Execute()`
@@ -2361,7 +2350,8 @@ fn not_started<C: Cpu>(
 
 /// Starts the command of a `SystemTagList` or `Execute`, if it is one to run as
 /// a process of this runtime: `Run`'s, an asynchronous one, one with
-/// redirections, which the Shell takes off, or one that has to reach a handler
+/// redirections, which the Shell takes off, one whose streams are not the host's
+/// ([`has_host_streams`]), or one that has to reach a handler
 /// process ([`crate::dosprogpkt`]). `output` is what the caller gave it to write
 /// to.
 fn start_command<C: Cpu>(
@@ -2394,11 +2384,12 @@ fn start_command<C: Cpu>(
         // a process of its own and the caller waits for it, as DOS does.
         start_system_child(ctx, what, command_line, tags, copy_vars, Some(streams))?
     } else {
-        let (guests, _) = crate::dossteps::once(ctx, |ctx| {
+        let (here, _) = crate::dossteps::once(ctx, |ctx| {
             let guests = crate::dosdevlist::has_guest_entries(ctx.mem, ctx.dos);
-            (guests.into(), 0)
+            let here = guests || !has_host_streams(ctx, &given_streams(ctx, tags, output, false));
+            (here.into(), 0)
         })?;
-        if guests == 0 {
+        if here == 0 {
             return Ok(Started::Apart);
         }
         let streams = given_streams(ctx, tags, output, false);
@@ -2453,6 +2444,20 @@ fn given_streams<C: Cpu>(
         error: Some(error),
         close,
     }
+}
+
+/// Whether `streams` are the ones a nested run has: the host's input and output. One
+/// that the program chose itself can only be reached from this runtime.
+fn has_host_streams<C: Cpu>(ctx: &HandlerContext<'_, C>, streams: &ChildStreams) -> bool {
+    let dos = &ctx.dos;
+    let host = |bptr: u32, input: bool| {
+        // One that stands for the console is a copy of its handle.
+        let addr = dos.resolve_copied_handle(&*ctx.mem, addr_from_bptr(bptr));
+        bptr == 0 || dos.is_stdout(addr) || (input && dos.is_stdin(addr))
+    };
+    host(streams.input, true)
+        && host(streams.output, false)
+        && streams.error.is_none_or(|error| host(error, false))
 }
 
 /// The standard streams of a synchronous `SystemTagList` when `SYS_Input` or

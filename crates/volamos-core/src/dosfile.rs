@@ -1034,14 +1034,15 @@ impl DosState {
     /// keys on it may need its `fh_Port` to say so (see
     /// [`FH_PORT_INTERACTIVE`]). It is a copy as
     /// [`Self::resolve_copied_handle`] knows them, so what is written to it
-    /// still goes to the host's stdout, and closing it does nothing.
+    /// still goes to the host's stdout, and closing it does nothing. Never what
+    /// `SelectOutput` chose, which closing it would close.
     fn console_handle(
         &mut self,
         heap: &mut GuestHeap,
         mem: &mut dyn AddressSpace,
     ) -> Result<u32, i32> {
         if !self.output_is_file {
-            return self.output_addr(heap, mem);
+            return self.console_output_addr(heap, mem);
         }
         if let Some(addr) = self.console_handle {
             return Ok(addr);
@@ -1851,6 +1852,11 @@ impl DosState {
             return Err(ERROR_ACTION_NOT_KNOWN);
         }
         self.seek(addr, -(count as i32), OFFSET_CURRENT).map(|_| ())
+    }
+
+    /// Whether `addr` is the `Input()` default handle.
+    pub(crate) fn is_stdin(&self, addr: u32) -> bool {
+        matches!(self.handles.get(&addr), Some(HostHandle::Stdin))
     }
 
     /// Whether `addr` is the `Output()` default handle.
@@ -3691,6 +3697,26 @@ mod tests {
             star_bptr, output_bptr,
             "Open(\"*\") should hand back the exact same handle Output() uses"
         );
+    }
+
+    #[test]
+    fn closing_star_leaves_the_selected_output_open() {
+        // A C program opens `*` for its error stream and closes it at its end: with
+        // `SelectOutput` in effect that was the caller's file (issue #799).
+        let tmp = TempDir::new("star-selected-output");
+        let mut heap = GuestHeap::new(0x1000, 0x2000);
+        let mut mem = FlatMemory::new(0x2000);
+        let mut dos = DosState::new(Some(vfs_over(tmp.path())));
+        let console = dos.output_addr(&mut heap, &mut mem).unwrap();
+        let file = dos
+            .open(&mut heap, &mut mem, "SYS:out", MODE_NEWFILE)
+            .unwrap();
+        let file = addr_from_bptr(file);
+        dos.select_output(&mut heap, &mut mem, file).unwrap();
+        let star = dos.open(&mut heap, &mut mem, "*", MODE_OLDFILE).unwrap();
+        assert_eq!(addr_from_bptr(star), console);
+        assert!(dos.close(&mut heap, addr_from_bptr(star)));
+        assert_eq!(dos.write(file, b"x"), Ok(1));
     }
 
     #[test]

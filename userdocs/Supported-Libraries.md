@@ -134,12 +134,13 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   code in `cli_ReturnCode`. The command is looked up in the current
   directory, then the [`--path`](CLI-Reference.md#-path-dir) directories, then `C:`, so run from the program's own directory (e.g.
   `-V WORK:. --cwd WORK:`) if the command is the program itself. A
-  synchronous `SystemTagList` still runs the command in a separate
-  nested run, with `SYS_Input`/`SYS_Output` read but not acted on, unless one of
-  them is a handle a guest handler serves (above): the command then runs as a
-  process of the same run with those streams, the caller waits for it and gets its
+  synchronous `SystemTagList` or `Execute` runs the command in a separate nested
+  run if it reads and writes the host's own input and output. With any other
+  stream, whether given (`SYS_Input`, `SYS_Output`, `SYS_Error`) or the caller's own
+  (`SelectInput()`, `SelectOutput()`), the command runs as a process of the same run
+  with those streams, as it does on a real Amiga, and the caller waits for it and gets its
   return code (`bebbosshd`'s commands, whose output reaches the SSH channel). A command
-  started that way can start commands of its own (`sc` runs `slink`, under
+  in a nested run can start commands of its own (`sc` runs `slink`, under
   `smake`), up to 8 levels deep; past that `System()` fails with `-1`, so a
   program that runs itself ends rather than overflowing the host's stack. The
   command path ([`--path`](CLI-Reference.md#-path-dir)) is passed down each level.

@@ -1,0 +1,25 @@
+[SelectInput]
+read one
+code 0
+caller position 19, then nothing
+[SelectInput, a line read before]
+read four
+code 0
+caller position 4, then two
+[SYS_Input]
+read one
+code 0
+caller position 19, then nothing
+[SYS_Input NIL:]
+read line
+code 0
+[SelectOutput]
+code 0
+RAM:out has: before
+read one
+after
+
+[SYS_Output]
+code 0
+RAM:out has: read one
+
