@@ -58,7 +58,8 @@ fn succeeded((res1, res2): (u32, u32)) -> Flow<u32> {
     Ok(res1)
 }
 
-/// Closes a file; whether the handler says that worked.
+/// Closes a file; whether that worked. A handler may have nothing to say to that, and
+/// answer 0 without an error.
 fn close<C: Cpu>(ctx: &mut HandlerContext<'_, C>, what: &str, file: &OpenedFile) -> Flow<()> {
     let id = file_id(ctx, file)?;
     let end = [id, 0, 0, 0, 0, 0, 0];
@@ -67,7 +68,10 @@ fn close<C: Cpu>(ctx: &mut HandlerContext<'_, C>, what: &str, file: &OpenedFile)
         forget_handle(ctx, file.handle);
         (0, 0)
     })?;
-    succeeded(ended.map_err(Stop::Dos)?).map(|_| ())
+    match ended.map_err(Stop::Dos)? {
+        (0, error) if error != 0 => Err(Stop::Dos(error as i32)),
+        _ => Ok(()),
+    }
 }
 
 /// What the handler calls the file.
@@ -266,11 +270,13 @@ fn kind_of_lock<C: Cpu>(ctx: &mut HandlerContext<'_, C>, what: &str, lock: u32) 
     } else {
         step(ctx, |ctx| {
             let parent = ctx.dos.parent_dir(ctx.heap, ctx.mem, addr_from_bptr(lock));
-            Ok(Done::Pair(parent.map_err(Stop::Dos)?, 0))
+            Ok(Done::Pair(parent.unwrap_or(0), 0))
         })
         .map(Done::pair)
     };
     let (parent, _) = parent?;
+    // Also if somebody has the parent locked for themselves: the real library gives
+    // such a directory the icon of a disk too.
     if parent == 0 {
         return Ok(Kind::Volume);
     }
@@ -310,9 +316,11 @@ impl crate::dosfile::DosState {
                 written?;
                 let _ = self.dev_set_protection(name, ICON_PROTECTION);
             }
-            None => self.replace_host_file(name, bytes, make_dir)?,
+            None => {
+                self.replace_host_file(name, bytes, make_dir)?;
+                self.changed_name(name);
+            }
         }
-        self.changed_name(name);
         Ok(())
     }
 

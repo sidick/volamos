@@ -16,6 +16,8 @@ GetDiskObjectNew("dir"): yes, IoErr 218
   type 2, 57 by 14
 GetDiskObjectNew(volume): yes, IoErr 218
   type 1, 35 by 18
+GetDiskObjectNew("taken/sub"): yes, IoErr 218
+  type 1, 35 by 18
 DeleteDiskObject("dir/new"): -1, IoErr 0
 DeleteDiskObject("dir/new"): 0, IoErr 205
 DeleteFile("dir"): -1, IoErr 0

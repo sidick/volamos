@@ -3,7 +3,8 @@
  *
  * As packetcalls, the program is the handler too, of a device "HtDev" and a
  * volume "HtVol". It keeps the files in memory: a name with "none" in it can't be
- * made, and one with "full" can't be written. main() prints each call, its result,
+ * made, one with "full" can't be written, and closing one with "quiet" gets 0 for an
+ * answer. main() prints each call, its result,
  * IoErr() (77 if the call left it alone), and the packets it took, reads or writes
  * that follow one another as one.
  *
@@ -192,6 +193,10 @@ static void serve(void)
             res1 = n;
             break;
         case ACTION_END:
+            /* Nothing to say. */
+            if (strstr(files[p->dp_Arg1 - 1].name, "quiet"))
+                res1 = 0;
+            break;
         case ACTION_FREE_LOCK:
             break;
         default:
@@ -255,6 +260,12 @@ static int on_volume(const char *volume)
     GET(GetDiskObjectNew("project"));
     GET(GetDiskObjectNew("dir"));
     GET(GetDiskObjectNew(volume));
+    lock = CreateDir("taken");
+    UnLock(CreateDir("taken/sub"));
+    GET(GetDiskObjectNew("taken/sub"));
+    UnLock(lock);
+    DeleteFile("taken/sub");
+    DeleteFile("taken");
     PUT(DeleteDiskObject("dir/new"));
     PUT(DeleteDiskObject("dir/new"));
     DeleteFile("tool");
@@ -375,6 +386,8 @@ int main(int argc, char **argv)
     PUT(PutDiskObject("HTDEV:folder", icon));
     PUT(PutDiskObject("HTDEV:none", icon));
     PUT(PutDiskObject("HTDEV:full", icon));
+    PUT(PutDiskObject("HTDEV:quiet", icon));
+    PUT(DeleteDiskObject("HTDEV:quiet"));
     PUT(PutDiskObject("HTDEV:", icon));
     GET(GetDiskObject("HTDEV:"));
     PUT(DeleteDiskObject("HTDEV:"));

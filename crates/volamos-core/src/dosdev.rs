@@ -1969,6 +1969,8 @@ impl DosState {
         let (written, error) = self.dev_write_handle(vol, handle, data);
         let mut s = Scratch::new(0);
         let ended = self.dev_call(vol, action::END, [handle, 0, 0, 0, 0, 0, 0], &mut s);
+        // Whatever became of it: the old one is gone.
+        self.changed_name(name);
         Some(match error {
             Some(code) => Err(code),
             None if written < data.len() => Err(crate::dosfile::ERROR_DISK_FULL),
@@ -2089,6 +2091,16 @@ mod tests {
     }
 
     const FIB: u32 = 0x1_8000;
+
+    #[test]
+    fn a_file_that_did_not_fit_has_changed_all_the_same() {
+        let (mut dos, ..) = mounted(true);
+        dos.notify.start(8, Place::on_image("DH0:big"), false);
+        let data = vec![0; 4 << 20];
+        let written = dos.dev_write_file("DH0:big", &data);
+        assert_eq!(written, Some(Err(crate::dosfile::ERROR_DISK_FULL)));
+        assert_eq!(dos.notify.take_pending(), [8]);
+    }
 
     #[test]
     fn a_flush_syncs_every_mounted_disk() {
