@@ -16,7 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static const char letters[] = "nfgGuUltRsSewWkb";
+static const char letters[] = "nfgGuUltrTRsSewWkb";
 static char report[1024];
 static struct Task *parent;
 static char letter;
@@ -63,6 +63,7 @@ static void test(char what)
     case 't': flush(in); flush(in); break;
     case 'r': flush(in); read_args(); break;
     case 'R': read_args(); flush(in); break;
+    case 'T': flush(in); read_args(); read_args(); break;
     case 's': line("Seek", Seek(in, 0, OFFSET_CURRENT), 0); break;
     case 'S': FGetC(in); line("Seek", Seek(in, 0, OFFSET_CURRENT), 0); break;
     case 'e': FGetC(in); line("Seek", Seek(in, 11, OFFSET_BEGINNING), 0); break;
@@ -77,6 +78,9 @@ static void test(char what)
         break;
     case 'i': FGetC(in); flush(in); return;
     case 'I': flush(in); return;
+    case 'x': /* reads no more than the arguments */
+        sprintf(report, "  FGets: %.9s\n", (char *)FGets(in, text, sizeof(text)));
+        return;
     case 'k': {
         LONG count = Read(in, text, 2);
         text[count > 0 ? count : 0] = 0;
@@ -134,8 +138,9 @@ static LONG run(char what, const char *from, LONG at, LONG read)
 
 int main(int argc, char **argv)
 {
-    BPTR dir, old, file;
+    BPTR dir, old, file, old_input;
     LONG i, at;
+    struct DosList *own;
 
     if (argc < 2)
         return 20;
@@ -180,6 +185,27 @@ int main(int argc, char **argv)
         printf("%s", report);
         Close(file);
     }
+    /* What was put back is there again after a command of the caller's own. */
+    file = Open("flushargs.in", MODE_OLDFILE);
+    old_input = SelectInput(file);
+    for (i = 0; i < 3; i++)
+        FGetC(file);
+    UnGetC(file, -1);
+    dir = CurrentDir(Lock("PROGDIR:", SHARED_LOCK));
+    printf("System\n");
+    fflush(stdout);
+    /* With a device of the program's own, volamos runs the command beside it. */
+    own = MakeDosEntry("FlushArgs", DLT_DEVICE);
+    AddDosEntry(own);
+    printf("  %ld\n", SystemTags("flushargs x one two", SYS_Input, file,
+                                 SYS_Output, Output(), TAG_DONE));
+    RemDosEntry(own);
+    FreeDosEntry(own);
+    UnLock(CurrentDir(dir));
+    for (i = 0; i < 2; i++)
+        printf("  the caller's next byte: %ld\n", FGetC(file));
+    SelectInput(old_input);
+    Close(file);
     DeleteFile("flushargs.in");
     CurrentDir(old);
     UnLock(dir);

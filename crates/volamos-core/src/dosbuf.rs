@@ -224,7 +224,11 @@ impl crate::dosfile::DosState {
     }
 
     /// Whether it is being read from stays as it is: a real one doesn't keep that.
+    /// Nothing is put back if the program closed the handle.
     pub(crate) fn restore_read_buffer(&mut self, was: ReadBuffer) {
+        if was.fill.is_some() && !self.read_fills.contains_key(&was.addr) {
+            return;
+        }
         self.ungetc_buf.remove(&was.addr);
         self.last_getc.remove(&was.addr);
         if let Some(pushed) = was.pushed {
@@ -324,10 +328,9 @@ pub(crate) enum Line {
     /// The line, with its `\n` unless the stream ended first (empty at
     /// once at end of file, or on a read error).
     Got(Vec<u8>),
-    /// The read blocked on an empty `PIPE:` and the task was switched away
-    /// from: the handler must return at once. (Bytes of the line read before
-    /// that are lost, so a handler that can be re-entered reads nothing it
-    /// cannot read again.)
+    /// The read blocked, on an empty `PIPE:` or a handler, and the task was
+    /// switched away from: the handler must return at once. What was read of the
+    /// line is kept for when the call runs again.
     Switched,
 }
 
@@ -338,7 +341,9 @@ pub(crate) fn read_line<C: Cpu>(
     addr: u32,
     call: &str,
 ) -> Result<Line, DispatchError> {
-    let mut line = Vec::new();
+    // What an earlier, blocked attempt already took.
+    let key = (ctx.current_task, addr);
+    let mut line = ctx.dos.stdio_progress.remove(&key).unwrap_or_default();
     loop {
         match read_byte(ctx, addr, call)? {
             Byte::Got(Some(byte)) => {
@@ -348,7 +353,10 @@ pub(crate) fn read_line<C: Cpu>(
                 }
             }
             Byte::Got(None) | Byte::Failed(_) => break,
-            Byte::Switched => return Ok(Line::Switched),
+            Byte::Switched => {
+                ctx.dos.stdio_progress.insert(key, line);
+                return Ok(Line::Switched);
+            }
         }
     }
     Ok(Line::Got(line))

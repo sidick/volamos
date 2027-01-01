@@ -259,8 +259,8 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `ReadArgs(NULL)`
   reads the command line from the process's `Input()` buffer, the way
   `RunCommand` actually populates it, with the newline at its end.
-  `Flush(Input())` or a `Seek` drops what is left of it, so that `FGets` and
-  `FGetC` read the program's input next. As on Kickstart 3.1, a `Flush` after
+  `Flush(Input())` or a `Seek` drops what is left of it, so that `FGets`,
+  `FGetC` and `ReadArgs` read the program's input next. As on Kickstart 3.1, a `Flush` after
   a part of it was read, or when the program's caller had read from the same file
   handle, also moves an input file back by as many bytes as were left, and does
   nothing on `NIL:`. If a command's input is the console opened by name (`*`,

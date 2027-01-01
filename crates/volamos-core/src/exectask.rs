@@ -1739,7 +1739,8 @@ pub(crate) fn spawn_process<C: Cpu>(
         let input = crate::guestmem::addr_from_bptr(input);
         let input = ctx.dos.resolve_copied_handle(&*ctx.mem, input);
         // They are in the place of what was read ahead there.
-        ctx.dos.take_read_buffer(input);
+        let ahead = ctx.dos.take_read_buffer(input);
+        ctx.dos.kept_read_buffers.insert(task, ahead);
         child_state.input_buf_owner = Some(input);
     }
     // The child's `pr_LocalVars`: a node of its own for each variable it
@@ -2946,6 +2947,12 @@ fn end_dos_waits_on(
             wait.end = Some(end);
             woken.push(wait.wait_id);
         }
+    }
+    // As measured on Kickstart 3.1, `fixtures/flushargs`.
+    if let Some(ahead) = dos.kept_read_buffers.remove(&task)
+        && !woken.is_empty()
+    {
+        dos.restore_read_buffer(ahead);
     }
     for wait_id in woken {
         tasks.wake_pipe(wait_id);
