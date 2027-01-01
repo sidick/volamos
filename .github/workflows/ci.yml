@@ -88,7 +88,7 @@ jobs:
   compare:
     name: Compare against vamos (two-oracle harness)
     runs-on: ubuntu-latest
-    container: ghcr.io/sidick/amiga-dev:2@sha256:bfd286c14e706e83926343d3893f6d6f7e567f72e411127f13d28adb8fec364a
+    container: ghcr.io/sidick/amiga-dev:2@sha256:1bf97efe9612f7034e7d1f8f495cb4035fc56a08068daa020c1767e5a83cf1cf
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
