@@ -874,15 +874,14 @@ fn input_of<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> u32 {
 
 /// Reads the command line from `Input()` itself when its buffer has none, as after a
 /// `Flush` (measured on Kickstart 3.1, `fixtures/flushargs`). The end of input is an
-/// empty one. `None`: the read blocked, and the call runs again; else
-/// whether it did.
-fn fetch_line<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<Option<bool>, DispatchError> {
+/// empty one. `false`: the read blocked, and the call runs again.
+fn fetch_line<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<bool, DispatchError> {
     if !ctx.dos.input_buf.is_empty() {
-        return Ok(Some(false));
+        return Ok(true);
     }
     let input = input_of(ctx);
     if input == 0 {
-        return Ok(Some(false));
+        return Ok(true);
     }
     Ok(match crate::dosbuf::read_line(ctx, input, "ReadArgs")? {
         crate::dosbuf::Line::Got(mut line) => {
@@ -891,9 +890,10 @@ fn fetch_line<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<Option<bool>, D
             }
             ctx.dos.input_buf = line;
             ctx.dos.input_pos = 0;
-            Some(true)
+            ctx.dos.fetched_lines.insert(ctx.current_task);
+            true
         }
-        crate::dosbuf::Line::Switched => None,
+        crate::dosbuf::Line::Switched => false,
     })
 }
 
@@ -967,7 +967,9 @@ fn answer_question_marks<C: Cpu>(
                 ctx.dos.input_pos = 0;
             }
             crate::dosbuf::Line::Switched => {
-                ctx.dos.input_pos = question_at; // asked again when the call runs again
+                // Looked at again when the call runs again; what came after it is read.
+                ctx.dos.input_buf.truncate(after);
+                ctx.dos.input_pos = question_at;
                 return Ok(false);
             }
         }
@@ -984,12 +986,14 @@ fn read_args_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
     let rdargs_ptr = ctx.cpu.data_register(DataRegister(3));
     let template_bytes = read_c_string(ctx.mem, template_ptr);
 
+    // A text of the caller's own, in `RDA_Source`, needs no line of the input.
     // A command line of a single `?` asks for the template (see
     // `answer_question_marks`); only the command line has that, not an
     // `RDArgs` of the caller's own.
-    let Some(fetched) = fetch_line(ctx)? else {
+    let own_text = rdargs_ptr != 0 && ctx.mem.read_u32(rdargs_ptr) != 0;
+    if !own_text && !fetch_line(ctx)? {
         return Ok(()); // the read blocked and the task was switched away
-    };
+    }
     if rdargs_ptr == 0 && !answer_question_marks(ctx, &template_bytes)? {
         return Ok(()); // the same
     }
@@ -1002,7 +1006,7 @@ fn read_args_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
         array_addr,
         rdargs_ptr,
     );
-    if fetched {
+    if ctx.dos.fetched_lines.remove(&ctx.current_task) {
         // The next one reads a line of its own.
         ctx.dos.input_buf.clear();
         ctx.dos.input_pos = 0;

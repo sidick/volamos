@@ -2454,6 +2454,14 @@ fn wait_for_new_child<C: Cpu>(
     child: u32,
     execute: bool,
 ) -> Result<(), DispatchError> {
+    // The arguments of the command, which has not run yet, are in the place of what
+    // was read ahead of its input; the caller gets that back.
+    let input = ctx.mem.read_u32(child + crate::exectask::PR_CIS_OFFSET);
+    let input = ctx
+        .dos
+        .resolve_copied_handle(&*ctx.mem, addr_from_bptr(input));
+    let ahead = ctx.dos.take_read_buffer(input);
+    ctx.dos.kept_read_buffers.insert(child, ahead);
     let wait_id = ctx.dos.next_pipe_id;
     ctx.dos.next_pipe_id += 1;
     ctx.dos.system_waits.insert(

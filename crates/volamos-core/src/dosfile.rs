@@ -763,9 +763,11 @@ pub struct DosState {
     /// Callers of a synchronous `SystemTagList` waiting for a command that runs
     /// in this runtime, by the calling task.
     pub(crate) system_waits: HashMap<u32, SystemWait>,
-    /// What was read ahead on the input of a process started with arguments, by its
-    /// task: a caller that waits for it gets that back.
+    /// What was read ahead on the input of a command its caller waits for, by the
+    /// command's task: the caller gets that back.
     pub(crate) kept_read_buffers: HashMap<u32, crate::dosbuf::ReadBuffer>,
+    /// The tasks in a `ReadArgs` that read its line from `Input()` itself.
+    pub(crate) fetched_lines: HashSet<u32>,
     /// Programs, libraries and devices `LoadSeg` loaded, newest last, kept to
     /// name a PC in a report ([`crate::dosseg::LoadedImage`]).
     pub(crate) images: Vec<crate::dosseg::LoadedImage>,
@@ -895,6 +897,7 @@ impl DosState {
             handlers: crate::doshandler::Handlers::default(),
             system_waits: HashMap::new(),
             kept_read_buffers: HashMap::new(),
+            fetched_lines: HashSet::new(),
             images: Vec::new(),
             pipe_write_progress: HashMap::new(),
             process_seglists: HashMap::new(),

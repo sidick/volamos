@@ -76,6 +76,17 @@ static void test(char what)
         line("ReadItem", ReadItem(text, sizeof(text), NULL), 0);
         flush(in);
         break;
+    case 'o': { /* a text of its own; not of those that are compared */
+        LONG args[1] = { 0 };
+        struct RDArgs *own = AllocDosObject(DOS_RDARGS, NULL);
+        flush(in);
+        own->RDA_Source.CS_Buffer = "own text\n";
+        own->RDA_Source.CS_Length = 9;
+        if (ReadArgs("ALL/F", args, own))
+            FreeArgs(own);
+        FreeDosObject(DOS_RDARGS, own);
+        break;
+    }
     case 'i': FGetC(in); flush(in); return;
     case 'I': flush(in); return;
     case 'x': /* reads no more than the arguments */

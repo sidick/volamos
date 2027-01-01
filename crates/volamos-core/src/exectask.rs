@@ -1738,9 +1738,6 @@ pub(crate) fn spawn_process<C: Cpu>(
         child_state.input_buf = bytes.clone();
         let input = crate::guestmem::addr_from_bptr(input);
         let input = ctx.dos.resolve_copied_handle(&*ctx.mem, input);
-        // They are in the place of what was read ahead there.
-        let ahead = ctx.dos.take_read_buffer(input);
-        ctx.dos.kept_read_buffers.insert(task, ahead);
         child_state.input_buf_owner = Some(input);
     }
     // The child's `pr_LocalVars`: a node of its own for each variable it
@@ -2941,6 +2938,7 @@ fn end_dos_waits_on(
     dos.guest_io.abandon(tasks, task);
     dos.handlers.abandon(tasks, task);
     dos.system_waits.remove(&task);
+    dos.fetched_lines.remove(&task);
     let mut woken = Vec::new();
     for wait in dos.system_waits.values_mut() {
         if wait.child == task {

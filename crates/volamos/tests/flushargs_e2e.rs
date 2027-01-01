@@ -68,6 +68,15 @@ fn readargs_after_a_flush_reads_a_line_of_the_input() {
 }
 
 #[test]
+fn readargs_of_a_text_of_its_own_leaves_the_input_alone() {
+    let actual = run("own", &["o", "one", "two"], "answer\nmore\n");
+    assert!(
+        actual.contains("  FGets: <answer>\n  FGets: <more>\n"),
+        "{actual}"
+    );
+}
+
+#[test]
 fn what_follows_readargs_is_the_input_and_not_the_end_of_the_line() {
     let actual = run("readargs", &["R", "one", "two"], "answer\nmore\n");
     assert!(
