@@ -201,9 +201,10 @@
 //!
 //! # Scope cuts (documented, not silent)
 //!
-//! - **`SYS_Asynch` is the exception** (issue #264): it starts the
+//! - **`SYS_Asynch` is the exception** (issue #264): a Shell process
+//!   ([`shell_call`]) starts the
 //!   command as a process inside the *calling* runtime instead, with real
-//!   `SYS_Input`/`SYS_Output`/`SYS_Error` redirection and `NP_ExitCode`
+//!   `SYS_Input`/`SYS_Output`/`SYS_Error` redirection
 //!   -- see [`start_system_child`]. The two paths differ because a pipe
 //!   shared with the command must live in one address space. The
 //!   synchronous path runs there too when the command's streams are not the
@@ -2152,7 +2153,7 @@ fn run_builtin<C: Cpu>(
         error: None,
         close: 0,
     };
-    if let Err(io_err) = start_redirected(ctx, what, &line, streams, 0, copy_vars)? {
+    if let Err(io_err) = start_redirected(ctx, what, &line, streams, copy_vars)? {
         eprintln!(
             "volamos: Run: {}: could not be started (IoErr {io_err})",
             guest_name(&run.command)
@@ -2183,22 +2184,24 @@ enum Started {
 
 /// `SystemTagList` (`D1` = command `CString*`, `D2` = `struct TagItem*`
 /// tag list). `D0` = the command's exit code, or the Shell's for one that could not be
-/// run ([`run_line_of`]); for `SYS_Asynch`, `0` once it has started, or `-1` with
-/// `IoErr()` set.
+/// run ([`run_line_of`]).
+///
+/// With `SYS_Asynch`, or an `NP_ExitCode` routine, the commands are run by a Shell
+/// process, as they always are on a real system ([`shell_call`]). A
+/// synchronous call without one does that work itself ([`run_lines`]), and no
+/// program can tell.
 ///
 /// A command line that is `Run` and a command is the built-in `Run`
 /// ([`run_builtin`]): the command starts in the background and `D0` is 0,
 /// whatever tags it was given.
 ///
-/// `SYS_Asynch` starts the command as a new process in this same
-/// runtime, concurrent with the caller ([`start_system_child`]).
-/// Everything else takes the synchronous nested-runtime path the
+/// A command runs in a nested runtime as the
 /// module docs describe, except when its streams are not the host's
-/// ([`has_host_streams`])
+/// ([`has_host_streams`]), its caller does not wait for it,
 /// or there is a device of a handler process on the device list
-/// ([`crate::dosprogpkt`], issue #115): that command runs in this runtime like
-/// an asynchronous one, with those streams (left open: DOS closes only an
-/// asynchronous command's), and the caller is parked until it ends ([`crate::dosfile::SystemWait`]). Both paths honor
+/// ([`crate::dosprogpkt`], issue #115): that command runs in this runtime as a process
+/// of its own, and whoever runs it is parked until it ends
+/// ([`crate::dosfile::SystemWait`]). Both paths honor
 /// `NP_CopyVars`, which real `SystemTagList` passes on to
 /// `CreateNewProc()`: the command gets a copy of the caller's local
 /// variables unless it is FALSE.
@@ -2207,17 +2210,170 @@ fn system_tag_list_handler<C: Cpu + 'static>(
 ) -> Result<(), DispatchError> {
     let tags = ctx.cpu.data_register(DataRegister(2));
     let tag = |id| crate::exectask::tag_data(ctx.mem, tags, id);
+    let asynch = tag(SYS_ASYNCH).is_some_and(|value| value != 0);
     let call = SystemCall {
         what: "SystemTagList",
         tags,
         output: tag(SYS_OUTPUT).filter(|&bptr| bptr != 0),
         copy_vars: tag(crate::exectask::NP_COPYVARS).is_none_or(|value| value != 0),
-        asynch: tag(SYS_ASYNCH).is_some_and(|value| value != 0),
+        alone: false,
+    };
+    let code = if asynch || tag(crate::exectask::NP_EXITCODE).is_some_and(|hook| hook != 0) {
+        shell_call(ctx, &call, asynch)?
+    } else {
+        run_lines(ctx, &call)?
+    };
+    if let Some(code) = code {
+        ctx.cpu.set_data_register(DataRegister(0), code as u32);
+    }
+    Ok(())
+}
+
+/// A `SystemTagList` whose commands are run by a Shell process
+/// ([`shell_stub_handler`]), measured on Kickstart 3.1 and 3.2 (`fixtures/sysasync`):
+///
+/// - An asynchronous one is 0 with `IoErr()` 0 whatever the commands are: it is
+///   the Shell that finds out that there is no such command, and says so on its output.
+///   Only if the process can't be started is it -1, and the caller keeps its handles.
+/// - The Shell closes the handles it was given when it ends, but not those of a
+///   synchronous call.
+/// - `NP_ExitCode` is called once for the call, by the Shell as it ends, also if no
+///   command ran, and before a synchronous call returns. Its `D0` should be the
+///   return code, and is here; those systems leave something else there (0 and 4488).
+fn shell_call<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    call: &SystemCall,
+    asynch: bool,
+) -> Result<Option<i32>, DispatchError> {
+    if !ctx.dos.system_waits.contains_key(&ctx.current_task) {
+        ctx.dos.refresh_command_dirs(ctx.mem, ctx.current_task);
+        match crate::dossteps::run(ctx, |ctx| start_shell(ctx, call, asynch)) {
+            Ok(_) if asynch => {
+                ctx.dos.set_io_err(0);
+                return Ok(Some(0));
+            }
+            Ok(shell) => add_wait(ctx, shell),
+            Err(stop) => return not_started(ctx, stop),
+        }
+    }
+    let Some((code, error)) = wait_for_system_child(ctx, call.what)? else {
+        return Ok(None);
+    };
+    ctx.dos.set_io_err(result2(code, error));
+    Ok(Some(code))
+}
+
+/// Starts the Shell process of a [`shell_call`].
+fn start_shell<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    call: &SystemCall,
+    asynch: bool,
+) -> Flow<u32> {
+    let stack_size = command_stack_size(ctx);
+    let current_dir = crate::dosprogpkt::inherited_dir(ctx, call.what, stack_size)?;
+    let home_dir = crate::dosprogpkt::inherited_home(ctx, call.what)?;
+    let command_path = crate::dosprogpkt::copy_command_path(ctx, call.what)?;
+    // From here on nothing waits, so none of it is a step.
+    let parent = ctx.current_task;
+    let tag = |id| crate::exectask::tag_data(ctx.mem, call.tags, id).unwrap_or(0);
+    let streams = given_streams(ctx, call.tags, call.output, asynch);
+    let lines = command_lines(&read_c_string(
+        ctx.mem,
+        ctx.cpu.data_register(DataRegister(1)),
+    ));
+    let spec = crate::exectask::SpawnSpec {
+        entry: crate::dispatch::SHELL_STUB_ADDR,
+        // It has no code of its own that needs any.
+        stack_size: MIN_STACK_SIZE,
+        name: "Background CLI".to_string(),
+        priority: ctx.mem.read_u8(parent + crate::execlist::LN_PRI) as i8,
+        args: None,
+        input: Some(streams.input),
+        output: Some(streams.output),
+        error: streams.error.unwrap_or(streams.output),
+        flags: streams.close,
+        console: None,
+        window: None,
+        exit_code: tag(crate::exectask::NP_EXITCODE),
+        exit_data: tag(crate::exectask::NP_EXITDATA),
+        current_dir,
+        home_dir,
+        copy_vars: call.copy_vars,
+        cli_command_name: Some(String::new()),
+        seglist: 0,
+    };
+    let Some(shell) = crate::exectask::spawn_process(ctx, spec) else {
+        for lock in command_path
+            .into_iter()
+            .chain([current_dir.unwrap_or(0), home_dir.unwrap_or(0)])
+        {
+            unlock_any(ctx, lock);
+        }
+        return Err(Stop::Dos(ERROR_NO_FREE_STORE));
+    };
+    give_command_path(ctx, shell, command_path);
+    ctx.dos.system_lines.insert(shell, lines);
+    let state = crate::dosfile::Shell { asynch, stack_size };
+    ctx.dos.shells.insert(shell, state);
+    Ok(shell)
+}
+
+/// All the code of a Shell process ([`shell_call`]), at
+/// [`crate::dispatch::SHELL_STUB_ADDR`]: it runs its lines as a synchronous call
+/// does, with its own streams, and ends with the return code of the last.
+pub(crate) fn shell_stub_handler<C: Cpu + 'static>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    let shell = ctx.dos.shells.get(&ctx.current_task);
+    let call = SystemCall {
+        what: "SystemTagList",
+        tags: 0,
+        output: None,
+        copy_vars: true,
+        alone: shell.is_some_and(|shell| shell.asynch),
     };
     if let Some(code) = run_lines(ctx, &call)? {
         ctx.cpu.set_data_register(DataRegister(0), code as u32);
     }
     Ok(())
+}
+
+/// The stack of a command that the current task runs: as large as its own, or as that
+/// of the caller of a Shell process.
+fn command_stack_size<C: Cpu>(ctx: &HandlerContext<'_, C>) -> u32 {
+    let task = ctx.current_task;
+    if let Some(shell) = ctx.dos.shells.get(&task) {
+        return shell.stack_size;
+    }
+    // Guest-writable task fields: an inverted pair must not panic the
+    // host (debug) or wrap to a ~4 GiB stack request (release).
+    ctx.mem
+        .read_u32(task + TC_SPUPPER)
+        .saturating_sub(ctx.mem.read_u32(task + TC_SPLOWER))
+        .max(MIN_STACK_SIZE)
+}
+
+/// Makes `locks` the command path of a new process, which gets a CLI with it.
+fn give_command_path<C: Cpu>(ctx: &mut HandlerContext<'_, C>, child: u32, locks: Vec<u32>) {
+    let cli = crate::exectask::process_cli(ctx.mem, child);
+    let mut next = 0;
+    for lock in locks.into_iter().rev() {
+        let node = (cli != 0)
+            .then(|| ctx.heap.alloc(&mut *ctx.mem, 8).ok())
+            .flatten();
+        match node {
+            Some(node) => {
+                ctx.mem.write_u32(node, next);
+                ctx.mem.write_u32(node + 4, lock);
+                next = bptr_from_addr(node);
+            }
+            None => unlock_any(ctx, lock),
+        }
+    }
+    if cli != 0 {
+        ctx.mem
+            .write_u32(cli + crate::exectask::CLI_COMMAND_DIR_OFFSET, next);
+    }
 }
 
 /// What `SystemTagList` and `Execute` were asked for besides the command.
@@ -2226,7 +2382,9 @@ struct SystemCall {
     tags: u32,
     output: Option<u32>,
     copy_vars: bool,
-    asynch: bool,
+    /// Whether nobody waits for it, so that it must not hold up the others, as a
+    /// command in a nested runtime does.
+    alone: bool,
 }
 
 /// The return code from which on a command has failed for the Shell, which does not go
@@ -2244,8 +2402,7 @@ fn command_lines(text: &[u8]) -> VecDeque<Vec<u8>> {
 
 /// Runs the lines of a `SystemTagList` or `Execute` one after the other until one
 /// fails, as the Shell does; none at all is a success (measured on Kickstart 3.1,
-/// `fixtures/cmdline`). Gives the return code of the last one, or -1 if an
-/// asynchronous one could not be started. `None` if the caller is parked and the call
+/// `fixtures/cmdline`). Gives the return code of the last one. `None` if the caller is parked and the call
 /// is entered again: the lines still to do are kept in [`DosState::system_lines`].
 fn run_lines<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
@@ -2255,18 +2412,6 @@ fn run_lines<C: Cpu>(
     if !ctx.dos.system_lines.contains_key(&task) {
         let text = read_c_string(ctx.mem, ctx.cpu.data_register(DataRegister(1)));
         let lines = command_lines(&text);
-        // One that fails leaves the caller the handles it gave.
-        if call.asynch && lines.len() != 1 {
-            if !lines.is_empty() {
-                eprintln!(
-                    "volamos: {}: several lines in an asynchronous command are not \
-                     supported, and none was run",
-                    call.what
-                );
-            }
-            ctx.dos.set_io_err(ERROR_OBJECT_NOT_FOUND);
-            return Ok(Some(-1));
-        }
         ctx.dos.system_lines.insert(task, lines);
     }
     let mut result = 0;
@@ -2311,13 +2456,6 @@ fn run_line_of<C: Cpu>(
         let Some(end) = run_one(ctx, call, line)? else {
             return Ok(None);
         };
-        // There the Shell runs, and says it, after the call; here that failed.
-        if call.asynch {
-            return Ok(Some(match end {
-                End::Code(code) => code,
-                End::Refused(..) => -1,
-            }));
-        }
         let (text, code) = shell_says(line, end, ctx.dos.io_err());
         if matches!(end, End::Refused(..)) || (code == 0 && !text.is_empty()) {
             ctx.dos.set_io_err(0);
@@ -2474,43 +2612,46 @@ fn start_command<C: Cpu>(
         tags,
         output,
         copy_vars,
-        asynch,
+        alone,
     } = call;
     if let Some(run) = parse_run_line(command_line) {
         // Its output, unless it redirects it: `SYS_Output`, as measured on
         // Kickstart 3.1 (`[CLI 3]` went to the file, and the command's
         // `Output()` was not the console), and the console without one.
+        // That of a Shell process is closed as soon as that ends, while the command
+        // still runs; on Kickstart 3.1 and 3.2 it has the console then
+        // (`fixtures/sysasync`).
+        let output = if ctx.dos.shells.contains_key(&ctx.current_task) {
+            None
+        } else {
+            output
+        };
         return match caught(run_builtin(ctx, what, &run, copy_vars, output))? {
             Ok(code) => Ok(Started::Ended(End::Code(code))),
-            Err(code) if asynch => Err(Stop::Dos(code)),
             Err(_) => Ok(Started::Ended(NO_REDIRECTION)),
         };
     }
-    let redirected = match strip_redirections(command_line) {
-        Err(_) if !asynch => return Ok(Started::Ended(End::Refused(b"", 20))),
-        redirected => redirected.map_err(Stop::Dos)?,
+    let Ok(redirected) = strip_redirections(command_line) else {
+        return Ok(Started::Ended(End::Refused(b"", 20)));
     };
     let child = if let Some(line) = redirected {
-        let streams = given_streams(ctx, tags, output, asynch);
-        let started = start_redirected(ctx, what, &line, streams, tags, copy_vars);
+        let streams = given_streams(ctx, tags, output, false);
+        let started = start_redirected(ctx, what, &line, streams, copy_vars);
         match caught(started)? {
-            Err(_) if !asynch => {
-                return Ok(Started::Ended(NO_REDIRECTION));
-            }
-            started => started.and_then(|child| child).map_err(Stop::Dos)?,
+            Err(_) => return Ok(Started::Ended(NO_REDIRECTION)),
+            Ok(started) => started.map_err(Stop::Dos)?,
         }
-    } else if asynch {
-        start_system_child(ctx, what, command_line, tags, copy_vars, None)?
     } else if let Some(streams) = guest_handler_streams(ctx, tags) {
         // A synchronous command whose standard streams belong to a handler
         // the program itself runs (`bebbosshd`'s command, issue #611) cannot
         // go to a nested run, which is another address space: it runs here as
         // a process of its own and the caller waits for it, as DOS does.
-        start_system_child(ctx, what, command_line, tags, copy_vars, Some(streams))?
+        start_system_child(ctx, what, command_line, copy_vars, streams)?
     } else {
         let (here, _) = crate::dossteps::once(ctx, |ctx| {
             let guests = crate::dosdevlist::has_guest_entries(ctx.mem, ctx.dos);
-            let here = guests || !has_host_streams(ctx, &given_streams(ctx, tags, output, false));
+            let here =
+                alone || guests || !has_host_streams(ctx, &given_streams(ctx, tags, output, false));
             (here.into(), 0)
         })?;
         if here == 0 {
@@ -2532,14 +2673,10 @@ fn start_command<C: Cpu>(
         if streams.error.is_some_and(is_stdin) {
             streams.error = Some(console);
         }
-        start_system_child(ctx, what, command_line, tags, copy_vars, Some(streams))?
+        start_system_child(ctx, what, command_line, copy_vars, streams)?
     };
-    Ok(if asynch {
-        Started::Ended(End::Code(0))
-    } else {
-        // It runs here, and the caller waits for it.
-        Started::Wait(child)
-    })
+    // It runs here, and the caller waits for it.
+    Ok(Started::Wait(child))
 }
 
 /// The standard streams of a command: what the call gave it, else the caller's
@@ -2635,7 +2772,6 @@ fn start_redirected<C: Cpu>(
     what: &str,
     line: &Redirected,
     mut streams: ChildStreams,
-    tags: u32,
     copy_vars: bool,
 ) -> Flow<Result<u32, i32>> {
     use crate::dosfile::{MODE_NEWFILE, MODE_READWRITE};
@@ -2666,9 +2802,8 @@ fn start_redirected<C: Cpu>(
             ctx,
             what,
             &line.command,
-            tags,
             copy_vars,
-            Some(streams),
+            streams,
         ))
     })())?;
     if !matches!(result, Ok(Ok(_))) {
@@ -2736,40 +2871,25 @@ fn result2(code: i32, error: i32) -> i32 {
     if code == 0 { 0 } else { error }
 }
 
-/// `SystemTagList(.., SYS_Asynch, TRUE, ..)`: loads the command's
-/// program and starts it as a process of its own, in this runtime, so it
-/// runs alongside the caller and can share its pipes (`popen()`'s
+/// Loads the command's program and starts it as a process of its own, in this
+/// runtime, so it runs alongside the others and can share their pipes (`popen()`'s
 /// `PIPE:` channel) -- the nested-runtime route can't, being a separate
 /// address space.
 ///
 /// The process gets what a shell would give a command: a real CLI (with
 /// the command name as typed, for `GetProgramName`/`argv[0]`), the
 /// arguments as `A0`/`D0` with the trailing newline a shell's command
-/// line has, and `SYS_Input`/`SYS_Output`/`SYS_Error` as its standard
-/// handles -- which it closes when it ends, as for any asynchronous
-/// command. A handle not given is the caller's own, left open. The
-/// tag list also reaches `CreateNewProc`: `NP_ExitCode`/`NP_ExitData`
-/// are honored, so the caller learns when the command ends and how
-/// (`cli_ReturnCode`), and so is `NP_CopyVars`.
-///
-/// On failure nothing the caller passed in is closed: it still owns the
-/// handles.
+/// line has, and `streams` as its standard handles, of which it closes those of
+/// `close` when it ends. On failure none of them is closed.
 fn start_system_child<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     what: &str,
     command_line: &[u8],
-    tags: u32,
     copy_vars: bool,
-    streams: Option<ChildStreams>,
+    streams: ChildStreams,
 ) -> Flow<u32> {
     let (program, args) = split_command_line(command_line).map_err(Stop::Dos)?;
-    // Guest-writable task fields: an inverted pair must not panic the
-    // host (debug) or wrap to a ~4 GiB stack request (release).
-    let stack_size = ctx
-        .mem
-        .read_u32(ctx.current_task + TC_SPUPPER)
-        .saturating_sub(ctx.mem.read_u32(ctx.current_task + TC_SPLOWER))
-        .max(MIN_STACK_SIZE);
+    let stack_size = command_stack_size(ctx);
     let command = crate::dosprogpkt::command(ctx, what, &program)?;
     let seglist = command.seglist;
     let current_dir = crate::dosprogpkt::inherited_dir(ctx, what, stack_size)?;
@@ -2780,50 +2900,20 @@ fn start_system_child<C: Cpu>(
     let entry = ctx.dos.seglists[&seglist][0].wrapping_add(SEG_HEADER_SIZE);
 
     let parent = ctx.current_task;
-    let tag = |id| crate::exectask::tag_data(ctx.mem, tags, id);
-    // Called once for the call, as on Kickstart 3.1 (`fixtures/syslines`), so not
-    // for a line that has others after it.
-    let is_last = ctx
-        .dos
-        .system_lines
-        .get(&parent)
-        .is_none_or(|lines| lines.len() <= 1);
-    let at_end = |id| tag(id).filter(|_| is_last).unwrap_or(0);
-    let (input, output, error) = match &streams {
-        Some(streams) => (
-            Some(streams.input),
-            Some(streams.output),
-            Some(streams.error.unwrap_or(streams.output)),
-        ),
-        None => (tag(SYS_INPUT), tag(SYS_OUTPUT), tag(SYS_ERROR)),
-    };
-    let mut flags = streams.as_ref().map_or(0, |streams| streams.close);
-    if streams.is_none() {
-        if input.is_some() {
-            flags |= crate::exectask::PRF_CLOSEINPUT;
-        }
-        if output.is_some() {
-            flags |= crate::exectask::PRF_CLOSEOUTPUT;
-        }
-        if error.is_some_and(|bptr| bptr != 0) {
-            flags |= crate::exectask::PRF_CLOSEERROR;
-        }
-    }
-    let inherit = |ctx: &HandlerContext<'_, C>, offset| ctx.mem.read_u32(parent + offset);
     let spec = crate::exectask::SpawnSpec {
         entry,
         stack_size,
         name: program.clone(),
         priority: ctx.mem.read_u8(parent + crate::execlist::LN_PRI) as i8,
         args: Some(args),
-        input: Some(input.unwrap_or_else(|| inherit(ctx, crate::exectask::PR_CIS_OFFSET))),
-        output: Some(output.unwrap_or_else(|| inherit(ctx, crate::exectask::PR_COS_OFFSET))),
-        error: error.unwrap_or_else(|| inherit(ctx, crate::exectask::PR_CES_OFFSET)),
-        flags,
+        input: Some(streams.input),
+        output: Some(streams.output),
+        error: streams.error.unwrap_or(streams.output),
+        flags: streams.close,
         console: None,
         window: None,
-        exit_code: at_end(crate::exectask::NP_EXITCODE),
-        exit_data: at_end(crate::exectask::NP_EXITDATA),
+        exit_code: 0,
+        exit_data: 0,
         current_dir,
         // The program's own directory, not the caller's `PROGDIR:` (measured on
         // Kickstart 3.1 and 3.2, `fixtures/runcalls`).
@@ -2832,38 +2922,19 @@ fn start_system_child<C: Cpu>(
         cli_command_name: Some(program),
         seglist,
     };
-    let child = crate::exectask::spawn_process(ctx, spec);
-    let cli = child.map_or(0, |child| crate::exectask::process_cli(ctx.mem, child));
-    let mut next = 0;
-    for lock in command_path.into_iter().rev() {
-        let node = (cli != 0)
-            .then(|| ctx.heap.alloc(&mut *ctx.mem, 8).ok())
-            .flatten();
-        match node {
-            Some(node) => {
-                ctx.mem.write_u32(node, next);
-                ctx.mem.write_u32(node + 4, lock);
-                next = bptr_from_addr(node);
-            }
-            None => unlock_any(ctx, lock),
+    let Some(child) = crate::exectask::spawn_process(ctx, spec) else {
+        for lock in command_path
+            .into_iter()
+            .chain([command.home, current_dir.unwrap_or(0)])
+        {
+            unlock_any(ctx, lock);
         }
-    }
-    match child {
-        Some(child) => {
-            if cli != 0 {
-                ctx.mem
-                    .write_u32(cli + crate::exectask::CLI_COMMAND_DIR_OFFSET, next);
-            }
-            Ok(child)
-        }
-        None => {
-            let _ = ctx.dos.unload_seg(ctx.heap, ctx.mem, seglist);
-            crate::dosfilepkt::close_left(ctx);
-            unlock_any(ctx, command.home);
-            unlock_any(ctx, current_dir.unwrap_or(0));
-            Err(Stop::Dos(ERROR_NO_FREE_STORE))
-        }
-    }
+        let _ = ctx.dos.unload_seg(ctx.heap, ctx.mem, seglist);
+        crate::dosfilepkt::close_left(ctx);
+        return Err(Stop::Dos(ERROR_NO_FREE_STORE));
+    };
+    give_command_path(ctx, child, command_path);
+    Ok(child)
 }
 
 /// Unlocks a lock of a handler or of the runtime's own volumes.
@@ -2899,7 +2970,7 @@ fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
         tags: 0,
         output: Some(ctx.cpu.data_register(DataRegister(3))).filter(|&bptr| bptr != 0),
         copy_vars: true,
-        asynch: false,
+        alone: false,
     };
     // True whatever became of the command, even if there is none of that name
     // (measured on Kickstart 3.0, 3.1 and 3.2, `fixtures/sysnone`).
@@ -5539,9 +5610,8 @@ mod tests {
     }
 
     #[test]
-    fn system_tag_list_asynch_fails_cleanly_for_a_command_that_does_not_exist() {
-        // -1 and IoErr(), with nothing left half-started; the caller
-        // still owns the handles it passed in.
+    fn system_tag_list_asynch_is_0_for_a_command_that_does_not_exist() {
+        // It is the Shell process that finds out (Kickstart 3.1, `fixtures/sysasync`).
         const SYS_ASYNCH: u32 = 0x8000_0000 + 32 + 3;
         let tmp = TempDir::new("asynch-missing");
         let extra_addr = TRAP_TABLE_END + 0x300;
@@ -5561,7 +5631,7 @@ mod tests {
         let mut rt = runtime_with_program_and_extra(&words, extra_addr, &extra, Some(tmp.path()));
         let mut out = Vec::new();
         let code = rt.run(&mut out, None).expect("run should succeed");
-        assert_eq!(code, -1);
+        assert_eq!(code, 0);
     }
     // --- hunk memory flags (issue #332) ---
 

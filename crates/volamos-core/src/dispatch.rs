@@ -135,6 +135,11 @@ const LAUNCH_RETURN_SLOT: u16 = MAX_LIBRARY_SLOTS - 6;
 /// `register_fixed_slot`. Not available to [`LibraryTable::register`].
 const LAUNCH_POINT_SLOT: u16 = MAX_LIBRARY_SLOTS - 7;
 
+/// The slot index reserved for the code of a Shell process
+/// ([`SHELL_STUB_ADDR`], issue #802). Bound once via `register_fixed_slot`.
+/// Not available to [`LibraryTable::register`].
+const SHELL_SLOT: u16 = MAX_LIBRARY_SLOTS - 8;
+
 /// Size in bytes of the jump-table block [`open_library_handler`] carves
 /// out of the guest heap for each newly auto-created fake library.
 /// Generous (matches [`crate::backend::TRAP_TABLE_SIZE`]) so any
@@ -328,7 +333,11 @@ pub const LVO_PUTSTR: i32 = -948;
 /// 0x050C .. 0x050E   START_STUB_ADDR: an A-line opcode word where the main
 ///                     task waits for the handlers of -D ...,handler= to
 ///                     start (issue #115).
-/// 0x050E .. 0x0600   unused headroom
+/// 0x050E .. 0x0510   SHELL_STUB_ADDR: an A-line opcode word bound to
+///                     SHELL_SLOT -- all the code of a process that runs
+///                     the commands of a SystemTagList (issue #802). See
+///                     crate::dosseg.
+/// 0x0510 .. 0x0600   unused headroom
 /// 0x0600 ..          VERSION_LIBRARY_BASE's header
 /// 0x0680 .. 0x06AE   SETPATCH_SEMAPHORE_ADDR: the `" SetPatch "` marker
 ///                     semaphore on SemaphoreList (see
@@ -1051,6 +1060,11 @@ pub const LAUNCH_POINT_STUB_ADDR: u32 = 0x050A;
 /// [`EXIT_STUB_ADDR`]'s, its trap is told by its address, not by its slot.
 pub const START_STUB_ADDR: u32 = 0x050C;
 
+/// Guest address of the code of a Shell process (issue #802), which
+/// `SystemTagList` starts to run its commands: a call that the process makes on
+/// itself, whose `rts` ends it with the return code. See [`crate::dosseg`].
+pub const SHELL_STUB_ADDR: u32 = 0x050E;
+
 // None of the runtime's own cells may sit in the exception vector table: a
 // real `68040.library`/`68060.library` writes handler pointers into vectors
 // 48-55 (`0xC0..0xE0`), which once overwrote the continuation stub and the
@@ -1063,7 +1077,8 @@ const _: () = {
     assert!(TASK_EXIT_STUB_ADDR >= TRAP_TABLE_BASE);
     assert!(LAUNCH_RETURN_STUB_ADDR >= TRAP_TABLE_BASE);
     assert!(LAUNCH_POINT_STUB_ADDR >= TRAP_TABLE_BASE);
-    assert!(START_STUB_ADDR + 2 <= VERSION_LIBRARY_BASE);
+    assert!(START_STUB_ADDR + 2 <= SHELL_STUB_ADDR);
+    assert!(SHELL_STUB_ADDR + 2 <= VERSION_LIBRARY_BASE);
     assert!(DOS_LIBRARY_BASE >= TRAP_TABLE_BASE);
     // Below `utility.library`'s vectors.
     assert!(DOS_ROOT_NODE + crate::dosdevlist::ROOT_NODE_SIZE <= UTILITY_LIBRARY_BASE - 396);
@@ -1786,17 +1801,17 @@ impl<C: Cpu> LibraryTable<C> {
         handler: impl LibraryHandler<C> + 'static,
     ) -> u16 {
         let slot = self.next_slot;
-        // < LAUNCH_POINT_SLOT, not just < FAKE_LIB_SLOT: UAELIB_SLOT,
-        // CONTINUATION_SLOT, TASK_EXIT_SLOT and the two tc_Launch stubs all
+        // < SHELL_SLOT, not just < FAKE_LIB_SLOT: UAELIB_SLOT,
+        // CONTINUATION_SLOT, TASK_EXIT_SLOT, the two tc_Launch stubs and it all
         // sit below FAKE_LIB_SLOT
         // (MAX_LIBRARY_SLOTS - 2) and are bound via register_fixed_slot,
         // not through this counter -- an unbounded run of ordinary
         // registrations must stop short of all of them, or next_slot could
         // eventually collide with and silently overwrite their entries.
         assert!(
-            slot < LAUNCH_POINT_SLOT,
+            slot < SHELL_SLOT,
             "LibraryTable: too many registered handlers (max {})",
-            LAUNCH_POINT_SLOT - 1
+            SHELL_SLOT - 1
         );
         self.next_slot += 1;
 
@@ -3307,6 +3322,7 @@ pub fn is_runtime_stub(pc: u32) -> bool {
             | LAUNCH_RETURN_STUB_ADDR
             | LAUNCH_POINT_STUB_ADDR
             | START_STUB_ADDR
+            | SHELL_STUB_ADDR
             | DEFAULT_TRAP_CODE_ADDR
     ) || trap_entry_vector(pc).is_some()
 }
@@ -4186,6 +4202,14 @@ impl<C: Cpu + 'static> Runtime<C> {
         // stack.
         table.register_fixed_slot(TASK_EXIT_SLOT, exectask::task_exit_stub_handler::<C>);
         mem.write_u16(TASK_EXIT_STUB_ADDR, 0xA000 | TASK_EXIT_SLOT);
+
+        table.register_fixed_slot_named(
+            SHELL_SLOT,
+            "<volamos>",
+            "<shell>",
+            crate::dosseg::shell_stub_handler::<C>,
+        );
+        mem.write_u16(SHELL_STUB_ADDR, 0xA000 | SHELL_SLOT);
 
         // tc_Launch as exec's dispatcher calls it (issue #615): the stub
         // the hook returns to, and `ex_LaunchPoint` -- whose address

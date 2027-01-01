@@ -5,8 +5,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 /// As on a real Kickstart 3.1 (40.68, A1200 in Copperline), but for these: the exit
-/// routine gets 0 there instead of the return code (1000 is `NP_ExitData`) and is called
-/// for every string; and `Execute("", file, 0)` runs the commands in the file.
+/// routine gets 0 there instead of the return code (1000 is `NP_ExitData`), and `Execute("", file, 0)` runs the commands in the file.
 #[test]
 fn the_lines_of_a_string_run_until_one_fails() {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
@@ -31,8 +30,8 @@ fn the_lines_of_a_string_run_until_one_fails() {
          [not a program]\nTEST:syslines.c: file is not executable\n\
          TEST:syslines.c failed returncode 10\ncode 10\n\
          [exit code of two]\ncode 4 calls 1 last 1004\n\
-         [exit code when one fails]\nTEST:syslines failed returncode 20\ncode 20 calls 0 last 0\n\
-         [exit code of none]\ncode 0 calls 0 last 0\n\
+         [exit code when one fails]\nTEST:syslines failed returncode 20\ncode 20 calls 1 last 1020\n\
+         [exit code of none]\ncode 0 calls 1 last 1000\n\
          [Execute without a command]\n0\nnone: -1\n",
         "{output:?}"
     );
