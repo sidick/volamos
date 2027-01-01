@@ -2277,25 +2277,27 @@ fn parent_dir_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dis
 /// read it directly agree with relative-path resolution -- same pattern
 /// as `SelectInput`'s `pr_CIS` write.
 fn current_dir_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    if crate::dosfilepkt::current_dir(ctx)? {
-        return Ok(());
-    }
     let bptr = ctx.cpu.data_register(DataRegister(1));
-    let addr = addr_from_bptr(bptr);
-    match ctx.dos.current_dir(addr) {
-        Ok(old_bptr) => {
-            ctx.mem.write_u32(
-                ctx.current_task + crate::exectask::PR_CURRENT_DIR_OFFSET,
-                bptr,
-            );
-            ctx.cpu.set_data_register(DataRegister(0), old_bptr)
-        }
-        Err(code) => {
-            ctx.dos.set_io_err(code);
-            ctx.cpu.set_data_register(DataRegister(0), 0);
-        }
-    }
+    let old = change_dir(ctx, bptr).unwrap_or_else(|code| {
+        ctx.dos.set_io_err(code);
+        0
+    });
+    ctx.cpu.set_data_register(DataRegister(0), old);
     Ok(())
+}
+
+/// Makes the lock `bptr`, of a handler or of the runtime's own volumes, the running
+/// process's current directory, and gives the one before.
+pub(crate) fn change_dir<C: Cpu>(ctx: &mut HandlerContext<'_, C>, bptr: u32) -> Result<u32, i32> {
+    if let Some(old) = crate::dosfilepkt::current_dir(ctx, bptr) {
+        return Ok(old);
+    }
+    let old = ctx.dos.current_dir(addr_from_bptr(bptr))?;
+    ctx.mem.write_u32(
+        ctx.current_task + crate::exectask::PR_CURRENT_DIR_OFFSET,
+        bptr,
+    );
+    Ok(old)
 }
 
 /// `NameFromLock` (`D1` = `BPTR` lock, `D2` = buffer, `D3` = buffer

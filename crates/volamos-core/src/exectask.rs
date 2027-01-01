@@ -1788,6 +1788,7 @@ pub(crate) fn spawn_process<C: Cpu>(
         fpu: Some(crate::cpu::FpuState::default()),
     };
     ctx.tasks.spawn_ready(task, snapshot, stack_block, sp_upper);
+    note_starter(ctx, task, spec.entry);
     Some(task)
 }
 
@@ -1835,6 +1836,9 @@ pub(crate) fn task_exit_stub_handler<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
     let task = ctx.current_task;
+    if let Some(command) = ctx.dos.failed_command.take() {
+        end_failed_command(ctx, command);
+    }
     // An `AddTask` task whose `finalPC` was NULL (issue #461): the stub
     // is exec's "general finalizer", which is `RemTask(NULL)` -- there
     // is no `struct Process` here to read a CLI or exit hook out of.
@@ -2784,6 +2788,7 @@ fn add_task_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispa
     };
     ctx.tasks.spawn_ready(task, snapshot, sp_lower, sp_upper);
     ctx.tasks.mark_added_task(task);
+    note_starter(ctx, task, initial_pc);
 
     let own_pri = ctx.mem.read_u8(ctx.current_task + crate::execlist::LN_PRI) as i8;
     ctx.tasks.request_reschedule_if_outranked(own_pri);
@@ -2938,6 +2943,45 @@ pub(crate) fn end_from_outside<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u3
     crate::ppcrun::end_task(ctx, task);
     ctx.tasks
         .redirect(task, crate::dispatch::TASK_EXIT_STUB_ADDR);
+}
+
+/// Records that the running task has started `task`, whose code is at `entry`, so that it
+/// ends with the command that does so if that fails ([`end_failed_command`]). Not one of a
+/// library or device, which others use too and which outlives the command.
+fn note_starter<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32, entry: u32) {
+    let of_library = ctx.registry.is_loading(ctx.current_task)
+        || ctx.registry.loaded_seglists().any(|seglist| {
+            let segments = ctx.dos.seglists.get(&seglist).into_iter().flatten();
+            segments
+                .filter_map(|&at| Some(at..at + ctx.heap.size_of_live_alloc(at)?))
+                .any(|segment| segment.contains(&entry))
+        });
+    if !of_library {
+        ctx.tasks.set_starter(task);
+    }
+}
+
+/// Ends `command`, which a `System()` or `Execute()` waits for, with -1, and all that it
+/// started, because the running task, one of them, crashed
+/// ([`crate::dispatch::Runtime::run`]): a command in a nested run takes them with it too.
+/// None of their `NP_ExitCode` routines are called, which are code of the same program.
+fn end_failed_command<C: Cpu>(ctx: &mut HandlerContext<'_, C>, command: u32) {
+    let running = ctx.current_task;
+    let mut tasks = ctx.tasks.started_by(command);
+    tasks.push(command);
+    for task in tasks {
+        if ctx.mem.read_u8(task + crate::execlist::LN_TYPE) == NT_PROCESS {
+            ctx.mem.write_u32(task + PR_EXITCODE_OFFSET, 0);
+        }
+        if task != running {
+            end_from_outside(ctx, task);
+            ctx.tasks.set_result(task, u32::MAX);
+        }
+    }
+    // No reason for the Shell to say.
+    if let Some(state) = ctx.dos.parked_procs.get_mut(&command) {
+        state.io_err = 0;
+    }
 }
 
 /// Gives the command `child` of a Shell process (`dosseg::shell_stub_handler`) that

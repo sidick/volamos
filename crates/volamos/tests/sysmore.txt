@@ -1,0 +1,261 @@
+[none >RAM:keep]
+result 10 error 205
+RAM:given has <none: Unknown command
+none failed returncode 10
+>
+RAM:keep has <old>
+[none >>RAM:keep]
+result 10 error 205
+RAM:given has <none: Unknown command
+none failed returncode 10
+>
+RAM:keep has <old>
+[# >RAM:keep]
+result 10 error 121
+RAM:given has <TEST:lines.txt: file is not executable
+TEST:lines.txt failed returncode 10
+>
+RAM:keep has <old>
+[none >RAM:none/x]
+result 10 error 205
+RAM:given has <none: Unknown command
+none failed returncode 10
+>
+RAM:keep has <old>
+[# >RAM:none/x]
+result 10 error 121
+RAM:given has <TEST:lines.txt: file is not executable
+TEST:lines.txt failed returncode 10
+>
+RAM:keep has <old>
+[none <RAM:none]
+result 10 error 205
+RAM:given has <none: Unknown command
+none failed returncode 10
+>
+RAM:keep has <old>
+[RAM: >RAM:keep]
+result 0 error 0
+RAM:given has <>
+RAM:keep has <>
+[RAM: >RAM:none/x]
+result 10 error 0
+RAM:given has <CD: unable to open redirection file
+CD failed returncode 10
+>
+RAM:keep has <old>
+[* ret 10 >>RAM:keep]
+result 10 error 123
+RAM:given has <TEST:sysmore failed returncode 10
+>
+RAM:keep has <old>
+[none >]
+result 10 error 205
+RAM:given has <none: Unknown command
+none failed returncode 10
+>
+RAM:keep has <old>
+[Run * say a]
+result 0 error 0
+RAM:given has <[CLI 3]
+>
+RAM:log has <input NIL:, output console>
+[Run >RAM:line * say a]
+result 0 error 0
+RAM:given has <>
+RAM:line has <[CLI 3]
+>
+RAM:log has <input NIL:, output console>
+[Run * say a >RAM:line]
+result 0 error 0
+RAM:given has <[CLI 3]
+>
+RAM:line has <<a> from CLI 3
+>
+RAM:log has <input NIL:, output file>
+[Run >NIL: * say a >RAM:line]
+result 0 error 0
+RAM:given has <>
+RAM:line has <<a> from CLI 3
+>
+RAM:log has <input NIL:, output file>
+[Run >RAM:keep * say a >RAM:line]
+result 0 error 0
+RAM:given has <>
+RAM:line has <<a> from CLI 3
+>
+RAM:keep has <[CLI 3]
+>
+RAM:log has <input NIL:, output file>
+[Run * say a>RAM:line]
+result 0 error 0
+RAM:given has <[CLI 3]
+>
+RAM:log has <input NIL:, output console>
+[Run >NIL: * say a]
+result 0 error 0
+RAM:given has <>
+RAM:log has <input NIL:, output NIL:>
+[Run <NIL: * say a]
+result 0 error 0
+RAM:given has <[CLI 3]
+>
+RAM:log has <input NIL:, output console>
+[Run >NIL: <NIL: * say a]
+result 0 error 0
+RAM:given has <>
+RAM:log has <input NIL:, output NIL:>
+[Run >RAM:line <NIL: * say a]
+result 0 error 0
+RAM:given has <>
+RAM:line has <[CLI 3]
+>
+RAM:log has <input NIL:, output console>
+[Run * say a <NIL:]
+result 0 error 0
+RAM:given has <[CLI 3]
+>
+RAM:log has <input NIL:, output console>
+[Run none]
+result 0 error 0
+RAM:given has <[CLI 3]
+>
+[Run >RAM:line none]
+result 0 error 0
+RAM:given has <>
+RAM:line has <[CLI 3]
+>
+[Run * ret 10]
+result 0 error 0
+RAM:given has <[CLI 3]
+>
+[Run * ret 10 >RAM:line]
+result 0 error 0
+RAM:given has <[CLI 3]
+>
+RAM:line has <>
+[Run]
+result 0 error 0
+RAM:given has <[CLI 3]
+>
+[Run >RAM:line]
+result 0 error 0
+RAM:given has <>
+RAM:line has <[CLI 3]
+>
+[Run >NIL:]
+result 0 error 0
+RAM:given has <>
+[Run * say a
+* say b]
+result 0 error 0
+RAM:given has <<b> from CLI 2
+[CLI 3]
+>
+RAM:log has <input console, output file>
+[Run * say a +
+* say b]
+result 0 error 0
+RAM:given has <[CLI 3]
+>
+RAM:log has <input NIL:, output console>
+[Run "* say a"]
+result 0 error 0
+RAM:given has <[CLI 3]
+>
+[Run * say "a  b"  c]
+result 0 error 0
+RAM:given has <[CLI 3]
+>
+RAM:log has <input NIL:, output console>
+[run * say a]
+result 0 error 0
+RAM:given has <[CLI 3]
+>
+RAM:log has <input NIL:, output console>
+[Run RAM:]
+result 0 error 0
+RAM:given has <[CLI 3]
+>
+[RAM:
+* cd]
+result 0 error 0
+RAM:given has <command is in Ram Disk:
+>
+[RAM:sub
+* cd]
+result 0 error 0
+RAM:given has <command is in Ram Disk:sub
+>
+[RAM:sub extra
+* cd]
+result 20 error 118
+RAM:given has <wrong number of arguments
+CD failed returncode 20
+>
+["RAM:sub"
+* cd]
+result 0 error 0
+RAM:given has <command is in Ram Disk:sub
+>
+[sub
+* cd]
+result 0 error 0
+RAM:given has <command is in Ram Disk:sub
+>
+[sub
+/
+* cd]
+result 0 error 0
+RAM:given has <command is in Ram Disk:
+>
+[RAM:sub >RAM:line
+* cd]
+result 0 error 0
+RAM:given has <command is in Ram Disk:sub
+>
+RAM:line has <>
+[RAM:sub/none
+* cd]
+result 10 error 205
+RAM:given has <RAM:sub/none: Unknown command
+RAM:sub/none failed returncode 10
+>
+[RAM:sub
+none]
+result 10 error 205
+RAM:given has <none: Unknown command
+none failed returncode 10
+>
+[RAM:sub
+* ret 5]
+result 5 error 123
+RAM:given has <>
+[sub]
+result 0 error 0
+RAM:given has <>
+[RAM:sub
+* cd >line]
+result 0 error 0
+RAM:given has <>
+RAM:sub/line has <command is in Ram Disk:sub
+>
+[NIL:
+* cd]
+result 10 error 218
+RAM:given has <NIL:: Unknown command
+NIL: failed returncode 10
+>
+[:
+* cd]
+result 0 error 0
+RAM:given has <command is in Ram Disk:
+>
+caller is in Ram Disk:
+[Execute: * say hello]
+result -1 error 0
+RAM:log has <input NIL:, output console>
+[Execute: none]
+result -1 error 205
+[Execute: * ret 20]
+result -1 error 123

@@ -142,27 +142,28 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   stream, whether given (`SYS_Input`, `SYS_Output`, `SYS_Error`) or the caller's own
   (`SelectInput()`, `SelectOutput()`), the command runs as a process of the same run
   with those streams, as it does on a real Amiga, and the caller waits for it. A command that crashes gives
-  10 either way (but the whole run ends if it crashes in PowerPC code or in a
-  process that it started itself), and Ctrl-C goes to the command while it runs. The caller gets its
+  10 either way, and so does one that started a process or task that crashes while the
+  caller waits: all that the command started ends with it. (The whole run ends if the
+  crash is in PowerPC code, in something that a library or device started, or after the
+  command is over.) Ctrl-C goes to the command while it runs. The caller gets its
   return code (`bebbosshd`'s commands, whose output reaches the SSH channel). A command
   in a nested run can start commands of its own (`sc` runs `slink`, under
   `smake`), up to 8 levels deep; past that `System()` fails, so a
   program that runs itself ends rather than overflowing the host's stack. The
   command path ([`--path`](CLI-Reference.md#-path-dir)) is passed down each level.
 - `Run`, in a `System()`, `SystemTagList()` or `Execute()` command line:
-  `Run >NIL: <NIL: OPELIM:Master` starts the command as a process of its own
-  inside the run (as `SYS_Asynch` does) and returns 0 at once, with no
+  `Run >NIL: <NIL: OPELIM:Master` starts a Shell process for the command
+  inside the run and returns 0 at once, with no
   `C:Run` needed: a real Kickstart 3.1 and 3.2 have `Run` in ROM, and it
-  comes before any `Run` on disk here too. The line's redirections are taken
-  off (`>file`, `>>file`, `<file` and `NIL:`, in any order, in any case of
-  `Run`, split as the Shell splits a line), the command gets the rest as its
-  arguments, its input is `NIL:` unless `<file` says otherwise and its output
-  is the `SYS_Output` (or `Execute`'s output) it was given, the console
-  without one or if the call is asynchronous or has an `NP_ExitCode`, unless `>` says
-  otherwise.
-  Not there: the `[CLI n]` a real `Run` prints (nothing here numbers
-  CLIs), and a command that can't be found is a note on stderr, not the new
-  process's message; `System()` is 0 either way, as on Kickstart.
+  comes before any `Run` on disk here too. It works as measured on both:
+  `Run` prints the number of the new process, `[CLI 2]`, to the output of the call, or
+  to where `Run` itself is redirected (`Run >file command`). The command's own output is
+  the console, or what it is redirected to after its name (`Run command >file`), and
+  `NIL:` for `Run >NIL: command`. Its input is `NIL:`. What is wrong with the command is
+  said on its console, and `System()` is 0 all the same. A line that ends with ` +` has
+  the next one run by the same process after it, and `Run` without a command is fine.
+- A directory as a command (`System("SYS:Tools\nprog")`) is the current directory of the
+  lines after it, as `CD` in a real Shell. That of the caller stays as it is.
 - Redirection in any other `System()`, `SystemTagList()` or `Execute()` command
   line, as the Shell does it (the `SystemTagList` autodoc: "Normal Shell
   command-line parsing will be done including redirection"): `>file` creates or
@@ -184,8 +185,10 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   (`NAME: Unknown command`, `IoErr()` 205), is not a program (`file is not
   executable`, 121) or returned -1 makes `SystemTagList()` return 10, as does a
   redirection that cannot be opened, and any return code of 10 or more is followed by
-  `NAME failed returncode N`. `Execute()` is `DOSTRUE` in all these cases. A
-  directory is no command either, where a real Shell would change to it. `if` and the Shell's other line syntax
+  `NAME failed returncode N`. `Execute()` is `DOSTRUE` in all these cases, and without an
+  output the command and the messages have the console. The command is
+  looked for before a redirection is opened, so a file is not touched by one that is not
+  there. `if` and the Shell's other line syntax
   are not parsed.
 - Locks and directory traversal: `Lock`/`UnLock`/`DupLock`/
   `DupLockFromFH`/`OpenFromLock`/`Examine`/`ExamineFH`/`ExNext`/`ExAll`/

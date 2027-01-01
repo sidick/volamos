@@ -2191,6 +2191,16 @@ impl LibraryRegistry {
         self.loading.len() != before
     }
 
+    /// Whether `task` is in the middle of loading something.
+    pub(crate) fn is_loading(&self, task: u32) -> bool {
+        self.loading.values().any(|&owner| owner == task)
+    }
+
+    /// The segment lists of the libraries and devices loaded from disk, `BPTR`s.
+    pub(crate) fn loaded_seglists(&self) -> impl Iterator<Item = u32> + '_ {
+        self.loaded.values().map(|library| library.seglist_bptr)
+    }
+
     /// The task that is in the middle of loading `key`, if there is one.
     pub fn loading_task(&self, key: &str) -> Option<u32> {
         self.loading.get(key).copied()
@@ -7129,26 +7139,30 @@ impl<C: Cpu + 'static> Runtime<C> {
         }
     }
 
-    /// Has the running task end with -1 if it is the command of a synchronous
-    /// `System()` or `Execute()` and `error` stopped it, as a command in a nested run
-    /// does, so that its caller goes on (a real Amiga would show a Guru). `false` if
-    /// the whole run has to end: also for a command that fails again on its way out
-    /// (it halted the CPU, or wrote over its own `struct Process`), for one in
-    /// PowerPC code, and for a process that the command started, since whose that is
-    /// isn't known.
+    /// Ends a command of a synchronous `System()` or `Execute()` with -1 if `error`
+    /// stopped it or a task that it started, as a command in a nested run does, so that
+    /// its caller goes on (a real Amiga would show a Guru). What it started ends with it.
+    /// A task that waits for good while no other can run is a failure of the task that
+    /// was the last to wait.
+    ///
+    /// `false` if the whole run has to end: also for a command that fails again on its
+    /// way out (it halted the CPU, or wrote over its own `struct Process`), and if any of
+    /// them is in PowerPC code.
     fn end_failed_command(&mut self, error: &RuntimeError) -> bool {
         let task = self.tasks.current();
-        let Some(wait_id) = self
-            .dos
-            .system_waits
-            .values()
-            .find(|wait| wait.child == task && wait.end.is_none())
-            .map(|wait| wait.wait_id)
-        else {
+        let waits = &self.dos.system_waits;
+        let Some((command, wait_id)) = self.tasks.lineage(task).find_map(|task| {
+            waits
+                .values()
+                .find(|wait| wait.child == task && wait.end.is_none())
+                .map(|wait| (task, wait.wait_id))
+        }) else {
             return false;
         };
+        let mut with_it = self.tasks.started_by(command);
+        with_it.push(command);
         if self.failed_command == Some(wait_id)
-            || self.ppc.runs(task)
+            || with_it.iter().any(|&task| self.ppc.runs(task))
             || matches!(error, RuntimeError::LimitReached { .. })
             || self.powerpc_failed
             || self.tasks.has_pending_switch()
@@ -7158,22 +7172,34 @@ impl<C: Cpu + 'static> Runtime<C> {
             return false;
         }
         self.failed_command = Some(wait_id);
-        eprintln!("volamos: a command run by System()/Execute() failed: {error}");
+        let what = if task == command {
+            "a command"
+        } else {
+            "a process of a command"
+        };
+        eprintln!("volamos: {what} run by System()/Execute() failed: {error}");
         // No reason for the Shell to say: that was just said.
         self.dos.set_io_err(0);
-        // As if its code had returned -1: the entry frame that `spawn_process` made.
-        let sp = self
-            .mem
-            .read_u32(task + exectask::TC_SPUPPER)
-            .wrapping_sub(12);
-        self.mem.write_u32(sp, TASK_EXIT_STUB_ADDR);
+        // The others go as the exit stub runs (`exectask::end_failed_command`).
+        self.dos.failed_command = Some(command);
+        // As if its code had returned -1. An added task has no such frame, and no use for
+        // one.
+        let sp = (!self.tasks.is_added_task(task)).then(|| {
+            // The entry frame that `spawn_process` made.
+            let upper = self.mem.read_u32(task + exectask::TC_SPUPPER);
+            let sp = upper.wrapping_sub(12);
+            self.mem.write_u32(sp, TASK_EXIT_STUB_ADDR);
+            sp
+        });
         if self.cpu.sr() & 0x2000 != 0 {
             // The supervisor stack is every task's: nothing of this one's stays there.
             let top = self.tasks.supervisor_stack_top();
             self.cpu.set_address_register(AddressRegister(7), top);
         }
         self.cpu.set_sr(exectask::USER_SR);
-        self.cpu.set_address_register(AddressRegister(7), sp);
+        if let Some(sp) = sp {
+            self.cpu.set_address_register(AddressRegister(7), sp);
+        }
         self.cpu.set_data_register(DataRegister(0), u32::MAX);
         self.cpu.set_pc(TASK_EXIT_STUB_ADDR);
         true

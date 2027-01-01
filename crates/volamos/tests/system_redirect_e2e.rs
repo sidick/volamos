@@ -141,12 +141,10 @@ fn a_command_that_volamos_has_to_stop_is_an_error_for_its_caller() {
 
 /// None of these may pass for a success, which would let the lines after it run.
 #[test]
-fn a_directory_and_a_path_through_a_file_are_no_commands() {
+fn a_text_file_and_a_path_through_it_are_no_commands() {
     let dir = Scratch::new("nocommand");
-    std::fs::create_dir(dir.file("sub")).unwrap();
     std::fs::write(dir.file("text"), "text").unwrap();
     for (name, why) in [
-        ("OUT:sub", "object is not of required type"),
         ("OUT:text/x", "object is not of required type"),
         ("OUT:text", "file is not executable"),
     ] {

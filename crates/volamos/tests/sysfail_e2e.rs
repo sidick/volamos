@@ -35,7 +35,7 @@ fn a_command_that_crashes_or_hangs_gives_its_caller_10() {
         ("wait", "would deadlock"),
     ] {
         let (out, err) = finish(start(mode));
-        assert_eq!(out, "start\ncode 10 error 0 break 0\n", "{mode}");
+        assert_eq!(out, "start\ncode 10 error 0 break 0\nend\n", "{mode}");
         assert!(err.contains(why), "{mode}: {err}");
     }
 }
@@ -43,7 +43,10 @@ fn a_command_that_crashes_or_hangs_gives_its_caller_10() {
 #[test]
 fn a_crash_in_supervisor_mode_leaves_the_callers_supervisor_stack_usable() {
     let (out, _) = finish(start("supervisor"));
-    assert_eq!(out, "start\ncode 10 error 0 break 0\nsupervisor 2000\n");
+    assert_eq!(
+        out,
+        "start\ncode 10 error 0 break 0\nsupervisor 2000\nend\n"
+    );
 }
 
 #[test]
@@ -53,10 +56,36 @@ fn a_command_that_cannot_even_end_ends_the_run() {
     assert!(!output.status.success(), "{output:?}");
 }
 
+/// What the command started goes with it, and its caller goes on.
+#[test]
+fn a_crash_or_a_hang_in_a_process_of_a_command_ends_the_command() {
+    for (mode, why) in [
+        ("process", "illegal instruction"),
+        ("two", "illegal instruction"),
+        ("addtask", "illegal instruction"),
+        ("asleep", "would deadlock"),
+    ] {
+        let (out, err) = finish(start(mode));
+        assert_eq!(out, "start\ncode 10 error 0 break 0\nend\n", "{mode}");
+        assert!(err.contains(why), "{mode}: {err}");
+    }
+}
+
+/// Nobody waits for it, so there is no command to end.
+#[test]
+fn a_crash_after_the_command_is_over_ends_the_run() {
+    let output = start("late").wait_with_output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("end"),
+        "{output:?}"
+    );
+}
+
 #[test]
 fn the_consoles_input_is_an_output_too() {
     let (out, _) = finish(start("input"));
-    assert_eq!(out, "start\nhello\ncode 0 error 0 break 0\n");
+    assert_eq!(out, "start\nhello\ncode 0 error 0 break 0\nend\n");
 }
 
 #[cfg(unix)]
@@ -72,5 +101,5 @@ fn ctrl_c_goes_to_the_command_that_runs() {
         0
     );
     let (out, _) = finish(child);
-    assert_eq!(out, "start\ncode 5 error 0 break 0\n");
+    assert_eq!(out, "start\ncode 5 error 0 break 0\nend\n");
 }

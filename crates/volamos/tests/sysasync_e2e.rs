@@ -51,8 +51,11 @@ fn background_commands_and_the_exit_routine_are_as_on_a_real_kickstart() {
             .map(|call| call.trim_matches(['[', '\n']).to_string())
             .collect()
     };
-    // `Run` prints no CLI number here, and its command has the console of the caller.
-    let real = include_str!("sysasync.txt").replace("[CLI 3]\n", "");
+    // A synchronous call has no Shell process of its own here, which would have the
+    // number before.
+    let real = include_str!("sysasync.txt").replace("[CLI 3]", "[CLI 2]");
+    let actual = actual.replace("[CLI 3]", "[CLI 2]");
+    // The command of `Run` prints on the console, which is this one here.
     let actual = actual.replace("\nret 5\nresult 0", "\nresult 0");
     let (actual, real) = (calls(&actual), calls(&real));
     for (actual, real) in actual.iter().zip(&real) {

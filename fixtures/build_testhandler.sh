@@ -1,5 +1,5 @@
 #!/bin/sh
-# Rebuilds the testhandler, handlerstart, packetcalls, iconcalls, buffills, flushargs, cmdline, syslines, systreams, sysfail, sysnone, sysasync, sysshell, dircalls, assigncalls and runcalls fixtures with m68k-amigaos-gcc
+# Rebuilds the testhandler, handlerstart, packetcalls, iconcalls, buffills, flushargs, cmdline, syslines, systreams, sysfail, sysnone, sysmore, sysasync, sysshell, dircalls, assigncalls and runcalls fixtures with m68k-amigaos-gcc
 # (https://github.com/AmigaPorts/m68k-amigaos-gcc), which CC names if it is
 # not on the PATH.
 set -e
@@ -16,6 +16,7 @@ CC="${CC:-m68k-amigaos-gcc}"
 "$CC" -O1 -m68000 -mcrt=nix20 -s -o systreams systreams.c
 "$CC" -O1 -m68000 -mcrt=nix20 -s -o sysfail sysfail.c
 "$CC" -O1 -m68000 -mcrt=nix20 -s -o sysnone sysnone.c
+"$CC" -O1 -m68000 -mcrt=nix20 -s -o sysmore sysmore.c
 "$CC" -O1 -m68000 -mcrt=nix20 -s -o sysasync sysasync.c
 "$CC" -O1 -m68000 -mcrt=nix20 -s -o sysshell sysshell.c
 "$CC" -O1 -m68000 -mcrt=nix20 -s -o dircalls dircalls.c
