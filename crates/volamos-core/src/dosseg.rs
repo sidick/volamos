@@ -2392,7 +2392,19 @@ fn start_command<C: Cpu>(
         if here == 0 {
             return Ok(Started::Apart);
         }
-        let streams = given_streams(ctx, tags, output, false);
+        let mut streams = given_streams(ctx, tags, output, false);
+        // The console's input can be written to, but the host's cannot.
+        let console = ctx.dos.console_output_addr(ctx.heap, ctx.mem);
+        let console = bptr_from_addr(console.map_err(Stop::Dos)?);
+        if ctx.dos.is_stdin(addr_from_bptr(streams.output)) {
+            streams.output = console;
+        }
+        if streams
+            .error
+            .is_some_and(|error| ctx.dos.is_stdin(addr_from_bptr(error)))
+        {
+            streams.error = Some(console);
+        }
         start_system_child(ctx, what, command_line, tags, copy_vars, Some(streams))?
     };
     Ok(if asynch {
@@ -2450,14 +2462,13 @@ fn given_streams<C: Cpu>(
 /// that the program chose itself can only be reached from this runtime.
 fn has_host_streams<C: Cpu>(ctx: &HandlerContext<'_, C>, streams: &ChildStreams) -> bool {
     let dos = &ctx.dos;
-    let host = |bptr: u32, input: bool| {
+    let host = |bptr: u32| {
         // One that stands for the console is a copy of its handle.
         let addr = dos.resolve_copied_handle(&*ctx.mem, addr_from_bptr(bptr));
-        bptr == 0 || dos.is_stdout(addr) || (input && dos.is_stdin(addr))
+        // The console is one handle for both, so its input can be written to.
+        bptr == 0 || dos.is_stdout(addr) || dos.is_stdin(addr)
     };
-    host(streams.input, true)
-        && host(streams.output, false)
-        && streams.error.is_none_or(|error| host(error, false))
+    host(streams.input) && host(streams.output) && streams.error.is_none_or(host)
 }
 
 /// The standard streams of a synchronous `SystemTagList` when `SYS_Input` or
@@ -2562,6 +2573,7 @@ fn add_wait<C: Cpu>(ctx: &mut HandlerContext<'_, C>, child: u32) {
             end: None,
         },
     );
+    ctx.tasks.set_command(ctx.current_task, child);
 }
 
 /// Parks the caller of a synchronous in-process command until its process ends

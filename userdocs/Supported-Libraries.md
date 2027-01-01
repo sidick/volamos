@@ -138,7 +138,8 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   run if it reads and writes the host's own input and output. With any other
   stream, whether given (`SYS_Input`, `SYS_Output`, `SYS_Error`) or the caller's own
   (`SelectInput()`, `SelectOutput()`), the command runs as a process of the same run
-  with those streams, as it does on a real Amiga, and the caller waits for it and gets its
+  with those streams, as it does on a real Amiga, and the caller waits for it. A command that crashes ends
+  with -1 either way, and Ctrl-C goes to the command while it runs. The caller gets its
   return code (`bebbosshd`'s commands, whose output reaches the SSH channel). A command
   in a nested run can start commands of its own (`sc` runs `slink`, under
   `smake`), up to 8 levels deep; past that `System()` fails with `-1`, so a

@@ -7081,13 +7081,59 @@ impl<C: Cpu + 'static> Runtime<C> {
                 pc: self.cpu.pc(),
             });
         }
-        match self.run_until_stop(out, trace, None)? {
-            DebugStop::Exited(code) => Ok(code),
-            stop => Err(RuntimeError::UnexpectedStop {
-                reason: format!("the CPU reported a debugger's stop ({stop:?}) to a run with none"),
-                pc: self.cpu.pc(),
-            }),
+        loop {
+            let trace = trace
+                .as_mut()
+                .map(|trace| &mut **trace as &mut dyn FnMut(&TraceEvent));
+            match self.run_until_stop(out, trace, None) {
+                Ok(DebugStop::Exited(code)) => return Ok(code),
+                Ok(stop) => {
+                    return Err(RuntimeError::UnexpectedStop {
+                        reason: format!(
+                            "the CPU reported a debugger's stop ({stop:?}) to a run with none"
+                        ),
+                        pc: self.cpu.pc(),
+                    });
+                }
+                Err(error) if self.end_failed_command(&error) => {}
+                Err(error) => return Err(error),
+            }
         }
+    }
+
+    /// Has the running task end with -1 if it is the command of a synchronous
+    /// `System()` or `Execute()` and `error` stopped it, as a command in a nested run
+    /// does, so that its caller goes on (a real Amiga would show a Guru). `false` if
+    /// the whole run has to end.
+    fn end_failed_command(&mut self, error: &RuntimeError) -> bool {
+        let task = self.tasks.current();
+        let is_command = self
+            .dos
+            .system_waits
+            .values()
+            .any(|wait| wait.child == task && wait.end.is_none());
+        if !is_command
+            || matches!(error, RuntimeError::LimitReached { .. })
+            || self.powerpc_failed
+            || self.tasks.has_pending_switch()
+            || self.tasks.switch_hook_in_flight()
+            || self.tasks.is_exiting()
+        {
+            return false;
+        }
+        eprintln!("volamos: a command run by System()/Execute() failed: {error}");
+        self.dos.set_io_err(crate::dosfile::ERROR_OBJECT_NOT_FOUND);
+        // As if its code had returned -1: the entry frame that `spawn_process` made.
+        let sp = self
+            .mem
+            .read_u32(task + exectask::TC_SPUPPER)
+            .wrapping_sub(12);
+        self.mem.write_u32(sp, TASK_EXIT_STUB_ADDR);
+        self.cpu.set_sr(exectask::USER_SR);
+        self.cpu.set_address_register(AddressRegister(7), sp);
+        self.cpu.set_data_register(DataRegister(0), u32::MAX);
+        self.cpu.set_pc(TASK_EXIT_STUB_ADDR);
+        true
     }
 
     /// Runs the guest program for a debugger: like [`Runtime::run`], but

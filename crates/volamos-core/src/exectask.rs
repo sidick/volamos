@@ -966,7 +966,9 @@ pub fn put_back_host_break() {
 /// `CreateNewProc` task happens to be running when the host signal is
 /// noticed: delivered to the running task, a worker absorbed it and a
 /// main task in `Wait(done | SIGBREAKF_CTRL_C)` was never interrupted
-/// (issue #359). See the module docs' "Host `SIGINT`/`SIGTERM`" section
+/// (issue #359). While that waits for the command of a synchronous `System()`, it is
+/// the command's ([`TaskScheduler::foreground`]).
+/// See the module docs' "Host `SIGINT`/`SIGTERM`" section
 /// for when this is called and its polling-granularity limitation (the
 /// woken main task still only runs at the next switch point, or when
 /// the running task's quantum ends, see `crate::taskswitch`).
@@ -979,11 +981,11 @@ pub fn fold_pending_host_break<M: AddressSpace>(mem: &mut M, tasks: &mut TaskSch
         breaks |= SIGBREAKF_CTRL_C;
     }
     if breaks != 0 {
-        let main = tasks.main();
-        let recvd = mem.read_u32(main + TC_SIGRECVD) | breaks;
-        mem.write_u32(main + TC_SIGRECVD, recvd);
-        if main != tasks.current() {
-            tasks.wake_if_signal_matches(main, recvd);
+        let task = tasks.foreground();
+        let recvd = mem.read_u32(task + TC_SIGRECVD) | breaks;
+        mem.write_u32(task + TC_SIGRECVD, recvd);
+        if task != tasks.current() {
+            tasks.wake_if_signal_matches(task, recvd);
         }
     }
 }
@@ -2940,6 +2942,7 @@ fn end_dos_waits_on(
     dos.system_waits.remove(&task);
     dos.fetched_lines.remove(&task);
     dos.system_lines.remove(&task);
+    tasks.forget_command(task);
     let mut woken = Vec::new();
     for wait in dos.system_waits.values_mut() {
         if wait.child == task {
