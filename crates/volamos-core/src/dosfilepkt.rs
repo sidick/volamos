@@ -885,18 +885,15 @@ fn process_field<C: Cpu>(ctx: &HandlerContext<'_, C>, offset: u32) -> u32 {
     ctx.mem.read_u32(task + offset)
 }
 
-/// `CurrentDir(lock)` onto a handler's directory. No packet is sent.
-pub(crate) fn current_dir<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
-    let lock = reg(ctx, 1);
-    if lock_port(ctx.dos, ctx.mem, lock).is_none() {
-        return Ok(false);
-    }
+/// `CurrentDir(lock)` onto a handler's directory: the lock before. `None` if it is not
+/// one. No packet is sent.
+pub(crate) fn current_dir<C: Cpu>(ctx: &mut HandlerContext<'_, C>, lock: u32) -> Option<u32> {
+    lock_port(ctx.dos, ctx.mem, lock)?;
     let old = ctx.dos.enter_handler_dir(addr_from_bptr(lock));
     let task = ctx.current_task;
     ctx.mem
         .write_u32(task + crate::exectask::PR_CURRENT_DIR_OFFSET, lock);
-    ctx.cpu.set_data_register(DataRegister(0), old);
-    Ok(true)
+    Some(old)
 }
 
 /// `SameLock(a, b)`, if either is a handler's.

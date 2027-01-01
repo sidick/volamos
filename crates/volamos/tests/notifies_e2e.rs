@@ -121,10 +121,16 @@ fn replace(lines: &mut [String], real: &str, here: &str) {
 
 fn run(dir: &Path, options: &[&str], arguments: &[&str]) -> Vec<String> {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    // `Echo` is in the ROM of a real one.
+    let commands = dir.join("commands");
+    std::fs::create_dir_all(&commands).unwrap();
+    std::fs::copy(fixtures.join("echoargs"), commands.join("Echo")).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_volamos"))
         .env("HOME", dir)
         .current_dir(dir)
         .args(["-V", &format!("SYS:{}", fixtures.display())])
+        .args(["-V", &format!("CMD:{}", commands.display())])
+        .args(["--path", "CMD:"])
         .args(options)
         .arg(fixtures.join("notifies"))
         .arg("TEST:")
@@ -133,11 +139,7 @@ fn run(dir: &Path, options: &[&str], arguments: &[&str]) -> Vec<String> {
         .expect("failed to run the volamos binary");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let text = String::from_utf8_lossy(&output.stdout);
-    // `Echo` is in the ROM of a real one; the redirection is all that it is for.
-    text.lines()
-        .filter(|line| !line.starts_with("Echo"))
-        .map(str::to_string)
-        .collect()
+    text.lines().map(str::to_string).collect()
 }
 
 fn temp_dir(name: &str) -> PathBuf {

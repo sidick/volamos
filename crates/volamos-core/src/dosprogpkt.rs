@@ -256,7 +256,7 @@ fn directory(path: &[u8]) -> &[u8] {
 }
 
 /// Whether an error means that a command is not there, and may be elsewhere.
-fn is_missing(code: i32) -> bool {
+pub(crate) fn is_missing(code: i32) -> bool {
     matches!(
         code,
         ERROR_OBJECT_NOT_FOUND | ERROR_OBJECT_WRONG_TYPE | crate::dosfile::ERROR_DEVICE_NOT_MOUNTED
@@ -468,6 +468,80 @@ pub(crate) fn inherited_home<C: Cpu>(
     let args = [lock, 0, 0, 0, 0, 0, 0];
     let copy = caught(packet(ctx, what, port, ACTION_COPY_DIR, args, &[]))?;
     Ok(copy.ok().map(|(copy, _)| copy).filter(|&copy| copy != 0))
+}
+
+/// A lock on the directory `name`, a BPTR, or `None` if it is none: for the name of a
+/// directory as a command.
+pub(crate) fn lock_directory<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    name: &str,
+) -> Flow<Option<u32>> {
+    let shared = crate::doslock::SHARED_LOCK;
+    let path = crate::dosdev::latin1_bytes(name);
+    let sent = crate::dossteps::following(
+        ctx,
+        what,
+        &path,
+        None,
+        Search::Object,
+        |ctx, target, path| {
+            let args = [target.lock, 0, shared as u32, 0, 0, 0, 0];
+            let names = [(1, path)];
+            packet(ctx, what, target.port, ACTION_LOCATE_OBJECT, args, &names)
+        },
+    );
+    let elsewhere = match sent {
+        Ok(((lock, _), target)) => {
+            release(ctx, what, target)?;
+            return if lock == 0 {
+                Ok(None)
+            } else {
+                only_directory(ctx, what, lock)
+            };
+        }
+        Err(Stop::Host) => name.to_string(),
+        Err(Stop::Elsewhere(name)) => guest_name(&name),
+        Err(Stop::Dos(_)) => return Ok(None),
+        Err(stop) => return Err(stop),
+    };
+    let (lock, _) = once(ctx, |ctx| {
+        let lock = ctx.dos.lock(ctx.heap, ctx.mem, &elsewhere, shared);
+        (lock.unwrap_or(0), 0)
+    })?;
+    if lock == 0 {
+        return Ok(None);
+    }
+    only_directory(ctx, what, lock)
+}
+
+/// `lock` if it is on a directory; otherwise it is freed.
+fn only_directory<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    lock: u32,
+) -> Flow<Option<u32>> {
+    let fib = crate::dossteps::alloc(ctx, crate::doslock::FIB_SIZE)?;
+    let examined = crate::dosfilepkt::examine_into(ctx, what, lock, fib, false, |_, _| true);
+    let examined = caught(examined)?;
+    crate::dossteps::free(ctx, fib)?;
+    if examined.is_ok_and(|(_, kind)| kind > 0) {
+        return Ok(Some(lock));
+    }
+    unlock(ctx, what, lock)?;
+    Ok(None)
+}
+
+/// Frees a lock of a handler or of the runtime's own volumes, as a step.
+pub(crate) fn unlock<C: Cpu>(ctx: &mut HandlerContext<'_, C>, what: &str, lock: u32) -> Flow<()> {
+    if port_of(ctx, lock)?.is_some() {
+        return crate::dosfilepkt::free_lock(ctx, what, lock);
+    }
+    once(ctx, |ctx| {
+        ctx.dos.unlock(ctx.heap, addr_from_bptr(lock));
+        (0, 0)
+    })
+    .map(|_| ())
 }
 
 /// Opens a file for a redirection, at its end if it is to be `append`ed to: the

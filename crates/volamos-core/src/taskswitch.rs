@@ -497,6 +497,9 @@ pub struct TaskScheduler {
     /// The `struct TaskPPC` of each process's PowerPC side, and the process:
     /// see [`Self::set_runs_as`].
     runs_as: BTreeMap<u32, u32>,
+    /// Which task started each of the others, for as long as that lives: after
+    /// it, the one that started that. See [`Self::started_by`].
+    starters: BTreeMap<u32, u32>,
 }
 
 impl TaskScheduler {
@@ -562,6 +565,7 @@ impl TaskScheduler {
             incoming_held: false,
             powerpc_only: BTreeMap::new(),
             runs_as: BTreeMap::new(),
+            starters: BTreeMap::new(),
         }
     }
 
@@ -1084,11 +1088,54 @@ impl TaskScheduler {
         let Some(mut record) = self.others.get(&task).cloned() else {
             return;
         };
+        let added = self.is_added_task(task);
         self.remove(task);
+        if added {
+            self.mark_added_task(task);
+        }
         record.snapshot.pc = pc;
         record.snapshot.sr = crate::exectask::USER_SR;
         let (sp_lower, sp_upper) = (record.sp_lower, record.sp_upper);
         self.spawn_ready(task, record.snapshot, sp_lower, sp_upper);
+    }
+
+    /// Sets `D0` of a task other than the running one.
+    pub(crate) fn set_result(&mut self, task: u32, value: u32) {
+        if let Some(record) = self.others.get_mut(&task) {
+            record.snapshot.d[0] = value;
+        }
+    }
+
+    /// The running task has just started `task`.
+    pub(crate) fn set_starter(&mut self, task: u32) {
+        self.starters.insert(task, self.current);
+    }
+
+    /// `task` has ended, or is to belong to nobody: what it started is then its
+    /// own starter's.
+    pub(crate) fn forget_starter(&mut self, task: u32) {
+        let starter = self.starters.remove(&task);
+        for (_, of) in self.starters.iter_mut().filter(|(_, of)| **of == task) {
+            // One of nobody's is its own.
+            *of = starter.unwrap_or(0);
+        }
+        self.starters.retain(|_, &mut of| of != 0);
+    }
+
+    /// `task` and those it was started by, the nearest first.
+    pub(crate) fn lineage(&self, task: u32) -> impl Iterator<Item = u32> + '_ {
+        // Each was started before the next one, so this ends; the limit is for an
+        // address that was used again.
+        std::iter::successors(Some(task), |task| self.starters.get(task).copied())
+            .take(self.starters.len() + 1)
+    }
+
+    /// The tasks other than `task` that it started, or that those did.
+    pub(crate) fn started_by(&self, task: u32) -> Vec<u32> {
+        let tasks = self.starters.keys().copied();
+        tasks
+            .filter(|&other| other != task && self.lineage(other).any(|of| of == task))
+            .collect()
     }
 
     /// The PowerPC side `task_ppc` is part of `task` (again): a semaphore
@@ -1140,6 +1187,7 @@ impl TaskScheduler {
     /// task owned; this only stops the scheduler itself from knowing
     /// about it. A no-op for an unknown task.
     pub fn remove(&mut self, task: u32) {
+        self.forget_starter(task);
         self.others.remove(&task);
         self.powerpc_only.remove(&task);
         self.timed_semaphore_waits.remove(&task);
@@ -1787,6 +1835,7 @@ impl TaskScheduler {
         // run, before its struct was freed (see `Self::exiting`).
         self.pending_restore = Some((next, next_record));
         self.exiting = true;
+        self.forget_starter(self.current);
         Ok(())
     }
 }
@@ -1796,6 +1845,25 @@ mod tests {
     use super::*;
     use crate::backend::M68kCpu;
     use crate::memory::FlatMemory;
+
+    #[test]
+    fn what_a_task_started_is_its_starters_once_it_is_gone_802() {
+        let (main, command, process, task) = (0x1000, 0x2000, 0x3000, 0x4000);
+        let mut tasks = TaskScheduler::new(main);
+        tasks.starters.insert(command, main);
+        tasks.starters.insert(process, command);
+        tasks.starters.insert(task, process);
+        let lineage = |tasks: &TaskScheduler, of| tasks.lineage(of).collect::<Vec<_>>();
+        assert_eq!(lineage(&tasks, task), [task, process, command, main]);
+        assert_eq!(tasks.started_by(command), [process, task]);
+        tasks.forget_starter(process);
+        assert_eq!(lineage(&tasks, task), [task, command, main]);
+        // One of nobody's keeps what it started to itself.
+        tasks.forget_starter(command);
+        tasks.forget_starter(main);
+        assert_eq!(lineage(&tasks, task), [task]);
+        assert!(tasks.started_by(main).is_empty());
+    }
 
     #[test]
     fn a_preemption_inside_forbid_waits_for_the_outermost_permit_461() {

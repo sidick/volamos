@@ -488,6 +488,18 @@ pub(crate) struct SystemWait {
     pub(crate) shell: bool,
 }
 
+/// What the Shell is about to print for a command (`dosseg::run_line_of`).
+#[derive(Debug, Clone)]
+pub(crate) struct Says {
+    pub(crate) text: Vec<u8>,
+    /// The handle it goes to, a `BPTR`, which is closed then; `None` is the output of the
+    /// call.
+    pub(crate) to: Option<u32>,
+    /// The return code of the line, and `IoErr()` after it.
+    pub(crate) code: i32,
+    pub(crate) error: i32,
+}
+
 /// What a Shell process of `SystemTagList` has to know besides its lines
 /// (`dosseg::shell_stub_handler`).
 #[derive(Debug, Clone, Copy)]
@@ -786,7 +798,10 @@ pub struct DosState {
     pub(crate) shells: HashMap<u32, Shell>,
     /// What the Shell says about the command that just ended, by the calling task,
     /// with its return code and `IoErr()`, until it is written.
-    pub(crate) system_says: HashMap<u32, (Vec<u8>, i32, i32)>,
+    pub(crate) system_says: HashMap<u32, Says>,
+    /// The command that the exit stub is to end, with what it started, as it runs next
+    /// (`exectask::end_failed_command`).
+    pub(crate) failed_command: Option<u32>,
     /// What was read ahead on the input of a command its caller waits for, by the
     /// command's task: the caller gets that back.
     pub(crate) kept_read_buffers: HashMap<u32, crate::dosbuf::ReadBuffer>,
@@ -923,6 +938,7 @@ impl DosState {
             system_lines: HashMap::new(),
             shells: HashMap::new(),
             system_says: HashMap::new(),
+            failed_command: None,
             kept_read_buffers: HashMap::new(),
             fetched_lines: HashSet::new(),
             images: Vec::new(),

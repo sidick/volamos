@@ -330,6 +330,8 @@ fn begin_start<C: Cpu>(
         let _ = ctx.heap.free(path_block);
         return Err(ERROR_NO_FREE_STORE);
     };
+    // Everybody's, not only of the command that was the first to want it.
+    ctx.tasks.forget_starter(process);
     let wait_id = ctx.dos.next_pipe_id;
     ctx.dos.next_pipe_id += 1;
     let start = Start {

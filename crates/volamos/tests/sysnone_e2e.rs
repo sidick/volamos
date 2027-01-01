@@ -33,29 +33,9 @@ fn the_shell_says_what_is_wrong_with_a_command() {
     let error = "TEST:sysnone: Error 123\nTEST:sysnone failed returncode 10\n";
     let mut real = include_str!("sysnone.txt").to_string();
     for (there, here) in [
-        // The Shell makes a directory its current one, which is not done here.
-        (
-            "[plain: RAM:]\nresult 0 error 0\n".to_string(),
-            "[plain: RAM:]\nRAM:: object is not of required type\n\
-             RAM: failed returncode 10\nresult 10 error 212\n"
-                .to_string(),
-        ),
-        // The redirection is opened before the command is looked for.
-        (
-            format!("[plain: none >RAM:line]\n{none}result 10 error 205\n"),
-            format!("[plain: none >RAM:line]\n{none}result 10 error 205\nRAM:line has <>\n"),
-        ),
-        (
-            format!("[plain: TEST:lines.txt >RAM:line]\n{text}result 10 error 121\n"),
-            format!(
-                "[plain: TEST:lines.txt >RAM:line]\n{text}result 10 error 121\nRAM:line has <>\n"
-            ),
-        ),
-        // `Run` with nothing to run.
-        (
-            "[CLI 3]\nresult 0 error 0\n".to_string(),
-            "Run: Unknown command\nRun failed returncode 10\nresult 10 error 205\n".to_string(),
-        ),
+        // A synchronous call has no Shell process of its own here, which would have the
+        // number before.
+        ("[CLI 3]\n".to_string(), "[CLI 2]\n".to_string()),
         // `Execute` without an output prints on the console there, which is not what the
         // program's own output went to.
         (
