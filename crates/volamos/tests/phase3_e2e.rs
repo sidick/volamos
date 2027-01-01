@@ -82,9 +82,7 @@ fn stack_flag_accepts_a_suffixed_value_and_the_program_still_runs() {
         .expect("failed to run volamos");
 
     assert!(output.status.success(), "stderr: {}", stderr_of(&output));
-    // Trailing space before the '\n' matches real Kickstart hardware
-    // (issue #63), not just a single-space join between arguments.
-    assert_eq!(stdout_of(&output), "foo bar \n");
+    assert_eq!(stdout_of(&output), "foo bar\n");
 }
 
 #[test]
@@ -189,7 +187,7 @@ fn cache_flag_combines_with_clock_mhz_and_cpu_68020_and_still_runs_cleanly() {
         .expect("failed to run volamos");
 
     assert!(output.status.success(), "stderr: {}", stderr_of(&output));
-    assert_eq!(stdout_of(&output), "foo \n");
+    assert_eq!(stdout_of(&output), "foo\n");
     assert!(
         stderr_of(&output).contains("emulated cycles"),
         "expected --clock-mhz's exit report; stderr: {}",
@@ -210,7 +208,7 @@ fn cache_flag_is_a_harmless_no_op_on_the_default_68000_and_without_clock_mhz() {
         .expect("failed to run volamos");
 
     assert!(output.status.success(), "stderr: {}", stderr_of(&output));
-    assert_eq!(stdout_of(&output), "foo \n");
+    assert_eq!(stdout_of(&output), "foo\n");
 }
 
 /// `AttemptLockDosList` was unregistered: a guest calling it jumped into the

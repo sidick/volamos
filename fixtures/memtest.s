@@ -102,9 +102,7 @@
 ; from A1 against A0 until A0's NUL is reached (meaning the whole
 ; candidate keyword matched so far), then requires the very next
 ; command-line byte to be a space or a newline -- the keyword's real
-; terminator, matching the trailing-space-before-newline convention a
-; non-empty guest command line carries (echoargs.s), and the bare "\n"
-; convention an empty one carries -- so "clean" can't spuriously match
+; terminator: what was typed after it, or the end of the line -- so "clean" can't spuriously match
 ; a hypothetical "cleanup". D1/D2 are explicitly zeroed once before the
 ; comparison loop: `move.b (An)+,Dn` only ever writes the *low* byte of
 ; Dn, so without this, whatever garbage sits in their high 24 bits

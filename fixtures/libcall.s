@@ -74,12 +74,10 @@ start:
         ; '\n' or ' ' -- must happen before any library call: A0 is a
         ; scratch register (RKRM calling convention), not guaranteed to
         ; survive one (see header comment). Stopping at a space too
-        ; (not just '\n') matters because real AmigaOS's command-line
-        ; buffer carries a trailing space *before* the newline whenever
-        ; there's at least one argument (confirmed via real Kickstart
-        ; hardware, issue #63) -- without this, namebuf would end up
-        ; "test.library " (trailing space included), which OpenLibrary
-        ; would never match.
+        ; (not just '\n') matters because the command line has any space
+        ; typed after the argument (issue #799) -- without this, namebuf
+        ; could end up "test.library ", which OpenLibrary would never
+        ; match.
         move.l  a0,a1
         move.l  #namebuf,a2
 parseloop:

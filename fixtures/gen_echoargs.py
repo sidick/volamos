@@ -19,11 +19,8 @@ Program flow (real startup):
    the '\\n'), so it's already a valid `CString*` -- no copying needed.
 3. Exit 0.
 
-With guest args e.g. `foo bar`, this prints "foo bar \\n" (a trailing
-space before the newline -- real AmigaOS's own convention, confirmed
-via real Kickstart hardware, issue #63); with no args, the buffer is
-just "\\n" (no leading space, an empty args list still gets the
-trailing newline), so it prints "\\n".
+With guest args e.g. `foo bar`, this prints "foo bar\\n"; with no args, the
+buffer is just "\\n", so it prints "\\n".
 
 Run directly to (re)write fixtures/echoargs:
 

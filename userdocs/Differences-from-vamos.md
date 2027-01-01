@@ -82,20 +82,6 @@ The NaN *payload* bits below the sign differ between real hardware and
 volamos, and that is treated as implementation-specific detail, in the
 same category as ordinary transcendental-function rounding noise.
 
-### The command line carries a trailing space
-
-When a launched program has at least one argument, real AmigaOS's
-command-line buffer carries a trailing space before the final newline —
-`"foo bar baz \n"`, not `"foo bar baz\n"`. Confirmed against real
-Kickstart 2.0, 3.0 and 3.1 hardware.
-
-volamos reproduces this; `vamos` does not, so any test asserting on the
-exact command-line bytes will differ by that one space.
-
-Kickstart 3.2 alone drops the trailing space — a real, intentional
-AmigaOS version difference rather than a bug. volamos targets 3.1 first
-and follows 3.1 here.
-
 ### `AllocVec()` stores its size and returns a 4-mod-8 pointer
 
 Real `AllocVec(n)` is `AllocMem(n + 4)` with `n + 4` stored in the

@@ -189,11 +189,8 @@ Source: `echoargs.s`; generator: `gen_echoargs.py`.
    already a valid `CString*` -- no copying needed.
 3. Exit 0.
 
-`volamos fixtures/echoargs foo bar` prints `foo bar \n` (a trailing
-space before the newline -- real AmigaOS's own convention, also
-confirmed via real Kickstart hardware, issue #63, and now matched here
-too); with no guest args, the buffer is still just `"\n"` (no leading
-space, and the trailing newline is unconditional), so it prints `\n`.
+`volamos fixtures/echoargs foo bar` prints `foo bar\n`; with no guest
+args, the buffer is still just `"\n"`, so it prints `\n`.
 
 ### Regenerating
 
@@ -525,9 +522,8 @@ Real startup (`AbsExecBase` -> `OpenLibrary("dos.library", 0)` via
 `-552(a6)`, unchecked, same convention as every fixture since
 `filetest.s`). The command-line pointer (`A0`) is copied into `A2`
 *before* that first library call, since `A0` is scratch across a `jsr`
-(see `gen_libcall.py`'s comment, and `echoargs.s`'s header comment for
-the trailing-space-before-newline convention a non-empty guest command
-line carries -- both matter for correctly recognising a keyword's end).
+(see `gen_libcall.py`'s comment, and a space or a newline may follow
+the last word of the command line -- both matter for correctly recognising a keyword's end).
 
 A small `strmatch` subroutine (`bsr`'d once per candidate keyword,
 `A1`=command-line cursor/`A0`=candidate keyword, returns `D0`=1/0) picks

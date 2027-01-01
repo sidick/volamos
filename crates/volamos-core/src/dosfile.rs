@@ -763,6 +763,9 @@ pub struct DosState {
     /// Callers of a synchronous `SystemTagList` waiting for a command that runs
     /// in this runtime, by the calling task.
     pub(crate) system_waits: HashMap<u32, SystemWait>,
+    /// The lines of a `SystemTagList` or `Execute` that are still to do, by the
+    /// calling task, the one that runs first.
+    pub(crate) system_lines: HashMap<u32, std::collections::VecDeque<Vec<u8>>>,
     /// What was read ahead on the input of a command its caller waits for, by the
     /// command's task: the caller gets that back.
     pub(crate) kept_read_buffers: HashMap<u32, crate::dosbuf::ReadBuffer>,
@@ -896,6 +899,7 @@ impl DosState {
             guest_io: crate::dosguest::GuestIo::default(),
             handlers: crate::doshandler::Handlers::default(),
             system_waits: HashMap::new(),
+            system_lines: HashMap::new(),
             kept_read_buffers: HashMap::new(),
             fetched_lines: HashSet::new(),
             images: Vec::new(),

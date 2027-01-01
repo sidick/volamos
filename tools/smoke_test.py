@@ -37,11 +37,11 @@ from compare_vamos import CORPUS, FIXTURES, normalize  # noqa: E402
 # fixture name -> (stdout, exit code). `compare_vamos.py` checks these
 # answers against another implementation; here they are only repeated.
 EXPECTED = {
-    "echoargs": ("foo bar \n", 0),
+    "echoargs": ("foo bar\n", 0),
     "filetest": ("hello from filetest\n", 0),
     "dirtest": ("Beta.txt\nalpha.txt\ngamma\nsub", 0),
     "exectest": ("exec ok\n", 0),
-    "systest": ("sys arg \nafter system\n", 42),
+    "systest": ("sys arg\nafter system\n", 42),
     "runcmdtest": ("run cmdafter runcommand\n", 43),
 }
 

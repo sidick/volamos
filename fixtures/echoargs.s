@@ -22,11 +22,8 @@
 ; callee-preserved register) *before* the OpenLibrary call, and reads
 ; it back from A2 afterward, instead of assuming A0 survives.
 ;
-; With guest args "foo bar", this prints "foo bar \n" (a trailing space
-; before the newline -- real AmigaOS's own convention, confirmed via
-; real Kickstart hardware, issue #63); with none, the buffer is still
-; just "\n" (no leading space, and the trailing newline is
-; unconditional), so it prints "\n".
+; With guest args "foo bar", this prints "foo bar\n"; with none, the
+; buffer is still just "\n", so it prints "\n".
 ;
 ; --- Regenerating fixtures/echoargs ---
 ;

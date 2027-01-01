@@ -180,7 +180,7 @@ fn utf8_arguments_reach_the_guest_as_latin1() {
     let arg = std::ffi::OsStr::new("café €");
     let out = stdout_of(run_program(&dir, &[], "echoargs", &[arg], b""));
     // Quoted for the space; the euro sign has no Latin-1 byte.
-    assert_eq!(out, b"\"caf\xe9 ?\" \n");
+    assert_eq!(out, b"\"caf\xe9 ?\"\n");
     let out = stdout_of(run_program(
         &dir,
         &["--term-charset", "off"],
@@ -188,7 +188,7 @@ fn utf8_arguments_reach_the_guest_as_latin1() {
         &[arg],
         b"",
     ));
-    assert_eq!(out, "\"café €\" \n".as_bytes());
+    assert_eq!(out, "\"café €\"\n".as_bytes());
 }
 
 #[cfg(unix)]
@@ -199,7 +199,7 @@ fn an_argument_that_is_not_utf8_passes_through_unchanged() {
     let dir = TempDir::new("latin1-arg");
     let arg = std::ffi::OsStr::from_bytes(b"caf\xe9");
     let out = stdout_of(run_program(&dir, &[], "echoargs", &[arg], b""));
-    assert_eq!(out, b"caf\xe9 \n");
+    assert_eq!(out, b"caf\xe9\n");
 }
 
 #[cfg(unix)]
