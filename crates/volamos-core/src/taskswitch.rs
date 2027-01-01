@@ -344,6 +344,8 @@ pub struct TaskScheduler {
     main: u32,
     current: u32,
     others: BTreeMap<u32, TaskRecord>,
+    /// The process that a caller of a synchronous `System()` waits for, by the caller.
+    commands: BTreeMap<u32, u32>,
     /// Set by a successful [`Self::block_current_on_signal`]/[`Self::
     /// yield_to_ready`]/[`Self::terminate_current`] call; taken (and
     /// cleared) by [`Self::take_pending_restore`]. Deliberately *not*
@@ -532,6 +534,7 @@ impl TaskScheduler {
             main: main_task,
             current: main_task,
             others: BTreeMap::new(),
+            commands: BTreeMap::new(),
             pending_restore: None,
             switch_hook_active: false,
             launch: None,
@@ -815,6 +818,28 @@ impl TaskScheduler {
     /// `SIGINT`/`SIGTERM` is delivered to.
     pub fn main(&self) -> u32 {
         self.main
+    }
+
+    /// The task that Ctrl-C is for: the program's own, or the command that it waits
+    /// for in a synchronous `System()`, which has the console then.
+    pub(crate) fn foreground(&self) -> u32 {
+        let mut task = self.main;
+        // Each waits for one that was started after it, so this ends.
+        while let Some(&command) = self.commands.get(&task) {
+            task = command;
+        }
+        task
+    }
+
+    /// `caller` waits for `command`, its synchronous `System()` command.
+    pub(crate) fn set_command(&mut self, caller: u32, command: u32) {
+        self.commands.insert(caller, command);
+    }
+
+    /// `task`, a caller of a synchronous `System()` or its command, has ended.
+    pub(crate) fn forget_command(&mut self, task: u32) {
+        self.commands
+            .retain(|&caller, &mut command| caller != task && command != task);
     }
 
     /// Whether `task` is the program's own task rather than one that
