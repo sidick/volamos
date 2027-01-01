@@ -3513,6 +3513,9 @@ pub struct Runtime<C: Cpu> {
     ppc_calls: Vec<crate::ppcrun::PpcCall<C>>,
     /// See [`Self::failed_powerpc_registers`].
     powerpc_failed: bool,
+    /// The wait for the last command that [`Self::end_failed_command`] ended
+    /// ([`crate::dosfile::SystemWait::wait_id`], which is not used again).
+    failed_command: Option<u32>,
     /// Host-side `intuition.library` state -- see
     /// [`HandlerContext::intuition`]'s doc.
     intuition: crate::intuition::IntuitionState,
@@ -4615,6 +4618,7 @@ impl<C: Cpu + 'static> Runtime<C> {
             ppc: crate::ppcrun::PpcRuntime::default(),
             ppc_calls: Vec::new(),
             powerpc_failed: false,
+            failed_command: None,
             intuition: crate::intuition::IntuitionState::new(),
             timers: {
                 let mut timers = exectask::PendingTimers::new();
@@ -7104,15 +7108,23 @@ impl<C: Cpu + 'static> Runtime<C> {
     /// Has the running task end with -1 if it is the command of a synchronous
     /// `System()` or `Execute()` and `error` stopped it, as a command in a nested run
     /// does, so that its caller goes on (a real Amiga would show a Guru). `false` if
-    /// the whole run has to end.
+    /// the whole run has to end: also for a command that fails again on its way out
+    /// (it halted the CPU, or wrote over its own `struct Process`), for one in
+    /// PowerPC code, and for a process that the command started, since whose that is
+    /// isn't known.
     fn end_failed_command(&mut self, error: &RuntimeError) -> bool {
         let task = self.tasks.current();
-        let is_command = self
+        let Some(wait_id) = self
             .dos
             .system_waits
             .values()
-            .any(|wait| wait.child == task && wait.end.is_none());
-        if !is_command
+            .find(|wait| wait.child == task && wait.end.is_none())
+            .map(|wait| wait.wait_id)
+        else {
+            return false;
+        };
+        if self.failed_command == Some(wait_id)
+            || self.ppc.runs(task)
             || matches!(error, RuntimeError::LimitReached { .. })
             || self.powerpc_failed
             || self.tasks.has_pending_switch()
@@ -7121,6 +7133,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         {
             return false;
         }
+        self.failed_command = Some(wait_id);
         eprintln!("volamos: a command run by System()/Execute() failed: {error}");
         self.dos.set_io_err(crate::dosfile::ERROR_OBJECT_NOT_FOUND);
         // As if its code had returned -1: the entry frame that `spawn_process` made.
@@ -7129,6 +7142,11 @@ impl<C: Cpu + 'static> Runtime<C> {
             .read_u32(task + exectask::TC_SPUPPER)
             .wrapping_sub(12);
         self.mem.write_u32(sp, TASK_EXIT_STUB_ADDR);
+        if self.cpu.sr() & 0x2000 != 0 {
+            // The supervisor stack is every task's: nothing of this one's stays there.
+            let top = self.tasks.supervisor_stack_top();
+            self.cpu.set_address_register(AddressRegister(7), top);
+        }
         self.cpu.set_sr(exectask::USER_SR);
         self.cpu.set_address_register(AddressRegister(7), sp);
         self.cpu.set_data_register(DataRegister(0), u32::MAX);

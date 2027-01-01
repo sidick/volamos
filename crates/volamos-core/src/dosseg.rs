@@ -2396,13 +2396,16 @@ fn start_command<C: Cpu>(
         // The console's input can be written to, but the host's cannot.
         let console = ctx.dos.console_output_addr(ctx.heap, ctx.mem);
         let console = bptr_from_addr(console.map_err(Stop::Dos)?);
-        if ctx.dos.is_stdin(addr_from_bptr(streams.output)) {
+        let is_stdin = |bptr| {
+            let addr = ctx
+                .dos
+                .resolve_copied_handle(&*ctx.mem, addr_from_bptr(bptr));
+            ctx.dos.is_stdin(addr)
+        };
+        if is_stdin(streams.output) {
             streams.output = console;
         }
-        if streams
-            .error
-            .is_some_and(|error| ctx.dos.is_stdin(addr_from_bptr(error)))
-        {
+        if streams.error.is_some_and(is_stdin) {
             streams.error = Some(console);
         }
         start_system_child(ctx, what, command_line, tags, copy_vars, Some(streams))?

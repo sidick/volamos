@@ -41,6 +41,19 @@ fn a_command_that_crashes_or_hangs_gives_its_caller_minus_1() {
 }
 
 #[test]
+fn a_crash_in_supervisor_mode_leaves_the_callers_supervisor_stack_usable() {
+    let (out, _) = finish(start("supervisor"));
+    assert_eq!(out, "start\ncode -1 error 205 break 0\nsupervisor 2000\n");
+}
+
+#[test]
+fn a_command_that_cannot_even_end_ends_the_run() {
+    let output = start("task").wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "start\n");
+    assert!(!output.status.success(), "{output:?}");
+}
+
+#[test]
 fn the_consoles_input_is_an_output_too() {
     let (out, _) = finish(start("input"));
     assert_eq!(out, "start\nhello\ncode 0 error 0 break 0\n");
