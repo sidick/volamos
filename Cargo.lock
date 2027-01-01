@@ -667,9 +667,9 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "m68k"
-version = "0.20.0"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c1080854de5f558043831bd930b150e7fb71e04faa4362760b5509e3351b088"
+checksum = "e51ef5d25389bec86dbfb7d8bd54878032dcd57d37169d999ca48ac8ae9cfff8"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
