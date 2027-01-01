@@ -212,13 +212,9 @@
 //!   the runner closure, not to the `out` the parent's `Runtime::run` was given: a
 //!   test that captures that in memory does not see it.
 //! - **`Execute`'s `D2`**, a file with more commands, is not read.
-//! - **`System()`'s exit code vs. `Execute()`'s success flag**: real
-//!   `System()` returns the invoked command's own return code (or a
-//!   negative value on failure to invoke it at all); real `Execute()`
-//!   returns a `BOOL` -- whether the command was *successfully invoked*,
-//!   independent of what it returned. [`DosState::system`]/[`DosState::
-//!   execute`] implement exactly that split on top of the same shared
-//!   [`DosState::resolve_and_run`].
+//! - **`System()`'s exit code vs. `Execute()`'s success flag**: `System()`
+//!   returns the command's return code, and the Shell's 10 for one that it could
+//!   not run; `Execute()` returns true for both ([`run_line_of`]).
 //!
 //! # `RunCommand()`: an overlay, not a nested `Runtime` (issues #8/#156)
 //!
@@ -292,7 +288,7 @@ use crate::dispatch::{DOS_LIBRARY_BASE, DispatchError, HandlerContext, LibraryTa
 use crate::dosfile::OFFSET_BEGINNING;
 use crate::dosfile::{
     DosState, ERROR_FILE_NOT_OBJECT, ERROR_INVALID_COMPONENT_NAME, ERROR_NO_FREE_STORE,
-    MODE_OLDFILE, OFFSET_CURRENT, map_io_error, map_vfs_error,
+    ERROR_TASK_TABLE_FULL, MODE_OLDFILE, OFFSET_CURRENT, map_io_error, map_vfs_error,
 };
 use crate::dosfile::{ERROR_OBJECT_NOT_FOUND, ERROR_OBJECT_WRONG_TYPE};
 use crate::dospattern::ERROR_LINE_TOO_LONG;
@@ -1454,10 +1450,11 @@ impl DosState {
                 return found;
             }
             let vfs = self.vfs.as_ref().ok_or(ERROR_OBJECT_NOT_FOUND)?;
-            return vfs
-                .resolve(program, ResolveMode::MustExist)
-                .map(ProgramSource::Host)
-                .map_err(|e| map_vfs_error(&e));
+            return match vfs.resolve(program, ResolveMode::MustExist) {
+                Ok(path) if path.is_dir() => Err(ERROR_OBJECT_WRONG_TYPE),
+                Ok(path) => Ok(ProgramSource::Host(path)),
+                Err(e) => Err(map_vfs_error(&e)),
+            };
         }
         // A bare name, as a shell looks for one: the current directory, then
         // the directories of the command path, then C:.
@@ -1475,7 +1472,7 @@ impl DosState {
                 if let Some(vfs) = self.vfs.as_ref() {
                     match vfs.resolve(program, ResolveMode::MustExist) {
                         Ok(path) if path.is_file() => return Ok(ProgramSource::Host(path)),
-                        Ok(_) => {}
+                        Ok(_) => host_error = Some(ERROR_OBJECT_WRONG_TYPE),
                         Err(crate::vfs::VfsError::DeviceVolume { .. }) => {}
                         Err(e) => host_error = Some(map_vfs_error(&e)),
                     }
@@ -1680,7 +1677,7 @@ impl DosState {
         let program_source = self.resolve_command(&program, Look::Everywhere)?;
 
         let device_cwd = self.dev_cwd();
-        let runner = self.system_runner.as_mut().ok_or(ERROR_OBJECT_NOT_FOUND)?;
+        let runner = self.system_runner.as_mut().ok_or(ERROR_TASK_TABLE_FULL)?;
         let request = SystemRequest {
             command_line: guest_name(command_line),
             program: program_source,
@@ -1788,21 +1785,26 @@ fn without_comment(line: &[u8]) -> &[u8] {
 /// Shell calls an "Error in command name".
 fn split_command_line(line: &[u8]) -> Result<(String, Vec<u8>), i32> {
     let line = without_comment(line).trim_ascii_start();
-    let (name, end) = if line.starts_with(b"\"") {
-        crate::dosargs::read_quoted_item(line).ok_or(ERROR_INVALID_COMPONENT_NAME)?
-    } else {
-        let end = line
-            .iter()
-            .position(u8::is_ascii_whitespace)
-            .unwrap_or(line.len());
-        (line[..end].to_vec(), end)
-    };
+    let (name, end) = command_name(line)?;
     if name.is_empty() {
         return Err(ERROR_OBJECT_NOT_FOUND);
     }
     let mut args = line[end..].trim_ascii_start().to_vec();
     args.push(b'\n');
     Ok((guest_name(&name), args))
+}
+
+/// The command name that `line` starts with, and where it ends, for
+/// [`split_command_line`].
+fn command_name(line: &[u8]) -> Result<(Vec<u8>, usize), i32> {
+    if line.starts_with(b"\"") {
+        return crate::dosargs::read_quoted_item(line).ok_or(ERROR_INVALID_COMPONENT_NAME);
+    }
+    let end = line
+        .iter()
+        .position(u8::is_ascii_whitespace)
+        .unwrap_or(line.len());
+    Ok((line[..end].to_vec(), end))
 }
 
 // --- LVO handlers ---
@@ -2171,8 +2173,8 @@ struct ChildStreams {
 
 /// What came of the command of a `SystemTagList` or `Execute`.
 enum Started {
-    /// The call is over, with this for `SystemTagList`'s result.
-    Ended(i32),
+    /// The command is over.
+    Ended(End),
     /// The caller waits for this process.
     Wait(u32),
     /// The command can run in guest memory of its own.
@@ -2180,8 +2182,9 @@ enum Started {
 }
 
 /// `SystemTagList` (`D1` = command `CString*`, `D2` = `struct TagItem*`
-/// tag list). `D0` = the command's exit code, or `-1` with `IoErr()`
-/// set; for `SYS_Asynch`, `0` once it has started.
+/// tag list). `D0` = the command's exit code, or the Shell's for one that could not be
+/// run ([`run_line_of`]); for `SYS_Asynch`, `0` once it has started, or `-1` with
+/// `IoErr()` set.
 ///
 /// A command line that is `Run` and a command is the built-in `Run`
 /// ([`run_builtin`]): the command starts in the background and `D0` is 0,
@@ -2189,10 +2192,9 @@ enum Started {
 ///
 /// `SYS_Asynch` starts the command as a new process in this same
 /// runtime, concurrent with the caller ([`start_system_child`]).
-/// Everything else still takes the synchronous nested-runtime path the
-/// module docs describe, with the tag list read but not acted on --
-/// including a synchronous `SYS_Input`/`SYS_Output` -- except when one of
-/// those is a handle a guest handler serves ([`crate::dosguest`], issue #611),
+/// Everything else takes the synchronous nested-runtime path the
+/// module docs describe, except when its streams are not the host's
+/// ([`has_host_streams`])
 /// or there is a device of a handler process on the device list
 /// ([`crate::dosprogpkt`], issue #115): that command runs in this runtime like
 /// an asynchronous one, with those streams (left open: DOS closes only an
@@ -2212,7 +2214,7 @@ fn system_tag_list_handler<C: Cpu + 'static>(
         copy_vars: tag(crate::exectask::NP_COPYVARS).is_none_or(|value| value != 0),
         asynch: tag(SYS_ASYNCH).is_some_and(|value| value != 0),
     };
-    if let Some((code, _)) = run_lines(ctx, &call)? {
+    if let Some(code) = run_lines(ctx, &call)? {
         ctx.cpu.set_data_register(DataRegister(0), code as u32);
     }
     Ok(())
@@ -2227,9 +2229,8 @@ struct SystemCall {
     asynch: bool,
 }
 
-/// The return code from which on a Shell does not go on to the next line, nor after
-/// -1, which is also that of a command that crashed or could not be loaded here
-/// (measured on Kickstart 3.1, `fixtures/syslines`).
+/// The return code from which on a command has failed for the Shell, which does not go
+/// on to the next line (measured on Kickstart 3.1, `fixtures/syslines`).
 const FAIL_LEVEL: i32 = 10;
 
 /// The commands in the string at `D1`: its lines without the comments and empty ones.
@@ -2243,13 +2244,13 @@ fn command_lines(text: &[u8]) -> VecDeque<Vec<u8>> {
 
 /// Runs the lines of a `SystemTagList` or `Execute` one after the other until one
 /// fails, as the Shell does; none at all is a success (measured on Kickstart 3.1,
-/// `fixtures/cmdline`). Gives the return code of the last one, or -1 if it did not
-/// run, and whether it did. `None` if the caller is parked and the call is entered
-/// again: the lines still to do are kept in [`DosState::system_lines`].
+/// `fixtures/cmdline`). Gives the return code of the last one, or -1 if an
+/// asynchronous one could not be started. `None` if the caller is parked and the call
+/// is entered again: the lines still to do are kept in [`DosState::system_lines`].
 fn run_lines<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     call: &SystemCall,
-) -> Result<Option<(i32, bool)>, DispatchError> {
+) -> Result<Option<i32>, DispatchError> {
     let task = ctx.current_task;
     if !ctx.dos.system_lines.contains_key(&task) {
         let text = read_c_string(ctx.mem, ctx.cpu.data_register(DataRegister(1)));
@@ -2264,11 +2265,11 @@ fn run_lines<C: Cpu>(
                 );
             }
             ctx.dos.set_io_err(ERROR_OBJECT_NOT_FOUND);
-            return Ok(Some((-1, false)));
+            return Ok(Some(-1));
         }
         ctx.dos.system_lines.insert(task, lines);
     }
-    let mut result = (0, true);
+    let mut result = 0;
     while let Some(line) = ctx
         .dos
         .system_lines
@@ -2276,11 +2277,11 @@ fn run_lines<C: Cpu>(
         .and_then(|lines| lines.front())
         .cloned()
     {
-        let Some(done) = run_line_of(ctx, call, &line)? else {
+        let Some(code) = run_line_of(ctx, call, &line)? else {
             return Ok(None);
         };
-        result = done;
-        if !result.1 || !(0..FAIL_LEVEL).contains(&result.0) {
+        result = code;
+        if !(0..FAIL_LEVEL).contains(&result) {
             break;
         }
         if let Some(lines) = ctx.dos.system_lines.get_mut(&task) {
@@ -2291,16 +2292,133 @@ fn run_lines<C: Cpu>(
     Ok(Some(result))
 }
 
-/// One line of [`run_lines`].
+/// One line of [`run_lines`], with what the Shell says if the command could not be run
+/// or failed, and its code for that, all measured on Kickstart 3.0, 3.1 and 3.2
+/// (`fixtures/sysnone`): a command that is not there or is no program gives 10, as
+/// does one that returned -1, which is what `RunCommand` gives for one it could not
+/// run. It goes to the command's own output, past any redirection in the line.
 fn run_line_of<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     call: &SystemCall,
     line: &[u8],
-) -> Result<Option<(i32, bool)>, DispatchError> {
+) -> Result<Option<i32>, DispatchError> {
+    let task = ctx.current_task;
+    // Kept while the write is parked: the command is not to run again.
+    if !ctx.dos.system_says.contains_key(&task) {
+        let Some(end) = run_one(ctx, call, line)? else {
+            return Ok(None);
+        };
+        // There the Shell runs, and says it, after the call; here that failed.
+        if call.asynch {
+            return Ok(Some(match end {
+                End::Code(code) => code,
+                End::Refused(..) => -1,
+            }));
+        }
+        let (text, code) = shell_says(line, end, ctx.dos.io_err());
+        if matches!(end, End::Refused(..)) || (code == 0 && !text.is_empty()) {
+            ctx.dos.set_io_err(0);
+        }
+        if text.is_empty() {
+            return Ok(Some(code));
+        }
+        let says = (text, code, ctx.dos.io_err());
+        ctx.dos.system_says.insert(task, says);
+    }
+    let (text, code, error) = ctx.dos.system_says[&task].clone();
+    let output = given_streams(ctx, call.tags, call.output, false).output;
+    let mut output = ctx
+        .dos
+        .resolve_copied_handle(&*ctx.mem, addr_from_bptr(output));
+    if output == 0 || ctx.dos.is_stdin(output) {
+        output = ctx
+            .dos
+            .console_output_addr(ctx.heap, ctx.mem)
+            .unwrap_or(output);
+    }
+    if matches!(
+        crate::dosbuf::write_bytes(ctx, output, &text, call.what)?,
+        crate::dosbuf::Written::Switched
+    ) {
+        return Ok(None);
+    }
+    ctx.dos.system_says.remove(&task);
+    ctx.dos.set_io_err(error);
+    Ok(Some(code))
+}
+
+/// How a command of [`run_one`] ended.
+#[derive(Clone, Copy)]
+enum End {
+    /// Its return code, or -1 if it did not run.
+    Code(i32),
+    /// The Shell did not get as far as the command: what it says, if anything, and its
+    /// return code. `IoErr()` is 0.
+    Refused(&'static [u8], i32),
+}
+
+/// A redirection that could not be opened.
+const NO_REDIRECTION: End = End::Refused(b"unable to open redirection file", FAIL_LEVEL);
+
+/// [`End`] for a command that could not be started. A directory is none, but the Shell
+/// makes it its current one, which is a success.
+fn no_start(error: i32) -> End {
+    match error {
+        ERROR_OBJECT_WRONG_TYPE => End::Refused(b"", 0),
+        _ => End::Code(-1),
+    }
+}
+
+/// What the Shell prints for a command that ended so, and the return code of the line.
+fn shell_says(line: &[u8], end: End, error: i32) -> (Vec<u8>, i32) {
+    let stripped = strip_redirections(line).ok().flatten();
+    let line = stripped.as_ref().map_or(line, |line| &line.command);
+    let name = match command_name(line.trim_ascii_start()) {
+        Ok((name, _)) => name,
+        // No name to say, and no failure either.
+        Err(_) => return (b"Error in command name\n".to_vec(), 0),
+    };
+    let mut text = Vec::new();
+    let mut say = |parts: &[&[u8]]| {
+        text.extend_from_slice(&name);
+        text.extend(parts.concat());
+        text.push(b'\n');
+    };
+    let code = match end {
+        End::Code(-1) => {
+            match error {
+                0 => {}
+                ERROR_OBJECT_NOT_FOUND | ERROR_INVALID_COMPONENT_NAME => {
+                    say(&[b": Unknown command"])
+                }
+                _ => say(&[b": ", &crate::dosfault::fault_text(error)]),
+            }
+            FAIL_LEVEL
+        }
+        End::Code(code) => code,
+        End::Refused(why, code) => {
+            if !why.is_empty() {
+                say(&[b": ", why]);
+            }
+            code
+        }
+    };
+    if !(0..FAIL_LEVEL).contains(&code) {
+        say(&[b" failed returncode ", code.to_string().as_bytes()]);
+    }
+    (text, code)
+}
+
+/// Runs the command of [`run_line_of`], with `IoErr()` as it left it.
+fn run_one<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    call: &SystemCall,
+    line: &[u8],
+) -> Result<Option<End>, DispatchError> {
     if !ctx.dos.system_waits.contains_key(&ctx.current_task) {
         ctx.dos.refresh_command_dirs(ctx.mem, ctx.current_task);
         match crate::dossteps::run(ctx, |ctx| start_command(ctx, call, line)) {
-            Ok(Started::Ended(code)) => return Ok(Some((code, code == 0))),
+            Ok(Started::Ended(end)) => return Ok(Some(end)),
             Ok(Started::Wait(child)) => add_wait(ctx, child),
             Ok(Started::Apart) => {
                 let names = if call.copy_vars {
@@ -2314,14 +2432,14 @@ fn run_line_of<C: Cpu>(
                 // interrupts as the call returns, not at its next request on the unit.
                 ctx.disks.notice_changes(ctx.mem, ctx.tasks);
                 return Ok(Some(match result {
-                    Ok(code) => (code, true),
+                    Ok(code) => End::Code(code),
                     Err(error) => {
                         ctx.dos.set_io_err(error);
-                        (-1, false)
+                        no_start(error)
                     }
                 }));
             }
-            Err(stop) => return Ok(not_started(ctx, stop)?.map(|code| (code, false))),
+            Err(stop) => return Ok(not_started(ctx, stop)?.map(no_start)),
         }
     }
     // It runs in this runtime: the call is entered again once it has ended.
@@ -2329,10 +2447,10 @@ fn run_line_of<C: Cpu>(
         return Ok(None);
     };
     ctx.dos.set_io_err(result2(code, error));
-    Ok(Some((code, true)))
+    Ok(Some(End::Code(code)))
 }
 
-/// What a command that did not start leaves: -1 with `IoErr()` set, or `None` if
+/// What a command that did not start leaves in `IoErr()`, or `None` if
 /// the caller is parked and the call is entered again.
 fn not_started<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
@@ -2345,7 +2463,7 @@ fn not_started<C: Cpu>(
         Stop::Host | Stop::Elsewhere(_) => ERROR_OBJECT_NOT_FOUND,
     };
     ctx.dos.set_io_err(code);
-    Ok(Some(-1))
+    Ok(Some(code))
 }
 
 /// Starts the command of a `SystemTagList` or `Execute`, if it is one to run as
@@ -2370,11 +2488,25 @@ fn start_command<C: Cpu>(
         // Its output, unless it redirects it: `SYS_Output`, as measured on
         // Kickstart 3.1 (`[CLI 3]` went to the file, and the command's
         // `Output()` was not the console), and the console without one.
-        return run_builtin(ctx, what, &run, copy_vars, output).map(Started::Ended);
+        return match caught(run_builtin(ctx, what, &run, copy_vars, output))? {
+            Ok(code) => Ok(Started::Ended(End::Code(code))),
+            Err(code) if asynch => Err(Stop::Dos(code)),
+            Err(_) => Ok(Started::Ended(NO_REDIRECTION)),
+        };
     }
-    let child = if let Some(line) = strip_redirections(command_line).map_err(Stop::Dos)? {
+    let redirected = match strip_redirections(command_line) {
+        Err(_) if !asynch => return Ok(Started::Ended(End::Refused(b"", 20))),
+        redirected => redirected.map_err(Stop::Dos)?,
+    };
+    let child = if let Some(line) = redirected {
         let streams = given_streams(ctx, tags, output, asynch);
-        start_redirected(ctx, what, &line, streams, tags, copy_vars)?.map_err(Stop::Dos)?
+        let started = start_redirected(ctx, what, &line, streams, tags, copy_vars);
+        match caught(started)? {
+            Err(_) if !asynch => {
+                return Ok(Started::Ended(NO_REDIRECTION));
+            }
+            started => started.and_then(|child| child).map_err(Stop::Dos)?,
+        }
     } else if asynch {
         start_system_child(ctx, what, command_line, tags, copy_vars, None)?
     } else if let Some(streams) = guest_handler_streams(ctx, tags) {
@@ -2411,7 +2543,7 @@ fn start_command<C: Cpu>(
         start_system_child(ctx, what, command_line, tags, copy_vars, Some(streams))?
     };
     Ok(if asynch {
-        Started::Ended(0)
+        Started::Ended(End::Code(0))
     } else {
         // It runs here, and the caller waits for it.
         Started::Wait(child)
@@ -2752,8 +2884,8 @@ fn unlock_any<C: Cpu>(ctx: &mut HandlerContext<'_, C>, lock: u32) {
 /// `Execute` (`D1` = command `CString*`, `D2` = input `BPTR`, `D3` =
 /// output `BPTR` -- `D2`/`D3` read but never acted on; see the module
 /// docs' scope cuts; `D3` only for a command that is a process of this
-/// runtime). `D0` = `DOSTRUE`/`DOSFALSE` (whether the command was
-/// successfully invoked, *not* its exit code -- see the module docs).
+/// runtime). `D0` = `DOSTRUE`, whatever became of the command, as measured
+/// ([`run_line_of`]), but for a file of commands that volamos does not read.
 fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     // D2, a file with more commands, is not read: see the module docs. Without a
     // command it is all there is to run.
@@ -2777,9 +2909,10 @@ fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispat
         copy_vars: true,
         asynch: false,
     };
-    if let Some((_, ran)) = run_lines(ctx, &call)? {
-        let ok = if ran { DOSTRUE } else { DOSFALSE };
-        ctx.cpu.set_data_register(DataRegister(0), ok);
+    // True whatever became of the command, even if there is none of that name
+    // (measured on Kickstart 3.0, 3.1 and 3.2, `fixtures/sysnone`).
+    if run_lines(ctx, &call)?.is_some() {
+        ctx.cpu.set_data_register(DataRegister(0), DOSTRUE);
     }
     Ok(())
 }
@@ -3823,7 +3956,7 @@ mod tests {
         let mut dos = DosState::new(Some(vfs_over(tmp.path())));
         let code = dos.system("SYS:prog", true, &HashMap::new());
         assert_eq!(code, -1);
-        assert_eq!(dos.io_err(), ERROR_OBJECT_NOT_FOUND);
+        assert_eq!(dos.io_err(), ERROR_TASK_TABLE_FULL);
     }
 
     #[test]
@@ -5244,7 +5377,7 @@ mod tests {
         // A redirection the Shell cannot open fails the whole command.
         let tmp = TempDir::new("run-badredirect");
         let (rt, slot) = run_through_system(b"Run >SYS:nodir/out SYS:child", &tmp, 1);
-        assert_eq!(rt.memory().read_u32(slot) as i32, -1);
+        assert_eq!(rt.memory().read_u32(slot), 10);
     }
 
     // --- SystemTagList(SYS_Asynch): the command runs in-process (issue #264) ---

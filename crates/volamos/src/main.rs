@@ -4723,7 +4723,11 @@ fn build_nested_runtime(
     let bytes = program.read().ok()?;
     // Only to refuse what is not a hunk executable before a runtime is built;
     // the seglist is made from the file again by `load_top_level_program`.
-    loader::parse(&bytes).ok()?;
+    if loader::parse(&bytes).is_err() {
+        let not_executable = volamos_core::dosfile::ERROR_FILE_NOT_OBJECT;
+        mounts.io_err.set(not_executable);
+        return None;
+    }
     let ram_size = layout.contiguous_prefix().0 as u32;
     let mut mem = new_guest_memory(&layout, cpu_type);
     // Right after construction, before the program is loaded into it --
@@ -4990,24 +4994,21 @@ fn run_nested_program(
     let outcome = runtime.run(&mut out, None);
     let stopped = outcome.is_err();
     let result = match outcome {
-        // Said here, where the time went; the caller then stops at its
-        // own next check and reports too.
-        Err(e @ volamos_core::dispatch::RuntimeError::LimitReached { .. }) => {
+        Ok(code) => code,
+        // Said here, where it went wrong; after a limit the caller stops at
+        // its own next check and reports too.
+        Err(e) => {
             eprintln!(
                 "volamos: {} (run by System()/Execute()): {e}",
                 program.display()
             );
             -1
         }
-        other => other.unwrap_or(-1),
     };
     runtime.give_back(mounts);
     if stopped {
-        // It didn't end: the caller's -1 is not the command's return code, and
-        // needs an error to go with it.
-        mounts
-            .io_err
-            .set(volamos_core::dosfile::ERROR_OBJECT_NOT_FOUND);
+        // It didn't end, and why was said above: nothing for the Shell to add.
+        mounts.io_err.set(0);
     }
     if runtime.cpu_library_open_failed() {
         eprintln!(

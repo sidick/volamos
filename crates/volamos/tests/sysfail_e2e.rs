@@ -28,14 +28,14 @@ fn finish(child: Child) -> (String, String) {
 }
 
 #[test]
-fn a_command_that_crashes_or_hangs_gives_its_caller_minus_1() {
+fn a_command_that_crashes_or_hangs_gives_its_caller_10() {
     for (mode, why) in [
         ("illegal", "illegal instruction"),
         ("jump", "ran off the end of guest memory"),
         ("wait", "would deadlock"),
     ] {
         let (out, err) = finish(start(mode));
-        assert_eq!(out, "start\ncode -1 error 205 break 0\n", "{mode}");
+        assert_eq!(out, "start\ncode 10 error 0 break 0\n", "{mode}");
         assert!(err.contains(why), "{mode}: {err}");
     }
 }
@@ -43,7 +43,7 @@ fn a_command_that_crashes_or_hangs_gives_its_caller_minus_1() {
 #[test]
 fn a_crash_in_supervisor_mode_leaves_the_callers_supervisor_stack_usable() {
     let (out, _) = finish(start("supervisor"));
-    assert_eq!(out, "start\ncode -1 error 205 break 0\nsupervisor 2000\n");
+    assert_eq!(out, "start\ncode 10 error 0 break 0\nsupervisor 2000\n");
 }
 
 #[test]

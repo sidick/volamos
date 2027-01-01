@@ -7135,7 +7135,8 @@ impl<C: Cpu + 'static> Runtime<C> {
         }
         self.failed_command = Some(wait_id);
         eprintln!("volamos: a command run by System()/Execute() failed: {error}");
-        self.dos.set_io_err(crate::dosfile::ERROR_OBJECT_NOT_FOUND);
+        // No reason for the Shell to say: that was just said.
+        self.dos.set_io_err(0);
         // As if its code had returned -1: the entry frame that `spawn_process` made.
         let sp = self
             .mem

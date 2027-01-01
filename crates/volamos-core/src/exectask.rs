@@ -2942,6 +2942,7 @@ fn end_dos_waits_on(
     dos.system_waits.remove(&task);
     dos.fetched_lines.remove(&task);
     dos.system_lines.remove(&task);
+    dos.system_says.remove(&task);
     tasks.forget_command(task);
     let mut woken = Vec::new();
     for wait in dos.system_waits.values_mut() {

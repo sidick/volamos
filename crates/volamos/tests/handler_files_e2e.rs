@@ -220,27 +220,6 @@ fn expected_runs() -> String {
             "HtVol:bin\n  name 'TEST:runcalls'",
             "HtVol:bin\n  name 'runcalls'",
         ),
-        (
-            "prog: Unknown command\nprog failed returncode 10\n  -> 10, IoErr 205",
-            "  -> -1, IoErr 205",
-        ),
-        (
-            "HTDEV:none: Unknown command\nHTDEV:none failed returncode 10\n  -> 10, IoErr 205",
-            "  -> -1, IoErr 205",
-        ),
-        (
-            "HTDEV:text: file is not executable\nHTDEV:text failed returncode 10\n  -> 10, IoErr 121",
-            "  -> -1, IoErr 121",
-        ),
-        (
-            "System \"HTDEV:bin\"\n  -> 0",
-            "System \"HTDEV:bin\"\n  -> -1, IoErr 212",
-        ),
-        (
-            "HTDEV:bin/prog: unable to open redirection file\n\
-             HTDEV:bin/prog failed returncode 10\n  -> 10, IoErr 0",
-            "  -> -1, IoErr 205",
-        ),
     ] {
         assert_eq!(runs.matches(real).count(), 1, "{real}");
         runs = runs.replace(real, here);

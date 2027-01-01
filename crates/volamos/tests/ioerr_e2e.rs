@@ -45,12 +45,12 @@ fn ioerr_after_each_call_is_that_of_a_real_kickstart() {
             .output()
             .expect("failed to run the volamos binary");
         let actual = String::from_utf8_lossy(&output.stdout).into_owned();
-        // What the Shell itself says about a failed `Execute()` isn't printed here.
-        let real: Vec<&str> = include_str!("ioerrs.txt")
-            .lines()
-            .filter(|line| !line.contains(" failed returncode "))
-            .collect();
-        for (actual, real) in actual.lines().zip(real.iter().copied()) {
+        // What the Shell itself says about a failed command: it does not wait for the
+        // program to print what it has in its buffer.
+        let own = |line: &&str| !line.contains(" failed returncode ");
+        let real: Vec<&str> = include_str!("ioerrs.txt").lines().filter(own).collect();
+        let actual: Vec<&str> = actual.lines().filter(own).collect();
+        for (actual, real) in actual.iter().copied().zip(real.iter().copied()) {
             let own = DIFFERENCES.iter().find(|(line, _)| *line == real);
             let expected = own.map_or(real.to_string(), |(line, own)| {
                 let call = line.rfind(if line.contains("): ") { "): " } else { ": " });
@@ -61,7 +61,7 @@ fn ioerr_after_each_call_is_that_of_a_real_kickstart() {
             });
             assert_eq!(actual, expected);
         }
-        assert_eq!(actual.lines().count(), real.len());
+        assert_eq!(actual.len(), real.len());
         assert_eq!(output.status.code(), Some(0), "{output:?}");
     }
     std::fs::remove_dir_all(&dir).unwrap();

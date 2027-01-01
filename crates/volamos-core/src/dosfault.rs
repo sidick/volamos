@@ -154,6 +154,11 @@ fn render_fault(code: i32, header: Option<&[u8]>) -> (Vec<Option<u8>>, bool) {
     (out, message.is_some())
 }
 
+/// The message of `code`, or `Error N` if it has none.
+pub(crate) fn fault_text(code: i32) -> Vec<u8> {
+    render_fault(code, None).0.into_iter().flatten().collect()
+}
+
 /// `Fault` (`D1` = code, `D2` = header, `D3` = buffer, `D4` = buffer
 /// size). Fills `buffer` (truncated to fit `size`, including the `NUL`
 /// terminator) with the rendered message; leaves it untouched if `code`
