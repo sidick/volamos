@@ -701,6 +701,9 @@ pub struct DosState {
     /// The last bytes that the buffered calls read from a handle, the
     /// newest last: what `UnGetC` can go back over.
     pub(crate) last_getc: HashMap<u32, std::collections::VecDeque<u8>>,
+
+    /// When the buffer of a handle would have to be filled.
+    pub(crate) read_fills: HashMap<u32, crate::dosbuf::Fill>,
     /// The locked records ([`crate::dosrecord`]).
     pub(crate) record_locks: Vec<crate::dosrecord::RecordLock>,
     /// Until when a task waits for a record, by task.
@@ -872,6 +875,7 @@ impl DosState {
             anchor_states: HashMap::new(),
             ungetc_buf: HashMap::new(),
             last_getc: HashMap::new(),
+            read_fills: HashMap::new(),
             record_locks: Vec::new(),
             record_waits: HashMap::new(),
             record_packets: Vec::new(),
@@ -1551,8 +1555,8 @@ impl DosState {
             return true;
         }
         // Its address may be the next handle's.
-        self.ungetc_buf.remove(&addr);
-        self.last_getc.remove(&addr);
+        self.empty_read_buffer(addr);
+        self.read_fills.remove(&addr);
         self.forget_records(addr);
         let place = self.take_change(addr);
         if self.dev_close(heap, addr) {
@@ -1584,6 +1588,7 @@ impl DosState {
     /// EOF: what was pushed back, then the rest of [`Self::input_buf`] when `addr` is the
     /// current `Input()`, then the handle itself. Plain `Read` bypasses
     /// the buffer, as it does on AmigaOS, so it uses [`Self::read`].
+    #[cfg(test)]
     pub fn read_buffered_byte(&mut self, addr: u32) -> Result<Option<u8>, i32> {
         if let Some(byte) = self.ungetc_buf.get_mut(&addr).and_then(Vec::pop) {
             return Ok(Some(byte));
@@ -1595,8 +1600,7 @@ impl DosState {
     }
 
     /// The next byte of [`Self::input_buf`], if `addr` is the current
-    /// `Input()` and any is left -- the part of [`Self::read_buffered_byte`]
-    /// that doesn't touch the handle itself.
+    /// `Input()` and any is left.
     pub(crate) fn buffered_input_byte(&mut self, addr: u32) -> Option<u8> {
         if self.current_input_is(addr) && self.input_pos < self.input_buf.len() {
             self.input_pos += 1;
@@ -2216,8 +2220,7 @@ fn seek_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
     let offset_mode = ctx.cpu.data_register(DataRegister(3)) as i32;
     let addr = addr_from_bptr(bptr);
     // What was pushed back or could be was at the place before.
-    ctx.dos.ungetc_buf.remove(&addr);
-    ctx.dos.last_getc.remove(&addr);
+    ctx.dos.empty_read_buffer(addr);
     match ctx.dos.seek(addr, position, offset_mode) {
         Ok(old) => ctx.cpu.set_data_register(DataRegister(0), old as u32),
         Err(code) => {
@@ -2994,6 +2997,9 @@ fn free_dos_object_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
             let place = ctx.dos.take_change(addr);
             ctx.dos.dev_end(addr);
             ctx.dos.handles.remove(&addr);
+            // A guest that closed it with a packet of its own has left these.
+            ctx.dos.empty_read_buffer(addr);
+            ctx.dos.read_fills.remove(&addr);
             ctx.dos.changed(&place, Links::Told);
             free_dos_block_at(ctx, file_handle_block(addr), addr)
         }
@@ -5831,6 +5837,9 @@ mod tests {
         push_move_imm_to_d(&mut words, 2, 0);
         push_jsr(&mut words, 6, -228); // AllocDosObject() -> the struct
         words.push(0x2600); // move.l d0,d3
+        words.extend_from_slice(&[0x2200, 0xE489]); // move.l d0,d1 ; lsr.l #2,d1
+        push_move_imm_to_d(&mut words, 4, 512);
+        push_jsr(&mut words, 6, -366); // SetVBuf(file, 0, 0, 512)
         words.push(0x2403); // move.l d3,d2 (FreeDosObject's object)
         push_move_imm_to_d(&mut words, 1, 0);
         push_jsr(&mut words, 6, -234); // FreeDosObject(DOS_FILEHANDLE, obj)
@@ -5839,5 +5848,7 @@ mod tests {
         let mut out = Vec::new();
         rt.run(&mut out, None)
             .expect("freeing a handle AllocDosObject made works");
+        // The next handle there has a buffer of its own.
+        assert!(rt.dos.read_fills.is_empty());
     }
 }

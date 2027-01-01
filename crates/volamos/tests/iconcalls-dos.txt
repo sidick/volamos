@@ -114,3 +114,5 @@ Rename("HTDEV:tool", "NoSuchVolume:x"): 0, IoErr 218
 Rename("NoSuchVolume:x", "HTDEV:x"): 0, IoErr 218
 Rename("HTDEV:tool", "SYS:x"): 0, IoErr 215
 Rename("SYS:nothing-here", "HTDEV:x"): 0, IoErr 215
+IsFileSystem("*"): 0, IoErr 209
+  LOCATE_OBJECT nolock 'HTDEV:' -2

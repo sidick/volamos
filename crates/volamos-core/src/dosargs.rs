@@ -764,7 +764,11 @@ fn read_item_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
                         break;
                     }
                 }
-                Byte::Got(None) => break,
+                Byte::Got(None) => {
+                    // That goes back too, like any byte that is no part of it.
+                    ctx.dos.unread_end(input);
+                    break;
+                }
                 Byte::Switched => {
                     // The call runs again when there is more, and finds these.
                     ctx.dos.unread(input, &line);

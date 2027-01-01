@@ -1,5 +1,5 @@
 #!/bin/sh
-# Rebuilds the testhandler, handlerstart, packetcalls, iconcalls, dircalls, assigncalls and runcalls fixtures with m68k-amigaos-gcc
+# Rebuilds the testhandler, handlerstart, packetcalls, iconcalls, buffills, dircalls, assigncalls and runcalls fixtures with m68k-amigaos-gcc
 # (https://github.com/AmigaPorts/m68k-amigaos-gcc), which CC names if it is
 # not on the PATH.
 set -e
@@ -9,6 +9,7 @@ CC="${CC:-m68k-amigaos-gcc}"
 "$CC" -O1 -m68000 -mcrt=nix20 -s -o handlerstart handlerstart.c
 "$CC" -O1 -m68000 -mcrt=nix20 -s -o packetcalls packetcalls.c
 "$CC" -O1 -m68000 -mcrt=nix20 -s -Wno-incompatible-pointer-types -o iconcalls iconcalls.c
+"$CC" -O1 -m68000 -mcrt=nix20 -s -o buffills buffills.c
 "$CC" -O1 -m68000 -mcrt=nix20 -s -o dircalls dircalls.c
 "$CC" -O1 -m68000 -mcrt=nix20 -s -o assigncalls assigncalls.c
 "$CC" -O1 -m68000 -mcrt=nix20 -s -o runcalls runcalls.c

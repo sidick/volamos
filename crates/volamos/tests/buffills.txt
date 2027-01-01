@@ -1,0 +1,99 @@
+as it is opened: 0 196 392 588 784 980 1176 1372 1568 1764 1960 2156 end at 9000; 47
+after Seek(): 0 196 392 588 784 980; 6
+after Flush(): 0; 1
+  Read(file, text, 10): 10, IoErr 0
+after Read():; 0
+SetVBuf
+  SetVBuf(file, NULL, BUF_FULL, 512): 0, IoErr 77
+512: 0 512 1024 1536; 4
+  SetVBuf(file, NULL, BUF_LINE, 1000): 0, IoErr 77
+line, 1000: 0 1000 2000; 3
+  SetVBuf(file, NULL, BUF_FULL, 100): 0, IoErr 77
+100: 0 196 392 588 784 980; 6
+  SetVBuf(file, NULL, BUF_FULL, 300): 0, IoErr 77
+300: 0 300 600 900; 4
+  SetVBuf(file, NULL, BUF_NONE, -1): 0, IoErr 77
+none: 0 1 2 3 4 5 6 7 8 9 10 11; 20
+  SetVBuf(file, NULL, BUF_FULL, -1): 0, IoErr 77
+full, -1: 0 300 600 900; 4
+lines and blocks
+  FGets(file, text, 200) != 0: 1, IoErr 0
+  FGets(file, text, 200) != 0: 1, IoErr 77
+  FGets(file, text, 200) != 0: 1, IoErr 77
+  FGets(file, text, 200) != 0: 1, IoErr 0
+  FGets(file, text, 200) != 0: 1, IoErr 77
+  FGets(file, text, 200) != 0: 1, IoErr 77
+  FGets(file, text, 200) != 0: 1, IoErr 77
+  FGets(file, text, 200) != 0: 1, IoErr 0
+  FGets(file, text, 200) != 0: 1, IoErr 77
+  FGets(file, text, 200) != 0: 1, IoErr 77
+  FGets(file, text, 200) != 0: 1, IoErr 77
+  FGets(file, text, 200) != 0: 1, IoErr 0
+  FRead(file, text, 10, 10): 10, IoErr 0
+  FRead(file, text, 10, 10): 10, IoErr 0
+  FRead(file, text, 10, 10): 10, IoErr 77
+  FRead(file, text, 10, 10): 10, IoErr 0
+  FRead(file, text, 10, 10): 10, IoErr 77
+  FRead(file, text, 10, 10): 10, IoErr 0
+  FRead(file, text, 1, 1000): 1000, IoErr 0
+after FRead(): 164 360; 2
+the end
+  FGetC(file): 98, IoErr 0
+  UnGetC(file, -1): -1, IoErr 77
+  FGetC(file): 98, IoErr 77
+  FGetC(file): 99, IoErr 77
+  FGetC(file): 10, IoErr 77
+  FGetC(file): -1, IoErr 0
+  FGetC(file): -1, IoErr 0
+  UnGetC(file, -1): 0, IoErr 77
+  FGetC(file): -1, IoErr 77
+  FGetC(file): -1, IoErr 0
+  FGetC(file): -1, IoErr 0
+  UnGetC(file, 'x'): 120, IoErr 77
+  FGetC(file): 120, IoErr 77
+  FGetC(file): -1, IoErr 0
+  UnGetC(file, -1): 0, IoErr 77
+  UnGetC(file, -1): 0, IoErr 77
+  FGets(file, text, 20) != 0: 0, IoErr 77
+  FGets(file, text, 20) != 0: 0, IoErr 0
+  UnGetC(file, -1): 0, IoErr 77
+  FRead(file, text, 1, 20): 0, IoErr 77
+  FRead(file, text, 1, 20): 0, IoErr 0
+  UnGetC(file, -1): 0, IoErr 77
+  FGetC(file): 98, IoErr 0
+  FGetC(file): 99, IoErr 77
+ReadItem
+  ReadItem(text, 200, NULL): 1, IoErr 0
+  FGetC(file): 10, IoErr 77
+  ReadItem(text, 200, NULL): 0, IoErr 0
+  ReadItem(text, 200, NULL): 0, IoErr 77
+  FGetC(file): -1, IoErr 77
+  FGetC(file): -1, IoErr 0
+  ReadItem(text, 200, NULL): 1, IoErr 0
+  ReadItem(text, 200, NULL): 0, IoErr 77
+  ReadItem(text, 200, NULL): 0, IoErr 77
+  FGetC(file): -1, IoErr 77
+  FGetC(file): -1, IoErr 0
+Flush
+  ReadItem(text, 200, NULL): 0, IoErr 0
+  Flush(file): -1, IoErr 77
+  FGetC(file): 97, IoErr 0
+  FGetC(file): 98, IoErr 77
+  Flush(file): -1, IoErr 0
+  UnGetC(file, -1): 0, IoErr 77
+  FGetC(file): 99, IoErr 0
+  UnGetC(file, 'x'): 120, IoErr 77
+  Flush(file): -1, IoErr 0
+  FGetC(file): 99, IoErr 0
+  FGetC(file): 100, IoErr 77
+  FGetC(file): 101, IoErr 77
+  FGetC(file): 102, IoErr 77
+  FGetC(file): -1, IoErr 0
+  Flush(file): -1, IoErr 77
+  UnGetC(file, -1): 0, IoErr 77
+  UnGetC(file, 'x'): 0, IoErr 77
+  FGetC(file): -1, IoErr 0
+  FGetC(file): -1, IoErr 0
+  UnGetC(file, -1): 0, IoErr 77
+  FGetC(file): -1, IoErr 77
+  FGetC(file): 103, IoErr 0

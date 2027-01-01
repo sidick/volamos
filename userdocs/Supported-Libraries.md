@@ -35,8 +35,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   filesystem answered it (`Lock`, `Open`, `Read`, `Examine`, `Rename`, ...), the
   size of the variable after `GetVar`, and whatever it was before when no
   filesystem was asked (`UnLock`, `CurrentDir`, `FilePart`, ...). The buffered
-  calls (`FGetC`, `FPuts`, ...) leave it alone unless they fail or reach the end
-  of the file. After `SystemTagList` and `Execute` it is what the command left if
+  reads (`FGetC`, `FGets`, `FRead`, `ReadItem`) set it to 0 whenever a real one
+  would fill its buffer (every 196 bytes, or the size given to `SetVBuf`), and
+  the buffered writes leave it alone unless they fail. After `SystemTagList` and `Execute` it is what the command left if
   its return code wasn't 0, and 0 if it was. A name on a volume or assign that doesn't exist is error 218
   (`ERROR_DEVICE_NOT_MOUNTED`).
 - A [volume held in a disk image](Volumes-and-Assigns.md#disk-image-volumes)

@@ -493,6 +493,10 @@ pub(crate) fn set_comment<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
 /// `IsFileSystem(name)`.
 pub(crate) fn is_file_system<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
     let path = string(ctx, 1);
+    if path == b"*" {
+        // The console, wherever the current directory is.
+        return Ok(false);
+    }
     call(ctx, DOSFALSE, |ctx| {
         file_system(ctx, "IsFileSystem", &path).map(|(yes, error)| (yes, Some(error as i32)))
     })
@@ -1235,8 +1239,8 @@ pub(crate) fn close_left<C: Cpu>(ctx: &mut HandlerContext<'_, C>) {
 }
 
 pub(crate) fn forget_handle<C: Cpu>(ctx: &mut HandlerContext<'_, C>, addr: u32) {
-    ctx.dos.ungetc_buf.remove(&addr);
-    ctx.dos.last_getc.remove(&addr);
+    ctx.dos.empty_read_buffer(addr);
+    ctx.dos.read_fills.remove(&addr);
     if ctx.dos.handlers.files.remove(&addr) {
         let _ = ctx.heap.free(addr);
     }
@@ -1255,6 +1259,26 @@ pub(crate) fn write<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
 /// `Seek(file, position, mode)`.
 pub(crate) fn seek<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
     file_call(ctx, "Seek", ACTION_SEEK)
+}
+
+/// Moves a handler's file back by `count` bytes, whether that works or not, for
+/// `Flush`. `None`: the task is parked, and the call is entered again; else whether
+/// the file is a handler's.
+pub(crate) fn seek_back<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    file: u32,
+    count: usize,
+) -> Result<Option<bool>, DispatchError> {
+    let args = [
+        (count as u32).wrapping_neg(),
+        crate::dosfile::OFFSET_CURRENT as u32,
+    ];
+    Ok(match on_file(ctx, what, file, ACTION_SEEK, args)? {
+        Answer::Parked => None,
+        Answer::Host => Some(false),
+        Answer::Failed(_) | Answer::Reply(_) => Some(true),
+    })
 }
 
 /// `SetFileSize(file, position, mode)`.
@@ -1277,8 +1301,7 @@ fn file_call<C: Cpu>(ctx: &mut HandlerContext<'_, C>, what: &str, action: u32) -
     if done && action == ACTION_SEEK && !matches!(answer, Answer::Parked) {
         // Pushed back with UnGetC(), at the place before.
         let addr = addr_from_bptr(file);
-        ctx.dos.ungetc_buf.remove(&addr);
-        ctx.dos.last_getc.remove(&addr);
+        ctx.dos.empty_read_buffer(addr);
     }
     Ok(done)
 }

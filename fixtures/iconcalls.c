@@ -9,7 +9,7 @@
  * that follow one another as one.
  *
  * With `on VOLUME:` it does the same to icons there instead, and with `dos` it calls
- * ReadItem() and Rename() on the handler's volume.
+ * ReadItem(), Rename() and IsFileSystem() on the handler's volume.
  *
  * Built with m68k-amigaos-gcc by build_testhandler.sh. The output on a real
  * Kickstart 3.1 is what tests/handler_icons_e2e.rs expects. */
@@ -327,6 +327,11 @@ static void dos_calls(void)
     PUT(Rename("NoSuchVolume:x", "HTDEV:x"));
     PUT(Rename("HTDEV:tool", "SYS:x"));
     PUT(Rename("SYS:nothing-here", "HTDEV:x"));
+    file = Lock("HTDEV:", SHARED_LOCK);
+    old = CurrentDir(file);
+    PUT(IsFileSystem("*"));
+    CurrentDir(old);
+    UnLock(file);
 }
 
 int main(int argc, char **argv)

@@ -13,9 +13,8 @@ const DIFFERENCES: &[(&str, &str)] = &[
     ("Read(file, text, 4): 4, IoErr -1", "4, IoErr 0"),
     ("Read(file, text, 0): 0, IoErr -1", "0, IoErr 0"),
     ("IsFileSystem(\"dir\"): -1, IoErr 1027", "-1, IoErr 0"),
-    // The buffered calls don't tell when a buffer is filled.
+    // What was written is not in a buffer.
     ("Flush(file): -1, IoErr 0", "-1, IoErr 77"),
-    ("FGetC(file): 97, IoErr 0", "97, IoErr 77"),
     // The host has the path of what a link names, not what `MakeLink` was given.
     (
         "ReadLink(proc->dvp_Port, lock, \"soft\", text, 256): 4, IoErr 233",

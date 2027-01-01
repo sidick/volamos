@@ -73,10 +73,6 @@ const DIFFERENCES: &[(&str, &str)] = &[
         "SetFileSize(file, -100, OFFSET_END): -1, IoErr 221",
         "-1, IoErr 219",
     ),
-    // The buffered calls don't tell when a buffer is filled.
-    ("FGetC(file): 99, IoErr 0", "99, IoErr 77"),
-    ("ReadItem(text, 200, NULL): 1, IoErr 0", "1, IoErr 77"),
-    ("FGetC(file): -1, IoErr 77", "-1, IoErr 0"),
     // The real result doesn't count what is before the link, or the slash.
     (
         "ReadLink(proc->dvp_Port, lock, \"softdir/inside\", text, 200): 9, IoErr 233",
