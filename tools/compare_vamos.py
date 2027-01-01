@@ -112,20 +112,6 @@ KNOWN_DIVERGENCES = {
         "https://github.com/sidick/volamos/issues/6",
         ("exec ok\n", 0),
     ),
-    "echoargs": (
-        "vamos doesn't add the real trailing space before the command-line "
-        "buffer's final '\\n' when there's at least one argument -- confirmed "
-        "against real Kickstart 2.0/3.0/3.1 hardware (issue #63); vamos's own "
-        "divergence, not a volamos bug",
-        "https://github.com/sidick/volamos/issues/64",
-        ("foo bar \n", 0),
-    ),
-    "systest": (
-        "same root cause as 'echoargs' above, via SystemTagList's nested "
-        "process launch reusing the same command-line-buffer construction",
-        "https://github.com/sidick/volamos/issues/64",
-        ("sys arg \nafter system\n", 42),
-    ),
 }
 
 

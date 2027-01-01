@@ -280,7 +280,7 @@ fn system_runs_a_program_that_is_stored_on_a_mounted_image() {
     let output = run(&dir, SYSTEST, &format!("{},mount=TEST", image.display()));
     assert_eq!(output.status.code(), Some(42), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let nested = stdout.find("sys arg \n").expect("the nested program ran");
+    let nested = stdout.find("sys arg\n").expect("the nested program ran");
     let after = stdout.find("after system\n").expect("the caller went on");
     assert!(nested < after, "{stdout:?}");
 }
@@ -310,7 +310,7 @@ fn system_finds_a_program_through_an_assign_onto_a_mounted_image() {
         .expect("failed to run the volamos binary");
     assert_eq!(output.status.code(), Some(42), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("sys arg \n"), "{stdout:?}");
+    assert!(stdout.contains("sys arg\n"), "{stdout:?}");
 }
 
 /// A minimal overlay executable (`HUNK_OVERLAY`): a root node whose first
@@ -426,7 +426,7 @@ fn a_bare_command_is_found_in_the_command_path_on_an_image() {
     // ...until the image's root is on the command path.
     let output = run(&["--path", "TEST:"]);
     assert_eq!(output.status.code(), Some(42), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("sys arg \n"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("sys arg\n"));
 }
 
 #[test]
@@ -448,7 +448,7 @@ fn path_in_a_config_file_adds_command_directories_on_the_host_too() {
         .output()
         .expect("failed to run the volamos binary");
     assert_eq!(output.status.code(), Some(42), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("sys arg \n"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("sys arg\n"));
 }
 
 #[test]
@@ -524,7 +524,7 @@ fn a_command_started_by_system_can_start_commands_of_its_own() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     // echoargs printed its arguments (so the inner System() ran it), and the
     // inner systest then reported it was done.
-    assert!(stdout.contains("sys arg \n"), "{stdout:?}\n{output:?}");
+    assert!(stdout.contains("sys arg\n"), "{stdout:?}\n{output:?}");
     assert!(stdout.contains("after system\n"), "{stdout:?}");
 }
 

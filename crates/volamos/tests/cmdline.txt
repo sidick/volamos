@@ -1,0 +1,91 @@
+[*]
+
+[* ]
+
+[* a b]
+a b
+[* a b ]
+a b 
+[* a b   ]
+a b   
+[* a b\n]
+a b
+[* a b \n]
+a b 
+[  *  a   b]
+a   b
+[* "a b"]
+"a b"
+[* "a b" ]
+"a b" 
+[* a b\t]
+a b	
+[* a b ; note]
+a b 
+[* a b; note]
+a b
+[* a b \]
+a b \
+[* a b >~]
+file: a b 
+[* a b>~]
+a b>RAM:cmdline.out
+[* a b  >~]
+file: a b  
+[* a b >~ ]
+file: a b 
+[* >~ a b]
+file: a b
+[* >~ a b ]
+file: a b 
+[*>~ a b]
+TEST:echoargs>RAM:cmdline.out: Unknown command
+TEST:echoargs>RAM:cmdline.out failed returncode 10
+code 10
+[* a >~ b]
+file: a b
+[* a  >~  b]
+file: a   b
+[* >~]
+file: 
+[* >~ ]
+file: 
+[*;a]
+
+[* ;a]
+
+[* a;b]
+a
+[* "a;b"]
+"a;b"
+[* "a;b" ;c]
+"a;b" 
+[; * a]
+[* a >~;b]
+file: a 
+[* a >~ ;b]
+file: a 
+[* a >~ b;c]
+file: a b
+[* "a">~]
+"a">RAM:cmdline.out
+[* "a >~"]
+"a >RAM:cmdline.out"
+[* a >"~" b]
+file: a  b
+[* a >"~"b]
+file: a b
+[* a > ~ b]
+file: a b
+[* a\t>~\tb]
+a	>RAM:cmdline.out	b
+[* a >~ >~ b]
+file: a >RAM:cmdline.out b
+[* a >~\n]
+file: a 
+[* a >>~ b]
+file: a b
+[* a > ~]
+file: a 
+[* a>b >~ c]
+file: a>b c

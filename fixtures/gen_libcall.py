@@ -53,10 +53,9 @@ def build_program() -> bytes:
     # caller-clobbered ("scratch") register per the RKRM calling
     # convention (D0/D1/A0/A1), not guaranteed to survive one (see
     # libcall.s's header comment). Stopping at a space too matters
-    # because real AmigaOS's command-line buffer carries a trailing
-    # space *before* the newline whenever there's at least one argument
-    # (issue #63) -- without this, namebuf would end up "test.library "
-    # (trailing space included), which OpenLibrary would never match.
+    # because the command line has any space typed after the argument
+    # (issue #799) -- without this, namebuf could end up
+    # "test.library ", which OpenLibrary would never match.
     code.move_l_a_to_a(A1, A0)
     code.move_l_label_to_a(A2, "namebuf")
     code.label("parseloop")

@@ -15,9 +15,7 @@ filetest.s/dirtest.s/echoargs.s):
 1. A2 = the incoming command-line pointer (A0), copied *before* any
    library call -- A0 is a caller-clobbered ("scratch") register per the
    RKRM calling convention, not guaranteed to survive one (see
-   gen_libcall.py's comment for the same rule, and echoargs.s's header
-   comment for the trailing-space-before-newline convention real
-   AmigaOS's command-line buffer follows).
+   gen_libcall.py's comment for the same rule).
 2. A4 = AbsExecBase (*4); A6 = A4; OpenLibrary("dos.library", 0) via
    -552(a6) (unchecked, matching every earlier fixture); A3 = the
    returned dos.library base, kept in A3 as *storage* -- this fixture
@@ -178,9 +176,8 @@ def build_program() -> bytes:
     # Compares bytes from A1 against A0 until A0's NUL is reached (a
     # match of the whole candidate keyword so far), then checks that the
     # very next command-line byte is a space or a newline -- the
-    # keyword's real terminator, matching echoargs.s's documented
-    # trailing-space-before-newline convention for a non-empty guest
-    # command line, and the bare "\n" convention for an empty one.
+    # keyword's real terminator: what was typed after it, or the end of
+    # the line.
     code.label("strmatch")
     # D1/D2 must start at exactly 0: move_b_postinc_to_d only ever writes
     # the *low* byte, so whatever garbage sits in their high 24 bits

@@ -81,8 +81,12 @@ command-line-argument dependency -- see below for why that
 matters) doubles as the completion marker, appended after the entry
 under test. The full `S/Startup-Sequence`:
 
-    SYS:<fixture> [args] >OUT:RESULT.TXT
+    SYS:<fixture> >OUT:RESULT.TXT [args]
     SYS:exectest >>OUT:RESULT.TXT
+
+The redirection comes before the arguments: a space typed before a
+redirection that comes after them is part of them, which was once taken
+for one the Shell adds (issues #63 and #799).
 
 This only compares *printed text*, not the guest process's real numeric
 exit code (there's no `C:Echo`/`$RC` substitution to capture it without
@@ -97,18 +101,12 @@ runs.
 command-line argument buffer from `A0` -- exactly the kind of real
 process-startup state this harness exists to cross-check, so it's kept
 as its own corpus entry rather than folded into plumbing every other
-entry depends on. Two real bugs surfaced this way while wiring this
-harness up, both filed and fixed as issue #63: `fixtures/echoargs.s`
+entry depends on. A real bug surfaced this way while wiring this
+harness up, fixed in issue #63: `fixtures/echoargs.s`
 itself read the args pointer back from `A0` *after* an `OpenLibrary`
 call, not realizing `A0` is a scratch register real Kickstart's
 `OpenLibrary` actually clobbers (volamos's own doesn't, which is why
-this only showed up against real hardware); and, once that was fixed,
-a second, genuine `Runtime::new` bug came into view underneath it --
-real AmigaOS's own command-line buffer carries a trailing space
-*before* the final `'\n'` whenever there's at least one argument
-(`"foo bar baz \n"`, not `"foo bar baz\n"`), which volamos's own buffer
-construction didn't reproduce. Both are fixed now, confirmed against
-real Kickstart 3.1 hardware directly.
+this only showed up against real hardware).
 
 ## Usage
 
@@ -150,20 +148,7 @@ CORPUS: list[tuple[str, str, list[str]]] = [
 
 # corpus entry name -> (reason, issue URL), same convention as
 # compare_vamos.py's KNOWN_DIVERGENCES.
-KNOWN_DIVERGENCES: dict[str, tuple[str, str]] = {
-    "echoargs": (
-        "a real AmigaOS version-skew difference, not a volamos bug: "
-        "Kickstart 2.0/3.0/3.1 all produce a trailing space before the "
-        "command-line buffer's final '\\n' when there's at least one "
-        "argument ('foo bar \\n'), matching volamos (see issue #63) and "
-        "this project's own stated Phase 1 target (KS/WB 3.1); Kickstart "
-        "3.2 alone drops that trailing space ('foo bar\\n'). Confirmed "
-        "reproducible, not a fluke -- exactly the kind of divergence this "
-        "harness exists to catch, just one that isn't volamos's to fix "
-        "since it targets 3.1, not 3.2.",
-        "https://github.com/sidick/volamos/issues/63",
-    ),
-}
+KNOWN_DIVERGENCES: dict[str, tuple[str, str]] = {}
 
 # ROM label substring -> reason this oracle is excluded from the
 # required-agreement set (its raw output is still shown, never silently
@@ -220,7 +205,7 @@ DONE_MARKER_LINE = "exec ok\n"
 def copperhf_startup_sequence(fixture: str, args: list[str]) -> str:
     arg_str = f" {' '.join(args)}" if args else ""
     return (
-        f"SYS:{fixture}{arg_str} >OUT:RESULT.TXT\n"
+        f"SYS:{fixture} >OUT:RESULT.TXT{arg_str}\n"
         f"SYS:exectest >>OUT:RESULT.TXT\n"
     )
 

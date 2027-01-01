@@ -83,7 +83,7 @@ fn input_redirection_feeds_the_command_and_its_return_code_comes_back() {
 fn double_arrow_appends_and_a_single_one_truncates() {
     let dir = Scratch::new("append");
     run(&dir.0, "sync", "redirchild a >>OUT:o.txt");
-    run(&dir.0, "sync", "redirchild b>>OUT:o.txt");
+    run(&dir.0, "sync", "redirchild b >>OUT:o.txt");
     assert_eq!(read(dir.file("o.txt")), "args: [a]\nargs: [b]\n");
     run(&dir.0, "sync", "redirchild c > OUT:o.txt");
     assert_eq!(read(dir.file("o.txt")), "args: [c]\n");

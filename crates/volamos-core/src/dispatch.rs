@@ -3750,9 +3750,8 @@ fn quote_arg_bytes(arg: &[u8], out: &mut Vec<u8>) {
 }
 
 /// The command-line buffer a program started with `args` gets: each one
-/// quoted if it needs it ([`quote_arg_bytes`]), joined with spaces,
-/// with one more space after the last and a newline -- see
-/// [`Runtime::new`]'s doc. Exactly what [`StartConfig::args`] produces,
+/// quoted if it needs it ([`quote_arg_bytes`]), joined with spaces, and
+/// a newline -- see [`Runtime::new`]'s doc. Exactly what [`StartConfig::args`] produces,
 /// for a caller that has the arguments as bytes and passes the result as
 /// [`StartConfig::raw_command_line`].
 pub fn command_line<A: AsRef<[u8]>>(args: &[A]) -> Vec<u8> {
@@ -3762,15 +3761,6 @@ pub fn command_line<A: AsRef<[u8]>>(args: &[A]) -> Vec<u8> {
             line.push(b' ');
         }
         quote_arg_bytes(arg.as_ref(), &mut line);
-    }
-    end_command_line(line)
-}
-
-/// Ends a command-line buffer that holds the arguments: with a space, if
-/// there are any, and a newline -- see [`Runtime::new`]'s doc.
-pub(crate) fn end_command_line(mut line: Vec<u8>) -> Vec<u8> {
-    if !line.is_empty() {
-        line.push(b' ');
     }
     line.push(b'\n');
     line
@@ -3865,14 +3855,11 @@ impl<C: Cpu + 'static> Runtime<C> {
     ///
     /// # Guest command-line convention
     ///
-    /// `config.args` is joined with single spaces, plus one more
-    /// trailing space when there's at least one argument, then a `'\n'`
-    /// (the AmigaOS CLI command-line buffer convention, confirmed
-    /// against real Kickstart 3.1 hardware in issue #63: a program that
-    /// parses its own arguments out of `A0`/`D0`, e.g. via `ReadArgs`,
-    /// expects exactly this framing -- `"foo bar baz \n"`, not `"foo bar
-    /// baz\n"`; a bare, no-argument line is still just `"\n"`) into a
-    /// buffer allocated on the guest heap, with one extra `NUL` byte
+    /// `config.args` is joined with single spaces and ended with a `'\n'`
+    /// (the AmigaOS CLI command-line buffer convention: what was typed
+    /// after the command's name, measured on Kickstart 2.05, 3.0 and 3.1
+    /// with `fixtures/cmdline`, issue #799; a bare, no-argument line is
+    /// just `"\n"`) into a buffer allocated on the guest heap, with one extra `NUL` byte
     /// written after the `'\n'` as a defensive terminator for anything
     /// that scans for one instead of trusting the length. `A0` is set to
     /// that buffer's address; `D0` is set to the buffer's length
@@ -4517,16 +4504,6 @@ impl<C: Cpu + 'static> Runtime<C> {
         // (the length reported in D0 includes this '\n'), plus one extra
         // NUL byte as a defensive terminator for code that scans instead
         // of trusting D0. Allocated on the heap built just above.
-        //
-        // **Confirmed against real Kickstart 3.1 hardware (issue #63)**:
-        // when there's at least one argument, real AmigaOS's own buffer
-        // carries an extra trailing space *before* the final '\n' (e.g.
-        // `"foo bar baz \n"`, not `"foo bar baz\n"`) -- as if each
-        // argument were individually followed by a separator space,
-        // including the last one, rather than the arguments being
-        // joined by spaces and only then newline-terminated. A bare,
-        // no-argument command line has no leading space either way
-        // (just `"\n"`), which volamos already produced correctly.
         //
         // Each `config.args` element is re-quoted with `quote_arg_bytes`
         // before joining -- the host shell has already split argv into
@@ -11578,12 +11555,9 @@ mod tests {
         let rt = runtime_with_program_and_args(&[RTS], vec!["foo".to_string(), "bar".to_string()]);
         let a0 = rt.cpu.address_register(AddressRegister(0));
         let d0 = rt.cpu.data_register(DataRegister(0));
-        assert_eq!(
-            d0, 9,
-            "\"foo bar \\n\" is 9 bytes (issue #63: trailing space before '\\n')"
-        );
+        assert_eq!(d0, 8);
         let bytes: Vec<u8> = (0..d0).map(|i| rt.mem.read_u8(a0 + i)).collect();
-        assert_eq!(bytes, b"foo bar \n");
+        assert_eq!(bytes, b"foo bar\n");
         // A defensive NUL immediately follows, not counted in D0.
         assert_eq!(rt.mem.read_u8(a0 + d0), 0);
     }
@@ -11594,9 +11568,9 @@ mod tests {
         // A Latin-1 argument stays one byte per character.
         assert_eq!(
             command_line(&[&b"caf\xe9"[..], b"two words", b""]),
-            b"caf\xe9 \"two words\" \"\" \n"
+            b"caf\xe9 \"two words\" \"\"\n"
         );
-        assert_eq!(command_line(&["a*b"]), b"\"a**b\" \n");
+        assert_eq!(command_line(&["a*b"]), b"\"a**b\"\n");
     }
 
     /// [`quote_arg_bytes`] on a string, for these tests.
@@ -11650,7 +11624,7 @@ mod tests {
         let a0 = rt.cpu.address_register(AddressRegister(0));
         let d0 = rt.cpu.data_register(DataRegister(0));
         let bytes: Vec<u8> = (0..d0).map(|i| rt.mem.read_u8(a0 + i)).collect();
-        assert_eq!(bytes, b"COMMENT \"a whole sentence\" \n");
+        assert_eq!(bytes, b"COMMENT \"a whole sentence\"\n");
     }
 
     #[test]
@@ -11672,7 +11646,7 @@ mod tests {
         );
         assert_eq!(
             crate::guestmem::read_c_string(&rt.mem, pr_arguments),
-            b"script.py \n"
+            b"script.py\n"
         );
     }
 
@@ -11686,7 +11660,7 @@ mod tests {
         let a0 = rt.cpu.address_register(AddressRegister(0));
         let d0 = rt.cpu.data_register(DataRegister(0));
         rt.mem.write_u8(a0 + d0 - 1, 0);
-        assert_eq!(rt.dos.input_buf, b"LIST \n");
+        assert_eq!(rt.dos.input_buf, b"LIST\n");
     }
 
     #[test]

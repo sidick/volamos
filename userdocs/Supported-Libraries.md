@@ -161,14 +161,17 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   command-line parsing will be done including redirection"): `>file` creates or
   truncates, `>>file` appends, `<file` is the input and `NIL:` discards or
   empties, outside double quotes (a quoted `">"` is an argument), written
-  `prog>file` or `> file`; the command gets the rest of the line unchanged. A
+  `prog >file` or `> file`; the command gets the rest of the line unchanged, to
+  the last space. As on Kickstart 3.1, `prog>file` without a space is no
+  redirection, a second `>` is an argument, and a `;` outside quotes starts a
+  comment. A
   stream not redirected is the call's `SYS_Input`/`SYS_Output`/`SYS_Error` if
   given, else the caller's own (a command's error stream is not redirected by
   `>`). A redirected command runs as a process of the same run, like the
   guest-handler case above, and the caller waits for it (`Execute()` answers
   `DOSTRUE` once it ran, whatever it returned). A name missing after an operator
   fails `SystemTagList()` with `-1` and `IoErr` 116 (`Execute()` with `DOSFALSE`), and
-  a file that cannot be opened fails it with its own error. Only redirection: `;`, `if` and the Shell's other line syntax
+  a file that cannot be opened fails it with its own error. `if` and the Shell's other line syntax
   are not parsed.
 - Locks and directory traversal: `Lock`/`UnLock`/`DupLock`/
   `DupLockFromFH`/`OpenFromLock`/`Examine`/`ExamineFH`/`ExNext`/`ExAll`/

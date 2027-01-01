@@ -1763,15 +1763,39 @@ impl DosState {
     }
 }
 
+/// `line` without the comment at its end, which a `;` outside double quotes starts
+/// (measured on Kickstart 3.1 and 3.2, `fixtures/cmdline`), and the newlines there.
+fn without_comment(line: &[u8]) -> &[u8] {
+    let mut end = line.len();
+    let (mut i, mut quoted) = (0, false);
+    while i < line.len() {
+        match line[i] {
+            // Escapes the next one.
+            b'*' if quoted => i += 1,
+            b'"' => quoted = !quoted,
+            b';' if !quoted => {
+                end = i;
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let newlines = line[..end].iter().rev().take_while(|&&b| b == b'\n');
+    &line[..end - newlines.count()]
+}
+
 /// Splits a command line into the command name and the command's own command
 /// line, as the Shell does (checked on AmigaOS): the name may be in double
 /// quotes, with `ReadItem`'s escapes, and the command gets what follows it
-/// unchanged, its quotes included, for its own `ReadArgs` or startup code to
-/// parse. Fails with [`ERROR_OBJECT_NOT_FOUND`] if there is no name, and with
+/// unchanged, its quotes and the spaces at its end included, for its own `ReadArgs`
+/// or startup code to parse. Kickstart 2.05, 3.0 and 3.1 do so, and 3.2 takes the
+/// spaces off the end (`fixtures/cmdline`). Fails with [`ERROR_OBJECT_NOT_FOUND`]
+/// if there is no name, and with
 /// [`ERROR_INVALID_COMPONENT_NAME`] if its closing quote is missing, which the
 /// Shell calls an "Error in command name".
 fn split_command_line(line: &[u8]) -> Result<(String, Vec<u8>), i32> {
-    let line = line.trim_ascii();
+    let line = without_comment(line).trim_ascii_start();
     let (name, end) = if line.starts_with(b"\"") {
         crate::dosargs::read_quoted_item(line).ok_or(ERROR_INVALID_COMPONENT_NAME)?
     } else {
@@ -1784,11 +1808,9 @@ fn split_command_line(line: &[u8]) -> Result<(String, Vec<u8>), i32> {
     if name.is_empty() {
         return Err(ERROR_OBJECT_NOT_FOUND);
     }
-    let rest = line[end..].trim_ascii_start();
-    Ok((
-        guest_name(&name),
-        crate::dispatch::end_command_line(rest.to_vec()),
-    ))
+    let mut args = line[end..].trim_ascii_start().to_vec();
+    args.push(b'\n');
+    Ok((guest_name(&name), args))
 }
 
 // --- LVO handlers ---
@@ -2005,86 +2027,75 @@ struct Redirected {
     command: Vec<u8>,
 }
 
-/// Takes `>file`, `>>file` and `<file` off `line` (see [`run_tokens`] for what
-/// a redirection is: outside double quotes, `prog>file` included, a space
-/// allowed after the operator). `Ok(None)` if there is none, `Err` with
+/// Takes `>file`, `>>file` and `<file` off `line`, as Kickstart 3.1 does (measured,
+/// `fixtures/cmdline`): the operator is outside double quotes and has a space before
+/// it, or is the first thing on the line; a space is allowed after it, and one that
+/// ends a name without quotes goes with the name. Only the first of each stream is
+/// one, and the next an argument. `Ok(None)` if there is none, `Err` with
 /// `IoErr` [`crate::dosargs::ERROR_REQUIRED_ARG_MISSING`] if an operator has
-/// no name after it. `NIL:` is [`Redirect::Nil`]. Where a redirection of the
-/// same stream is given twice the last one counts.
+/// no name after it. `NIL:` is [`Redirect::Nil`].
 fn strip_redirections(line: &[u8]) -> Result<Option<Redirected>, i32> {
+    let is_blank = |i: usize| matches!(line.get(i), Some(b' ' | b'\t'));
     let mut kept = Vec::with_capacity(line.len());
     let (mut input, mut output) = (Redirect::Default, Redirect::Default);
-    let mut found = false;
-    let mut i = 0;
-    // Where a word that starts at `at` ends: the first space, tab, `>` or `<`
-    // outside quotes (inside them `*` escapes the next character).
-    let word_end = |at: usize| {
-        let mut i = at;
-        let mut quoted = false;
-        while i < line.len() {
-            let byte = line[i];
-            if quoted && byte == b'*' {
-                i += 2;
-                continue;
-            }
-            if byte == b'"' {
-                quoted = !quoted;
-            } else if !quoted && matches!(byte, b' ' | b'\t' | b'>' | b'<') {
-                break;
-            }
-            i += 1;
-        }
-        i.min(line.len())
-    };
+    let (mut i, mut quoted) = (0, false);
     while i < line.len() {
-        match line[i] {
-            op @ (b'>' | b'<') => {
-                found = true;
-                let append = op == b'>' && line.get(i + 1) == Some(&b'>');
-                i += if append { 2 } else { 1 };
-                while matches!(line.get(i), Some(b' ' | b'\t')) {
+        let op = line[i];
+        let given = match op {
+            b'>' => &mut output,
+            b'<' => &mut input,
+            _ => {
+                if quoted && op == b'*' && i + 1 < line.len() {
+                    kept.push(op);
                     i += 1;
+                } else if op == b'"' {
+                    quoted = !quoted;
                 }
-                let end = word_end(i);
-                if end == i {
-                    return Err(crate::dosargs::ERROR_REQUIRED_ARG_MISSING);
-                }
-                // A quoted name is read as `ReadItem` reads one (its `*`
-                // escapes undone), as the command's own name is.
-                let word = &line[i..end];
-                let name = match crate::dosargs::read_quoted_item(word) {
-                    Some((bytes, used)) if word.starts_with(b"\"") && used == word.len() => {
-                        guest_name(&bytes)
-                    }
-                    _ => guest_name(word).trim_matches('"').to_string(),
-                };
-                i = end;
-                let redirect = if name.eq_ignore_ascii_case("NIL:") {
-                    Redirect::Nil
-                } else {
-                    Redirect::File { name, append }
-                };
-                if op == b'>' {
-                    output = redirect;
-                } else {
-                    input = redirect;
-                }
-            }
-            b' ' | b'\t' => {
                 kept.push(line[i]);
                 i += 1;
+                continue;
             }
-            _ => {
-                let end = word_end(i).max(i + 1);
-                kept.extend_from_slice(&line[i..end]);
-                i = end;
-            }
+        };
+        if quoted || (i > 0 && line[i - 1] != b' ') || *given != Redirect::Default {
+            kept.push(op);
+            i += 1;
+            continue;
         }
+        let append = op == b'>' && line.get(i + 1) == Some(&b'>');
+        i += if append { 2 } else { 1 };
+        while is_blank(i) {
+            i += 1;
+        }
+        let rest = &line[i..];
+        let name = match rest.first() {
+            None | Some(b'>' | b'<') => return Err(crate::dosargs::ERROR_REQUIRED_ARG_MISSING),
+            // Read as `ReadItem` reads one (its `*` escapes undone), as the
+            // command's own name is.
+            Some(b'"') => {
+                let (name, used) = crate::dosargs::read_quoted_item(rest)
+                    .ok_or(crate::dosargs::ERROR_REQUIRED_ARG_MISSING)?;
+                i += used;
+                guest_name(&name)
+            }
+            Some(_) => {
+                let used = (0..rest.len())
+                    .find(|&at| is_blank(i + at))
+                    .unwrap_or(rest.len());
+                i += used + 1;
+                guest_name(&rest[..used])
+            }
+        };
+        *given = if name.eq_ignore_ascii_case("NIL:") {
+            Redirect::Nil
+        } else {
+            Redirect::File { name, append }
+        };
     }
-    Ok(found.then(|| Redirected {
+    let found = input != Redirect::Default || output != Redirect::Default;
+    Ok(found.then_some(Redirected {
         input,
         output,
-        command: kept.trim_ascii().to_vec(),
+        command: kept,
     }))
 }
 
@@ -2287,6 +2298,15 @@ fn start_command<C: Cpu>(
     copy_vars: bool,
     asynch: bool,
 ) -> Flow<Started> {
+    let whole = command_line;
+    let command_line = without_comment(whole);
+    if command_line.len() < whole.len()
+        && whole.contains(&b';')
+        && command_line.trim_ascii().is_empty()
+    {
+        // Only a comment: nothing is run, and that works (the same).
+        return Ok(Started::Ended(0));
+    }
     if let Some(run) = parse_run_line(command_line) {
         // Its output, unless it redirects it: `SYS_Output`, as measured on
         // Kickstart 3.1 (`[CLI 3]` went to the file, and the command's
@@ -4055,7 +4075,7 @@ mod tests {
                 "{:?}",
                 req.program
             );
-            assert_eq!(req.args, b"one two \n");
+            assert_eq!(req.args, b"one two\n");
             42
         }));
         let code = dos.system("SYS:prog one two", true, &HashMap::new());
@@ -4074,7 +4094,7 @@ mod tests {
                 req.program
             );
             // Not UTF-8: the bytes are the guest's.
-            assert_eq!(req.args, b"\"a  b\" caf\xE9 \n");
+            assert_eq!(req.args, b"\"a  b\" caf\xE9\n");
             42
         }));
         let code = dos.system(b"\"SYS:my prog\" \"a  b\" caf\xE9", true, &HashMap::new());
@@ -4096,33 +4116,37 @@ mod tests {
     fn redirections_come_off_a_command_line_and_the_rest_is_left_alone() {
         assert_eq!(redirected("echoargs hi there"), None);
         let r = redirected("echoargs hi >RAM:out.txt").unwrap();
-        assert_eq!(r.command, b"echoargs hi");
+        assert_eq!(r.command, b"echoargs hi ");
         assert_eq!(r.output, file("RAM:out.txt", false));
         assert_eq!(r.input, Redirect::Default);
-        // Appending, input, no space after the operator, `prog>file`, NIL:,
-        // and a space after the operator.
-        let r = redirected("cmd a>>log.txt <in.txt   b").unwrap();
-        assert_eq!(r.command, b"cmd a    b");
+        // Appending, input, no space after the operator, NIL:, and a space
+        // after the operator.
+        let r = redirected("cmd a >>log.txt <in.txt   b").unwrap();
+        assert_eq!(r.command, b"cmd a   b");
         assert_eq!(r.output, file("log.txt", true));
         assert_eq!(r.input, file("in.txt", false));
         let r = redirected("cmd > NIL: < nil:").unwrap();
         assert_eq!((r.output, r.input), (Redirect::Nil, Redirect::Nil));
-        assert_eq!(redirected("cmd x>y").unwrap().command, b"cmd x");
+        // One needs a space before it.
+        assert_eq!(redirected("cmd x>y"), None);
+        assert_eq!(redirected("cmd\t>y"), None);
+        assert_eq!(redirected(">y cmd x").unwrap().command, b"cmd x");
     }
 
     #[test]
-    fn a_quoted_operator_is_an_argument_and_the_last_redirection_counts() {
-        assert_eq!(redirected(r#"echoargs "a>b" "<c""#), None);
+    fn a_quoted_operator_is_an_argument_and_the_first_redirection_counts() {
+        assert_eq!(redirected(r#"echoargs "a >b" "<c""#), None);
         let r = redirected(r#"cmd ">name with space.txt" >out"#).unwrap();
-        assert_eq!(r.command, br#"cmd ">name with space.txt""#.to_vec());
+        assert_eq!(r.command, br#"cmd ">name with space.txt" "#.to_vec());
         assert_eq!(r.output, file("out", false));
         let r = redirected("cmd >one >two").unwrap();
-        assert_eq!(r.output, file("two", false));
+        assert_eq!(r.output, file("one", false));
+        assert_eq!(r.command, b"cmd >two");
         // A quoted name keeps its spaces and loses its quotes, and its `*`
         // escapes are undone.
-        let r = redirected(r#"cmd >"my file""#).unwrap();
+        let r = redirected(r#"cmd >"my file" a"#).unwrap();
         assert_eq!(r.output, file("my file", false));
-        assert_eq!(r.command, b"cmd");
+        assert_eq!(r.command, b"cmd  a");
         let r = redirected(r#"cmd >"a*"b""#).unwrap();
         assert_eq!(r.output, file(r#"a"b"#, false));
     }
@@ -4142,18 +4166,22 @@ mod tests {
     fn split_command_line_takes_the_name_as_the_shell_does() {
         // The results of System() on AmigaOS.
         for (line, name, args) in [
-            ("prog a b", "prog", "a b \n"),
-            ("  prog  a   b  \n", "prog", "a   b \n"),
+            ("prog a b", "prog", "a b\n"),
+            ("  prog  a   b  \n", "prog", "a   b  \n"),
             ("prog", "prog", "\n"),
-            ("prog \"a  b\" c", "prog", "\"a  b\" c \n"),
-            ("prog a*b \"c*\"d\"", "prog", "a*b \"c*\"d\" \n"),
-            ("\"prog\" a", "prog", "a \n"),
-            ("\"prog\"a", "prog", "a \n"),
-            ("\"my prog\" a", "my prog", "a \n"),
+            ("prog ", "prog", "\n"),
+            ("prog a  \n", "prog", "a  \n"),
+            ("prog a ; b", "prog", "a \n"),
+            ("prog \"a*\";b\";c", "prog", "\"a*\";b\"\n"),
+            ("prog \"a  b\" c", "prog", "\"a  b\" c\n"),
+            ("prog a*b \"c*\"d\"", "prog", "a*b \"c*\"d\"\n"),
+            ("\"prog\" a", "prog", "a\n"),
+            ("\"prog\"a", "prog", "a\n"),
+            ("\"my prog\" a", "my prog", "a\n"),
             // ReadItem's escapes, in the quoted name only.
-            ("\"my*\"prog\" a", "my\"prog", "a \n"),
-            ("\"my**prog\" a*Nb", "my*prog", "a*Nb \n"),
-            ("\"my*Nprog\" a", "my\nprog", "a \n"),
+            ("\"my*\"prog\" a", "my\"prog", "a\n"),
+            ("\"my**prog\" a*Nb", "my*prog", "a*Nb\n"),
+            ("\"my*Nprog\" a", "my\nprog", "a\n"),
         ] {
             assert_eq!(
                 split_command_line(line.as_bytes()),
@@ -5099,7 +5127,7 @@ mod tests {
         let (rt, slot) = run_through_system(b"Run >SYS:out <NIL: SYS:child hi there", &tmp, 25);
         assert_eq!(rt.memory().read_u32(slot), 0, "System returns 0 for a Run");
         let written = fs::read(tmp.path().join("out")).expect("the command's output file");
-        assert_eq!(written, b"hi there \n");
+        assert_eq!(written, b"hi there\n");
     }
 
     #[test]
@@ -5110,14 +5138,14 @@ mod tests {
         let tmp = TempDir::new("run-sysoutput");
         run_through_system_with_output(b"Run SYS:child via tag", Some(b"SYS:viatag"), &tmp, 25);
         let written = fs::read(tmp.path().join("viatag")).expect("the SYS_Output file");
-        assert_eq!(written, b"via tag \n");
+        assert_eq!(written, b"via tag\n");
     }
 
     #[test]
     fn run_appends_to_a_file_that_is_not_there_yet() {
         let tmp = TempDir::new("run-append-new");
         run_through_system(b"Run >>SYS:fresh SYS:child new", &tmp, 25);
-        assert_eq!(fs::read(tmp.path().join("fresh")).unwrap(), b"new \n");
+        assert_eq!(fs::read(tmp.path().join("fresh")).unwrap(), b"new\n");
     }
 
     #[test]
@@ -5126,7 +5154,7 @@ mod tests {
         fs::write(tmp.path().join("out"), b"before\n").unwrap();
         run_through_system(b"run >>SYS:out SYS:child more", &tmp, 25);
         let written = fs::read(tmp.path().join("out")).unwrap();
-        assert_eq!(written, b"before\nmore \n");
+        assert_eq!(written, b"before\nmore\n");
     }
 
     #[test]
@@ -5287,11 +5315,11 @@ mod tests {
         let mem = rt.memory();
         assert_eq!(
             mem.read_u32(n1_slot),
-            10,
+            9,
             "the command's PutStr must have reached the pipe, via its own Output()"
         );
-        let got: Vec<u8> = (0..10).map(|i| mem.read_u8(buf + i)).collect();
-        assert_eq!(got, b"hi there \n");
+        let got: Vec<u8> = (0..9).map(|i| mem.read_u8(buf + i)).collect();
+        assert_eq!(got, b"hi there\n");
         assert_eq!(
             mem.read_u32(n2_slot),
             0,
