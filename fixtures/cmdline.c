@@ -17,6 +17,8 @@ static const char *const lines[] = {
     "*;a", "* ;a", "* a;b", "* \"a;b\"", "* \"a;b\" ;c", "; * a", "* a >~;b", "* a >~ ;b", "* a >~ b;c",
     "* \"a\">~", "* \"a >~\"", "* a >\"~\" b", "* a >\"~\"b", "* a > ~ b", "* a\t>~\tb",
     "* a >~ >~ b", "* a >~\n", "* a >>~ b", "* a > ~", "* a>b >~ c",
+    "* a\n ", "* a >~\n ", "; a\n* b", "* a ; b\n* c", "\n* a", "* \"a\nb\"", "", " ", ";",
+    "* a\n* b\n", "* a >~\n* b", "none\n* b",
 };
 
 int main(int argc, char **argv)

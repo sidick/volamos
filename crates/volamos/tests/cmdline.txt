@@ -89,3 +89,32 @@ file: a b
 file: a 
 [* a>b >~ c]
 file: a>b c
+[* a\n ]
+a
+[* a >~\n ]
+file: a 
+[; a\n* b]
+b
+[* a ; b\n* c]
+a 
+c
+[\n* a]
+a
+[* "a\nb"]
+"a
+b": Unknown command
+b" failed returncode 10
+code 10
+[]
+[ ]
+[;]
+[* a\n* b\n]
+a
+b
+[* a >~\n* b]
+b
+file: a 
+[none\n* b]
+none: Unknown command
+none failed returncode 10
+code 10

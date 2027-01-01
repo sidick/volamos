@@ -294,7 +294,7 @@
 //! `Execute()` -- a guest `RunCommand` call failing to invoke anything at
 //! all is an expected, guest-visible outcome, not a host-side bug.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 use crate::cpu::{AddressRegister, Cpu, DataRegister};
@@ -1726,7 +1726,8 @@ impl DosState {
     /// (see [`Self::resolve_and_run`]). `copy_vars` is the tag list's
     /// `NP_CopyVars` (default TRUE), `names` the caller's variable names
     /// ([`DosState::local_var_names`]).
-    pub fn system(
+    #[cfg(test)]
+    pub(crate) fn system(
         &mut self,
         command_line: impl AsRef<[u8]>,
         copy_vars: bool,
@@ -1748,7 +1749,8 @@ impl DosState {
     /// always gets a copy of the caller's local variables. The autodoc
     /// doesn't say so; real Kickstart 3.1 (40.63) does it
     /// (`fixtures/gen_vartest.py`, under Copperline).
-    pub fn execute(
+    #[cfg(test)]
+    pub(crate) fn execute(
         &mut self,
         command_line: impl AsRef<[u8]>,
         names: &HashMap<String, Vec<u8>>,
@@ -1765,6 +1767,7 @@ impl DosState {
 
 /// `line` without the comment at its end, which a `;` outside double quotes starts
 /// (measured on Kickstart 3.1 and 3.2, `fixtures/cmdline`), and the newlines there.
+/// `line` is one of [`command_lines`].
 fn without_comment(line: &[u8]) -> &[u8] {
     let mut end = line.len();
     let (mut i, mut quoted) = (0, false);
@@ -2211,61 +2214,131 @@ enum Started {
 fn system_tag_list_handler<C: Cpu + 'static>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
-    let cmd_ptr = ctx.cpu.data_register(DataRegister(1));
     let tags = ctx.cpu.data_register(DataRegister(2));
-    let command_line = read_c_string(ctx.mem, cmd_ptr);
-
-    // Back from waiting for the command of an in-process synchronous run
-    // (below): the call is entered again from the start once it has ended.
-    if let Some(done) = ctx.dos.system_waits.get(&ctx.current_task).copied() {
-        match done.end {
-            Some(end) => {
-                ctx.dos.system_waits.remove(&ctx.current_task);
-                finish_wait(ctx, end, false);
-            }
-            None => wait_for_system_child(ctx, done.wait_id, false)?,
-        }
-        return Ok(());
-    }
-
-    let asynch =
-        crate::exectask::tag_data(ctx.mem, tags, SYS_ASYNCH).is_some_and(|value| value != 0);
-    let copy_vars = crate::exectask::tag_data(ctx.mem, tags, crate::exectask::NP_COPYVARS)
-        .is_none_or(|value| value != 0);
-    let output = crate::exectask::tag_data(ctx.mem, tags, SYS_OUTPUT).filter(|&bptr| bptr != 0);
-    ctx.dos.refresh_command_dirs(ctx.mem, ctx.current_task);
-    let started = crate::dossteps::run(ctx, |ctx| {
-        start_command(
-            ctx,
-            "SystemTagList",
-            &command_line,
-            tags,
-            output,
-            copy_vars,
-            asynch,
-        )
-    });
-    let code = match started {
-        Ok(Started::Ended(code)) => code,
-        Ok(Started::Wait(child)) => return wait_for_new_child(ctx, child, false),
-        Ok(Started::Apart) => {
-            let names = if copy_vars {
-                ctx.dos.local_var_names(ctx.mem)
-            } else {
-                HashMap::new()
-            };
-            let code = ctx.dos.system(&command_line, copy_vars, &names);
-            crate::dosdevlist::after_command(ctx.heap, ctx.mem, ctx.dos);
-            ctx.disks.notice_changes(ctx.mem, ctx.tasks);
-            code
-        }
-        Err(stop) => match not_started(ctx, stop)? {
-            None => return Ok(()),
-            Some(code) => code,
-        },
+    let tag = |id| crate::exectask::tag_data(ctx.mem, tags, id);
+    let call = SystemCall {
+        what: "SystemTagList",
+        tags,
+        output: tag(SYS_OUTPUT).filter(|&bptr| bptr != 0),
+        copy_vars: tag(crate::exectask::NP_COPYVARS).is_none_or(|value| value != 0),
+        asynch: tag(SYS_ASYNCH).is_some_and(|value| value != 0),
     };
-    ctx.cpu.set_data_register(DataRegister(0), code as u32);
+    if let Some((code, _)) = run_lines(ctx, &call)? {
+        ctx.cpu.set_data_register(DataRegister(0), code as u32);
+    }
     Ok(())
+}
+
+/// What `SystemTagList` and `Execute` were asked for besides the command.
+struct SystemCall {
+    what: &'static str,
+    tags: u32,
+    output: Option<u32>,
+    copy_vars: bool,
+    asynch: bool,
+}
+
+/// The return code from which on a Shell does not go on to the next line.
+const FAIL_LEVEL: i32 = 10;
+
+/// The commands in the string at `D1`: its lines without the comments and empty ones.
+fn command_lines(text: &[u8]) -> VecDeque<Vec<u8>> {
+    text.split(|&b| b == b'\n')
+        .map(without_comment)
+        .filter(|line| !line.trim_ascii().is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+/// Runs the lines of a `SystemTagList` or `Execute` one after the other until one
+/// fails, as the Shell does; none at all is a success (measured on Kickstart 3.1,
+/// `fixtures/cmdline`). Gives the return code of the last one, or -1 if it did not
+/// run, and whether it did. `None` if the caller is parked and the call is entered
+/// again: the lines still to do are kept in [`DosState::system_lines`].
+fn run_lines<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    call: &SystemCall,
+) -> Result<Option<(i32, bool)>, DispatchError> {
+    let task = ctx.current_task;
+    if !ctx.dos.system_lines.contains_key(&task) {
+        let text = read_c_string(ctx.mem, ctx.cpu.data_register(DataRegister(1)));
+        let lines = command_lines(&text);
+        // One that fails leaves the caller the handles it gave.
+        if call.asynch && lines.len() != 1 {
+            if !lines.is_empty() {
+                eprintln!(
+                    "volamos: {}: several lines in an asynchronous command are not \
+                     supported, and none was run",
+                    call.what
+                );
+            }
+            ctx.dos.set_io_err(ERROR_OBJECT_NOT_FOUND);
+            return Ok(Some((-1, false)));
+        }
+        ctx.dos.system_lines.insert(task, lines);
+    }
+    let mut result = (0, true);
+    while let Some(line) = ctx
+        .dos
+        .system_lines
+        .get(&task)
+        .and_then(|lines| lines.front())
+        .cloned()
+    {
+        let Some(done) = run_line_of(ctx, call, &line)? else {
+            return Ok(None);
+        };
+        result = done;
+        if !result.1 || result.0 >= FAIL_LEVEL {
+            break;
+        }
+        if let Some(lines) = ctx.dos.system_lines.get_mut(&task) {
+            lines.pop_front();
+        }
+    }
+    ctx.dos.system_lines.remove(&task);
+    Ok(Some(result))
+}
+
+/// One line of [`run_lines`].
+fn run_line_of<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    call: &SystemCall,
+    line: &[u8],
+) -> Result<Option<(i32, bool)>, DispatchError> {
+    if !ctx.dos.system_waits.contains_key(&ctx.current_task) {
+        ctx.dos.refresh_command_dirs(ctx.mem, ctx.current_task);
+        match crate::dossteps::run(ctx, |ctx| start_command(ctx, call, line)) {
+            Ok(Started::Ended(code)) => return Ok(Some((code, code == 0))),
+            Ok(Started::Wait(child)) => add_wait(ctx, child),
+            Ok(Started::Apart) => {
+                let names = if call.copy_vars {
+                    ctx.dos.local_var_names(ctx.mem)
+                } else {
+                    HashMap::new()
+                };
+                let result = ctx.dos.resolve_and_run(line, call.copy_vars, &names);
+                crate::dosdevlist::after_command(ctx.heap, ctx.mem, ctx.dos);
+                // A command that ejected a disk causes this runtime's change
+                // interrupts as the call returns, not at its next request on the unit.
+                ctx.disks.notice_changes(ctx.mem, ctx.tasks);
+                return Ok(Some(match result {
+                    Ok(code) => (code, true),
+                    Err(error) => {
+                        ctx.dos.set_io_err(error);
+                        (-1, false)
+                    }
+                }));
+            }
+            Err(stop) => return Ok(not_started(ctx, stop)?.map(|code| (code, false))),
+        }
+    }
+    // It runs in this runtime: the call is entered again once it has ended.
+    let Some((code, error)) = wait_for_system_child(ctx, call.what)? else {
+        return Ok(None);
+    };
+    ctx.dos.set_io_err(result2(code, error));
+    Ok(Some((code, true)))
 }
 
 /// What a command that did not start leaves: -1 with `IoErr()` set, or `None` if
@@ -2291,22 +2364,16 @@ fn not_started<C: Cpu>(
 /// to.
 fn start_command<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
-    what: &str,
+    call: &SystemCall,
     command_line: &[u8],
-    tags: u32,
-    output: Option<u32>,
-    copy_vars: bool,
-    asynch: bool,
 ) -> Flow<Started> {
-    let whole = command_line;
-    let command_line = without_comment(whole);
-    if command_line.len() < whole.len()
-        && whole.contains(&b';')
-        && command_line.trim_ascii().is_empty()
-    {
-        // Only a comment: nothing is run, and that works (the same).
-        return Ok(Started::Ended(0));
-    }
+    let &SystemCall {
+        what,
+        tags,
+        output,
+        copy_vars,
+        asynch,
+    } = call;
     if let Some(run) = parse_run_line(command_line) {
         // Its output, unless it redirects it: `SYS_Output`, as measured on
         // Kickstart 3.1 (`[CLI 3]` went to the file, and the command's
@@ -2468,12 +2535,8 @@ fn start_redirected<C: Cpu>(
 }
 
 /// Records that the caller of a synchronous in-process command waits for
-/// `child`, and parks it ([`wait_for_system_child`]).
-fn wait_for_new_child<C: Cpu>(
-    ctx: &mut HandlerContext<'_, C>,
-    child: u32,
-    execute: bool,
-) -> Result<(), DispatchError> {
+/// `child` ([`wait_for_system_child`]).
+fn add_wait<C: Cpu>(ctx: &mut HandlerContext<'_, C>, child: u32) {
     // The arguments of the command, which has not run yet, are in the place of what
     // was read ahead of its input; the caller gets that back.
     let input = ctx.mem.read_u32(child + crate::exectask::PR_CIS_OFFSET);
@@ -2492,39 +2555,31 @@ fn wait_for_new_child<C: Cpu>(
             end: None,
         },
     );
-    wait_for_system_child(ctx, wait_id, execute)
 }
 
-/// Parks the caller of a synchronous in-process `SystemTagList` until its
-/// command's process ends ([`crate::dosfile::SystemWait`]); the call is entered
-/// again then.
+/// Parks the caller of a synchronous in-process command until its process ends
+/// ([`crate::dosfile::SystemWait`]), and gives its return code and `IoErr()` then;
+/// `None` while it is parked.
 fn wait_for_system_child<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
-    wait_id: u32,
-    execute: bool,
-) -> Result<(), DispatchError> {
-    let call = if execute { "Execute" } else { "SystemTagList" };
+    call: &'static str,
+) -> Result<Option<(i32, i32)>, DispatchError> {
+    let task = ctx.current_task;
     let lvo = crate::dospipe::dos_lvo(call);
     let reason = "would deadlock: its command is blocked for good, no other task is \
                   runnable and no pending timer could ever change that";
-    loop {
-        match crate::dospipe::park_on(ctx, wait_id, lvo, call, reason)? {
-            crate::dospipe::Parked::Switched => return Ok(()),
-            crate::dospipe::Parked::Retry => {
-                // The timer that fired let the command end: collect it.
-                if let Some(end) = ctx
-                    .dos
-                    .system_waits
-                    .get(&ctx.current_task)
-                    .and_then(|wait| wait.end)
-                {
-                    ctx.dos.system_waits.remove(&ctx.current_task);
-                    finish_wait(ctx, end, execute);
-                    return Ok(());
-                }
-            }
+    while let Some(wait) = ctx.dos.system_waits.get(&task).copied() {
+        if let Some(end) = wait.end {
+            ctx.dos.system_waits.remove(&task);
+            return Ok(Some(end));
+        }
+        match crate::dospipe::park_on(ctx, wait.wait_id, lvo, call, reason)? {
+            crate::dospipe::Parked::Switched => break,
+            // The timer that fired may have let the command end.
+            crate::dospipe::Parked::Retry => {}
         }
     }
+    Ok(None)
 }
 
 /// `IoErr()` after `SystemTagList` or `Execute` ran a command that ended with the
@@ -2533,14 +2588,6 @@ fn wait_for_system_child<C: Cpu>(
 /// `fixtures/ioerrs`).
 fn result2(code: i32, error: i32) -> i32 {
     if code == 0 { 0 } else { error }
-}
-
-/// The result of a call that waited for its command: `SystemTagList`'s is the
-/// command's return code, `Execute`'s only that it was run.
-fn finish_wait<C: Cpu>(ctx: &mut HandlerContext<'_, C>, (code, error): (i32, i32), execute: bool) {
-    ctx.dos.set_io_err(result2(code, error));
-    let result = if execute { DOSTRUE } else { code as u32 };
-    ctx.cpu.set_data_register(DataRegister(0), result);
 }
 
 /// `SystemTagList(.., SYS_Asynch, TRUE, ..)`: loads the command's
@@ -2678,48 +2725,18 @@ fn unlock_any<C: Cpu>(ctx: &mut HandlerContext<'_, C>, lock: u32) {
 /// runtime). `D0` = `DOSTRUE`/`DOSFALSE` (whether the command was
 /// successfully invoked, *not* its exit code -- see the module docs).
 fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    // Back from waiting for a redirected command (below): the call is entered
-    // again once it has ended.
-    if let Some(done) = ctx.dos.system_waits.get(&ctx.current_task).copied() {
-        match done.end {
-            Some(end) => {
-                ctx.dos.system_waits.remove(&ctx.current_task);
-                finish_wait(ctx, end, true);
-            }
-            None => wait_for_system_child(ctx, done.wait_id, true)?,
-        }
-        return Ok(());
-    }
-    let cmd_ptr = ctx.cpu.data_register(DataRegister(1));
     // D2, a file with more commands, is not read: see the module docs.
-    let output = Some(ctx.cpu.data_register(DataRegister(3))).filter(|&bptr| bptr != 0);
-    let command_line = read_c_string(ctx.mem, cmd_ptr);
-    ctx.dos.refresh_command_dirs(ctx.mem, ctx.current_task);
-    let started = crate::dossteps::run(ctx, |ctx| {
-        start_command(ctx, "Execute", &command_line, 0, output, true, false)
-    });
-    let started = match started {
-        Ok(Started::Ended(code)) => Some(code),
-        Ok(Started::Wait(child)) => return wait_for_new_child(ctx, child, true),
-        Ok(Started::Apart) => None,
-        Err(stop) => match not_started(ctx, stop)? {
-            None => return Ok(()),
-            started => started,
-        },
+    let call = SystemCall {
+        what: "Execute",
+        tags: 0,
+        output: Some(ctx.cpu.data_register(DataRegister(3))).filter(|&bptr| bptr != 0),
+        copy_vars: true,
+        asynch: false,
     };
-    if let Some(code) = started {
-        let ok = if code == 0 { DOSTRUE } else { DOSFALSE };
+    if let Some((_, ran)) = run_lines(ctx, &call)? {
+        let ok = if ran { DOSTRUE } else { DOSFALSE };
         ctx.cpu.set_data_register(DataRegister(0), ok);
-        return Ok(());
     }
-    let names = ctx.dos.local_var_names(ctx.mem);
-    let ok = ctx.dos.execute(&command_line, &names);
-    crate::dosdevlist::after_command(ctx.heap, ctx.mem, ctx.dos);
-    // A command that ejected a disk causes this runtime's change
-    // interrupts as the call returns, not at its next request on the unit.
-    ctx.disks.notice_changes(ctx.mem, ctx.tasks);
-    ctx.cpu
-        .set_data_register(DataRegister(0), if ok { DOSTRUE } else { DOSFALSE });
     Ok(())
 }
 
@@ -4160,6 +4177,22 @@ mod tests {
                 "{line:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_string_is_taken_line_by_line_without_comments_and_empty_ones() {
+        let lines = |text: &str| -> Vec<String> {
+            command_lines(text.as_bytes())
+                .into_iter()
+                .map(|line| String::from_utf8(line).unwrap())
+                .collect()
+        };
+        assert_eq!(lines("prog a\n "), ["prog a"]);
+        assert_eq!(
+            lines("; note\nprog a ; b\n\n\"x;y\" \n"),
+            ["prog a ", "\"x;y\" "]
+        );
+        assert_eq!(lines(" ; note"), [""; 0]);
     }
 
     #[test]
