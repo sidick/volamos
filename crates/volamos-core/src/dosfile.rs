@@ -483,6 +483,9 @@ pub(crate) struct SystemWait {
     pub(crate) child: u32,
     pub(crate) wait_id: u32,
     pub(crate) end: Option<(i32, i32)>,
+    /// Whether `child` is the Shell process of the whole call, and not the command of
+    /// one line.
+    pub(crate) shell: bool,
 }
 
 /// What a Shell process of `SystemTagList` has to know besides its lines

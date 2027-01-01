@@ -2218,7 +2218,14 @@ fn system_tag_list_handler<C: Cpu + 'static>(
         copy_vars: tag(crate::exectask::NP_COPYVARS).is_none_or(|value| value != 0),
         alone: false,
     };
-    let code = if asynch || tag(crate::exectask::NP_EXITCODE).is_some_and(|hook| hook != 0) {
+    // Not by the tags when the call is entered again: the exit routine may have
+    // changed them.
+    let by_shell = match ctx.dos.system_waits.get(&ctx.current_task) {
+        Some(wait) => wait.shell,
+        None if ctx.dos.system_lines.contains_key(&ctx.current_task) => false,
+        None => asynch || tag(crate::exectask::NP_EXITCODE).is_some_and(|hook| hook != 0),
+    };
+    let code = if by_shell {
         shell_call(ctx, &call, asynch)?
     } else {
         run_lines(ctx, &call)?
@@ -2252,7 +2259,7 @@ fn shell_call<C: Cpu>(
                 ctx.dos.set_io_err(0);
                 return Ok(Some(0));
             }
-            Ok(shell) => add_wait(ctx, shell),
+            Ok(shell) => add_wait(ctx, shell, true),
             Err(stop) => return not_started(ctx, stop),
         }
     }
@@ -2276,15 +2283,23 @@ fn start_shell<C: Cpu>(
     // From here on nothing waits, so none of it is a step.
     let parent = ctx.current_task;
     let tag = |id| crate::exectask::tag_data(ctx.mem, call.tags, id).unwrap_or(0);
-    let streams = given_streams(ctx, call.tags, call.output, asynch);
+    let streams = match guest_handler_streams(ctx, call.tags) {
+        Some(streams) if !asynch => streams,
+        _ => given_streams(ctx, call.tags, call.output, asynch),
+    };
+    let exit_code = tag(crate::exectask::NP_EXITCODE);
     let lines = command_lines(&read_c_string(
         ctx.mem,
         ctx.cpu.data_register(DataRegister(1)),
     ));
     let spec = crate::exectask::SpawnSpec {
         entry: crate::dispatch::SHELL_STUB_ADDR,
-        // It has no code of its own that needs any.
-        stack_size: MIN_STACK_SIZE,
+        // The exit routine is all the guest code that runs on it.
+        stack_size: if exit_code == 0 {
+            MIN_STACK_SIZE
+        } else {
+            stack_size
+        },
         name: "Background CLI".to_string(),
         priority: ctx.mem.read_u8(parent + crate::execlist::LN_PRI) as i8,
         args: None,
@@ -2294,7 +2309,7 @@ fn start_shell<C: Cpu>(
         flags: streams.close,
         console: None,
         window: None,
-        exit_code: tag(crate::exectask::NP_EXITCODE),
+        exit_code,
         exit_data: tag(crate::exectask::NP_EXITDATA),
         current_dir,
         home_dir,
@@ -2551,7 +2566,7 @@ fn run_one<C: Cpu>(
         ctx.dos.refresh_command_dirs(ctx.mem, ctx.current_task);
         match crate::dossteps::run(ctx, |ctx| start_command(ctx, call, line)) {
             Ok(Started::Ended(end)) => return Ok(Some(end)),
-            Ok(Started::Wait(child)) => add_wait(ctx, child),
+            Ok(Started::Wait(child)) => add_wait(ctx, child, false),
             Ok(Started::Apart) => {
                 let names = if call.copy_vars {
                     ctx.dos.local_var_names(ctx.mem)
@@ -2816,15 +2831,33 @@ fn start_redirected<C: Cpu>(
 
 /// Records that the caller of a synchronous in-process command waits for
 /// `child` ([`wait_for_system_child`]).
-fn add_wait<C: Cpu>(ctx: &mut HandlerContext<'_, C>, child: u32) {
+fn add_wait<C: Cpu>(ctx: &mut HandlerContext<'_, C>, child: u32, shell: bool) {
     // The arguments of the command, which has not run yet, are in the place of what
     // was read ahead of its input; the caller gets that back.
     let input = ctx.mem.read_u32(child + crate::exectask::PR_CIS_OFFSET);
     let input = ctx
         .dos
         .resolve_copied_handle(&*ctx.mem, addr_from_bptr(input));
-    let ahead = ctx.dos.take_read_buffer(input);
-    ctx.dos.kept_read_buffers.insert(child, ahead);
+    // Not if somebody else reads from it meanwhile: the caller of an asynchronous
+    // Shell process that was given no input.
+    let own = |flag| {
+        ctx.mem
+            .read_u32(ctx.current_task + crate::exectask::PR_FLAGS_OFFSET)
+            & flag
+    };
+    let shares_input = ctx
+        .dos
+        .shells
+        .get(&ctx.current_task)
+        .is_some_and(|shell| shell.asynch)
+        && own(crate::exectask::PRF_CLOSEINPUT) == 0;
+    if !shares_input {
+        let ahead = ctx.dos.take_read_buffer(input);
+        ctx.dos.kept_read_buffers.insert(child, ahead);
+    }
+    if ctx.dos.shells.contains_key(&ctx.current_task) {
+        crate::exectask::stand_in_for_shell(ctx, child);
+    }
     let wait_id = ctx.dos.next_pipe_id;
     ctx.dos.next_pipe_id += 1;
     ctx.dos.system_waits.insert(
@@ -2833,6 +2866,7 @@ fn add_wait<C: Cpu>(ctx: &mut HandlerContext<'_, C>, child: u32) {
             child,
             wait_id,
             end: None,
+            shell,
         },
     );
     ctx.tasks.set_command(ctx.current_task, child);

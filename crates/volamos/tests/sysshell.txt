@@ -1,0 +1,13 @@
+[break later]
+RAM:out has <waiting
+break
+>
+[break later, process found before]
+RAM:out has <waiting
+break
+>
+[the exit routine changes the tags]
+code 0 calls 1
+RAM:out has <ran
+ran
+>
