@@ -1,0 +1,35 @@
+switchprobe 1
+exec 47.13 attnflags 807f eclock 1000000
+powerpc.library 20.1 $VER: powerpc 20.1 (01.01.2027) git:e2cd20b
+ppc cpu 10200000 pvr ee681a00 clock 2100000000 bus 216000000 icache 1 dcache 1
+first RunPPC    124.000 us
+# test                    bytes    best us   worst us   rounds
+RunPPC                        0      7.181      9.277    32768
+Run68K                        0      8.047      9.526    32768
+68k writes                 1024      0.108      0.119  4194304
+68k writes, RunPPC         1024      7.428      7.698    65536
+68k writes                 4096      0.435      0.530   524288
+68k writes, RunPPC         4096      8.134      9.647    32768
+68k writes                 8192      0.933      0.965   524288
+68k writes, RunPPC         8192      8.999     10.504    32768
+68k writes                32768      3.510      4.005    65536
+68k writes, RunPPC        32768      8.549      9.508    32768
+PPC writes                 1024      0.020      0.020 16777216
+PPC writes, returns        1024      7.734      8.033    65536
+PPC writes, Run68K         1024      7.928      8.902    32768
+PPC writes                 4096      0.069      0.069  4194304
+PPC writes, returns        4096      7.323      8.309    32768
+PPC writes, Run68K         4096      7.963      9.472    32768
+PPC writes                16384      0.264      0.264  1048576
+PPC writes, returns       16384      7.532      9.067    32768
+PPC writes, Run68K        16384      8.212      9.714    32768
+PPC writes                32768      0.524      0.524   524288
+PPC writes, returns       32768      7.736      9.462    32768
+PPC writes, Run68K        32768      8.505     10.002    32768
+PPC writes               131072      2.556      2.644   131072
+PPC writes, returns      131072      9.920     10.957    32768
+PPC writes, Run68K       131072     10.426     11.816    32768
+PPC writes               524288     10.174     10.209    32768
+PPC writes, returns      524288     21.371     24.501    16384
+PPC writes, Run68K       524288     22.087     25.117    16384
+# done

@@ -4,8 +4,9 @@ A program that measures what it costs to switch between the 68k and the PowerPC,
 volamos could then simulate that cost, which is high on a PowerPC card and should be low on a
 PiStorm. It runs with any `powerpc.library`: WarpOS, the Sonnet library, PiStorm's (Emu68).
 
-**Status: not yet run on real hardware.** It runs to the end under volamos, where a switch is a
-function call in the emulator, so those times say nothing about an Amiga.
+It runs on real hardware with PiStorm's library: see [Results](#results). Nobody has sent in a run on
+a PowerPC card yet. It also runs under volamos, where a switch is a function call in the emulator, so
+those times say nothing about an Amiga.
 
 ## Running it on a real Amiga
 
@@ -64,6 +65,16 @@ calls is included; it is small beside a switch on a card, but not in an emulator
 the clock at 0.
 
 If a line says `failed`, a call returned an error; the other lines are still good.
+
+## Results
+
+| File | Machine | `RunPPC` | `Run68K` |
+| --- | --- | --- | --- |
+| [`emu68-pi500.txt`](results/emu68-pi500.txt) | Emu68 on a Raspberry Pi 500, `powerpc.library` 20.1 (commit `e2cd20b`) with its MMU support on, 1 January 2027 | 7.2 to 9.3 us | 8.0 to 9.5 us |
+
+On the Pi 500, modified data costs next to nothing up to 128 KB, and about 4 us at 512 KB. That
+library is still being worked on, the time of a switch with the MMU on in particular, so later
+versions may differ. The result was copied from a photo of the screen.
 
 ## Building
 
