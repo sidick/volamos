@@ -1582,9 +1582,16 @@ Which packets `icon.library` sends to read, write and delete icons, and for
 it keeps the files. `crates/volamos/tests/iconcalls.txt` is what it printed on a real
 Kickstart 3.1 (A1200, Copperline). With `on VOLUME:` it does the same with icons on a
 volume that is there (`iconcalls-on.txt`, from `RAM:`), and with `dos` it calls
-`ReadItem` and `Rename` (`iconcalls-dos.txt`). `handler_icons_e2e.rs` has the few
+`ReadItem`, `Rename` and `IsFileSystem` (`iconcalls-dos.txt`). `handler_icons_e2e.rs` has the few
 things volamos does differently. Source of truth: `iconcalls.c` and `packetlog.h`, built
 by `fixtures/build_testhandler.sh`.
+
+## Buffered-read fixture: `buffills`
+
+When `FGetC`, `FGets`, `FRead` and `ReadItem` fill the buffer of a file handle, which is
+when they set `IoErr()`, by `SetVBuf` size, and what `UnGetC` does at the end of a file.
+`crates/volamos/tests/buffills.txt` is what it printed on a real Kickstart 3.1 (A1200,
+Copperline). Source of truth: `buffills.c`, built by `fixtures/build_testhandler.sh`.
 
 ## Directory-packet fixture: `dircalls`
 

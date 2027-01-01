@@ -14,11 +14,12 @@
 //! every function here is implemented directly on top of those, one
 //! host call at a time, with **no behavioral difference** from a real,
 //! buffered implementation as observed by a guest program -- the same
-//! bytes go to and come from the same places in the same order. Given
-//! that, `SetVBuf` is a no-op (always reports success) and `Flush` is a
-//! no-op (always reports `DOSTRUE`, matching the real function's own
-//! "currently always `DOSTRUE`" documented return anyway) -- there is
-//! nothing to flush.
+//! bytes go to and come from the same places in the same order. What does
+//! show is `IoErr()`: a real read sets it when it fills the buffer, and not
+//! otherwise. So [`Fill`] counts when that would be, by the size given to
+//! `SetVBuf` (which always reports success). `Flush` starts that count again and
+//! has nothing to flush; it always reports `DOSTRUE`, as the real function is
+//! documented to.
 //!
 //! # Blocking on a `PIPE:`
 //!
@@ -58,6 +59,45 @@ const ENDSTREAMCH: i32 = -1;
 /// `Flush`'s always-`DOSTRUE` return value.
 const DOSTRUE: u32 = 0xFFFF_FFFF;
 
+/// The size of a handle's buffer, and the least `SetVBuf` can make it (measured on
+/// Kickstart 3.1, `fixtures/buffills`).
+const BUFFER_SIZE: u32 = 196;
+
+/// `BUF_NONE` (`<dos/stdio.h>`).
+const BUF_NONE: u32 = 2;
+
+/// When reading from a handle fills its buffer, which it does not have here (see the
+/// module docs).
+pub(crate) struct Fill {
+    size: u32,
+    /// `SetVBuf` with `BUF_NONE`: each byte is read by itself.
+    unbuffered: bool,
+    /// How many more bytes come from it.
+    left: u32,
+    end: End,
+}
+
+/// Where a handle is as to the end of its file.
+#[derive(PartialEq, Eq)]
+enum End {
+    No,
+    /// The last read met it.
+    Met,
+    /// And that was put back: the next one says so again without a look at the file.
+    PutBack,
+}
+
+impl Default for Fill {
+    fn default() -> Self {
+        Fill {
+            size: BUFFER_SIZE,
+            unbuffered: false,
+            left: 0,
+            end: End::No,
+        }
+    }
+}
+
 /// What reading one byte came to.
 pub(crate) enum Byte {
     /// A byte, or `None` at end of file.
@@ -69,9 +109,9 @@ pub(crate) enum Byte {
     Switched,
 }
 
-/// One byte from `addr`, like [`crate::dosfile::DosState::
-/// read_buffered_byte`] but blocking on an empty `PIPE:` instead of
-/// failing. `call` names the caller in a deadlock error.
+/// One byte from `addr`: what was pushed back, then the command line, then the
+/// handle itself, where an empty `PIPE:` blocks. Sets `IoErr()` if that would fill
+/// the buffer, or fails. `call` names the caller in a deadlock error.
 fn read_byte<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     addr: u32,
@@ -97,10 +137,42 @@ pub(crate) fn next_byte<C: Cpu>(
     addr: u32,
     call: &str,
 ) -> Result<Byte, DispatchError> {
-    match ctx.dos.ungetc_buf.get_mut(&addr).and_then(Vec::pop) {
-        Some(pushed) => Ok(Byte::Got(Some(pushed))),
-        None => read_new_byte(ctx, addr, call),
+    if let Some(pushed) = ctx.dos.ungetc_buf.get_mut(&addr).and_then(Vec::pop) {
+        return Ok(Byte::Got(Some(pushed)));
     }
+    if let Some(byte) = ctx.dos.buffered_input_byte(addr) {
+        return Ok(Byte::Got(Some(byte)));
+    }
+    let fill = ctx.dos.read_fills.entry(addr).or_default();
+    if fill.end == End::PutBack {
+        fill.end = End::Met;
+        return Ok(Byte::Got(None));
+    }
+    let byte = read_new_byte(ctx, addr, call)?;
+    let fill = ctx.dos.read_fills.entry(addr).or_default();
+    match byte {
+        Byte::Got(Some(_)) => {
+            fill.end = End::No;
+            if fill.left == 0 {
+                fill.left = if fill.unbuffered { 1 } else { fill.size };
+                ctx.dos.set_io_err(0);
+            }
+            let fill = ctx.dos.read_fills.entry(addr).or_default();
+            fill.left -= 1;
+        }
+        // A buffer that was not full is at its end, so this is a try to fill it.
+        Byte::Got(None) => {
+            fill.left = 0;
+            fill.end = End::Met;
+            ctx.dos.set_io_err(0);
+        }
+        Byte::Failed(code) => {
+            fill.left = 0;
+            ctx.dos.set_io_err(code);
+        }
+        Byte::Switched => {}
+    }
+    Ok(byte)
 }
 
 /// How many bytes `UnGetC` can go back over. Real ones are those still in the
@@ -115,6 +187,27 @@ impl crate::dosfile::DosState {
             history.pop_front();
         }
         history.push_back(byte);
+    }
+
+    /// Has the next buffered read of `addr` start at the handle's own place.
+    pub(crate) fn empty_read_buffer(&mut self, addr: u32) {
+        self.ungetc_buf.remove(&addr);
+        self.last_getc.remove(&addr);
+        if let Some(fill) = self.read_fills.get_mut(&addr) {
+            fill.left = 0;
+            fill.end = End::No;
+        }
+    }
+
+    /// Puts back the end of the file, if the last read of `addr` met it.
+    pub(crate) fn unread_end(&mut self, addr: u32) -> bool {
+        match self.read_fills.get_mut(&addr) {
+            Some(fill) if fill.end != End::No => {
+                fill.end = End::PutBack;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Puts back `bytes`, which were read from `addr` but not used.
@@ -132,15 +225,12 @@ impl crate::dosfile::DosState {
     }
 }
 
-/// [`read_byte`] past what was pushed back.
+/// [`next_byte`] from the handle itself.
 fn read_new_byte<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     addr: u32,
     call: &str,
 ) -> Result<Byte, DispatchError> {
-    if let Some(byte) = ctx.dos.buffered_input_byte(addr) {
-        return Ok(Byte::Got(Some(byte)));
-    }
     if ctx.dos.pipe_id(addr).is_none() && crate::dosguest::handler_port(ctx, addr).is_none() {
         return Ok(match ctx.dos.read(addr, 1) {
             Ok(bytes) => Byte::Got(bytes.first().copied()),
@@ -202,14 +292,7 @@ fn fgetc<C: Cpu>(
 ) -> Result<Option<i32>, DispatchError> {
     Ok(Some(match read_byte(ctx, addr, call)? {
         Byte::Got(Some(byte)) => i32::from(byte),
-        Byte::Got(None) => {
-            ctx.dos.set_io_err(0); // clean EOF, not an error
-            ENDSTREAMCH
-        }
-        Byte::Failed(code) => {
-            ctx.dos.set_io_err(code);
-            ENDSTREAMCH
-        }
+        Byte::Got(None) | Byte::Failed(_) => ENDSTREAMCH,
         Byte::Switched => return Ok(None),
     }))
 }
@@ -288,7 +371,8 @@ fn fputc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
 /// last read"). Goes back over the last byte read and puts the character in its
 /// place, as often as bytes were read. `D0` = the character as given, or `0` if
 /// there is nothing to go back over: nothing was read yet, or the last read met
-/// the end of the file (measured on Kickstart 3.1 and 3.2, `fixtures/doscalls`).
+/// the end of the file and the character is `-1` (measured on Kickstart 3.1 and 3.2,
+/// `fixtures/doscalls`, and 3.1, `fixtures/buffills`).
 fn ungetc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let bptr = ctx.cpu.data_register(DataRegister(1));
     let ch = ctx.cpu.data_register(DataRegister(2)) as i32;
@@ -304,7 +388,20 @@ fn ungetc_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatc
             ctx.dos.ungetc_buf.entry(addr).or_default().push(byte);
             ch
         }
-        None => 0,
+        // Nothing was read yet, or the end was met: that goes back, or a character
+        // in its place.
+        None if ch == ENDSTREAMCH => {
+            ctx.dos.unread_end(addr);
+            0
+        }
+        None => match ctx.dos.read_fills.get_mut(&addr) {
+            Some(fill) if fill.end == End::Met => {
+                fill.end = End::No;
+                ctx.dos.ungetc_buf.entry(addr).or_default().push(ch as u8);
+                ch
+            }
+            _ => 0,
+        },
     };
     ctx.cpu.set_data_register(DataRegister(0), result as u32);
     Ok(())
@@ -331,14 +428,7 @@ fn fread_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
     while (data.len() as u64) < total_wanted {
         match read_byte(ctx, addr, "FRead")? {
             Byte::Got(Some(byte)) => data.push(byte),
-            Byte::Got(None) => {
-                ctx.dos.set_io_err(0); // clean EOF, not an error
-                break;
-            }
-            Byte::Failed(code) => {
-                ctx.dos.set_io_err(code);
-                break;
-            }
+            Byte::Got(None) | Byte::Failed(_) => break,
             Byte::Switched => {
                 ctx.dos.stdio_progress.insert(key, data);
                 return Ok(());
@@ -490,13 +580,26 @@ fn write_chars_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// `Flush` (`D1` = `BPTR`). `D0` = `DOSTRUE`, always -- see the module
 /// docs' "no real internal buffer" section.
 fn flush_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let addr = addr_from_bptr(ctx.cpu.data_register(DataRegister(1)));
+    if let Some(fill) = ctx.dos.read_fills.get_mut(&addr) {
+        fill.left = 0;
+    }
     ctx.cpu.set_data_register(DataRegister(0), DOSTRUE);
     Ok(())
 }
 
 /// `SetVBuf` (`D1` = `BPTR`, `D2` = buffer, `D3` = mode, `D4` = size).
-/// `D0` = `0` (success), always -- see the module docs.
+/// `D0` = `0` (success), always -- see the module docs. A size of `-1` leaves it as
+/// it is.
 fn set_vbuf_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    let addr = addr_from_bptr(ctx.cpu.data_register(DataRegister(1)));
+    let mode = ctx.cpu.data_register(DataRegister(3));
+    let size = ctx.cpu.data_register(DataRegister(4)) as i32;
+    let fill = ctx.dos.read_fills.entry(addr).or_default();
+    fill.unbuffered = mode == BUF_NONE;
+    if size != -1 {
+        fill.size = (size.max(0) as u32).max(BUFFER_SIZE);
+    }
     ctx.cpu.set_data_register(DataRegister(0), 0);
     Ok(())
 }

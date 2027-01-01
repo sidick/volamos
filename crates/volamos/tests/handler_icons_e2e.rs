@@ -1,5 +1,5 @@
 //! `icon.library` on volumes that are not host directories (issue #792), and
-//! `ReadItem()` and `Rename()` with a handler's, by `fixtures/iconcalls`. The
+//! `ReadItem()`, `Rename()` and `IsFileSystem()` with a handler's, by `fixtures/iconcalls`. The
 //! `iconcalls*.txt` files are what it printed on a real Kickstart 3.1 (40.68, A1200
 //! in Copperline).
 
@@ -163,11 +163,8 @@ fn icons_in_a_host_directory_are_as_on_a_real_volume() {
 }
 
 #[test]
-fn read_item_and_rename_work_with_a_handlers_volume() {
+fn other_calls_work_with_a_handlers_volume() {
     let dir = temp_dir("dos");
-    // Real calls read a block at a time, and the packet for that sets IoErr().
-    let expected =
-        include_str!("iconcalls-dos.txt").replace("ReadItem: 1, IoErr 0", "ReadItem: 1, IoErr 77");
-    assert_same(&run(&dir, &[], &["dos"]), &expected);
+    assert_same(&run(&dir, &[], &["dos"]), include_str!("iconcalls-dos.txt"));
     let _ = std::fs::remove_dir_all(&dir);
 }

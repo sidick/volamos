@@ -493,6 +493,10 @@ pub(crate) fn set_comment<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
 /// `IsFileSystem(name)`.
 pub(crate) fn is_file_system<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
     let path = string(ctx, 1);
+    if path == b"*" {
+        // The console, wherever the current directory is.
+        return Ok(false);
+    }
     call(ctx, DOSFALSE, |ctx| {
         file_system(ctx, "IsFileSystem", &path).map(|(yes, error)| (yes, Some(error as i32)))
     })
@@ -1235,8 +1239,8 @@ pub(crate) fn close_left<C: Cpu>(ctx: &mut HandlerContext<'_, C>) {
 }
 
 pub(crate) fn forget_handle<C: Cpu>(ctx: &mut HandlerContext<'_, C>, addr: u32) {
-    ctx.dos.ungetc_buf.remove(&addr);
-    ctx.dos.last_getc.remove(&addr);
+    ctx.dos.empty_read_buffer(addr);
+    ctx.dos.read_fills.remove(&addr);
     if ctx.dos.handlers.files.remove(&addr) {
         let _ = ctx.heap.free(addr);
     }
@@ -1277,8 +1281,7 @@ fn file_call<C: Cpu>(ctx: &mut HandlerContext<'_, C>, what: &str, action: u32) -
     if done && action == ACTION_SEEK && !matches!(answer, Answer::Parked) {
         // Pushed back with UnGetC(), at the place before.
         let addr = addr_from_bptr(file);
-        ctx.dos.ungetc_buf.remove(&addr);
-        ctx.dos.last_getc.remove(&addr);
+        ctx.dos.empty_read_buffer(addr);
     }
     Ok(done)
 }
