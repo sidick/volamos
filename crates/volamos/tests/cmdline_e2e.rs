@@ -24,14 +24,7 @@ fn a_command_gets_its_line_as_it_does_on_a_real_kickstart() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let actual = String::from_utf8(output.stdout).unwrap();
-    // The Shell says that it does not know a command, and its code is 10; here the
-    // call fails with -1.
-    let mut real = include_str!("cmdline.txt").to_string();
-    for name in ["TEST:echoargs>RAM:cmdline.out", "b\"", "none"] {
-        let said = format!("{name}: Unknown command\n{name} failed returncode 10\ncode 10\n");
-        assert_eq!(real.matches(&said).count(), 1, "{name}");
-        real = real.replace(&said, "code -1\n");
-    }
+    let real = include_str!("cmdline.txt");
     let mut line = "";
     for (a, r) in actual.lines().zip(real.lines()) {
         if r.starts_with('[') {

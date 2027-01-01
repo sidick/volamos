@@ -138,12 +138,12 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   run if it reads and writes the host's own input and output. With any other
   stream, whether given (`SYS_Input`, `SYS_Output`, `SYS_Error`) or the caller's own
   (`SelectInput()`, `SelectOutput()`), the command runs as a process of the same run
-  with those streams, as it does on a real Amiga, and the caller waits for it. A command that crashes ends
-  with -1 either way (but the whole run ends if it crashes in PowerPC code or in a
+  with those streams, as it does on a real Amiga, and the caller waits for it. A command that crashes gives
+  10 either way (but the whole run ends if it crashes in PowerPC code or in a
   process that it started itself), and Ctrl-C goes to the command while it runs. The caller gets its
   return code (`bebbosshd`'s commands, whose output reaches the SSH channel). A command
   in a nested run can start commands of its own (`sc` runs `slink`, under
-  `smake`), up to 8 levels deep; past that `System()` fails with `-1`, so a
+  `smake`), up to 8 levels deep; past that `System()` fails, so a
   program that runs itself ends rather than overflowing the host's stack. The
   command path ([`--path`](CLI-Reference.md#-path-dir)) is passed down each level.
 - `Run`, in a `System()`, `SystemTagList()` or `Execute()` command line:
@@ -176,9 +176,15 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   given, else the caller's own (a command's error stream is not redirected by
   `>`). A redirected command runs as a process of the same run, like the
   guest-handler case above, and the caller waits for it (`Execute()` answers
-  `DOSTRUE` once it ran, whatever it returned). A name missing after an operator
-  fails `SystemTagList()` with `-1` and `IoErr` 116 (`Execute()` with `DOSFALSE`), and
-  a file that cannot be opened fails it with its own error. `if` and the Shell's other line syntax
+  `DOSTRUE` once it ran, whatever it returned). The Shell's own messages are
+  printed to the output of the call, as on Kickstart 3.1: a command that is not found
+  (`NAME: Unknown command`, `IoErr()` 205), is not a program (`file is not
+  executable`, 121) or returned -1 makes `SystemTagList()` return 10, as does a
+  redirection that cannot be opened, and any return code of 10 or more is followed by
+  `NAME failed returncode N`. `Execute()` is `DOSTRUE` in all these cases. A
+  directory is no command either, where a real Shell would change to it. An
+  asynchronous `SystemTagList()` that cannot start its command fails with -1 and says
+  nothing, where a real one returns 0. `if` and the Shell's other line syntax
   are not parsed.
 - Locks and directory traversal: `Lock`/`UnLock`/`DupLock`/
   `DupLockFromFH`/`OpenFromLock`/`Examine`/`ExamineFH`/`ExNext`/`ExAll`/

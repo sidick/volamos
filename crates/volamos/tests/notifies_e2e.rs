@@ -133,7 +133,11 @@ fn run(dir: &Path, options: &[&str], arguments: &[&str]) -> Vec<String> {
         .expect("failed to run the volamos binary");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let text = String::from_utf8_lossy(&output.stdout);
-    text.lines().map(str::to_string).collect()
+    // `Echo` is in the ROM of a real one; the redirection is all that it is for.
+    text.lines()
+        .filter(|line| !line.starts_with("Echo"))
+        .map(str::to_string)
+        .collect()
 }
 
 fn temp_dir(name: &str) -> PathBuf {

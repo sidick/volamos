@@ -121,6 +121,9 @@ pub const ERROR_OBJECT_NOT_FOUND: i32 = 205;
 /// rather than in `dosseg.rs` per this module's own convention: every
 /// `IoErr()` code this runtime produces is defined in one place.
 pub const ERROR_FILE_NOT_OBJECT: i32 = 121;
+/// `dos/dos.h`: no room for another process. Here, commands that start commands went
+/// too deep.
+pub(crate) const ERROR_TASK_TABLE_FULL: i32 = 105;
 /// A component that should have been a directory (or vice versa) has the
 /// wrong type.
 pub const ERROR_OBJECT_WRONG_TYPE: i32 = 212;
@@ -766,6 +769,9 @@ pub struct DosState {
     /// The lines of a `SystemTagList` or `Execute` that are still to do, by the
     /// calling task, the one that runs first.
     pub(crate) system_lines: HashMap<u32, std::collections::VecDeque<Vec<u8>>>,
+    /// What the Shell says about the command that just ended, by the calling task,
+    /// with its return code and `IoErr()`, until it is written.
+    pub(crate) system_says: HashMap<u32, (Vec<u8>, i32, i32)>,
     /// What was read ahead on the input of a command its caller waits for, by the
     /// command's task: the caller gets that back.
     pub(crate) kept_read_buffers: HashMap<u32, crate::dosbuf::ReadBuffer>,
@@ -900,6 +906,7 @@ impl DosState {
             handlers: crate::doshandler::Handlers::default(),
             system_waits: HashMap::new(),
             system_lines: HashMap::new(),
+            system_says: HashMap::new(),
             kept_read_buffers: HashMap::new(),
             fetched_lines: HashSet::new(),
             images: Vec::new(),

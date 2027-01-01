@@ -4720,10 +4720,21 @@ fn build_nested_runtime(
     cpu_library: Option<&str>,
     mounts: &volamos_core::dispatch::SharedMounts,
 ) -> Option<Runtime<M68kCpu>> {
-    let bytes = program.read().ok()?;
+    let bytes = match program.read() {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let code = volamos_core::dosfile::map_io_error(&error);
+            mounts.io_err.set(code);
+            return None;
+        }
+    };
     // Only to refuse what is not a hunk executable before a runtime is built;
     // the seglist is made from the file again by `load_top_level_program`.
-    loader::parse(&bytes).ok()?;
+    if loader::parse(&bytes).is_err() {
+        let not_executable = volamos_core::dosfile::ERROR_FILE_NOT_OBJECT;
+        mounts.io_err.set(not_executable);
+        return None;
+    }
     let ram_size = layout.contiguous_prefix().0 as u32;
     let mut mem = new_guest_memory(&layout, cpu_type);
     // Right after construction, before the program is loaded into it --
@@ -4751,7 +4762,18 @@ fn build_nested_runtime(
     // The program is loaded through the guest heap once the runtime exists
     // (below), as the top-level run does it (issue #680): a seglist, as
     // `LoadSeg` makes one.
-    check_ram_fits(TRAP_TABLE_END, stack_size, ram_size).ok()?;
+    // From here on what goes wrong is volamos's own, and said here: there is nothing
+    // for the Shell to say ([`volamos_core::dosseg::SystemRequest::io_err`]).
+    mounts.io_err.set(0);
+    let say = |error: &dyn std::fmt::Display| {
+        eprintln!(
+            "volamos: {} (run by System()/Execute()) could not be started: {error}",
+            program.display()
+        );
+    };
+    check_ram_fits(TRAP_TABLE_END, stack_size, ram_size)
+        .map_err(|e| say(&e))
+        .ok()?;
 
     let config = StartConfig {
         entry: 0, // set by load_top_level_program, below
@@ -4791,6 +4813,7 @@ fn build_nested_runtime(
     let (stdin_is_file, stdout_is_file) = standard_files();
     runtime
         .set_standard_files(stdin_is_file, stdout_is_file)
+        .map_err(|e| say(&e))
         .ok()?;
     // --stack-report: a nested System()/Execute() run shares the
     // parent's --stack-report setting, same as --cache/--fpsp
@@ -4800,7 +4823,10 @@ fn build_nested_runtime(
     if stack_report {
         runtime.enable_stack_report();
     }
-    sanitize.reserve_debug_ports(&mut runtime).ok()?;
+    sanitize
+        .reserve_debug_ports(&mut runtime)
+        .map_err(|e| say(&e))
+        .ok()?;
     if sanitize.dirty_heap {
         runtime.enable_dirty_heap();
     }
@@ -4812,14 +4838,17 @@ fn build_nested_runtime(
     }
 
     if let Some(vfs_config) = vfs_config {
-        let vfs = Vfs::new(vfs_config).ok()?;
+        let vfs = Vfs::new(vfs_config).map_err(|e| say(&e)).ok()?;
         runtime.set_vfs(vfs);
     }
     // Issue #461: the parent's scsi.device units, with their disks and
     // media, so a command it starts (tdeject, say) acts on the same disk,
     // and its disk-image volumes. After the Vfs, as in
     // build_runtime_with_vfs.
-    runtime.attach_shared_mounts(mounts).ok()?;
+    runtime
+        .attach_shared_mounts(mounts)
+        .map_err(|e| say(&e))
+        .ok()?;
     if libs_dir_override {
         runtime.enable_libs_dir_override();
     }
@@ -4845,22 +4874,34 @@ fn build_nested_runtime(
         runtime.enable_bsdsocket(access);
     }
     if let Some(personality) = ppc.personality() {
-        runtime.enable_powerpc(personality).ok()?;
+        runtime
+            .enable_powerpc(personality)
+            .map_err(|e| say(&e))
+            .ok()?;
         ppc_costs.set(&mut runtime);
     }
     // `--cpu-library` is system-wide on a real machine, so a nested
     // System()/Execute() run opens it again: its runtime starts with none.
     if let Some(name) = cpu_library {
-        runtime.prepare_cpu_library(name).ok()?;
+        runtime
+            .prepare_cpu_library(name)
+            .map_err(|e| say(&e))
+            .ok()?;
     }
     // After the volumes and the Vfs are in place: the loader opens the file
     // through them.
     match program {
         volamos_core::dosseg::ProgramSource::Host(host_path) => {
-            runtime.load_top_level_program(host_path).ok()?;
+            runtime
+                .load_top_level_program(host_path)
+                .map_err(|code| mounts.io_err.set(code))
+                .ok()?;
         }
         volamos_core::dosseg::ProgramSource::Device { name, .. } => {
-            runtime.load_top_level_device_program(name).ok()?;
+            runtime
+                .load_top_level_device_program(name)
+                .map_err(|code| mounts.io_err.set(code))
+                .ok()?;
         }
     }
 
@@ -4990,24 +5031,21 @@ fn run_nested_program(
     let outcome = runtime.run(&mut out, None);
     let stopped = outcome.is_err();
     let result = match outcome {
-        // Said here, where the time went; the caller then stops at its
-        // own next check and reports too.
-        Err(e @ volamos_core::dispatch::RuntimeError::LimitReached { .. }) => {
+        Ok(code) => code,
+        // Said here, where it went wrong; after a limit the caller stops at
+        // its own next check and reports too.
+        Err(e) => {
             eprintln!(
                 "volamos: {} (run by System()/Execute()): {e}",
                 program.display()
             );
             -1
         }
-        other => other.unwrap_or(-1),
     };
     runtime.give_back(mounts);
     if stopped {
-        // It didn't end: the caller's -1 is not the command's return code, and
-        // needs an error to go with it.
-        mounts
-            .io_err
-            .set(volamos_core::dosfile::ERROR_OBJECT_NOT_FOUND);
+        // It didn't end, and why was said above: nothing for the Shell to add.
+        mounts.io_err.set(0);
     }
     if runtime.cpu_library_open_failed() {
         eprintln!(

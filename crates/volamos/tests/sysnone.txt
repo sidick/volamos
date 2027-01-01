@@ -1,0 +1,161 @@
+[plain: none a b]
+none: Unknown command
+none failed returncode 10
+result 10 error 205
+[plain: none]
+none: Unknown command
+none failed returncode 10
+result 10 error 205
+[plain: TEST:lines.txt]
+TEST:lines.txt: file is not executable
+TEST:lines.txt failed returncode 10
+result 10 error 121
+[plain: RAM:]
+result 0 error 0
+[plain: TEST:sysnone ret 5]
+result 5 error 123
+[plain: TEST:sysnone ret 10]
+TEST:sysnone failed returncode 10
+result 10 error 123
+[plain: TEST:sysnone ret -1]
+TEST:sysnone: Error 123
+TEST:sysnone failed returncode 10
+result 10 error 123
+[plain: "none]
+Error in command name
+result 0 error 0
+[plain: RAM:none/x]
+RAM:none/x: Unknown command
+RAM:none/x failed returncode 10
+result 10 error 205
+[plain: none >RAM:line]
+none: Unknown command
+none failed returncode 10
+result 10 error 205
+[plain: TEST:lines.txt >RAM:line]
+TEST:lines.txt: file is not executable
+TEST:lines.txt failed returncode 10
+result 10 error 121
+[plain: TEST:sysnone ret 10 >RAM:line]
+TEST:sysnone failed returncode 10
+result 10 error 123
+RAM:line has <>
+[plain: TEST:sysnone ret 5 >RAM:none/x]
+TEST:sysnone: unable to open redirection file
+TEST:sysnone failed returncode 10
+result 10 error 0
+[plain: TEST:sysnone ret 5 >]
+TEST:sysnone failed returncode 20
+result 20 error 0
+[plain: TEST:sysnone ret 5 <none]
+TEST:sysnone: unable to open redirection file
+TEST:sysnone failed returncode 10
+result 10 error 0
+[plain: TEST:sysnone ret -2]
+TEST:sysnone failed returncode -2
+result -2 error 123
+[plain: Run >RAM:none/x none]
+Run: unable to open redirection file
+Run failed returncode 10
+result 10 error 0
+[plain: Run]
+[CLI 3]
+result 0 error 0
+[SYS_Output: none a b]
+result 10 error 205
+RAM:given has <none: Unknown command
+none failed returncode 10
+>
+[SYS_Output: TEST:lines.txt]
+result 10 error 121
+RAM:given has <TEST:lines.txt: file is not executable
+TEST:lines.txt failed returncode 10
+>
+[SYS_Output: TEST:sysnone ret 5]
+result 5 error 123
+RAM:given has <>
+[SYS_Output: TEST:sysnone ret 10]
+result 10 error 123
+RAM:given has <TEST:sysnone failed returncode 10
+>
+[SYS_Output: TEST:sysnone ret -1]
+result 10 error 123
+RAM:given has <TEST:sysnone: Error 123
+TEST:sysnone failed returncode 10
+>
+[SelectOutput: none a b]
+result 10 error 205
+RAM:given has <none: Unknown command
+none failed returncode 10
+>
+[SelectOutput: TEST:lines.txt]
+result 10 error 121
+RAM:given has <TEST:lines.txt: file is not executable
+TEST:lines.txt failed returncode 10
+>
+[SelectOutput: TEST:sysnone ret 5]
+result 5 error 123
+RAM:given has <>
+[SelectOutput: TEST:sysnone ret 10]
+result 10 error 123
+RAM:given has <TEST:sysnone failed returncode 10
+>
+[SelectOutput: TEST:sysnone ret -1]
+result 10 error 123
+RAM:given has <TEST:sysnone: Error 123
+TEST:sysnone failed returncode 10
+>
+[SYS_Error: none a b]
+none: Unknown command
+none failed returncode 10
+result 10 error 205
+RAM:given has <>
+[SYS_Error: TEST:lines.txt]
+TEST:lines.txt: file is not executable
+TEST:lines.txt failed returncode 10
+result 10 error 121
+RAM:given has <>
+[SYS_Error: TEST:sysnone ret 5]
+result 5 error 123
+RAM:given has <>
+[SYS_Error: TEST:sysnone ret 10]
+TEST:sysnone failed returncode 10
+result 10 error 123
+RAM:given has <>
+[SYS_Error: TEST:sysnone ret -1]
+TEST:sysnone: Error 123
+TEST:sysnone failed returncode 10
+result 10 error 123
+RAM:given has <>
+[Execute: none a b]
+result -1 error 205
+[Execute: TEST:lines.txt]
+result -1 error 121
+[Execute: TEST:sysnone ret 5]
+result -1 error 123
+[Execute: TEST:sysnone ret 10]
+result -1 error 123
+[Execute: TEST:sysnone ret -1]
+result -1 error 123
+[Execute to a file: none a b]
+result -1 error 205
+RAM:given has <none: Unknown command
+none failed returncode 10
+>
+[Execute to a file: TEST:lines.txt]
+result -1 error 121
+RAM:given has <TEST:lines.txt: file is not executable
+TEST:lines.txt failed returncode 10
+>
+[Execute to a file: TEST:sysnone ret 5]
+result -1 error 123
+RAM:given has <>
+[Execute to a file: TEST:sysnone ret 10]
+result -1 error 123
+RAM:given has <TEST:sysnone failed returncode 10
+>
+[Execute to a file: TEST:sysnone ret -1]
+result -1 error 123
+RAM:given has <TEST:sysnone: Error 123
+TEST:sysnone failed returncode 10
+>

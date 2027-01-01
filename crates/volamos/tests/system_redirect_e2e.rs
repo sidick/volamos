@@ -117,19 +117,61 @@ fn execute_redirects_and_reports_that_the_command_ran() {
 #[test]
 fn a_redirection_that_cannot_be_made_fails_the_call() {
     let dir = Scratch::new("fail");
-    // No name after the operator: ERROR_REQUIRED_ARG_MISSING (116).
     let (stdout, _) = run(&dir.0, "sync", "redirchild >");
-    assert_eq!(stdout, "sync rc=-1\nIoErr 116\n");
-    // An input file that is not there: ERROR_OBJECT_NOT_FOUND (205).
+    assert_eq!(stdout, "redirchild failed returncode 20\nsync rc=20\n");
     let (stdout, _) = run(&dir.0, "sync", "redirchild <OUT:nofile");
-    assert_eq!(stdout, "sync rc=-1\nIoErr 205\n");
+    assert_eq!(
+        stdout,
+        "redirchild: unable to open redirection file\n\
+         redirchild failed returncode 10\nsync rc=10\n"
+    );
 }
 
-/// The caller's -1 comes with an error, though the command itself had none.
 #[test]
 fn a_command_that_volamos_has_to_stop_is_an_error_for_its_caller() {
     let dir = Scratch::new("stopped");
     let (stdout, stderr) = run(&dir.0, "sync", "recurse");
     // After what `recurse` prints until its stack is full.
-    assert!(stdout.ends_with("sync rc=-1\nIoErr 205\n"), "{stderr}");
+    assert!(
+        stdout.ends_with("recurse failed returncode 10\nsync rc=10\n"),
+        "{stdout}"
+    );
+    assert!(stderr.contains("stack overflow"), "{stderr}");
+}
+
+/// None of these may pass for a success, which would let the lines after it run.
+#[test]
+fn a_directory_and_a_path_through_a_file_are_no_commands() {
+    let dir = Scratch::new("nocommand");
+    std::fs::create_dir(dir.file("sub")).unwrap();
+    std::fs::write(dir.file("text"), "text").unwrap();
+    for (name, why) in [
+        ("OUT:sub", "object is not of required type"),
+        ("OUT:text/x", "object is not of required type"),
+        ("OUT:text", "file is not executable"),
+    ] {
+        let (stdout, _) = run(&dir.0, "sync", name);
+        assert!(
+            stdout.starts_with(&format!(
+                "{name}: {why}\n{name} failed returncode 10\nsync rc=10\n"
+            )),
+            "{stdout}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_program_that_cannot_be_read_is_not_called_unknown() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new("noread");
+    let program = dir.file("secret");
+    std::fs::write(&program, "x").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&program).is_ok() {
+        return; // Running as root.
+    }
+    let (stdout, _) = run(&dir.0, "sync", "OUT:secret");
+    assert!(stdout.contains("sync rc=10\n"), "{stdout}");
+    assert!(!stdout.contains("Unknown command"), "{stdout}");
 }
