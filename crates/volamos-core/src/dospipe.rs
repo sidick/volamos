@@ -1057,6 +1057,20 @@ mod tests {
     }
 
     #[test]
+    fn read_item_carries_what_it_has_read_across_a_block() {
+        let mut child = Vec::new();
+        d_from(&mut child, 1, RSLOT);
+        call(&mut child, "SelectInput");
+        d_imm(&mut child, 1, BUF);
+        d_imm(&mut child, 2, 16);
+        d_imm(&mut child, 3, 0);
+        call(&mut child, "ReadItem");
+        let rt = run_read_case(child, &[b"wo", b"rd "]);
+        assert_eq!(rt.memory().read_u32(RES), 1, "ITEM_UNQUOTED");
+        assert_eq!(bytes_at(&rt, BUF, 5), b"word\0");
+    }
+
+    #[test]
     fn fread_carries_what_it_has_read_across_a_block() {
         let mut child = Vec::new();
         d_from(&mut child, 1, RSLOT);

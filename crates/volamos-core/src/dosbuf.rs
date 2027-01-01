@@ -59,7 +59,7 @@ const ENDSTREAMCH: i32 = -1;
 const DOSTRUE: u32 = 0xFFFF_FFFF;
 
 /// What reading one byte came to.
-enum Byte {
+pub(crate) enum Byte {
     /// A byte, or `None` at end of file.
     Got(Option<u8>),
     /// An `IoErr()` code.
@@ -77,10 +77,7 @@ fn read_byte<C: Cpu>(
     addr: u32,
     call: &str,
 ) -> Result<Byte, DispatchError> {
-    let byte = match ctx.dos.ungetc_buf.get_mut(&addr).and_then(Vec::pop) {
-        Some(pushed) => Byte::Got(Some(pushed)),
-        None => read_new_byte(ctx, addr, call)?,
-    };
+    let byte = next_byte(ctx, addr, call)?;
     match byte {
         Byte::Got(Some(byte)) => {
             ctx.dos.remember_read(addr, byte);
@@ -92,6 +89,18 @@ fn read_byte<C: Cpu>(
         Byte::Failed(_) | Byte::Switched => {}
     }
     Ok(byte)
+}
+
+/// [`read_byte`], but `UnGetC` is not told.
+pub(crate) fn next_byte<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    addr: u32,
+    call: &str,
+) -> Result<Byte, DispatchError> {
+    match ctx.dos.ungetc_buf.get_mut(&addr).and_then(Vec::pop) {
+        Some(pushed) => Ok(Byte::Got(Some(pushed))),
+        None => read_new_byte(ctx, addr, call),
+    }
 }
 
 /// How many bytes `UnGetC` can go back over. Real ones are those still in the

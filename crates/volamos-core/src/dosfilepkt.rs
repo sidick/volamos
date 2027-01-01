@@ -421,6 +421,13 @@ pub(crate) fn rename<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
                 })
                 .map(Done::pair)
             }
+            // One is not on a handler's volume, and maybe on none at all.
+            (Ok(_), Err(host)) if on_no_volume(ctx, host, &new) => {
+                Err(Stop::Dos(crate::dosfile::ERROR_DEVICE_NOT_MOUNTED))
+            }
+            (Err(host), Ok(_)) if on_no_volume(ctx, host, &old) => {
+                Err(Stop::Dos(crate::dosfile::ERROR_DEVICE_NOT_MOUNTED))
+            }
             _ => Err(Stop::Dos(crate::dosfile::ERROR_RENAME_ACROSS_DEVICES)),
         };
         if matches!(done, Err(Stop::Parked)) {
@@ -432,6 +439,13 @@ pub(crate) fn rename<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
         let (res1, res2) = done?;
         Ok((res1, Some(res2 as i32)))
     })
+}
+
+/// Whether there is no volume for `name`, which [`served`] says is none of a
+/// handler's.
+fn on_no_volume<C: Cpu>(ctx: &HandlerContext<'_, C>, host: &Option<Vec<u8>>, name: &[u8]) -> bool {
+    let name = guest_name(host.as_deref().unwrap_or(name));
+    ctx.dos.on_no_volume(&name)
 }
 
 /// Where a name is, or for one on the runtime's own volumes the name it has

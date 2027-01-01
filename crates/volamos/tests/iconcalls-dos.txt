@@ -1,0 +1,116 @@
+ReadItem: 1, IoErr 0 'one'
+ReadItem: 2, IoErr 77 'two words'
+UnGetC: -1
+FGetC: 34
+ReadItem: 1, IoErr 77 'three'
+ReadItem: 1, IoErr 77 'four'
+ReadItem: 0, IoErr 77 ''
+ReadItem: 0, IoErr 77 ''
+ReadItem: 0, IoErr 77 ''
+ReadItem: 0, IoErr 77 ''
+FGetC: 10
+ReadItem: 1, IoErr 0 'five'
+ReadItem: 0, IoErr 77 ''
+a=b
+ReadItem: 1, IoErr 77 'a'
+  at 2
+ReadItem: 1, IoErr 77 'b'
+  at 3
+ReadItem: 0, IoErr 77 ''
+  at 3
+ReadItem: 0, IoErr 77 ''
+  at 3
+ReadItem: 0, IoErr 77 ''
+  at 3
+a = b
+ReadItem: 1, IoErr 77 'a'
+  at 2
+ReadItem: -2, IoErr 77 ''
+  at 3
+ReadItem: 1, IoErr 77 'b'
+  at 5
+ReadItem: 0, IoErr 77 ''
+  at 5
+ReadItem: 0, IoErr 77 ''
+  at 5
+=b
+ReadItem: -2, IoErr 77 ''
+  at 1
+ReadItem: 1, IoErr 77 'b'
+  at 2
+ReadItem: 0, IoErr 77 ''
+  at 2
+ReadItem: 0, IoErr 77 ''
+  at 2
+ReadItem: 0, IoErr 77 ''
+  at 2
+a==b
+ReadItem: 1, IoErr 77 'a'
+  at 2
+ReadItem: -2, IoErr 77 ''
+  at 3
+ReadItem: 1, IoErr 77 'b'
+  at 4
+ReadItem: 0, IoErr 77 ''
+  at 4
+ReadItem: 0, IoErr 77 ''
+  at 4
+"a"=b
+ReadItem: 2, IoErr 77 'a'
+  at 3
+ReadItem: -2, IoErr 77 ''
+  at 4
+ReadItem: 1, IoErr 77 'b'
+  at 5
+ReadItem: 0, IoErr 77 ''
+  at 5
+ReadItem: 0, IoErr 77 ''
+  at 5
+"a" =b
+ReadItem: 2, IoErr 77 'a'
+  at 3
+ReadItem: -2, IoErr 77 ''
+  at 5
+ReadItem: 1, IoErr 77 'b'
+  at 6
+ReadItem: 0, IoErr 77 ''
+  at 6
+ReadItem: 0, IoErr 77 ''
+  at 6
+a =b
+ReadItem: 1, IoErr 77 'a'
+  at 2
+ReadItem: -2, IoErr 77 ''
+  at 3
+ReadItem: 1, IoErr 77 'b'
+  at 4
+ReadItem: 0, IoErr 77 ''
+  at 4
+ReadItem: 0, IoErr 77 ''
+  at 4
+a= b
+ReadItem: 1, IoErr 77 'a'
+  at 2
+ReadItem: 1, IoErr 77 'b'
+  at 4
+ReadItem: 0, IoErr 77 ''
+  at 4
+ReadItem: 0, IoErr 77 ''
+  at 4
+ReadItem: 0, IoErr 77 ''
+  at 4
+a;b
+ReadItem: 1, IoErr 77 'a'
+  at 1
+ReadItem: 0, IoErr 77 ''
+  at 1
+ReadItem: 0, IoErr 77 ''
+  at 1
+ReadItem: 0, IoErr 77 ''
+  at 1
+ReadItem: 0, IoErr 77 ''
+  at 1
+Rename("HTDEV:tool", "NoSuchVolume:x"): 0, IoErr 218
+Rename("NoSuchVolume:x", "HTDEV:x"): 0, IoErr 218
+Rename("HTDEV:tool", "SYS:x"): 0, IoErr 215
+Rename("SYS:nothing-here", "HTDEV:x"): 0, IoErr 215

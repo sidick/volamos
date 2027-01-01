@@ -300,13 +300,31 @@ impl<'a> Reader<'a> {
 
     /// [`Self::read_item`] for `ReadItem` itself, which takes the blank that
     /// ends an unquoted item too but not a newline (measured on Kickstart 3.1
-    /// and 3.2, `fixtures/doscalls`).
+    /// and 3.2, `fixtures/doscalls`), and so an `=` right behind one, but not
+    /// behind a quoted one (3.1, `fixtures/iconcalls dos`).
     fn read_item_and_blank(&mut self) -> (ItemKind, Vec<u8>) {
         let item = self.read_item();
-        if item.0 == ItemKind::Unquoted && matches!(self.buf.get(self.pos), Some(b' ' | b'\t')) {
+        if item.0 == ItemKind::Unquoted
+            && matches!(self.buf.get(self.pos), Some(b' ' | b'\t' | b'='))
+        {
             self.pos += 1;
         }
         item
+    }
+
+    /// Whether more text would not change what [`Self::read_item`] gives.
+    fn holds_an_item(mut self) -> bool {
+        // Only these end one, so most bytes need no second look.
+        if !matches!(
+            self.buf.last(),
+            Some(b' ' | b'\t' | b'\n' | b';' | b'=' | b'"')
+        ) {
+            return false;
+        }
+        match self.read_item().0 {
+            ItemKind::Equal | ItemKind::Quoted => true,
+            ItemKind::Nothing | ItemKind::Error | ItemKind::Unquoted => self.pos < self.buf.len(),
+        }
     }
 
     /// Skips one immediately-following `=`-kind pseudo-item (if any),
@@ -683,15 +701,16 @@ const ITEM_QUOTED: i32 = 2;
 /// `ITEM_NOTHING` and a lone `=` is `ITEM_EQUAL`. The item is stored
 /// NUL-terminated in the buffer; one that does not fit (with its NUL) is
 /// `ITEM_ERROR`, with `IoErr()` `ERROR_LINE_TOO_LONG` and the buffer
-/// holding what fitted. A blank that ends an unquoted item is read too; any
-/// other character that ends one is left unread.
+/// holding what fitted. A blank or `=` that ends an unquoted item is read too;
+/// any other character that ends one is left unread.
 ///
 /// With a `CSource` the text is `CS_Buffer[CS_CurChr..CS_Length]` and
 /// `CS_CurChr` is advanced past what was read (`<dos/rdargs.h>`'s
-/// `CS_ReadChar`). With `NULL` it is the `Input()` stream: the rest of the
-/// current line is read, and what the item did not use goes back, as the
-/// real call's `UnReadChar` does.
+/// `CS_ReadChar`). With `NULL` it is the `Input()` stream: it is
+/// read up to the byte that ends the item, which goes back if the item does not
+/// use it, as the real call's `UnReadChar` does.
 fn read_item_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    use crate::dosbuf::Byte;
     const CS_BUFFER: u32 = 0;
     const CS_LENGTH: u32 = 4;
     const CS_CUR_CHR: u32 = 8;
@@ -734,18 +753,24 @@ fn read_item_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
                 return Ok(());
             }
         };
-        // The rest of this line, kept as bytes the item may not use.
+        // What the item takes, and maybe the byte that ends it.
         let mut line = Vec::new();
         loop {
-            match ctx.dos.read_buffered_byte(input) {
-                Ok(Some(byte)) => {
+            match crate::dosbuf::next_byte(ctx, input, "ReadItem")? {
+                Byte::Got(Some(byte)) => {
                     line.push(byte);
-                    if byte == b'\n' {
+                    // Not past the item: on a pipe there may be no more yet.
+                    if Reader::new(&line, 0).holds_an_item() {
                         break;
                     }
                 }
-                Ok(None) => break,
-                Err(code) => {
+                Byte::Got(None) => break,
+                Byte::Switched => {
+                    // The call runs again when there is more, and finds these.
+                    ctx.dos.unread(input, &line);
+                    return Ok(());
+                }
+                Byte::Failed(code) => {
                     // What was read is not lost, but the item cannot be
                     // trusted to be whole.
                     if !line.is_empty() {
@@ -1413,6 +1438,22 @@ mod tests {
             cur, 17,
             "CS_CurChr stops at the newline (index 17), which stays unread"
         );
+    }
+
+    /// A program at the other end of a pipe may wait for an answer to it.
+    #[test]
+    fn read_item_needs_no_more_than_the_byte_that_ends_an_item() {
+        let ends = |text: &[u8]| {
+            (1..=text.len()).find(|&len| Reader::new(&text[..len], 0).holds_an_item())
+        };
+        assert_eq!(ends(b"word more\n"), Some(5));
+        assert_eq!(ends(b"  word=more\n"), Some(7));
+        assert_eq!(ends(b"  = b\n"), Some(3));
+        assert_eq!(ends(b"\"two *\" words\" more\n"), Some(14));
+        assert_eq!(ends(b"\"not ended\nmore"), Some(11));
+        assert_eq!(ends(b"  ;comment\n"), Some(3));
+        assert_eq!(ends(b" \nmore"), Some(2));
+        assert_eq!(ends(b"word"), None);
     }
 
     #[test]

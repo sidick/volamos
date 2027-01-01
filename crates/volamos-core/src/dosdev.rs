@@ -1284,6 +1284,17 @@ impl DosState {
     /// `Write` to a device file; `None` if `addr` is not one.
     pub(crate) fn dev_write(&mut self, addr: u32, data: &[u8]) -> Option<Result<usize, i32>> {
         let (vol, handle) = self.dev_file(addr)?;
+        let (done, error) = self.dev_write_handle(vol, handle, data);
+        // Whatever became of the rest.
+        if done != 0 {
+            self.changed_files.insert(addr);
+        }
+        Some(error.map_or(Ok(done), Err))
+    }
+
+    /// Writes to the service's file `handle`: how many bytes went in, and the error
+    /// that ended it.
+    fn dev_write_handle(&self, vol: usize, handle: u32, data: &[u8]) -> (usize, Option<i32>) {
         let mut done = 0;
         for chunk in data.chunks(MAX_TRANSFER) {
             let mut s = Scratch::new(chunk.len());
@@ -1295,16 +1306,14 @@ impl DosState {
                 &mut s,
             );
             if n == crate::ffsvol::READ_WRITE_ERROR {
-                return Some(Err(res2 as i32));
+                return (done, Some(res2 as i32));
             }
             done += n as usize;
-            // Whatever becomes of the rest.
-            self.changed_files.insert(addr);
             if (n as usize) < chunk.len() {
                 break;
             }
         }
-        Some(Ok(done))
+        (done, None)
     }
 
     /// `SetFileSize` of a device file; `None` if `addr` is not one.
@@ -1394,7 +1403,7 @@ impl DosState {
     }
 
     /// Whether `name` begins with one that no volume or assign has.
-    fn on_no_volume(&self, name: &str) -> bool {
+    pub(crate) fn on_no_volume(&self, name: &str) -> bool {
         self.dev_first_target(name).is_none()
             && self.vfs.as_ref().is_some_and(|vfs| {
                 matches!(
@@ -1949,6 +1958,26 @@ impl DosState {
         Some(result)
     }
 
+    /// Makes the file `name` with `data` in it, or replaces it; `None` if `name`
+    /// is not on a device volume.
+    pub(crate) fn dev_write_file(&mut self, name: &str, data: &[u8]) -> Option<Result<(), i32>> {
+        let (vol, handle) = match self.dev_open_file(name, MODE_NEWFILE)? {
+            Ok(HostHandle::Device { vol, handle }) => (vol, handle),
+            Ok(_) => unreachable!("it opens files of device volumes"),
+            Err(code) => return Some(Err(code)),
+        };
+        let (written, error) = self.dev_write_handle(vol, handle, data);
+        let mut s = Scratch::new(0);
+        let ended = self.dev_call(vol, action::END, [handle, 0, 0, 0, 0, 0, 0], &mut s);
+        // Whatever became of it: the old one is gone.
+        self.changed_name(name);
+        Some(match error {
+            Some(code) => Err(code),
+            None if written < data.len() => Err(crate::dosfile::ERROR_DISK_FULL),
+            None => done(ended),
+        })
+    }
+
     /// `Info` for the device volume `lock_addr` is on; `None` if it is not
     /// on one. Fills the guest's 36-byte `InfoData` at `info`, and points
     /// `id_VolumeNode` at the volume's `DosList` node, which real `C:Info`
@@ -2062,6 +2091,16 @@ mod tests {
     }
 
     const FIB: u32 = 0x1_8000;
+
+    #[test]
+    fn a_file_that_did_not_fit_has_changed_all_the_same() {
+        let (mut dos, ..) = mounted(true);
+        dos.notify.start(8, Place::on_image("DH0:big"), false);
+        let data = vec![0; 4 << 20];
+        let written = dos.dev_write_file("DH0:big", &data);
+        assert_eq!(written, Some(Err(crate::dosfile::ERROR_DISK_FULL)));
+        assert_eq!(dos.notify.take_pending(), [8]);
+    }
 
     #[test]
     fn a_flush_syncs_every_mounted_disk() {

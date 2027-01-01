@@ -59,6 +59,8 @@
 //! - `PutDefDiskObject`: the same for `ENV:Sys/def_<type>.info`, where
 //!   `GetDefDiskObject` finds it; `ENV:Sys` is created if missing.
 //!   `ENVARC:` is not written.
+//! - All of these work on disk images and on the volumes of handler processes
+//!   too: see [`crate::iconpkt`].
 //! - `DeleteDiskObject`: deletes `name.info` exactly as `DeleteFile`
 //!   would, failures and all.
 //! - `FindToolType`, `MatchToolValue`, `BumpRevision`: pure string work
@@ -70,19 +72,21 @@
 
 use crate::cpu::{AddressRegister, Cpu, DataRegister};
 use crate::dispatch::{DispatchError, HandlerContext, ICON_LIBRARY_BASE, LibraryTable};
-use crate::dosfile::map_vfs_error;
+use crate::dossteps::{Flow, Stop, caught};
 use crate::guestmem::read_c_string;
 use crate::iconfile::{DiskObjectFile, WBDEVICE, WBDISK, WBDRAWER, WBPROJECT, WBTOOL};
+use crate::iconpkt::{self, Kind};
 use crate::lvos::icon::ICON_LVOS;
 use crate::memory::AddressSpace;
 use crate::utility::amiga_tolower;
-use crate::vfs::ResolveMode;
 
 /// `exec/types.h`'s `TRUE`/`FALSE`: the autodocs give these calls a C
 /// `BOOL` result, not `dos.library`'s `DOSTRUE` (`-1`). Callers test for
 /// non-zero either way.
 const TRUE: u32 = 1;
 const FALSE: u32 = 0;
+/// What `DeleteDiskObject` gives for it.
+const DOSTRUE: u32 = 0xFFFF_FFFF;
 
 /// `workbench/workbench.h`'s `WBDISK`..`WBKICK` paired with the
 /// `ENV:Sys/def_<name>.info` file each default icon lives in on a real
@@ -102,11 +106,6 @@ const DEFAULT_ICON_NAMES: [(u32, &str); 6] = [
 /// (currently 30 characters)", so `newbuf` must hold 31 bytes.
 const BUMP_REVISION_MAX: usize = 30;
 
-/// The NUL-terminated guest string at `addr`, as (lossy) UTF-8.
-fn guest_string(mem: &dyn AddressSpace, addr: u32) -> String {
-    String::from_utf8_lossy(&read_c_string(mem, addr)).into_owned()
-}
-
 /// Whether `err` means the icon (or the directory it would be in) is
 /// simply not there, as opposed to being there and unreadable.
 fn is_missing(err: i32) -> bool {
@@ -117,11 +116,27 @@ fn is_missing(err: i32) -> bool {
     )
 }
 
-/// The icon file for the object `name`: `name.info`, always -- a volume
-/// `SYS:` is `SYS:.info`, as real Kickstart 3.1 writes it (Workbench's own
-/// disk icon is `GetDiskObject("SYS:Disk")`, a plain name).
-fn info_path(name: &str) -> String {
-    format!("{name}.info")
+/// The icon file for the object whose name is at `name`: `name.info`, always --
+/// a volume `SYS:` is `SYS:.info`, as real Kickstart 3.1 writes it (Workbench's
+/// own disk icon is `GetDiskObject("SYS:Disk")`, a plain name).
+fn info_path(mem: &dyn AddressSpace, name: u32) -> Vec<u8> {
+    [&read_c_string(mem, name)[..], b".info"].concat()
+}
+
+/// Runs a call made of steps ([`crate::dossteps`]), as files on a handler's volume
+/// take packets. `None`: the task waits for one, and the handler must return at
+/// once.
+fn in_steps<C: Cpu, T>(
+    ctx: &mut HandlerContext<'_, C>,
+    body: impl FnOnce(&mut HandlerContext<'_, C>) -> Flow<T>,
+) -> Result<Option<Result<T, i32>>, DispatchError> {
+    match crate::dossteps::run(ctx, body) {
+        Ok(value) => Ok(Some(Ok(value))),
+        Err(Stop::Dos(code)) => Ok(Some(Err(code))),
+        Err(Stop::Parked) => Ok(None),
+        Err(Stop::Fatal(error)) => Err(error),
+        Err(Stop::Host | Stop::Elsewhere(_)) => unreachable!("iconpkt sees to those"),
+    }
 }
 
 /// `IoErr()` after a file that is not an icon (junk, empty, cut short):
@@ -132,30 +147,22 @@ const BAD_ICON_IO_ERR: i32 = 0;
 /// The largest `.info` file read: far beyond any real icon (a big
 /// `ColorIcon` is some hundreds of KiB), small enough that a stray huge
 /// file named `*.info` is refused, not read into host memory.
-const MAX_INFO_FILE_SIZE: u64 = 64 << 20;
+const MAX_INFO_FILE_SIZE: usize = 64 << 20;
 
 /// Reads and parses the icon file at `path` (a full Amiga path, `.info`
 /// included), or says what `IoErr()` should be: a file that is not an
 /// icon, or is cut short, is [`BAD_ICON_IO_ERR`]; a directory (or a file
 /// too big to be an icon) in its place is `ERROR_OBJECT_WRONG_TYPE`, as
 /// `Open` gives.
-fn load_icon(ctx: &HandlerContext<'_, impl Cpu>, path: &str) -> Result<DiskObjectFile, i32> {
-    let vfs = ctx
-        .dos
-        .vfs
-        .as_ref()
-        .ok_or(crate::dosfile::ERROR_OBJECT_NOT_FOUND)?;
-    let host = vfs
-        .resolve(path, ResolveMode::MustExist)
-        .map_err(|e| map_vfs_error(&e))?;
-    let meta = std::fs::metadata(&host).map_err(|e| crate::dosfile::map_io_error(&e))?;
-    if !meta.is_file() || meta.len() > MAX_INFO_FILE_SIZE {
-        return Err(crate::dosfile::ERROR_OBJECT_WRONG_TYPE);
-    }
-    let bytes = std::fs::read(host).map_err(|e| crate::dosfile::map_io_error(&e))?;
+fn load_icon<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    path: &[u8],
+) -> Flow<DiskObjectFile> {
+    let bytes = iconpkt::read_file(ctx, what, path, MAX_INFO_FILE_SIZE)?;
     DiskObjectFile::parse(&bytes)
         .map(|(icon, _)| icon)
-        .map_err(|_| BAD_ICON_IO_ERR)
+        .map_err(|_| Stop::Dos(BAD_ICON_IO_ERR))
 }
 
 /// Builds `icon` in guest memory and sets `D0` to it, or to `NULL` with
@@ -185,6 +192,23 @@ fn fail<C: Cpu>(ctx: &mut HandlerContext<'_, C>, code: i32) {
     ctx.cpu.set_data_register(DataRegister(0), 0);
 }
 
+/// The end of a call that gets an icon: that and `IoErr()`, which is `0` after a
+/// file was read, or why there was none, though there is a default (measured on
+/// icon.library 40.1, `fixtures/iconcalls`).
+fn finish_get<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    result: Option<Result<(DiskObjectFile, i32), i32>>,
+) {
+    match result {
+        None => {}
+        Some(Ok((icon, error))) => {
+            ctx.dos.set_io_err(error);
+            deliver(ctx, &icon);
+        }
+        Some(Err(code)) => fail(ctx, code),
+    }
+}
+
 /// `GetDiskObject` (`A0` = name). The `DiskObject` for `name.info`, with
 /// its `FreeList` (see [`crate::iconobj`]); `NULL` + `IoErr()` when the
 /// file is missing or not an icon. A `NULL` name allocates an empty
@@ -195,11 +219,9 @@ fn get_disk_object_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
         deliver_empty(ctx);
         return Ok(());
     }
-    let info = info_path(&guest_string(ctx.mem, name_ptr));
-    match load_icon(ctx, &info) {
-        Ok(icon) => deliver(ctx, &icon),
-        Err(code) => fail(ctx, code),
-    }
+    let info = info_path(ctx.mem, name_ptr);
+    let result = in_steps(ctx, |ctx| Ok((load_icon(ctx, "GetDiskObject", &info)?, 0)))?;
+    finish_get(ctx, result);
     Ok(())
 }
 
@@ -211,74 +233,79 @@ fn get_disk_object_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
 /// Copperline, phase 0 of #313): a plain file with no protection bits is a
 /// *tool*, whatever it contains. Host files have no protection bits of
 /// their own; the `.uaem` sidecar's ([`crate::dosmeta`]) are used, `0`
-/// without one. `None` when `name` is not there at all.
-fn default_type_for(ctx: &HandlerContext<'_, impl Cpu>, name: &str) -> Option<u8> {
-    let vfs = ctx.dos.vfs.as_ref()?;
-    let host = vfs.resolve(name, ResolveMode::MustExist).ok()?;
-    if host.is_dir() {
-        // A volume root, not an assign to a subdirectory (`LIBS:`).
-        let is_root = name.strip_suffix(':').is_some_and(|v| {
-            vfs.volumes()
-                .iter()
-                .any(|(n, _)| n.trim_end_matches(':').eq_ignore_ascii_case(v))
-        });
-        return Some(if is_root { WBDISK } else { WBDRAWER });
+/// without one.
+fn default_type(kind: Kind) -> u8 {
+    match kind {
+        Kind::Volume => WBDISK,
+        Kind::Directory => WBDRAWER,
+        Kind::File(protection) if protection & crate::dosprotect::FIBF_EXECUTE == 0 => WBTOOL,
+        Kind::File(_) => WBPROJECT,
     }
-    let protection = if vfs.sidecars_enabled(&host) {
-        crate::dosmeta::read_sidecar(&host).map_or(0, |meta| meta.prot)
-    } else {
-        0
-    };
-    Some(if protection & crate::dosprotect::FIBF_EXECUTE == 0 {
-        WBTOOL
-    } else {
-        WBPROJECT
-    })
 }
 
 /// `GetDiskObjectNew` (`A0` = name): `GetDiskObject`, and where there is
 /// no `.info` file, the default icon for the object's type -- "useful when there
 /// is no .info file for the icon you are trying to get a disk object
 /// for". If the object itself is not there, the original failure stands.
+///
+/// Only a missing icon is replaced by a default. The real one does the same with
+/// one that is damaged, and the caller would then write that over it.
 fn get_disk_object_new_handler<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
+    let what = "GetDiskObjectNew";
     let name_ptr = ctx.cpu.address_register(AddressRegister(0));
     if name_ptr == 0 {
         deliver_empty(ctx);
         return Ok(());
     }
-    let name = guest_string(ctx.mem, name_ptr);
-    match load_icon(ctx, &info_path(&name)) {
-        Ok(icon) => deliver(ctx, &icon),
-        // Only a missing icon is replaced by a default: a corrupt or
-        // unreadable one is the caller's to hear about, not to overwrite.
-        Err(code) if !is_missing(code) => fail(ctx, code),
-        Err(code) => match default_type_for(ctx, &name) {
-            Some(def_type) => match default_icon(ctx, def_type as u32) {
-                Ok(icon) => deliver(ctx, &icon),
-                Err(code) => fail(ctx, code),
-            },
-            None => fail(ctx, code),
-        },
-    }
+    let info = info_path(ctx.mem, name_ptr);
+    let name = info[..info.len() - b".info".len()].to_vec();
+    let result = in_steps(ctx, |ctx| {
+        let missing = match caught(load_icon(ctx, what, &info))? {
+            Ok(icon) => return Ok((icon, 0)),
+            Err(code) if is_missing(code) => code,
+            Err(code) => return Err(Stop::Dos(code)),
+        };
+        let Ok((kind, lock)) = caught(iconpkt::kind_of(ctx, what, &name))? else {
+            return Err(Stop::Dos(missing));
+        };
+        let icon = caught(default_icon(ctx, what, default_type(kind).into()))?;
+        crate::dosfilepkt::free_lock(ctx, what, lock)?;
+        icon.map_err(Stop::Dos)
+    })?;
+    finish_get(ctx, result);
     Ok(())
 }
 
 /// The default icon of `def_type` (one of [`DEFAULT_ICON_NAMES`]'s
-/// types): `ENV:Sys/def_<type>.info` if there is one, else the built-in
+/// types), and `IoErr()`: `ENV:Sys/def_<type>.info` if there is one, else the
+/// built-in
 /// ([`DiskObjectFile::builtin_default`]), which is what real Kickstart
 /// 3.1 does too (icon.library 40.1, measured on Copperline, phase 0 of
 /// #313). An `ENV:` file that exists but is not an icon is an error, not
 /// a reason to quietly use the built-in. Both `GetDefDiskObject` and
 /// `GetDiskObjectNew` answer through this, so a bad file gets the same
 /// outcome from each.
-fn default_icon(ctx: &HandlerContext<'_, impl Cpu>, def_type: u32) -> Result<DiskObjectFile, i32> {
-    let name = default_icon_name(def_type).ok_or(crate::dosfile::ERROR_OBJECT_NOT_FOUND)?;
-    match load_icon(ctx, &format!("ENV:Sys/def_{name}.info")) {
-        Err(code) if is_missing(code) => Ok(DiskObjectFile::builtin_default(def_type as u8)),
-        other => other,
+fn default_icon<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    def_type: u32,
+) -> Flow<(DiskObjectFile, i32)> {
+    let name = default_icon_name(def_type);
+    let name = name.ok_or(Stop::Dos(crate::dosfile::ERROR_OBJECT_NOT_FOUND))?;
+    match caught(load_icon(ctx, what, &default_icon_path(name)))? {
+        Ok(icon) => Ok((icon, 0)),
+        Err(code) if is_missing(code) => {
+            Ok((DiskObjectFile::builtin_default(def_type as u8), code))
+        }
+        Err(code) => Err(Stop::Dos(code)),
     }
+}
+
+/// Where the default icon `name` is.
+fn default_icon_path(name: &str) -> Vec<u8> {
+    format!("ENV:Sys/def_{name}.info").into_bytes()
 }
 
 /// `def_type`'s entry in [`DEFAULT_ICON_NAMES`].
@@ -307,56 +334,8 @@ fn get_def_disk_object_handler<C: Cpu>(
         }
         return Ok(());
     }
-    match default_icon(ctx, def_type) {
-        Ok(icon) => deliver(ctx, &icon),
-        Err(code) => fail(ctx, code),
-    }
-    Ok(())
-}
-
-/// Writes `icon` to the `.info` file at `path` (a full Amiga path,
-/// `.info` included), creating or replacing it. With `make_dir`, a
-/// missing last directory of the path is created first (for
-/// `ENV:Sys`); otherwise the parent must exist, as for `Open`.
-fn store_icon(
-    ctx: &HandlerContext<'_, impl Cpu>,
-    path: &str,
-    icon: &DiskObjectFile,
-    make_dir: bool,
-) -> Result<(), i32> {
-    let vfs = ctx
-        .dos
-        .vfs
-        .as_ref()
-        .ok_or(crate::dosfile::ERROR_OBJECT_NOT_FOUND)?;
-    if make_dir && let Some((dir, _)) = path.rsplit_once('/') {
-        let dir = vfs
-            .resolve(dir, ResolveMode::ParentMustExist)
-            .map_err(|e| map_vfs_error(&e))?;
-        if !dir.exists() {
-            vfs.check_writable(&dir).map_err(|e| map_vfs_error(&e))?;
-            std::fs::create_dir(&dir).map_err(|e| crate::dosfile::map_io_error(&e))?;
-            ctx.dos.changed_host(&dir, crate::dosnotify::Links::Ignored);
-        }
-    }
-    let host = vfs
-        .resolve(path, ResolveMode::ParentMustExist)
-        .map_err(|e| map_vfs_error(&e))?;
-    vfs.check_writable(&host).map_err(|e| map_vfs_error(&e))?;
-    // Write beside the target and rename over it, so a failed or
-    // interrupted write leaves the old icon intact rather than truncated.
-    // A symlinked target is written through, not replaced by a file; the
-    // temp name is short and fixed so a long legal name cannot overflow
-    // the host's limit with a suffix.
-    let host = std::fs::canonicalize(&host).unwrap_or(host);
-    let tmp = host.with_file_name(".volamos-icon-tmp");
-    std::fs::write(&tmp, icon.to_bytes())
-        .and_then(|()| std::fs::rename(&tmp, &host))
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            crate::dosfile::map_io_error(&e)
-        })?;
-    ctx.dos.changed_name(path);
+    let result = in_steps(ctx, |ctx| default_icon(ctx, "GetDefDiskObject", def_type))?;
+    finish_get(ctx, result);
     Ok(())
 }
 
@@ -376,14 +355,13 @@ fn read_object<C: Cpu>(
     })
 }
 
-/// `D0` = `TRUE`, or `FALSE` with `IoErr()` = the code.
-fn finish_put<C: Cpu>(ctx: &mut HandlerContext<'_, C>, result: Result<(), i32>) {
-    match result {
-        Ok(()) => ctx.cpu.set_data_register(DataRegister(0), TRUE),
-        Err(code) => {
-            ctx.dos.set_io_err(code);
-            ctx.cpu.set_data_register(DataRegister(0), FALSE);
-        }
+/// `D0` = `done` with `IoErr()` 0 (measured, `fixtures/iconcalls`), or `FALSE` with
+/// the code.
+fn finish_put<C: Cpu>(ctx: &mut HandlerContext<'_, C>, result: Option<Result<(), i32>>, done: u32) {
+    if let Some(result) = result {
+        let done = if result.is_ok() { done } else { FALSE };
+        ctx.dos.set_io_err(result.err().unwrap_or(0));
+        ctx.cpu.set_data_register(DataRegister(0), done);
     }
 }
 
@@ -398,36 +376,39 @@ fn put_disk_object_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
         return Err(handler_failed("PutDiskObject", "name is NULL".to_string()));
     }
     let icon = read_object(ctx, "PutDiskObject", obj)?;
-    let path = info_path(&guest_string(ctx.mem, name_ptr));
-    let result = store_icon(ctx, &path, &icon, false);
-    finish_put(ctx, result);
+    let path = info_path(ctx.mem, name_ptr);
+    let result = in_steps(ctx, |ctx| {
+        iconpkt::write_icon(ctx, "PutDiskObject", &path, &icon.to_bytes(), false)
+    })?;
+    finish_put(ctx, result, TRUE);
     Ok(())
 }
 
 /// `PutDefDiskObject` (`A0` = object): writes
 /// `ENV:Sys/def_<type>.info` for the object's `do_Type`, creating
-/// `ENV:Sys` if needed -- where `GetDefDiskObject` reads it back. A type
+/// `ENV:Sys` if needed, though only in a host directory -- where `GetDefDiskObject` reads it back. A type
 /// with no default (`WBDEVICE`, `WBAPPICON`, anything else) is `FALSE`
-/// plus `ERROR_BAD_NUMBER`, matching `GetDefDiskObject`. `ENVARC:` is not
-/// written; whether real V40 does is unverified (phase 0 of #313).
+/// plus `ERROR_BAD_NUMBER`, matching `GetDefDiskObject`. Real 3.1 makes
+/// no directory, and writes the icon to `ENVARC:Sys` too, failing if either can't be
+/// written (measured, `fixtures/iconcalls`); `ENVARC:` is left alone here.
 fn put_def_disk_object_handler<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
     let obj = ctx.cpu.address_register(AddressRegister(0));
     let icon = read_object(ctx, "PutDefDiskObject", obj)?;
-    let result = match DEFAULT_ICON_NAMES
-        .iter()
-        .find(|(t, _)| *t == icon.object_type as u32)
-    {
-        Some(&(_, name)) => store_icon(ctx, &format!("ENV:Sys/def_{name}.info"), &icon, true),
-        None => Err(crate::dosargs::ERROR_BAD_NUMBER),
+    let result = match default_icon_name(icon.object_type as u32) {
+        Some(name) => in_steps(ctx, |ctx| {
+            let path = default_icon_path(name);
+            iconpkt::write_icon(ctx, "PutDefDiskObject", &path, &icon.to_bytes(), true)
+        })?,
+        None => Some(Err(crate::dosargs::ERROR_BAD_NUMBER)),
     };
-    finish_put(ctx, result);
+    finish_put(ctx, result, TRUE);
     Ok(())
 }
 
 /// `DeleteDiskObject` (`A0` = name). Deletes `name.info` as `DeleteFile`
-/// does: `D0` = `TRUE`, or `FALSE` + `IoErr()`.
+/// does: `D0` = its `DOSTRUE` (measured), or `FALSE` + `IoErr()`.
 fn delete_disk_object_handler<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
@@ -438,14 +419,11 @@ fn delete_disk_object_handler<C: Cpu>(
             "name is NULL".to_string(),
         ));
     }
-    let info = info_path(&guest_string(ctx.mem, name_ptr));
-    match ctx.dos.delete_file(&info) {
-        Ok(()) => ctx.cpu.set_data_register(DataRegister(0), TRUE),
-        Err(code) => {
-            ctx.dos.set_io_err(code);
-            ctx.cpu.set_data_register(DataRegister(0), FALSE);
-        }
-    }
+    let info = info_path(ctx.mem, name_ptr);
+    let result = in_steps(ctx, |ctx| {
+        iconpkt::delete_file(ctx, "DeleteDiskObject", &info)
+    })?;
+    finish_put(ctx, result, DOSTRUE);
     Ok(())
 }
 
@@ -1332,7 +1310,7 @@ mod tests {
         let tmp = TempDir::new("deldisk");
         fs::write(tmp.path().join(".info"), b"icon").unwrap();
         let (ok, _, _) = call_with_name("DeleteDiskObject", b"SYS:\0", tmp.path());
-        assert_eq!(ok, TRUE);
+        assert_eq!(ok, DOSTRUE);
         assert!(!tmp.path().join(".info").exists());
     }
 
@@ -1463,7 +1441,7 @@ mod tests {
         push_imm_a(&mut words, 0, DATA);
         push_jsr_a6(&mut words, "DeleteDiskObject");
         let (result, _) = run(&words, b"SYS:thing\0", Some(tmp.path()));
-        assert_eq!(result.unwrap() as u32, TRUE);
+        assert_eq!(result.unwrap() as u32, DOSTRUE);
         assert!(!tmp.path().join("thing.info").exists());
         assert!(tmp.path().join("thing").exists());
     }

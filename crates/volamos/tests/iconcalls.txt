@@ -1,0 +1,221 @@
+AssignLock("ENV", env): -1, IoErr 77
+AssignLock("ENVARC", env): -1, IoErr 77
+PutDiskObject("HTDEV:new", icon): 1, IoErr 0
+  FINDOUTPUT handle, port set, nolock 'HTDEV:new.info'
+  WRITE file11
+  END file11
+  SET_PROTECT 0 nolock 'HTDEV:new.info' 2
+  LOCATE_OBJECT nolock 'HTDEV:new.info' -2
+  PARENT lock3
+  FREE_LOCK lock3
+  FREE_LOCK lock4
+GetDiskObject("HTDEV:new"): yes, IoErr 0
+  FINDINPUT handle, port set, nolock 'HTDEV:new.info'
+  READ file11
+  END file11
+  type 3, 54 by 23
+PutDiskObject("HTDEV:new", icon): 1, IoErr 0
+  FINDOUTPUT handle, port set, nolock 'HTDEV:new.info'
+  WRITE file11
+  END file11
+  SET_PROTECT 0 nolock 'HTDEV:new.info' 2
+  LOCATE_OBJECT nolock 'HTDEV:new.info' -2
+  PARENT lock5
+  FREE_LOCK lock5
+  FREE_LOCK lock6
+GetDiskObjectNew("HTDEV:new"): yes, IoErr 0
+  FINDINPUT handle, port set, nolock 'HTDEV:new.info'
+  READ file11
+  END file11
+  type 3, 54 by 23
+GetDiskObject("HTDEV:cut"): 0, IoErr 0
+  FINDINPUT handle, port set, nolock 'HTDEV:cut.info'
+  READ file8
+  END file8
+DeleteDiskObject("HTDEV:new"): -1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  DELETE_OBJECT nolock 'HTDEV:new.info'
+  FREE_LOCK lock7
+DeleteDiskObject("HTDEV:new"): 0, IoErr 205
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  DELETE_OBJECT nolock 'HTDEV:new.info'
+  FREE_LOCK lock8
+GetDiskObject("HTDEV:new"): 0, IoErr 205
+  FINDINPUT handle, port set, nolock 'HTDEV:new.info'
+GetDiskObject("HTDEV:bad"): 0, IoErr 0
+  FINDINPUT handle, port set, nolock 'HTDEV:bad.info'
+  READ file5
+  END file5
+GetDiskObject("HTDEV:empty"): 0, IoErr 0
+  FINDINPUT handle, port set, nolock 'HTDEV:empty.info'
+  READ file6
+  END file6
+GetDiskObject("HTDEV:folder"): 0, IoErr 212
+  FINDINPUT handle, port set, nolock 'HTDEV:folder.info'
+PutDiskObject("HTDEV:folder", icon): 0, IoErr 212
+  FINDOUTPUT handle, port set, nolock 'HTDEV:folder.info'
+PutDiskObject("HTDEV:none", icon): 0, IoErr 205
+  FINDOUTPUT handle, port set, nolock 'HTDEV:none.info'
+PutDiskObject("HTDEV:full", icon): 1, IoErr 0
+  FINDOUTPUT handle, port set, nolock 'HTDEV:full.info'
+  WRITE file11
+  END file11
+  SET_PROTECT 0 nolock 'HTDEV:full.info' 2
+  LOCATE_OBJECT nolock 'HTDEV:full.info' -2
+  PARENT lock9
+  FREE_LOCK lock9
+  FREE_LOCK lock10
+PutDiskObject("HTDEV:quiet", icon): 1, IoErr 0
+  FINDOUTPUT handle, port set, nolock 'HTDEV:quiet.info'
+  WRITE file12
+  END file12
+  SET_PROTECT 0 nolock 'HTDEV:quiet.info' 2
+  LOCATE_OBJECT nolock 'HTDEV:quiet.info' -2
+  PARENT lock11
+  FREE_LOCK lock11
+  FREE_LOCK lock12
+DeleteDiskObject("HTDEV:quiet"): -1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  DELETE_OBJECT nolock 'HTDEV:quiet.info'
+  FREE_LOCK lock13
+PutDiskObject("HTDEV:", icon): 1, IoErr 0
+  FINDOUTPUT handle, port set, nolock 'HTDEV:.info'
+  WRITE file12
+  END file12
+  SET_PROTECT 0 nolock 'HTDEV:.info' 2
+  LOCATE_OBJECT nolock 'HTDEV:.info' -2
+  PARENT lock14
+  FREE_LOCK lock14
+  FREE_LOCK lock15
+GetDiskObject("HTDEV:"): yes, IoErr 0
+  FINDINPUT handle, port set, nolock 'HTDEV:.info'
+  READ file12
+  END file12
+  type 3, 54 by 23
+DeleteDiskObject("HTDEV:"): -1, IoErr 0
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  DELETE_OBJECT nolock 'HTDEV:.info'
+  FREE_LOCK lock16
+GetDiskObjectNew("HTDEV:tool"): yes, IoErr 205
+  FINDINPUT handle, port set, nolock 'HTDEV:tool.info'
+  LOCATE_OBJECT nolock 'HTDEV:tool' -2
+  EXAMINE_OBJECT lock17 -
+  FINDINPUT handle, port set, lock1 'ENV:sys/def_tool.info'
+  FREE_LOCK lock17
+  type 3, 54 by 23
+GetDiskObjectNew("HTDEV:project"): yes, IoErr 205
+  FINDINPUT handle, port set, nolock 'HTDEV:project.info'
+  LOCATE_OBJECT nolock 'HTDEV:project' -2
+  EXAMINE_OBJECT lock18 -
+  FINDINPUT handle, port set, lock1 'ENV:sys/def_project.info'
+  FREE_LOCK lock18
+  type 4, 54 by 23
+GetDiskObjectNew("HTDEV:dir"): yes, IoErr 205
+  FINDINPUT handle, port set, nolock 'HTDEV:dir.info'
+  LOCATE_OBJECT nolock 'HTDEV:dir' -2
+  EXAMINE_OBJECT lock19 -
+  PARENT lock19
+  FREE_LOCK lock20
+  FINDINPUT handle, port set, lock1 'ENV:sys/def_drawer.info'
+  FREE_LOCK lock19
+  type 2, 57 by 14
+GetDiskObjectNew("HTDEV:"): yes, IoErr 205
+  FINDINPUT handle, port set, nolock 'HTDEV:.info'
+  LOCATE_OBJECT nolock 'HTDEV:' -2
+  EXAMINE_OBJECT lock21 -
+  PARENT lock21
+  FINDINPUT handle, port set, lock1 'ENV:sys/def_disk.info'
+  FREE_LOCK lock21
+  type 1, 35 by 18
+GetDiskObjectNew("HTVOL:"): yes, IoErr 205
+  FINDINPUT handle, port set, nolock 'HTVOL:.info'
+  LOCATE_OBJECT nolock 'HTVOL:' -2
+  EXAMINE_OBJECT lock22 -
+  PARENT lock22
+  FINDINPUT handle, port set, lock1 'ENV:sys/def_disk.info'
+  FREE_LOCK lock22
+  type 1, 35 by 18
+GetDiskObjectNew("HTDEV:nothing"): 0, IoErr 205
+  FINDINPUT handle, port set, nolock 'HTDEV:nothing.info'
+  LOCATE_OBJECT nolock 'HTDEV:nothing' -2
+GetDiskObjectNew("HTDEV:bad"): 0, IoErr 205
+  FINDINPUT handle, port set, nolock 'HTDEV:bad.info'
+  READ file5
+  END file5
+  LOCATE_OBJECT nolock 'HTDEV:bad' -2
+GetDiskObjectNew("HTDEV:damaged"): yes, IoErr 205
+  FINDINPUT handle, port set, nolock 'HTDEV:damaged.info'
+  READ file10
+  END file10
+  LOCATE_OBJECT nolock 'HTDEV:damaged' -2
+  EXAMINE_OBJECT lock23 -
+  FINDINPUT handle, port set, lock1 'ENV:sys/def_tool.info'
+  FREE_LOCK lock23
+  type 3, 54 by 23
+PutDiskObject("here", icon): 1, IoErr 0
+  FINDOUTPUT handle, port set, lock24 'here.info'
+  WRITE file12
+  END file12
+  SET_PROTECT 0 lock24 'here.info' 2
+  LOCATE_OBJECT lock24 'here.info' -2
+  PARENT lock25
+  FREE_LOCK lock25
+  FREE_LOCK lock26
+GetDiskObject("here"): yes, IoErr 0
+  FINDINPUT handle, port set, lock24 'here.info'
+  READ file12
+  END file12
+  type 3, 54 by 23
+GetDiskObjectNew("tool"): yes, IoErr 205
+  FINDINPUT handle, port set, lock24 'tool.info'
+  LOCATE_OBJECT lock24 'tool' -2
+  EXAMINE_OBJECT lock27 -
+  FINDINPUT handle, port set, lock1 'ENV:sys/def_tool.info'
+  FREE_LOCK lock27
+  type 3, 54 by 23
+GetDiskObjectNew(""): yes, IoErr 205
+  FINDINPUT handle, port set, lock24 '.info'
+  LOCATE_OBJECT lock24 '' -2
+  EXAMINE_OBJECT lock28 -
+  PARENT lock28
+  FINDINPUT handle, port set, lock1 'ENV:sys/def_disk.info'
+  FREE_LOCK lock28
+  type 1, 35 by 18
+DeleteDiskObject("here"): -1, IoErr 0
+  LOCATE_OBJECT lock24 '' -2
+  DELETE_OBJECT lock24 'here.info'
+  FREE_LOCK lock29
+GetDefDiskObject(WBTOOL): yes, IoErr 205
+  FINDINPUT handle, port set, lock1 'ENV:sys/def_tool.info'
+  type 3, 54 by 23
+PutDefDiskObject(icon): 0, IoErr 205
+  FINDOUTPUT handle, port set, lock1 'ENV:sys/def_tool.info'
+  FINDOUTPUT handle, port set, lock2 'ENVARC:sys/def_tool.info'
+PutDefDiskObject(icon): 1, IoErr 0
+  FINDOUTPUT handle, port set, lock1 'ENV:sys/def_tool.info'
+  WRITE file13
+  END file13
+  SET_PROTECT 0 lock1 'ENV:sys/def_tool.info' 2
+  FINDOUTPUT handle, port set, lock2 'ENVARC:sys/def_tool.info'
+  WRITE file13
+  END file13
+  SET_PROTECT 0 lock2 'ENVARC:sys/def_tool.info' 2
+PutDefDiskObject(icon): 0, IoErr 218
+  FINDOUTPUT handle, port set, lock1 'ENV:sys/def_tool.info'
+  WRITE file13
+  END file13
+  SET_PROTECT 0 lock1 'ENV:sys/def_tool.info' 2
+GetDefDiskObject(WBTOOL): yes, IoErr 0
+  FINDINPUT handle, port set, lock1 'ENV:sys/def_tool.info'
+  READ file13
+  END file13
+  type 3, 54 by 23
+GetDiskObjectNew("HTDEV:tool"): yes, IoErr 0
+  FINDINPUT handle, port set, nolock 'HTDEV:tool.info'
+  LOCATE_OBJECT nolock 'HTDEV:tool' -2
+  EXAMINE_OBJECT lock31 -
+  FINDINPUT handle, port set, lock1 'ENV:sys/def_tool.info'
+  READ file13
+  END file13
+  FREE_LOCK lock31
+  type 3, 54 by 23

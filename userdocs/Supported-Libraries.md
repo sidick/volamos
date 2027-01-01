@@ -1474,7 +1474,9 @@ and whose "hardware" is the WAV file or the host's audio device. Without a flag,
 ## icon.library
 
 ROM-resident on 3.x — it isn't on a Workbench 3.1.4 install disk at
-all — so it always opens. Reading and writing icons both work.
+all — so it always opens. Reading and writing icons both work, in host
+directories, on disk images and on volumes with a
+[filesystem handler](Volumes-and-Assigns.md).
 
 - `GetDiskObject` reads `name.info` and returns a real `DiskObject`,
   with the `FreeList` just after it that `FreeDiskObject` uses. The
@@ -1503,7 +1505,8 @@ all — so it always opens. Reading and writing icons both work.
   with `ERROR_OBJECT_NOT_FOUND`, and `WBAPPICON` or any other type
   gives `NULL` with `IoErr()` untouched.
 - `GetDiskObjectNew` falls back to the default for the object's type
-  when there is no icon file: a volume root is a disk, any other
+  when there is no icon file (but not when there is a damaged one, where a
+  real 3.1 gives the default too): a volume root is a disk, any other
   directory a drawer, and a file a tool — unless its execute bit is
   denied (`Protect -e`, kept in the file's [`.uaem`](Volumes-and-Assigns.md)
   sidecar), when it is a project. A plain file with no protection bits
@@ -1520,12 +1523,15 @@ all — so it always opens. Reading and writing icons both work.
   `IoErr()` otherwise). Workbench isn't notified, as there is none. A
   `DiskObject` pointer that doesn't lead to readable memory fails the
   run, naming the call, rather than writing garbage to the file.
-  The file is replaced atomically. Only the classic part is written:
+  In a host directory the file is replaced atomically; elsewhere it is
+  written like any other, and made not executable, as a real 3.1 does.
+  Only the classic part is written:
   reading an OS 3.5 ColorIcon or PNG icon and putting it back drops its
   extra picture data, leaving the classic icon.
 - `PutDefDiskObject` writes `ENV:Sys/def_<type>.info` for the object's
-  `do_Type` (creating `ENV:Sys` if needed), which `GetDefDiskObject`
-  then reads back. It doesn't write `ENVARC:`. `WBDEVICE` and other
+  `do_Type`, which `GetDefDiskObject` then reads back. `ENV:Sys` is
+  created if needed in a host directory, but has to exist elsewhere. It
+  doesn't write `ENVARC:`, which a real 3.1 does. `WBDEVICE` and other
   types with no default give `ERROR_BAD_NUMBER`.
 - `DeleteDiskObject` deletes `name.info` exactly as `DeleteFile` would.
 - `FindToolType`, `MatchToolValue` and `BumpRevision` are implemented in
