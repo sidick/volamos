@@ -1823,6 +1823,24 @@ impl DosState {
         }
     }
 
+    /// Moves the file at `addr` back by `count` bytes, as `Flush` does for what was
+    /// read ahead. A console doesn't know the packet for that (measured on Kickstart
+    /// 3.1, `fixtures/flushargs`).
+    pub(crate) fn seek_back(&mut self, addr: u32, count: usize) -> Result<(), i32> {
+        if matches!(
+            self.handles.get(&addr),
+            Some(HostHandle::Stdin | HostHandle::Stdout)
+        ) {
+            return Err(ERROR_ACTION_NOT_KNOWN);
+        }
+        self.seek(addr, -(count as i32), OFFSET_CURRENT).map(|_| ())
+    }
+
+    /// Whether `addr` is a handle on the runtime's own `NIL:`.
+    pub(crate) fn is_null(&self, addr: u32) -> bool {
+        matches!(self.handles.get(&addr), Some(HostHandle::Null))
+    }
+
     /// `SetFileSize`: truncates or extends the file at `addr` to a new
     /// length computed exactly the way [`Self::seek`]'s target position
     /// is (`OFFSET_BEGINNING`/`OFFSET_CURRENT`/`OFFSET_END`), via
@@ -2211,6 +2229,13 @@ fn write_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Dispatch
 /// `Seek` (`D1` = BPTR, `D2` = position, `D3` = offset mode). `D0` = old
 /// position or -1.
 fn seek_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    if crate::dosfilepkt::is_nil(ctx, ctx.cpu.data_register(DataRegister(1))) {
+        // Nothing is moved, and the arguments stay (measured on Kickstart 3.1,
+        // `fixtures/flushargs`).
+        ctx.dos.set_io_err(0);
+        ctx.cpu.set_data_register(DataRegister(0), 0);
+        return Ok(());
+    }
     if crate::dosfilepkt::seek(ctx)? {
         return Ok(());
     }
@@ -2219,7 +2244,10 @@ fn seek_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchE
     let position = ctx.cpu.data_register(DataRegister(2)) as i32;
     let offset_mode = ctx.cpu.data_register(DataRegister(3)) as i32;
     let addr = addr_from_bptr(bptr);
-    // What was pushed back or could be was at the place before.
+    // From where the program has read to, like `Flush` (`fixtures/flushargs`).
+    if let Some(unread @ 1..) = ctx.dos.unread_bytes(addr) {
+        let _ = ctx.dos.seek_back(addr, unread);
+    }
     ctx.dos.empty_read_buffer(addr);
     match ctx.dos.seek(addr, position, offset_mode) {
         Ok(old) => ctx.cpu.set_data_register(DataRegister(0), old as u32),

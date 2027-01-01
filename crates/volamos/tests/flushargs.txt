@@ -1,0 +1,308 @@
+RunCommand n, flushargs.in at 0
+  FGets: <n one two>
+  FGets: <first line>
+  at: 11, IoErr 0
+RunCommand f, flushargs.in at 0
+  Flush: -1, IoErr 77
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+RunCommand g, flushargs.in at 0
+  Flush: -1, IoErr 219
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+RunCommand G, flushargs.in at 0
+  Flush: -1, IoErr 219
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+RunCommand u, flushargs.in at 0
+  Flush: -1, IoErr 219
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+RunCommand U, flushargs.in at 0
+  Flush: -1, IoErr 219
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+RunCommand l, flushargs.in at 0
+  Flush: -1, IoErr 0
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+RunCommand t, flushargs.in at 0
+  Flush: -1, IoErr 77
+  Flush: -1, IoErr 77
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+RunCommand R, flushargs.in at 0
+  ReadArgs: R one two, IoErr 77
+  Flush: -1, IoErr 0
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+RunCommand s, flushargs.in at 0
+  Seek: 0, IoErr 0
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+RunCommand S, flushargs.in at 0
+  Seek: 0, IoErr 0
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+RunCommand e, flushargs.in at 0
+  Seek: 0, IoErr 0
+  FGets: <second line>
+  FGets: <third line>
+  at: 34, IoErr 0
+RunCommand w, flushargs.in at 0
+  Seek: 0, IoErr 0
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+RunCommand W, flushargs.in at 0
+  Flush: -1, IoErr 0
+  FGets: <irst line>
+  FGets: <second line>
+  at: 23, IoErr 0
+RunCommand k, flushargs.in at 0
+  Read: 2 <fi>
+  Flush: -1, IoErr 77
+  FGets: <rst line>
+  FGets: <second line>
+  at: 23, IoErr 0
+RunCommand n, flushargs.in at 23
+  FGets: <n one two>
+  FGets: <third line>
+  at: 34, IoErr 0
+RunCommand f, flushargs.in at 23
+  Flush: -1, IoErr 77
+  FGets: <third line>
+  FGets: <fourth line>
+  at: 46, IoErr 0
+RunCommand g, flushargs.in at 23
+  Flush: -1, IoErr 0
+  FGets: <ond line>
+  FGets: <third line>
+  at: 34, IoErr 0
+RunCommand G, flushargs.in at 23
+  Flush: -1, IoErr 0
+  FGets: <d line>
+  FGets: <third line>
+  at: 34, IoErr 0
+RunCommand u, flushargs.in at 23
+  Flush: -1, IoErr 0
+  FGets: <cond line>
+  FGets: <third line>
+  at: 34, IoErr 0
+RunCommand U, flushargs.in at 23
+  Flush: -1, IoErr 0
+  FGets: <cond line>
+  FGets: <third line>
+  at: 34, IoErr 0
+RunCommand l, flushargs.in at 23
+  Flush: -1, IoErr 0
+  FGets: <third line>
+  FGets: <fourth line>
+  at: 46, IoErr 0
+RunCommand t, flushargs.in at 23
+  Flush: -1, IoErr 77
+  Flush: -1, IoErr 77
+  FGets: <third line>
+  FGets: <fourth line>
+  at: 46, IoErr 0
+RunCommand R, flushargs.in at 23
+  ReadArgs: R one two, IoErr 77
+  Flush: -1, IoErr 0
+  FGets: <third line>
+  FGets: <fourth line>
+  at: 46, IoErr 0
+RunCommand s, flushargs.in at 23
+  Seek: 23, IoErr 0
+  FGets: <third line>
+  FGets: <fourth line>
+  at: 46, IoErr 0
+RunCommand S, flushargs.in at 23
+  Seek: 14, IoErr 0
+  FGets: <ond line>
+  FGets: <third line>
+  at: 34, IoErr 0
+RunCommand e, flushargs.in at 23
+  Seek: 14, IoErr 0
+  FGets: <second line>
+  FGets: <third line>
+  at: 34, IoErr 0
+RunCommand w, flushargs.in at 23
+  Seek: 23, IoErr 0
+  FGets: <third line>
+  FGets: <fourth line>
+  at: 46, IoErr 0
+RunCommand W, flushargs.in at 23
+  Flush: -1, IoErr 0
+  FGets: <hird line>
+  FGets: <fourth line>
+  at: 46, IoErr 0
+RunCommand k, flushargs.in at 23
+  Read: 2 <th>
+  Flush: -1, IoErr 77
+  FGets: <ird line>
+  FGets: <fourth line>
+  at: 46, IoErr 0
+RunCommand n, NIL: at 0
+  FGets: <n one two>
+  FGets: <(none)>
+  at: 0, IoErr 0
+RunCommand f, NIL: at 0
+  Flush: -1, IoErr 77
+  FGets: <f one two>
+  FGets: <(none)>
+  at: 0, IoErr 0
+RunCommand g, NIL: at 0
+  Flush: -1, IoErr 77
+  FGets: < one two>
+  FGets: <(none)>
+  at: 0, IoErr 0
+RunCommand G, NIL: at 0
+  Flush: -1, IoErr 77
+  FGets: <ne two>
+  FGets: <(none)>
+  at: 0, IoErr 0
+RunCommand u, NIL: at 0
+  Flush: -1, IoErr 77
+  FGets: <u one two>
+  FGets: <(none)>
+  at: 0, IoErr 0
+RunCommand U, NIL: at 0
+  Flush: -1, IoErr 77
+  FGets: <Z one two>
+  FGets: <(none)>
+  at: 0, IoErr 0
+RunCommand l, NIL: at 0
+  Flush: -1, IoErr 77
+  FGets: <(none)>
+  FGets: <(none)>
+  at: 0, IoErr 0
+RunCommand t, NIL: at 0
+  Flush: -1, IoErr 77
+  Flush: -1, IoErr 77
+  FGets: <t one two>
+  FGets: <(none)>
+  at: 0, IoErr 0
+RunCommand R, NIL: at 0
+  ReadArgs: R one two, IoErr 77
+  Flush: -1, IoErr 77
+  FGets: <(none)>
+  FGets: <(none)>
+  at: 0, IoErr 0
+RunCommand s, NIL: at 0
+  Seek: 0, IoErr 0
+  FGets: <s one two>
+  FGets: <(none)>
+  at: 0, IoErr 0
+RunCommand S, NIL: at 0
+  Seek: 0, IoErr 0
+  FGets: < one two>
+  FGets: <(none)>
+  at: 0, IoErr 0
+RunCommand e, NIL: at 0
+  Seek: 0, IoErr 0
+  FGets: < one two>
+  FGets: <(none)>
+  at: 0, IoErr 0
+RunCommand w, NIL: at 0
+  Seek: 0, IoErr 0
+  FGets: <(none)>
+  FGets: <(none)>
+  at: 0, IoErr 0
+RunCommand W, NIL: at 0
+  Flush: -1, IoErr 77
+  FGets: <(none)>
+  FGets: <(none)>
+  at: 0, IoErr 0
+RunCommand k, NIL: at 0
+  Read: 0 <>
+  Flush: -1, IoErr 77
+  FGets: <k one two>
+  FGets: <(none)>
+  at: 0, IoErr 0
+CreateNewProc n
+  FGets: <x one two>
+  FGets: <first line>
+  at: 11, IoErr 0
+CreateNewProc f
+  Flush: -1, IoErr 77
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+CreateNewProc g
+  Flush: -1, IoErr 219
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+CreateNewProc G
+  Flush: -1, IoErr 219
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+CreateNewProc u
+  Flush: -1, IoErr 219
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+CreateNewProc U
+  Flush: -1, IoErr 219
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+CreateNewProc l
+  Flush: -1, IoErr 0
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+CreateNewProc t
+  Flush: -1, IoErr 77
+  Flush: -1, IoErr 77
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+CreateNewProc R
+  ReadArgs: x one two, IoErr 77
+  Flush: -1, IoErr 0
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+CreateNewProc s
+  Seek: 0, IoErr 0
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+CreateNewProc S
+  Seek: 0, IoErr 0
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+CreateNewProc e
+  Seek: 0, IoErr 0
+  FGets: <second line>
+  FGets: <third line>
+  at: 34, IoErr 0
+CreateNewProc w
+  Seek: 0, IoErr 0
+  FGets: <first line>
+  FGets: <second line>
+  at: 23, IoErr 0
+CreateNewProc W
+  Flush: -1, IoErr 0
+  FGets: <irst line>
+  FGets: <second line>
+  at: 23, IoErr 0
+CreateNewProc k
+  Read: 2 <fi>
+  Flush: -1, IoErr 77
+  FGets: <rst line>
+  FGets: <second line>
+  at: 23, IoErr 0

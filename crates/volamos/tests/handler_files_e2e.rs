@@ -298,6 +298,16 @@ fn they_do_so_without_the_jit_too() {
     assert_same(&output_of(&["--no-jit"], "dircalls", &[]), REAL_DIRS);
 }
 
+/// The real one reads the file ahead, which volamos does not, so only the packets
+/// after that are the same.
+#[test]
+fn what_was_put_back_is_given_back_to_the_handlers_file() {
+    for options in [&[][..], &["--no-jit"]] {
+        let output = output_of(options, "packetcalls", &["unread"]);
+        assert_same(&output, include_str!("packetcalls-unread.txt"));
+    }
+}
+
 /// Record locks and notification: the packets, what is in the request, and the
 /// messages that `EndNotify` gives back.
 #[test]

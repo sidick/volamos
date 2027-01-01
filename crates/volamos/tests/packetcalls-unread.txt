@@ -1,0 +1,9 @@
+Seek(f, 10, OFFSET_BEGINNING): 42, IoErr 0
+  SEEK file1 -1 0
+  SEEK file1 10 -1
+Flush(f): -1, IoErr 0
+  SEEK file1 -1 0
+Seek(f, 99, OFFSET_BEGINNING): -1, IoErr 219
+  SEEK file1 99 -1
+Close(f): -1, IoErr 77
+  END file1

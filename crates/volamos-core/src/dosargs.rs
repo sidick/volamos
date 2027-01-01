@@ -637,6 +637,18 @@ fn read_args(
     let mut reader = Reader::new(&buf, dos.input_pos);
     let result = match_args(&mut reader, &template);
     dos.input_pos = reader.pos;
+    if result.is_ok() {
+        // The end of the line is read too: what the program reads next is its input
+        // (measured on Kickstart 3.1, `fixtures/flushargs`).
+        let rest = &buf[reader.pos..];
+        let blanks = rest
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        if rest.get(blanks) == Some(&b'\n') {
+            dos.input_pos += blanks + 1;
+        }
+    }
 
     let slots = result?;
     let allocations = materialize(heap, mem, &template, slots, array_addr)?;

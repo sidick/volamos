@@ -189,8 +189,29 @@ impl crate::dosfile::DosState {
         history.push_back(byte);
     }
 
-    /// Has the next buffered read of `addr` start at the handle's own place.
+    /// How many bytes the buffer of `addr` has that were not read, or were put back,
+    /// with what is left of the arguments; `None` if it was not read from yet.
+    pub(crate) fn unread_bytes(&self, addr: u32) -> Option<usize> {
+        let pushed = self.ungetc_buf.get(&addr).map_or(0, Vec::len);
+        let (read, left) = if self.current_input_is(addr) {
+            (
+                self.input_pos,
+                self.input_buf.len().saturating_sub(self.input_pos),
+            )
+        } else {
+            (0, 0)
+        };
+        let filled = self.read_fills.get(&addr).is_some_and(|f| f.left != 0);
+        (pushed != 0 || read != 0 || filled).then_some(pushed + left)
+    }
+
+    /// Has the next buffered read of `addr` start at the handle's own place: what
+    /// was put back is gone, and the arguments if it is `Input()`.
     pub(crate) fn empty_read_buffer(&mut self, addr: u32) {
+        if self.current_input_is(addr) {
+            self.input_buf.clear();
+            self.input_pos = 0;
+        }
         self.ungetc_buf.remove(&addr);
         self.last_getc.remove(&addr);
         if let Some(fill) = self.read_fills.get_mut(&addr) {
@@ -580,28 +601,24 @@ fn write_chars_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
 /// `Flush` (`D1` = `BPTR`). `D0` = `DOSTRUE`, always. Nothing that was written has to
 /// be (see the module docs), but what was read ahead goes back to the file: what
 /// `UnGetC` and `ReadItem` put back is read from there again, and `UnGetC` has
-/// nothing to go back over. `IoErr()` is 0 if there was any (measured on Kickstart
-/// 3.1, `fixtures/buffills`). Where there is no going back, as on a console, it is
-/// gone.
+/// nothing to go back over. `IoErr()` is that of the `Seek` that does it, which there
+/// is none of before the first buffered read (measured on Kickstart 3.1,
+/// `fixtures/buffills`). Where there is no going back, as on a console, it is gone.
+///
+/// The arguments a program was started with are in the buffer of its `Input()`, so
+/// they are dropped with the rest of it (issue #796). A real `Flush` cannot tell them
+/// from what it read of the file, so once a part of them has been read the file moves
+/// back by as many bytes as are left, if there are that many before its position
+/// (`fixtures/flushargs`, the same). On `NIL:` it does nothing, and they stay.
 fn flush_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let file = ctx.cpu.data_register(DataRegister(1));
     let addr = addr_from_bptr(file);
-    let pushed = ctx.dos.ungetc_buf.get(&addr).map_or(0, Vec::len);
-    if ctx.dos.current_input_is(addr) && !ctx.dos.input_buf.is_empty() {
-        // That may be of the command line, and not of the file.
-    } else {
-        if pushed != 0 {
-            match crate::dosfilepkt::seek_back(ctx, "Flush", file, pushed)? {
-                None => return Ok(()),
-                Some(true) => {}
-                Some(false) => {
-                    let back = -(pushed as i32);
-                    let _ = ctx.dos.seek(addr, back, crate::dosfile::OFFSET_CURRENT);
-                }
-            }
-        }
-        if pushed != 0 || ctx.dos.read_fills.get(&addr).is_some_and(|f| f.left != 0) {
-            ctx.dos.set_io_err(0);
+    if !crate::dosfilepkt::is_nil(ctx, file) {
+        if let Some(unread) = ctx.dos.unread_bytes(addr) {
+            let Some(done) = crate::dosfilepkt::seek_back(ctx, "Flush", file, unread)? else {
+                return Ok(());
+            };
+            ctx.dos.set_io_err(done.err().unwrap_or(0));
         }
         ctx.dos.empty_read_buffer(addr);
     }
