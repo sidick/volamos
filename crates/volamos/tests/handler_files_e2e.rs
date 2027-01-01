@@ -220,6 +220,12 @@ fn expected_runs() -> String {
             "HtVol:bin\n  name 'TEST:runcalls'",
             "HtVol:bin\n  name 'runcalls'",
         ),
+        // The Shell makes a directory its current one, which is not done here.
+        (
+            "System \"HTDEV:bin\"\n  -> 0",
+            "System \"HTDEV:bin\"\nHTDEV:bin: object is not of required type\n\
+             HTDEV:bin failed returncode 10\n  -> 10, IoErr 212",
+        ),
     ] {
         assert_eq!(runs.matches(real).count(), 1, "{real}");
         runs = runs.replace(real, here);

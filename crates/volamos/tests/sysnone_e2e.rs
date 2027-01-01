@@ -35,6 +35,13 @@ fn the_shell_says_what_is_wrong_with_a_command() {
     let error = "TEST:sysnone: Error 123\nTEST:sysnone failed returncode 10\n";
     let mut real = include_str!("sysnone.txt").to_string();
     for (there, here) in [
+        // The Shell makes a directory its current one, which is not done here.
+        (
+            "[plain: RAM:]\nresult 0 error 0\n".to_string(),
+            "[plain: RAM:]\nRAM:: object is not of required type\n\
+             RAM: failed returncode 10\nresult 10 error 212\n"
+                .to_string(),
+        ),
         // The redirection is opened before the command is looked for.
         (
             format!("[plain: none >RAM:line]\n{none}result 10 error 205\n"),

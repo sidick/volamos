@@ -138,3 +138,40 @@ fn a_command_that_volamos_has_to_stop_is_an_error_for_its_caller() {
     );
     assert!(stderr.contains("stack overflow"), "{stderr}");
 }
+
+/// None of these may pass for a success, which would let the lines after it run.
+#[test]
+fn a_directory_and_a_path_through_a_file_are_no_commands() {
+    let dir = Scratch::new("nocommand");
+    std::fs::create_dir(dir.file("sub")).unwrap();
+    std::fs::write(dir.file("text"), "text").unwrap();
+    for (name, why) in [
+        ("OUT:sub", "object is not of required type"),
+        ("OUT:text/x", "object is not of required type"),
+        ("OUT:text", "file is not executable"),
+    ] {
+        let (stdout, _) = run(&dir.0, "sync", name);
+        assert!(
+            stdout.starts_with(&format!(
+                "{name}: {why}\n{name} failed returncode 10\nsync rc=10\n"
+            )),
+            "{stdout}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_program_that_cannot_be_read_is_not_called_unknown() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new("noread");
+    let program = dir.file("secret");
+    std::fs::write(&program, "x").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&program).is_ok() {
+        return; // Running as root.
+    }
+    let (stdout, _) = run(&dir.0, "sync", "OUT:secret");
+    assert!(stdout.contains("sync rc=10\n"), "{stdout}");
+    assert!(!stdout.contains("Unknown command"), "{stdout}");
+}

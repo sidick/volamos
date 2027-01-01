@@ -181,7 +181,8 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   (`NAME: Unknown command`, `IoErr()` 205), is not a program (`file is not
   executable`, 121) or returned -1 makes `SystemTagList()` return 10, as does a
   redirection that cannot be opened, and any return code of 10 or more is followed by
-  `NAME failed returncode N`. `Execute()` is `DOSTRUE` in all these cases. An
+  `NAME failed returncode N`. `Execute()` is `DOSTRUE` in all these cases. A
+  directory is no command either, where a real Shell would change to it. An
   asynchronous `SystemTagList()` that cannot start its command fails with -1 and says
   nothing, where a real one returns 0. `if` and the Shell's other line syntax
   are not parsed.

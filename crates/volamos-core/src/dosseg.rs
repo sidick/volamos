@@ -1472,7 +1472,7 @@ impl DosState {
                 if let Some(vfs) = self.vfs.as_ref() {
                     match vfs.resolve(program, ResolveMode::MustExist) {
                         Ok(path) if path.is_file() => return Ok(ProgramSource::Host(path)),
-                        Ok(_) => host_error = Some(ERROR_OBJECT_WRONG_TYPE),
+                        Ok(_) => {}
                         Err(crate::vfs::VfsError::DeviceVolume { .. }) => {}
                         Err(e) => host_error = Some(map_vfs_error(&e)),
                     }
@@ -2297,6 +2297,9 @@ fn run_lines<C: Cpu>(
 /// (`fixtures/sysnone`): a command that is not there or is no program gives 10, as
 /// does one that returned -1, which is what `RunCommand` gives for one it could not
 /// run. It goes to the command's own output, past any redirection in the line.
+///
+/// A directory is a command like that too, where a real Shell makes it its current one
+/// and succeeds: the lines after it must not run in another directory than they expect.
 fn run_line_of<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
     call: &SystemCall,
@@ -2360,15 +2363,6 @@ enum End {
 /// A redirection that could not be opened.
 const NO_REDIRECTION: End = End::Refused(b"unable to open redirection file", FAIL_LEVEL);
 
-/// [`End`] for a command that could not be started. A directory is none, but the Shell
-/// makes it its current one, which is a success.
-fn no_start(error: i32) -> End {
-    match error {
-        ERROR_OBJECT_WRONG_TYPE => End::Refused(b"", 0),
-        _ => End::Code(-1),
-    }
-}
-
 /// What the Shell prints for a command that ended so, and the return code of the line.
 fn shell_says(line: &[u8], end: End, error: i32) -> (Vec<u8>, i32) {
     let stripped = strip_redirections(line).ok().flatten();
@@ -2431,15 +2425,13 @@ fn run_one<C: Cpu>(
                 // A command that ejected a disk causes this runtime's change
                 // interrupts as the call returns, not at its next request on the unit.
                 ctx.disks.notice_changes(ctx.mem, ctx.tasks);
-                return Ok(Some(match result {
-                    Ok(code) => End::Code(code),
-                    Err(error) => {
-                        ctx.dos.set_io_err(error);
-                        no_start(error)
-                    }
-                }));
+                let code = result.unwrap_or_else(|error| {
+                    ctx.dos.set_io_err(error);
+                    -1
+                });
+                return Ok(Some(End::Code(code)));
             }
-            Err(stop) => return Ok(not_started(ctx, stop)?.map(no_start)),
+            Err(stop) => return Ok(not_started(ctx, stop)?.map(End::Code)),
         }
     }
     // It runs in this runtime: the call is entered again once it has ended.
@@ -2450,7 +2442,7 @@ fn run_one<C: Cpu>(
     Ok(Some(End::Code(code)))
 }
 
-/// What a command that did not start leaves in `IoErr()`, or `None` if
+/// What a command that did not start leaves: -1 with `IoErr()` set, or `None` if
 /// the caller is parked and the call is entered again.
 fn not_started<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
@@ -2463,7 +2455,7 @@ fn not_started<C: Cpu>(
         Stop::Host | Stop::Elsewhere(_) => ERROR_OBJECT_NOT_FOUND,
     };
     ctx.dos.set_io_err(code);
-    Ok(Some(code))
+    Ok(Some(-1))
 }
 
 /// Starts the command of a `SystemTagList` or `Execute`, if it is one to run as
