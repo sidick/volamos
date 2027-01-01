@@ -1575,6 +1575,17 @@ what `crates/volamos/tests/handler_files_e2e.rs` expects. A name longer than
 handle whose handler set `fh_Type` to NULL, for the same reason. Source of truth:
 `packetcalls.c` and `packetlog.h`, built by `fixtures/build_testhandler.sh`.
 
+## Icon fixture: `iconcalls`
+
+Which packets `icon.library` sends to read, write and delete icons, and for
+`GetDiskObjectNew` (issue #792). Like `packetcalls` the program is the handler too, but
+it keeps the files. `crates/volamos/tests/iconcalls.txt` is what it printed on a real
+Kickstart 3.1 (A1200, Copperline). With `on VOLUME:` it does the same with icons on a
+volume that is there (`iconcalls-on.txt`, from `RAM:`), and with `dos` it calls
+`ReadItem` and `Rename` (`iconcalls-dos.txt`). `handler_icons_e2e.rs` has the few
+things volamos does differently. Source of truth: `iconcalls.c` and `packetlog.h`, built
+by `fixtures/build_testhandler.sh`.
+
 ## Directory-packet fixture: `dircalls`
 
 The same for the calls that go through directories and names: `NameFromLock`,

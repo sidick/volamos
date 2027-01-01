@@ -155,7 +155,7 @@ fn load<C: Cpu>(
     let (port, id) = once(ctx, |ctx| {
         (file.target.port, ctx.mem.read_u32(file.handle + FH_ARG1))
     })?;
-    let read = caught(read_all(ctx, what, port, id))?;
+    let read = caught(read_all(ctx, what, port, id, None))?;
     let task = ctx.current_task;
     // The seglist, and whether the file stays open with it.
     let loaded = caught(step(ctx, |ctx| {
@@ -189,13 +189,22 @@ fn load<C: Cpu>(
 }
 
 /// Reads a file into [`crate::doshandler::Handlers::loads`]: to its end, but no
-/// further than its start if that is not a program's.
-fn read_all<C: Cpu>(ctx: &mut HandlerContext<'_, C>, what: &str, port: u32, file: u32) -> Flow<()> {
+/// further than its start if that is not a program's. With a `limit` it is a file of
+/// any kind, which is `ERROR_OBJECT_WRONG_TYPE` if it is longer, and may come in
+/// pieces of any size.
+pub(crate) fn read_all<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+    what: &str,
+    port: u32,
+    file: u32,
+    limit: Option<usize>,
+) -> Flow<()> {
     let task = ctx.current_task;
     let buffer = crate::dossteps::alloc(ctx, CHUNK)?;
     let args = [file, buffer, CHUNK, 0, 0, 0, 0];
     let mut short = false;
     let mut is_program = false;
+    let mut total = 0;
     let result = loop {
         let read = packet_with(ctx, what, port, ACTION_READ, args, &[], |ctx, reply| {
             // Never more than there is room for, whatever the handler says.
@@ -208,7 +217,16 @@ fn read_all<C: Cpu>(ctx: &mut HandlerContext<'_, C>, what: &str, port: u32, file
             Ok((len, error)) if (len as i32) < 0 => break Err(error as i32),
             Ok((0, _)) => break Ok(()),
             Ok(_) if short => break Err(0),
-            Ok((len, _)) => short = len < CHUNK,
+            Ok((len, _)) => {
+                short = len < CHUNK && limit.is_none();
+                total += len as usize;
+            }
+        }
+        if let Some(limit) = limit {
+            if total > limit {
+                break Err(ERROR_OBJECT_WRONG_TYPE);
+            }
+            continue;
         }
         if !is_program {
             let (enough, program) = once(ctx, |ctx| {

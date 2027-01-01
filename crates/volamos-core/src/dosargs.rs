@@ -300,10 +300,13 @@ impl<'a> Reader<'a> {
 
     /// [`Self::read_item`] for `ReadItem` itself, which takes the blank that
     /// ends an unquoted item too but not a newline (measured on Kickstart 3.1
-    /// and 3.2, `fixtures/doscalls`).
+    /// and 3.2, `fixtures/doscalls`), and so an `=` right behind one, but not
+    /// behind a quoted one (3.1, `fixtures/iconcalls dos`).
     fn read_item_and_blank(&mut self) -> (ItemKind, Vec<u8>) {
         let item = self.read_item();
-        if item.0 == ItemKind::Unquoted && matches!(self.buf.get(self.pos), Some(b' ' | b'\t')) {
+        if item.0 == ItemKind::Unquoted
+            && matches!(self.buf.get(self.pos), Some(b' ' | b'\t' | b'='))
+        {
             self.pos += 1;
         }
         item
@@ -683,8 +686,8 @@ const ITEM_QUOTED: i32 = 2;
 /// `ITEM_NOTHING` and a lone `=` is `ITEM_EQUAL`. The item is stored
 /// NUL-terminated in the buffer; one that does not fit (with its NUL) is
 /// `ITEM_ERROR`, with `IoErr()` `ERROR_LINE_TOO_LONG` and the buffer
-/// holding what fitted. A blank that ends an unquoted item is read too; any
-/// other character that ends one is left unread.
+/// holding what fitted. A blank or `=` that ends an unquoted item is read too;
+/// any other character that ends one is left unread.
 ///
 /// With a `CSource` the text is `CS_Buffer[CS_CurChr..CS_Length]` and
 /// `CS_CurChr` is advanced past what was read (`<dos/rdargs.h>`'s
@@ -692,6 +695,7 @@ const ITEM_QUOTED: i32 = 2;
 /// current line is read, and what the item did not use goes back, as the
 /// real call's `UnReadChar` does.
 fn read_item_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
+    use crate::dosbuf::Byte;
     const CS_BUFFER: u32 = 0;
     const CS_LENGTH: u32 = 4;
     const CS_CUR_CHR: u32 = 8;
@@ -737,15 +741,20 @@ fn read_item_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
         // The rest of this line, kept as bytes the item may not use.
         let mut line = Vec::new();
         loop {
-            match ctx.dos.read_buffered_byte(input) {
-                Ok(Some(byte)) => {
+            match crate::dosbuf::next_byte(ctx, input, "ReadItem")? {
+                Byte::Got(Some(byte)) => {
                     line.push(byte);
                     if byte == b'\n' {
                         break;
                     }
                 }
-                Ok(None) => break,
-                Err(code) => {
+                Byte::Got(None) => break,
+                Byte::Switched => {
+                    // The call runs again when there is more, and finds these.
+                    ctx.dos.unread(input, &line);
+                    return Ok(());
+                }
+                Byte::Failed(code) => {
                     // What was read is not lost, but the item cannot be
                     // trusted to be whole.
                     if !line.is_empty() {

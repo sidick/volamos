@@ -105,6 +105,8 @@ pub const ERROR_OBJECT_IN_USE: i32 = 202;
 pub const ERROR_OBJECT_EXISTS: i32 = 203;
 /// A directory component of the path doesn't exist.
 pub const ERROR_DIR_NOT_FOUND: i32 = 204;
+/// `ERROR_DISK_FULL`: not all of the data could be written.
+pub const ERROR_DISK_FULL: i32 = 221;
 /// `ERROR_DEVICE_NOT_MOUNTED`: a name that is on no volume or assign.
 pub const ERROR_DEVICE_NOT_MOUNTED: i32 = 218;
 /// The final path component doesn't exist.

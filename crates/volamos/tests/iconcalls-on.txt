@@ -1,0 +1,21 @@
+PutDiskObject("dir/new", icon): 1, IoErr 0
+  protection 2
+GetDiskObject("dir/new"): yes, IoErr 0
+  type 3, 54 by 23
+PutDiskObject("dir/new", icon): 1, IoErr 0
+GetDiskObjectNew("dir/new"): yes, IoErr 0
+  type 3, 54 by 23
+PutDiskObject("nodir/new", icon): 0, IoErr 205
+GetDiskObject("nothing"): 0, IoErr 205
+GetDiskObjectNew("nothing"): 0, IoErr 205
+GetDiskObjectNew("tool"): yes, IoErr 218
+  type 3, 54 by 23
+GetDiskObjectNew("project"): yes, IoErr 218
+  type 4, 54 by 23
+GetDiskObjectNew("dir"): yes, IoErr 218
+  type 2, 57 by 14
+GetDiskObjectNew(volume): yes, IoErr 218
+  type 1, 35 by 18
+DeleteDiskObject("dir/new"): -1, IoErr 0
+DeleteDiskObject("dir/new"): 0, IoErr 205
+DeleteFile("dir"): -1, IoErr 0
