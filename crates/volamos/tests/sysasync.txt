@@ -1,0 +1,186 @@
+[asynch: TEST:sysasync ret 0]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task
+closed: input 1 output 1
+RAM:out has <ret 0
+>
+[asynch: TEST:sysasync ret 5]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task
+closed: input 1 output 1
+RAM:out has <ret 5
+>
+[asynch: TEST:sysasync ret 10]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task
+closed: input 1 output 1
+RAM:out has <ret 10
+TEST:sysasync failed returncode 10
+>
+[asynch: TEST:sysasync ret -1]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task
+closed: input 1 output 1
+RAM:out has <ret -1
+TEST:sysasync: Error 123
+TEST:sysasync failed returncode 10
+>
+[asynch: none]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task
+closed: input 1 output 1
+RAM:out has <none: Unknown command
+none failed returncode 10
+>
+[asynch: TEST:lines.txt]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task
+closed: input 1 output 1
+RAM:out has <TEST:lines.txt: file is not executable
+TEST:lines.txt failed returncode 10
+>
+[asynch: ]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task
+closed: input 1 output 1
+RAM:out has <>
+[asynch: ; nothing]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task
+closed: input 1 output 1
+RAM:out has <>
+[asynch: TEST:sysasync ret 0
+TEST:sysasync ret 5]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task
+closed: input 1 output 1
+RAM:out has <ret 0
+ret 5
+>
+[asynch: TEST:sysasync ret 10
+TEST:sysasync ret 0]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task
+closed: input 1 output 1
+RAM:out has <ret 10
+TEST:sysasync failed returncode 10
+>
+[asynch: none
+TEST:sysasync ret 0]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task
+closed: input 1 output 1
+RAM:out has <none: Unknown command
+none failed returncode 10
+>
+[asynch: TEST:sysasync ret 0 >none/x]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task
+closed: input 1 output 1
+RAM:out has <TEST:sysasync: unable to open redirection file
+TEST:sysasync failed returncode 10
+>
+[asynch: TEST:sysasync ret 0 >RAM:line]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task
+closed: input 1 output 1
+RAM:out has <>
+[asynch: Run TEST:sysasync ret 5]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task
+closed: input 1 output 1
+RAM:out has <[CLI 3]
+>
+[synch: TEST:sysasync ret 0]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task, 1 by the end of the call
+closed: input 0 output 0
+RAM:out has <ret 0
+>
+[synch: TEST:sysasync ret 5]
+result 5 error 123
+exit: 1 calls, code 0 data 1000, in another task, 1 by the end of the call
+closed: input 0 output 0
+RAM:out has <ret 5
+>
+[synch: TEST:sysasync ret 10]
+result 10 error 123
+exit: 1 calls, code 0 data 1000, in another task, 1 by the end of the call
+closed: input 0 output 0
+RAM:out has <ret 10
+TEST:sysasync failed returncode 10
+>
+[synch: TEST:sysasync ret -1]
+result 10 error 123
+exit: 1 calls, code 0 data 1000, in another task, 1 by the end of the call
+closed: input 0 output 0
+RAM:out has <ret -1
+TEST:sysasync: Error 123
+TEST:sysasync failed returncode 10
+>
+[synch: none]
+result 10 error 205
+exit: 1 calls, code 0 data 1000, in another task, 1 by the end of the call
+closed: input 0 output 0
+RAM:out has <none: Unknown command
+none failed returncode 10
+>
+[synch: TEST:lines.txt]
+result 10 error 121
+exit: 1 calls, code 0 data 1000, in another task, 1 by the end of the call
+closed: input 0 output 0
+RAM:out has <TEST:lines.txt: file is not executable
+TEST:lines.txt failed returncode 10
+>
+[synch: ]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task, 1 by the end of the call
+closed: input 0 output 0
+RAM:out has <>
+[synch: ; nothing]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task, 1 by the end of the call
+closed: input 0 output 0
+RAM:out has <>
+[synch: TEST:sysasync ret 0
+TEST:sysasync ret 5]
+result 5 error 123
+exit: 1 calls, code 0 data 1000, in another task, 1 by the end of the call
+closed: input 0 output 0
+RAM:out has <ret 0
+ret 5
+>
+[synch: TEST:sysasync ret 10
+TEST:sysasync ret 0]
+result 10 error 123
+exit: 1 calls, code 0 data 1000, in another task, 1 by the end of the call
+closed: input 0 output 0
+RAM:out has <ret 10
+TEST:sysasync failed returncode 10
+>
+[synch: none
+TEST:sysasync ret 0]
+result 10 error 205
+exit: 1 calls, code 0 data 1000, in another task, 1 by the end of the call
+closed: input 0 output 0
+RAM:out has <none: Unknown command
+none failed returncode 10
+>
+[synch: TEST:sysasync ret 0 >none/x]
+result 10 error 0
+exit: 1 calls, code 0 data 1000, in another task, 1 by the end of the call
+closed: input 0 output 0
+RAM:out has <TEST:sysasync: unable to open redirection file
+TEST:sysasync failed returncode 10
+>
+[synch: TEST:sysasync ret 0 >RAM:line]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task, 1 by the end of the call
+closed: input 0 output 0
+RAM:out has <>
+[synch: Run TEST:sysasync ret 5]
+result 0 error 0
+exit: 1 calls, code 0 data 1000, in another task, 1 by the end of the call
+closed: input 0 output 0
+RAM:out has <[CLI 3]
+>

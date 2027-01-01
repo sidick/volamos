@@ -128,10 +128,13 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
 - `SystemTagList` with `SYS_Asynch`, as libnix's `popen()` uses it:
   the command runs as a process of its own *inside* the same run, so it
   can share `PIPE:` channels with the caller. It gets `SYS_Input`/
-  `SYS_Output`/`SYS_Error` as its standard handles (and closes them when
-  it ends), a real CLI so `GetProgramName` and `argv[0]` work, and
-  `NP_ExitCode`/`NP_ExitData` are honored, with the command's return
-  code in `cli_ReturnCode`. The command is looked up in the current
+  `SYS_Output`/`SYS_Error` as its standard handles and a real CLI, so
+  `GetProgramName` and `argv[0]` work. As on Kickstart 3.1, a Shell process runs it,
+  and closes the handles at the end: the call is 0 even for a command that does not
+  exist, which the Shell then says on the command's output, and a string may have several
+  lines. `NP_ExitCode` is called once for each call, with `NP_ExitData`, when its
+  commands are over, for a synchronous call before that returns. Its return code is that
+  of the command, as documented (a real 3.1 always passes 0, and 3.2 something else). The command is looked up in the current
   directory, then the [`--path`](CLI-Reference.md#-path-dir) directories, then `C:`, so run from the program's own directory (e.g.
   `-V WORK:. --cwd WORK:`) if the command is the program itself. A
   synchronous `SystemTagList` or `Execute` runs the command in a separate nested
@@ -155,7 +158,8 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   `Run`, split as the Shell splits a line), the command gets the rest as its
   arguments, its input is `NIL:` unless `<file` says otherwise and its output
   is the `SYS_Output` (or `Execute`'s output) it was given, the console
-  without one, unless `>` says otherwise.
+  without one or if the call is asynchronous or has an `NP_ExitCode`, unless `>` says
+  otherwise.
   Not there: the `[CLI n]` a real `Run` prints (nothing here numbers
   CLIs), and a command that can't be found is a note on stderr, not the new
   process's message; `System()` is 0 either way, as on Kickstart.
@@ -170,8 +174,7 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   comment. The lines of a string are commands that run one after the other until
   one fails (return code 10 or more, or negative, or not found); a string with none is a
   success, but `Execute()` of one with an input file fails, as commands are not read
-  from there. An asynchronous `SystemTagList()` takes one command only, and fails
-  for any other number. A
+  from there. A
   stream not redirected is the call's `SYS_Input`/`SYS_Output`/`SYS_Error` if
   given, else the caller's own (a command's error stream is not redirected by
   `>`). A redirected command runs as a process of the same run, like the
@@ -182,9 +185,7 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   executable`, 121) or returned -1 makes `SystemTagList()` return 10, as does a
   redirection that cannot be opened, and any return code of 10 or more is followed by
   `NAME failed returncode N`. `Execute()` is `DOSTRUE` in all these cases. A
-  directory is no command either, where a real Shell would change to it. An
-  asynchronous `SystemTagList()` that cannot start its command fails with -1 and says
-  nothing, where a real one returns 0. `if` and the Shell's other line syntax
+  directory is no command either, where a real Shell would change to it. `if` and the Shell's other line syntax
   are not parsed.
 - Locks and directory traversal: `Lock`/`UnLock`/`DupLock`/
   `DupLockFromFH`/`OpenFromLock`/`Examine`/`ExamineFH`/`ExNext`/`ExAll`/

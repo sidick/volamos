@@ -175,3 +175,17 @@ fn a_program_that_cannot_be_read_is_not_called_unknown() {
     assert!(stdout.contains("sync rc=10\n"), "{stdout}");
     assert!(!stdout.contains("Unknown command"), "{stdout}");
 }
+
+#[test]
+fn an_asynchronous_command_that_cannot_run_or_is_stopped_is_no_error_for_its_caller() {
+    let dir = Scratch::new("asyncfail");
+    let (stdout, _) = run(&dir.0, "async", "nothere");
+    assert!(stdout.contains("async rc=0\n"), "{stdout}");
+    assert!(
+        stdout.contains("nothere: Unknown command\nnothere failed returncode 10\n"),
+        "{stdout}"
+    );
+    let (stdout, stderr) = run(&dir.0, "async", "recurse");
+    assert!(stdout.contains("async rc=0\n"), "{stdout}");
+    assert!(stderr.contains("stack overflow"), "{stderr}");
+}

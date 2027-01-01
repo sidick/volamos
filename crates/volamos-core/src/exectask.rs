@@ -654,6 +654,8 @@ pub const NT_TASK: u8 = 1;
 /// `NT_PROCESS` (13), per `<exec/nodes.h>`: the current task's type.
 pub const NT_PROCESS: u8 = 13;
 
+/// `SIGBREAKF_CTRL_C` to `SIGBREAKF_CTRL_F` (`<dos/dos.h>`).
+const SIGBREAKF_ALL: u32 = 0xF000;
 /// `SIGBREAKF_CTRL_C` (bit 12, `0x00001000`), per `<exec/exec.h>` --
 /// what a real AmigaOS Shell maps a host Ctrl-C onto, and what
 /// [`fold_pending_host_break`] folds a host `SIGINT`/`SIGTERM` into.
@@ -2073,7 +2075,7 @@ fn release_exited_task<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
         }
         let _ = ctx.heap.free(cli);
     }
-    ctx.dos.cli_processes.retain(|_, process| *process != task);
+    give_up_cli_number(ctx, task);
     ctx.dos.record_waits.remove(&task);
     // `NP_FreeSeglist`: the seglist is the guest's, so it may already be
     // gone (`UnLoadSeg`'d by the caller, or shared with another child
@@ -2598,6 +2600,18 @@ pub(crate) fn signal_task<C: Cpu>(
     if target != ctx.current_task && !ctx.tasks.is_known(target) {
         return false;
     }
+    // A break for a Shell process is for the command that it waits for: on a real
+    // system they are one process.
+    let breaks = signals & SIGBREAKF_ALL;
+    if breaks != 0
+        && ctx.dos.shells.contains_key(&target)
+        && let Some(wait) = ctx.dos.system_waits.get(&target)
+        && wait.end.is_none()
+    {
+        let child = wait.child;
+        signal_task(ctx, child, breaks);
+        return signal_task(ctx, target, signals & !SIGBREAKF_ALL);
+    }
     let recvd = ctx.mem.read_u32(target + TC_SIGRECVD) | signals;
     ctx.mem.write_u32(target + TC_SIGRECVD, recvd);
     if target != ctx.current_task {
@@ -2882,7 +2896,7 @@ fn rem_task_handler<C: Cpu + 'static>(
     ctx.timers.remove_owned_by(task);
     ctx.bsdsocket.forget_task(task);
     ctx.dos.parked_procs.remove(&task);
-    ctx.dos.cli_processes.retain(|_, process| *process != task);
+    give_up_cli_number(ctx, task);
     ctx.dos.record_waits.remove(&task);
     ctx.continuations.drop_owned_by(task);
     crate::ppcrun::end_task(ctx, task);
@@ -2926,6 +2940,35 @@ pub(crate) fn end_from_outside<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u3
         .redirect(task, crate::dispatch::TASK_EXIT_STUB_ADDR);
 }
 
+/// Gives the command `child` of a Shell process (`dosseg::shell_stub_handler`) that
+/// one's CLI number and the breaks it has had: on a real system the two are one
+/// process. [`give_up_cli_number`] gives the number back.
+pub(crate) fn stand_in_for_shell<C: Cpu>(ctx: &mut HandlerContext<'_, C>, child: u32) {
+    let shell = ctx.current_task;
+    ctx.dos.cli_processes.retain(|_, process| *process != child);
+    let number = ctx.mem.read_u32(shell + PR_TASK_NUM_OFFSET);
+    ctx.dos.cli_processes.insert(number, child);
+    ctx.mem.write_u32(child + PR_TASK_NUM_OFFSET, number);
+    let recvd = ctx.mem.read_u32(shell + TC_SIGRECVD);
+    ctx.mem
+        .write_u32(shell + TC_SIGRECVD, recvd & !SIGBREAKF_ALL);
+    let breaks = ctx.mem.read_u32(child + TC_SIGRECVD) | (recvd & SIGBREAKF_ALL);
+    ctx.mem.write_u32(child + TC_SIGRECVD, breaks);
+}
+
+/// The CLI number of `task`, which is gone, is free again, or that of the Shell process
+/// that ran it.
+fn give_up_cli_number<C: Cpu>(ctx: &mut HandlerContext<'_, C>, task: u32) {
+    ctx.dos.cli_processes.retain(|_, process| *process != task);
+    let shell = ctx.dos.system_waits.iter().find_map(|(&caller, wait)| {
+        (wait.child == task && ctx.dos.shells.contains_key(&caller)).then_some(caller)
+    });
+    if let Some(shell) = shell {
+        let number = ctx.mem.read_u32(shell + PR_TASK_NUM_OFFSET);
+        ctx.dos.cli_processes.insert(number, shell);
+    }
+}
+
 /// What the rest of `dos.library` has to forget when `task` is gone (it ended,
 /// or `RemTask` removed it): its request to a guest handler still in flight, a
 /// synchronous `SystemTagList` it was removed in the middle of, and
@@ -2942,6 +2985,7 @@ fn end_dos_waits_on(
     dos.system_waits.remove(&task);
     dos.fetched_lines.remove(&task);
     dos.system_lines.remove(&task);
+    dos.shells.remove(&task);
     dos.system_says.remove(&task);
     tasks.forget_command(task);
     let mut woken = Vec::new();
@@ -8322,6 +8366,7 @@ mod tests {
                 child: 0x2000,
                 wait_id: 7,
                 end: None,
+                shell: false,
             },
         );
         dos.system_waits.insert(
@@ -8330,6 +8375,7 @@ mod tests {
                 child: 0x3000,
                 wait_id: 8,
                 end: None,
+                shell: false,
             },
         );
         end_dos_waits_on(&mut dos, &mut tasks, 0x2000, (20, 205));

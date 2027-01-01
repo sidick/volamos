@@ -483,6 +483,19 @@ pub(crate) struct SystemWait {
     pub(crate) child: u32,
     pub(crate) wait_id: u32,
     pub(crate) end: Option<(i32, i32)>,
+    /// Whether `child` is the Shell process of the whole call, and not the command of
+    /// one line.
+    pub(crate) shell: bool,
+}
+
+/// What a Shell process of `SystemTagList` has to know besides its lines
+/// (`dosseg::shell_stub_handler`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Shell {
+    /// Whether its caller does not wait for it.
+    pub(crate) asynch: bool,
+    /// The stack its commands get.
+    pub(crate) stack_size: u32,
 }
 
 /// Host-side dos.library state for one running guest program. See the
@@ -769,6 +782,8 @@ pub struct DosState {
     /// The lines of a `SystemTagList` or `Execute` that are still to do, by the
     /// calling task, the one that runs first.
     pub(crate) system_lines: HashMap<u32, std::collections::VecDeque<Vec<u8>>>,
+    /// The Shell processes, by their task.
+    pub(crate) shells: HashMap<u32, Shell>,
     /// What the Shell says about the command that just ended, by the calling task,
     /// with its return code and `IoErr()`, until it is written.
     pub(crate) system_says: HashMap<u32, (Vec<u8>, i32, i32)>,
@@ -906,6 +921,7 @@ impl DosState {
             handlers: crate::doshandler::Handlers::default(),
             system_waits: HashMap::new(),
             system_lines: HashMap::new(),
+            shells: HashMap::new(),
             system_says: HashMap::new(),
             kept_read_buffers: HashMap::new(),
             fetched_lines: HashSet::new(),

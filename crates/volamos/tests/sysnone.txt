@@ -159,3 +159,25 @@ result -1 error 123
 RAM:given has <TEST:sysnone: Error 123
 TEST:sysnone failed returncode 10
 >
+[SYS_Asynch: none a b]
+result 0 error 0
+RAM:given has <none: Unknown command
+none failed returncode 10
+>
+[SYS_Asynch: TEST:lines.txt]
+result 0 error 0
+RAM:given has <TEST:lines.txt: file is not executable
+TEST:lines.txt failed returncode 10
+>
+[SYS_Asynch: TEST:sysnone ret 5]
+result 0 error 0
+RAM:given has <>
+[SYS_Asynch: TEST:sysnone ret 10]
+result 0 error 0
+RAM:given has <TEST:sysnone failed returncode 10
+>
+[SYS_Asynch: TEST:sysnone ret -1]
+result 0 error 0
+RAM:given has <TEST:sysnone: Error 123
+TEST:sysnone failed returncode 10
+>

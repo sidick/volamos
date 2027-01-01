@@ -1,8 +1,7 @@
 //! What the Shell says about a `System()` or `Execute()` command that cannot be run or
 //! fails, and what the call gives (issue #802): `fixtures/sysnone` against what it
 //! printed on a real Kickstart 3.1 (40.68, A1200 in Copperline; `sysnone.txt`). 3.0 and
-//! 3.2 printed the same. Its asynchronous part is not compared: there the call is 0 and the
-//! messages go to the command's output, where volamos fails the call.
+//! 3.2 printed the same.
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -27,7 +26,6 @@ fn the_shell_says_what_is_wrong_with_a_command() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let actual = String::from_utf8(output.stdout).unwrap();
-    let actual = actual.split("[SYS_Asynch").next().unwrap();
 
     let none = "none: Unknown command\nnone failed returncode 10\n";
     let text = "TEST:lines.txt: file is not executable\nTEST:lines.txt failed returncode 10\n";
