@@ -165,8 +165,9 @@ of the built-in emulation), see [`--cpu-library`](CLI-Reference.md#-cpu-library-
   the last space. As on Kickstart 3.1, `prog>file` without a space is no
   redirection, a second `>` is an argument, and a `;` outside quotes starts a
   comment. The lines of a string are commands that run one after the other until
-  one fails (return code 10 or more, or not found); a string with none is a
-  success. An asynchronous `SystemTagList()` takes one command only, and fails
+  one fails (return code 10 or more, or negative, or not found); a string with none is a
+  success, but `Execute()` of one with an input file fails, as commands are not read
+  from there. An asynchronous `SystemTagList()` takes one command only, and fails
   for any other number. A
   stream not redirected is the call's `SYS_Input`/`SYS_Output`/`SYS_Error` if
   given, else the caller's own (a command's error stream is not redirected by

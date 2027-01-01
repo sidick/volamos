@@ -2238,7 +2238,9 @@ struct SystemCall {
     asynch: bool,
 }
 
-/// The return code from which on a Shell does not go on to the next line.
+/// The return code from which on a Shell does not go on to the next line, nor after
+/// -1, which is also that of a command that crashed or could not be loaded here
+/// (measured on Kickstart 3.1, `fixtures/syslines`).
 const FAIL_LEVEL: i32 = 10;
 
 /// The commands in the string at `D1`: its lines without the comments and empty ones.
@@ -2289,7 +2291,7 @@ fn run_lines<C: Cpu>(
             return Ok(None);
         };
         result = done;
-        if !result.1 || result.0 >= FAIL_LEVEL {
+        if !result.1 || !(0..FAIL_LEVEL).contains(&result.0) {
             break;
         }
         if let Some(lines) = ctx.dos.system_lines.get_mut(&task) {
@@ -2635,6 +2637,14 @@ fn start_system_child<C: Cpu>(
 
     let parent = ctx.current_task;
     let tag = |id| crate::exectask::tag_data(ctx.mem, tags, id);
+    // Called once for the call, as on Kickstart 3.1 (`fixtures/syslines`), so not
+    // for a line that has others after it.
+    let is_last = ctx
+        .dos
+        .system_lines
+        .get(&parent)
+        .is_none_or(|lines| lines.len() <= 1);
+    let at_end = |id| tag(id).filter(|_| is_last).unwrap_or(0);
     let (input, output, error) = match &streams {
         Some(streams) => (
             Some(streams.input),
@@ -2668,8 +2678,8 @@ fn start_system_child<C: Cpu>(
         flags,
         console: None,
         window: None,
-        exit_code: tag(crate::exectask::NP_EXITCODE).unwrap_or(0),
-        exit_data: tag(crate::exectask::NP_EXITDATA).unwrap_or(0),
+        exit_code: at_end(crate::exectask::NP_EXITCODE),
+        exit_data: at_end(crate::exectask::NP_EXITDATA),
         current_dir,
         // The program's own directory, not the caller's `PROGDIR:` (measured on
         // Kickstart 3.1 and 3.2, `fixtures/runcalls`).
@@ -2725,7 +2735,21 @@ fn unlock_any<C: Cpu>(ctx: &mut HandlerContext<'_, C>, lock: u32) {
 /// runtime). `D0` = `DOSTRUE`/`DOSFALSE` (whether the command was
 /// successfully invoked, *not* its exit code -- see the module docs).
 fn execute_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    // D2, a file with more commands, is not read: see the module docs.
+    // D2, a file with more commands, is not read: see the module docs. Without a
+    // command it is all there is to run.
+    if !ctx.dos.system_lines.contains_key(&ctx.current_task)
+        && ctx.cpu.data_register(DataRegister(2)) != 0
+        && command_lines(&read_c_string(
+            ctx.mem,
+            ctx.cpu.data_register(DataRegister(1)),
+        ))
+        .is_empty()
+    {
+        eprintln!("volamos: Execute: reading commands from a file is not supported");
+        ctx.dos.set_io_err(ERROR_OBJECT_NOT_FOUND);
+        ctx.cpu.set_data_register(DataRegister(0), DOSFALSE);
+        return Ok(());
+    }
     let call = SystemCall {
         what: "Execute",
         tags: 0,
