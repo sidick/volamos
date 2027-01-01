@@ -2804,6 +2804,8 @@ fn run_command_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
         let input = addr_from_bptr(input);
         ctx.dos.input_buf_owner = Some(ctx.dos.resolve_copied_handle(&*ctx.mem, input));
     }
+    // What the caller has read ahead or put back there is not the command's.
+    let old_read_buffer = ctx.dos.take_read_buffer(ctx.dos.input_buffer_addr());
 
     // The invoked command's entry frame, in the same
     // `RunCommand`/`CallEntry` layout `Runtime::new` builds for a
@@ -2872,6 +2874,7 @@ fn run_command_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Di
                 .write_u32(task + PR_RETURNADDR_OFFSET, old_pr_return_addr);
             ctx.mem
                 .write_u32(task + PR_ARGUMENTS_OFFSET, old_pr_arguments);
+            ctx.dos.restore_read_buffer(old_read_buffer);
             ctx.dos.input_buf = old_input_buf;
             ctx.dos.input_buf_owner = old_input_owner;
             ctx.dos.input_pos = old_input_pos;

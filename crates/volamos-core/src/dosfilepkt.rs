@@ -1262,13 +1262,15 @@ pub(crate) fn write<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
 }
 
 /// `Seek(file, position, mode)`: from where the program has read to, as far as
-/// [`seek_back`] gets there.
+/// going back gets there.
 pub(crate) fn seek<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
     let (file, to) = (reg(ctx, 1), [reg(ctx, 2), reg(ctx, 3)]);
     let addr = addr_from_bptr(file);
+    if !under_way(ctx) && handler_port(ctx, addr).is_none() {
+        return Ok(false);
+    }
     call(ctx, u32::MAX, |ctx| {
-        // The same each time: the buffer is emptied at the end.
-        let unread = ctx.dos.unread_bytes(addr).unwrap_or(0);
+        let unread = unread_step(ctx, addr)?.unwrap_or(0);
         if unread != 0 {
             let _ = caught(seek_step(ctx, file, back(unread)))?;
         }
@@ -1293,30 +1295,39 @@ fn seek_step<C: Cpu>(ctx: &mut HandlerContext<'_, C>, file: u32, to: [u32; 2]) -
 }
 
 /// The arguments of a `Seek` back by `count` bytes.
-fn back(count: usize) -> [u32; 2] {
-    [
-        (count as u32).wrapping_neg(),
-        crate::dosfile::OFFSET_CURRENT as u32,
-    ]
+fn back(count: u32) -> [u32; 2] {
+    [count.wrapping_neg(), crate::dosfile::OFFSET_CURRENT as u32]
 }
 
-/// Moves a file back by `count` bytes, for `Flush`. `None`: the task is parked, and
-/// the call is entered again; else whether it worked, or its `IoErr()`.
-pub(crate) fn seek_back<C: Cpu>(
-    ctx: &mut HandlerContext<'_, C>,
-    what: &str,
-    file: u32,
-    count: usize,
-) -> Result<Option<Result<(), i32>>, DispatchError> {
-    Ok(Some(
-        match on_file(ctx, what, file, ACTION_SEEK, back(count))? {
-            Answer::Parked => return Ok(None),
-            Answer::Host => ctx.dos.seek_back(addr_from_bptr(file), count),
-            Answer::Failed(code) => Err(code),
-            Answer::Reply(reply) if reply.res1 == u32::MAX => Err(reply.res2 as i32),
-            Answer::Reply(_) => Ok(()),
-        },
-    ))
+/// `Flush(file)`, where it may have to go back.
+pub(crate) fn flush<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Handled {
+    let file = reg(ctx, 1);
+    let addr = addr_from_bptr(file);
+    if !under_way(ctx) && handler_port(ctx, addr).is_none() {
+        return Ok(false);
+    }
+    call(ctx, u32::MAX, |ctx| {
+        let error = match unread_step(ctx, addr)? {
+            None => None,
+            Some(unread) => Some(match caught(seek_step(ctx, file, back(unread)))? {
+                Ok((u32::MAX, error)) => error as i32,
+                Ok(_) => 0,
+                Err(error) => error,
+            }),
+        };
+        ctx.dos.empty_read_buffer(addr);
+        Ok((DOSTRUE, error))
+    })
+}
+
+/// [`crate::dosfile::DosState::unread_bytes`] as a step: another task may read from the
+/// handle while this one waits.
+fn unread_step<C: Cpu>(ctx: &mut HandlerContext<'_, C>, addr: u32) -> Flow<Option<u32>> {
+    let (read, unread) = once(ctx, |ctx| match ctx.dos.unread_bytes(addr) {
+        Some(unread) => (1, unread as u32),
+        None => (0, 0),
+    })?;
+    Ok((read != 0).then_some(unread))
 }
 
 /// `SetFileSize(file, position, mode)`.

@@ -16,7 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static const char letters[] = "nfgGuUltRsSewWk";
+static const char letters[] = "nfgGuUltRsSewWkb";
 static char report[1024];
 static struct Task *parent;
 static char letter;
@@ -69,6 +69,12 @@ static void test(char what)
     case 'w': FGets(in, text, sizeof(text)); FGetC(in); UnGetC(in, -1);
         line("Seek", Seek(in, 0, OFFSET_CURRENT), 0); break;
     case 'W': FGets(in, text, sizeof(text)); FGetC(in); FGetC(in); UnGetC(in, -1); flush(in); break;
+    case 'b': /* the end of the item is put back */
+        Flush(in);
+        SetVBuf(in, NULL, BUF_NONE, -1);
+        line("ReadItem", ReadItem(text, sizeof(text), NULL), 0);
+        flush(in);
+        break;
     case 'i': FGetC(in); flush(in); return;
     case 'I': flush(in); return;
     case 'k': {
@@ -95,8 +101,9 @@ static void child(void)
     Signal(parent, SIGBREAKF_CTRL_E);
 }
 
-/* Starts this program for `what`, with the file at `at` as its input. */
-static LONG run(char what, const char *from, LONG at)
+/* Starts this program for `what`, with the file at `at` as its input, or what is left
+ * of it when this one has `read` it. */
+static LONG run(char what, const char *from, LONG at, LONG read)
 {
     char args[40];
     BPTR seg = LoadSeg("PROGDIR:flushargs"), file, input;
@@ -107,10 +114,19 @@ static LONG run(char what, const char *from, LONG at)
     fflush(stdout);
     file = Open(from, MODE_OLDFILE);
     Seek(file, at, OFFSET_BEGINNING);
+    if (read) {
+        /* All there is, since a real system reads ahead. */
+        while (FGetC(file) >= 0)
+            ;
+        UnGetC(file, -1);
+        UnGetC(file, -1);
+    }
     input = SelectInput(file);
     sprintf(args, "%c one two\n", what);
     RunCommand(seg, 8000, args, strlen(args));
     SelectInput(input);
+    if (read)
+        printf("  the caller's next byte: %ld\n", FGetC(file));
     Close(file);
     UnLoadSeg(seg);
     return 1;
@@ -139,10 +155,14 @@ int main(int argc, char **argv)
 
     for (at = 0; at <= 23; at += 23)
         for (i = 0; letters[i]; i++)
-            if (!run(letters[i], "flushargs.in", at))
+            if (!run(letters[i], "flushargs.in", at, 0))
                 return 20;
     for (i = 0; letters[i]; i++)
-        if (!run(letters[i], "NIL:", 0))
+        if (!run(letters[i], "NIL:", 0, 0))
+            return 20;
+    printf("When the caller has read from it\n");
+    for (i = 0; letters[i]; i++)
+        if (!run(letters[i], "flushargs.in", 0, 1))
             return 20;
     for (i = 0; letters[i]; i++) {
         struct Process *proc;

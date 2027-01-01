@@ -75,6 +75,12 @@ RunCommand k, flushargs.in at 0
   FGets: <rst line>
   FGets: <second line>
   at: 23, IoErr 0
+RunCommand b, flushargs.in at 0
+  ReadItem: 1, IoErr 0
+  Flush: -1, IoErr 0
+  FGets: <line>
+  FGets: <second line>
+  at: 23, IoErr 0
 RunCommand n, flushargs.in at 23
   FGets: <n one two>
   FGets: <third line>
@@ -150,6 +156,12 @@ RunCommand k, flushargs.in at 23
   Read: 2 <th>
   Flush: -1, IoErr 77
   FGets: <ird line>
+  FGets: <fourth line>
+  at: 46, IoErr 0
+RunCommand b, flushargs.in at 23
+  ReadItem: 1, IoErr 0
+  Flush: -1, IoErr 0
+  FGets: <line>
   FGets: <fourth line>
   at: 46, IoErr 0
 RunCommand n, NIL: at 0
@@ -229,6 +241,112 @@ RunCommand k, NIL: at 0
   FGets: <k one two>
   FGets: <(none)>
   at: 0, IoErr 0
+RunCommand b, NIL: at 0
+  ReadItem: 1, IoErr 0
+  Flush: -1, IoErr 77
+  FGets: <one two>
+  FGets: <(none)>
+  at: 0, IoErr 0
+When the caller has read from it
+RunCommand n, flushargs.in at 0
+  FGets: <n one two>
+  FGets: <(none)>
+  at: 46, IoErr 0
+  the caller's next byte: -1
+RunCommand f, flushargs.in at 0
+  Flush: -1, IoErr 0
+  FGets: <urth line>
+  FGets: <(none)>
+  at: 46, IoErr 0
+  the caller's next byte: -1
+RunCommand g, flushargs.in at 0
+  Flush: -1, IoErr 0
+  FGets: <rth line>
+  FGets: <(none)>
+  at: 46, IoErr 0
+  the caller's next byte: -1
+RunCommand G, flushargs.in at 0
+  Flush: -1, IoErr 0
+  FGets: <h line>
+  FGets: <(none)>
+  at: 46, IoErr 0
+  the caller's next byte: -1
+RunCommand u, flushargs.in at 0
+  Flush: -1, IoErr 0
+  FGets: <urth line>
+  FGets: <(none)>
+  at: 46, IoErr 0
+  the caller's next byte: -1
+RunCommand U, flushargs.in at 0
+  Flush: -1, IoErr 0
+  FGets: <urth line>
+  FGets: <(none)>
+  at: 46, IoErr 0
+  the caller's next byte: -1
+RunCommand l, flushargs.in at 0
+  Flush: -1, IoErr 0
+  FGets: <(none)>
+  FGets: <(none)>
+  at: 46, IoErr 0
+  the caller's next byte: -1
+RunCommand t, flushargs.in at 0
+  Flush: -1, IoErr 0
+  Flush: -1, IoErr 77
+  FGets: <urth line>
+  FGets: <(none)>
+  at: 46, IoErr 0
+  the caller's next byte: -1
+RunCommand R, flushargs.in at 0
+  ReadArgs: R one two, IoErr 77
+  Flush: -1, IoErr 0
+  FGets: <(none)>
+  FGets: <(none)>
+  at: 46, IoErr 0
+  the caller's next byte: -1
+RunCommand s, flushargs.in at 0
+  Seek: 36, IoErr 0
+  FGets: <urth line>
+  FGets: <(none)>
+  at: 46, IoErr 0
+  the caller's next byte: -1
+RunCommand S, flushargs.in at 0
+  Seek: 37, IoErr 0
+  FGets: <rth line>
+  FGets: <(none)>
+  at: 46, IoErr 0
+  the caller's next byte: -1
+RunCommand e, flushargs.in at 0
+  Seek: 37, IoErr 0
+  FGets: <second line>
+  FGets: <third line>
+  at: 34, IoErr 0
+  the caller's next byte: -1
+RunCommand w, flushargs.in at 0
+  Seek: 46, IoErr 0
+  FGets: <(none)>
+  FGets: <(none)>
+  at: 46, IoErr 0
+  the caller's next byte: -1
+RunCommand W, flushargs.in at 0
+  Flush: -1, IoErr 77
+  FGets: <(none)>
+  FGets: <(none)>
+  at: 46, IoErr 0
+  the caller's next byte: -1
+RunCommand k, flushargs.in at 0
+  Read: 0 <>
+  Flush: -1, IoErr 0
+  FGets: <urth line>
+  FGets: <(none)>
+  at: 46, IoErr 0
+  the caller's next byte: -1
+RunCommand b, flushargs.in at 0
+  ReadItem: 1, IoErr 0
+  Flush: -1, IoErr 0
+  FGets: <line>
+  FGets: <(none)>
+  at: 46, IoErr 0
+  the caller's next byte: -1
 CreateNewProc n
   FGets: <x one two>
   FGets: <first line>
@@ -304,5 +422,11 @@ CreateNewProc k
   Read: 2 <fi>
   Flush: -1, IoErr 77
   FGets: <rst line>
+  FGets: <second line>
+  at: 23, IoErr 0
+CreateNewProc b
+  ReadItem: 1, IoErr 0
+  Flush: -1, IoErr 0
+  FGets: <line>
   FGets: <second line>
   at: 23, IoErr 0

@@ -1737,7 +1737,10 @@ pub(crate) fn spawn_process<C: Cpu>(
     if let Some(bytes) = &spec.args {
         child_state.input_buf = bytes.clone();
         let input = crate::guestmem::addr_from_bptr(input);
-        child_state.input_buf_owner = Some(ctx.dos.resolve_copied_handle(&*ctx.mem, input));
+        let input = ctx.dos.resolve_copied_handle(&*ctx.mem, input);
+        // They are in the place of what was read ahead there.
+        ctx.dos.take_read_buffer(input);
+        child_state.input_buf_owner = Some(input);
     }
     // The child's `pr_LocalVars`: a node of its own for each variable it
     // got, named as the caller spelled it. If the heap is full, the child's
