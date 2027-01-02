@@ -47,7 +47,7 @@
 use crate::cpu::{AddressRegister, Cpu, DataRegister};
 use crate::dispatch::{DispatchError, HandlerContext, LibraryTable};
 use crate::execlist::{LN_NAME, LN_PRED, LN_PRI, LN_SUCC, LN_TYPE};
-use crate::guestmem::{GuestHeap, read_c_string};
+use crate::guestmem::{GuestHeap, read_c_string, write_c_string};
 use crate::lvos::graphics::GRAPHICS_LVOS;
 use crate::memory::AddressSpace;
 
@@ -136,6 +136,59 @@ const TOPAZ_BOLDSMEAR: u16 = 1;
 const TOPAZ_LOCHAR: u8 = 0;
 const TOPAZ_HICHAR: u8 = 255;
 
+/// `GfxBase->DefaultFont` (`graphics/gfxbase.h`).
+const GB_DEFAULTFONT: u32 = 154;
+
+/// Where the font `GfxBase->DefaultFont` points at lives: right after the
+/// public fields of `struct IntuitionBase` (80 bytes). It and its name end at
+/// `0x24EF`, below `graphics.library`'s deepest vector (`-1206`, `0x24FA`).
+pub(crate) const DEFAULT_FONT: u32 = crate::dispatch::INTUITION_LIBRARY_BASE + 0x50;
+/// The name of [`DEFAULT_FONT`], which a `TextAttr` can share.
+pub(crate) const DEFAULT_FONT_NAME: u32 = DEFAULT_FONT + TEXTFONT_SIZE;
+/// Its `ta_YSize`.
+pub(crate) const DEFAULT_FONT_YSIZE: u16 = TOPAZ_YSIZE;
+
+/// Makes the system default font and points `GfxBase->DefaultFont` at it.
+///
+/// It is topaz 8, the one font this runtime knows (see the module docs). A
+/// Kickstart 3.1 or 3.2 booted without `Preferences` has topaz 9 there
+/// (10x9, measured in Copperline): which of the two is a user's setting.
+pub(crate) fn install_default_font<M: AddressSpace>(mem: &mut M) {
+    write_c_string(mem, DEFAULT_FONT_NAME, TOPAZ_NAME);
+    write_topaz(mem, DEFAULT_FONT, DEFAULT_FONT_NAME);
+    mem.write_u32(
+        crate::dispatch::GRAPHICS_LIBRARY_BASE + GB_DEFAULTFONT,
+        DEFAULT_FONT,
+    );
+}
+
+/// Writes topaz 8's `struct TextFont` at `font`, with its name at `name`.
+fn write_topaz<M: AddressSpace>(mem: &mut M, font: u32, name: u32) {
+    let msg = font + TF_MESSAGE;
+    mem.write_u32(msg + MN_NODE + LN_SUCC, 0);
+    mem.write_u32(msg + MN_NODE + LN_PRED, 0);
+    mem.write_u8(msg + MN_NODE + LN_TYPE, NT_FONT);
+    mem.write_u8(msg + MN_NODE + LN_PRI, 0);
+    mem.write_u32(msg + MN_NODE + LN_NAME, name);
+    mem.write_u32(msg + MN_REPLYPORT, 0);
+    mem.write_u16(msg + MN_LENGTH, TEXTFONT_SIZE as u16);
+
+    mem.write_u16(font + TF_YSIZE, TOPAZ_YSIZE);
+    mem.write_u8(font + TF_STYLE, FS_NORMAL);
+    mem.write_u8(font + TF_FLAGS, TOPAZ_FLAGS);
+    mem.write_u16(font + TF_XSIZE, TOPAZ_XSIZE);
+    mem.write_u16(font + TF_BASELINE, TOPAZ_BASELINE);
+    mem.write_u16(font + TF_BOLDSMEAR, TOPAZ_BOLDSMEAR);
+    mem.write_u16(font + TF_ACCESSORS, 0);
+    mem.write_u8(font + TF_LOCHAR, TOPAZ_LOCHAR);
+    mem.write_u8(font + TF_HICHAR, TOPAZ_HICHAR);
+    mem.write_u32(font + TF_CHARDATA, 0);
+    mem.write_u16(font + TF_MODULO, 0);
+    mem.write_u32(font + TF_CHARLOC, 0);
+    mem.write_u32(font + TF_CHARSPACE, 0);
+    mem.write_u32(font + TF_CHARKERN, 0);
+}
+
 /// `OpenFont` (`A0` = `const struct TextAttr*`). Succeeds only for
 /// `ta_Name == "topaz.font"` and `ta_YSize == 8` -- see the module
 /// docs. `D0` = a real `struct TextFont*` with genuine topaz-8 metrics
@@ -167,29 +220,7 @@ fn open_font_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
         }
     };
 
-    let msg = font + TF_MESSAGE;
-    ctx.mem.write_u32(msg + MN_NODE + LN_SUCC, 0);
-    ctx.mem.write_u32(msg + MN_NODE + LN_PRED, 0);
-    ctx.mem.write_u8(msg + MN_NODE + LN_TYPE, NT_FONT);
-    ctx.mem.write_u8(msg + MN_NODE + LN_PRI, 0);
-    ctx.mem.write_u32(msg + MN_NODE + LN_NAME, name_addr);
-    ctx.mem.write_u32(msg + MN_REPLYPORT, 0);
-    ctx.mem.write_u16(msg + MN_LENGTH, TEXTFONT_SIZE as u16);
-
-    ctx.mem.write_u16(font + TF_YSIZE, TOPAZ_YSIZE);
-    ctx.mem.write_u8(font + TF_STYLE, FS_NORMAL);
-    ctx.mem.write_u8(font + TF_FLAGS, TOPAZ_FLAGS);
-    ctx.mem.write_u16(font + TF_XSIZE, TOPAZ_XSIZE);
-    ctx.mem.write_u16(font + TF_BASELINE, TOPAZ_BASELINE);
-    ctx.mem.write_u16(font + TF_BOLDSMEAR, TOPAZ_BOLDSMEAR);
-    ctx.mem.write_u16(font + TF_ACCESSORS, 0);
-    ctx.mem.write_u8(font + TF_LOCHAR, TOPAZ_LOCHAR);
-    ctx.mem.write_u8(font + TF_HICHAR, TOPAZ_HICHAR);
-    ctx.mem.write_u32(font + TF_CHARDATA, 0);
-    ctx.mem.write_u16(font + TF_MODULO, 0);
-    ctx.mem.write_u32(font + TF_CHARLOC, 0);
-    ctx.mem.write_u32(font + TF_CHARSPACE, 0);
-    ctx.mem.write_u32(font + TF_CHARKERN, 0);
+    write_topaz(ctx.mem, font, name_addr);
 
     ctx.cpu.set_data_register(crate::cpu::DataRegister(0), font);
     Ok(())
@@ -201,17 +232,17 @@ fn open_font_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), Disp
 /// by [`close_font_handler`] alongside the rest.
 fn alloc_font_name<M: AddressSpace>(heap: &mut GuestHeap, mem: &mut M) -> Option<u32> {
     let addr = heap.alloc(&mut *mem, TOPAZ_NAME.len() as u32 + 1).ok()?;
-    crate::guestmem::write_c_string(mem, addr, TOPAZ_NAME);
+    write_c_string(mem, addr, TOPAZ_NAME);
     Some(addr)
 }
 
 /// `CloseFont` (`A1` = `struct TextFont*`). Frees the `TextFont` and
 /// its name string allocated by [`open_font_handler`]. `NULL` is a
 /// legal no-op, matching this runtime's other `Close*` handlers'
-/// convention.
+/// convention; so is [`DEFAULT_FONT`], which is never freed.
 fn close_font_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let font = ctx.cpu.address_register(AddressRegister(1));
-    if font == 0 {
+    if font == 0 || font == DEFAULT_FONT {
         return Ok(());
     }
     let name_addr = ctx.mem.read_u32(font + TF_MESSAGE + MN_NODE + LN_NAME);

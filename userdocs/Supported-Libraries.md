@@ -928,6 +928,13 @@ but no actual rendering or user input. `OpenWindow`/`CloseWindow`
 attach a window to a single, lazily-created default public screen
 (always `WBENCHSCREEN`-typed); `LockPubScreen`/`UnlockPubScreen`/
 `GetScreenData` work against it; custom screens aren't supported.
+`GetScreenDrawInfo` gives its `DrawInfo`, with the version (2), pens, flags and
+resolution a Kickstart 3.1 has for a one-plane screen; the screen's font and
+`GfxBase->DefaultFont` are topaz 8. `OpenWindowTagList` (`OpenWindowTags`)
+returns `NULL`, as if there were no room for the window: nothing could be seen
+or clicked in it, and a program with another way to ask, such as the Shell,
+then uses that. (`OpenWindow` does succeed, for older programs that open a
+window and never wait for it.)
 `GetScreenData` takes its size from the low word of `D0` and copies at
 most 346 bytes (`sizeof(struct Screen)`), as a real Kickstart 3.1 and 3.2
 do: a program that sets the size with `move.w` and leaves garbage above it
@@ -937,6 +944,8 @@ gets the bytes it asked for, not the whole struct on top of its stack.
 (which report which button a real user pressed) return a fixed
 default (`TRUE`/`0` respectively) rather than trying to guess, since
 there's no display to show anything on in the first place.
+[`--ask-requesters`](CLI-Reference.md#-ask-requesters) asks them in the
+terminal instead.
 `BuildEasyRequestArgs` gives 0 ("Cancel") too, as it does when it can't open the
 requester, and `SysReqHandler` and `FreeSysRequest` accept that. The title and
 text of an `EasyRequestArgs` or `BuildEasyRequestArgs` requester are printed on

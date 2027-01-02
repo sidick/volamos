@@ -587,6 +587,8 @@ struct Options {
     /// what `auto` means once, for every run in the process.
     term_escapes: config::TermSetting,
     term_charset: config::TermSetting,
+    /// `--ask-requesters`/`ASK_REQUESTERS`: see `volamos_core::requester`.
+    ask_requesters: bool,
     /// `--key`/`KEY` settings (`HOSTKEY=AMIGAKEY`), in order, applied
     /// over the default key mapping: see `volamos_core::termin::KeyMap`.
     keys: Vec<String>,
@@ -1033,6 +1035,20 @@ struct Cli {
                       byte-exact; on always does; off never does."
     )]
     term_charset: Option<config::TermSetting>,
+
+    /// Ask the program's requesters in the terminal instead of cancelling them
+    #[arg(
+        long = "ask-requesters",
+        action = ArgAction::SetTrue,
+        help_heading = "Terminal",
+        long_help = "Print each requester a program opens (EasyRequest, AutoRequest) on stderr \
+                      with its buttons, and read which one to press from stdin: its number or \
+                      its text, or an empty line for the leftmost. The end of the input \
+                      presses the rightmost. Without this, no requester waits for an answer: \
+                      EasyRequest gets its rightmost button, by convention Cancel, and \
+                      AutoRequest its left one."
+    )]
+    ask_requesters: bool,
 
     /// Map a host terminal key to an Amiga key, e.g. F12=HELP (repeatable)
     #[arg(
@@ -2127,6 +2143,7 @@ fn cli_to_raw(cli: Cli) -> RawParsedArgs {
         jit,
         term_escapes: cli.term_escapes,
         term_charset: cli.term_charset,
+        ask_requesters: cli.ask_requesters.then_some(true),
         keys: cli.key,
         net: cli.net,
         ppc: cli.ppc,
@@ -3261,6 +3278,7 @@ fn resolve(
         ppc: overrides.ppc.unwrap_or_default(),
         term_escapes: overrides.term_escapes.unwrap_or_default(),
         term_charset: overrides.term_charset.unwrap_or_default(),
+        ask_requesters: overrides.ask_requesters.unwrap_or(false),
         keys: overrides.keys,
         guest_args_os,
         // Only ever non-empty when `overrides` already includes
@@ -6221,6 +6239,7 @@ fn set_terminal_filter(opts: &Options) -> Result<(), String> {
         resolve(opts.term_escapes, stdout_tty, false),
         resolve(opts.term_charset, stdout_tty, true),
     );
+    volamos_core::requester::set_ask(opts.ask_requesters);
     let mut map = volamos_core::termin::KeyMap::default();
     for setting in &opts.keys {
         map.set(setting)

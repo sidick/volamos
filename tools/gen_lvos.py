@@ -44,7 +44,11 @@ argument-register calling convention, using its own directive spellings:
   - `.novararg` -- informational only (tells AROS's stub generator not to
     emit a variadic amiga.lib wrapper for the preceding function); has no
     effect on the LVO/register ABI. Ignored.
-  - `#`-prefixed lines and blank lines -- comments, ignored.
+  - `.inlineguard NAME` -- informational only (a preprocessor guard around
+    the preceding function's inline stub); has no effect on the LVO/register
+    ABI. Ignored.
+  - `#`-prefixed lines, blank lines and a `#` comment after a function --
+    ignored.
 
 No line in the emitted output is copied from the source file: this script
 extracts only the (uncopyrightable) interface facts -- names, offsets,
@@ -162,14 +166,14 @@ def parse_functionlist(text: str, *, source_label: str, start_bias: int = 0) -> 
             continue
         if line == ".novararg":
             continue
-        if VERSION_RE.match(line):
+        if VERSION_RE.match(line) or line.startswith(".inlineguard "):
             continue
         m = SKIP_RE.match(line)
         if m:
             bias += 6 * int(m.group(1))
             continue
 
-        m = FUNC_RE.match(line)
+        m = FUNC_RE.match(line.partition("#")[0].rstrip())
         if not m:
             raise SystemExit(f"{source_label}:{lineno}: unrecognized functionlist line: {line!r}")
 

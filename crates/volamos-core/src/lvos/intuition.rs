@@ -9,7 +9,7 @@
 //!
 //! - Source URL: <https://raw.githubusercontent.com/aros-development-team/AROS/20059e387a243743def47d12d3c4156031deae2f/rom/intuition/intuition.conf>
 //! - Source commit: 20059e387a243743def47d12d3c4156031deae2f
-//! - Generated: 2026-08-19
+//! - Generated: 2027-01-02
 //! - Generator: `tools/gen_lvos.py`
 //!
 //! Only uncopyrightable interface facts were extracted from the source --
@@ -761,6 +761,394 @@ pub static INTUITION_LVOS: &[LvoEntry] = &[
         ],
         private: false,
     },
+    LvoEntry {
+        name: "OpenWindowTagList",
+        lvo: -606,
+        args: &[ArgReg::A(AddressRegister(0)), ArgReg::A(AddressRegister(1))],
+        private: false,
+    },
+    LvoEntry {
+        name: "OpenScreenTagList",
+        lvo: -612,
+        args: &[ArgReg::A(AddressRegister(0)), ArgReg::A(AddressRegister(1))],
+        private: false,
+    },
+    LvoEntry {
+        name: "DrawImageState",
+        lvo: -618,
+        args: &[
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+            ArgReg::D(DataRegister(0)),
+            ArgReg::D(DataRegister(1)),
+            ArgReg::D(DataRegister(2)),
+            ArgReg::A(AddressRegister(2)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "PointInImage",
+        lvo: -624,
+        args: &[ArgReg::D(DataRegister(0)), ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "EraseImage",
+        lvo: -630,
+        args: &[
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+            ArgReg::D(DataRegister(0)),
+            ArgReg::D(DataRegister(1)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "NewObjectA",
+        lvo: -636,
+        args: &[
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+            ArgReg::A(AddressRegister(2)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "DisposeObject",
+        lvo: -642,
+        args: &[ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "SetAttrsA",
+        lvo: -648,
+        args: &[ArgReg::A(AddressRegister(0)), ArgReg::A(AddressRegister(1))],
+        private: false,
+    },
+    LvoEntry {
+        name: "GetAttr",
+        lvo: -654,
+        args: &[
+            ArgReg::D(DataRegister(0)),
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "SetGadgetAttrsA",
+        lvo: -660,
+        args: &[
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+            ArgReg::A(AddressRegister(2)),
+            ArgReg::A(AddressRegister(3)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "NextObject",
+        lvo: -666,
+        args: &[ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "FindClass",
+        lvo: -672,
+        args: &[ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "MakeClass",
+        lvo: -678,
+        args: &[
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+            ArgReg::A(AddressRegister(2)),
+            ArgReg::D(DataRegister(0)),
+            ArgReg::D(DataRegister(1)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "AddClass",
+        lvo: -684,
+        args: &[ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "GetScreenDrawInfo",
+        lvo: -690,
+        args: &[ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "FreeScreenDrawInfo",
+        lvo: -696,
+        args: &[ArgReg::A(AddressRegister(0)), ArgReg::A(AddressRegister(1))],
+        private: false,
+    },
+    LvoEntry {
+        name: "ResetMenuStrip",
+        lvo: -702,
+        args: &[ArgReg::A(AddressRegister(0)), ArgReg::A(AddressRegister(1))],
+        private: false,
+    },
+    LvoEntry {
+        name: "RemoveClass",
+        lvo: -708,
+        args: &[ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "FreeClass",
+        lvo: -714,
+        args: &[ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "AllocScreenBuffer",
+        lvo: -768,
+        args: &[
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+            ArgReg::D(DataRegister(0)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "FreeScreenBuffer",
+        lvo: -774,
+        args: &[ArgReg::A(AddressRegister(0)), ArgReg::A(AddressRegister(1))],
+        private: false,
+    },
+    LvoEntry {
+        name: "ChangeScreenBuffer",
+        lvo: -780,
+        args: &[ArgReg::A(AddressRegister(0)), ArgReg::A(AddressRegister(1))],
+        private: false,
+    },
+    LvoEntry {
+        name: "ScreenDepth",
+        lvo: -786,
+        args: &[
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::D(DataRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "ScreenPosition",
+        lvo: -792,
+        args: &[
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::D(DataRegister(0)),
+            ArgReg::D(DataRegister(1)),
+            ArgReg::D(DataRegister(2)),
+            ArgReg::D(DataRegister(3)),
+            ArgReg::D(DataRegister(4)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "ScrollWindowRaster",
+        lvo: -798,
+        args: &[
+            ArgReg::A(AddressRegister(1)),
+            ArgReg::D(DataRegister(0)),
+            ArgReg::D(DataRegister(1)),
+            ArgReg::D(DataRegister(2)),
+            ArgReg::D(DataRegister(3)),
+            ArgReg::D(DataRegister(4)),
+            ArgReg::D(DataRegister(5)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "LendMenus",
+        lvo: -804,
+        args: &[ArgReg::A(AddressRegister(0)), ArgReg::A(AddressRegister(1))],
+        private: false,
+    },
+    LvoEntry {
+        name: "DoGadgetMethodA",
+        lvo: -810,
+        args: &[
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+            ArgReg::A(AddressRegister(2)),
+            ArgReg::A(AddressRegister(3)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "SetWindowPointerA",
+        lvo: -816,
+        args: &[ArgReg::A(AddressRegister(0)), ArgReg::A(AddressRegister(1))],
+        private: false,
+    },
+    LvoEntry {
+        name: "TimedDisplayAlert",
+        lvo: -822,
+        args: &[
+            ArgReg::D(DataRegister(0)),
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::D(DataRegister(1)),
+            ArgReg::A(AddressRegister(1)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "HelpControl",
+        lvo: -828,
+        args: &[ArgReg::A(AddressRegister(0)), ArgReg::D(DataRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "IsWindowVisible",
+        lvo: -834,
+        args: &[ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "ShowWindow",
+        lvo: -840,
+        args: &[ArgReg::A(AddressRegister(0)), ArgReg::A(AddressRegister(1))],
+        private: false,
+    },
+    LvoEntry {
+        name: "HideWindow",
+        lvo: -846,
+        args: &[ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "ChangeWindowShape",
+        lvo: -852,
+        args: &[
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+            ArgReg::A(AddressRegister(2)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "SetDefaultScreenFont",
+        lvo: -858,
+        args: &[ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "DoNotify",
+        lvo: -864,
+        args: &[
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+            ArgReg::A(AddressRegister(2)),
+            ArgReg::A(AddressRegister(3)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "FreeICData",
+        lvo: -870,
+        args: &[ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "AllocIntuiMessage",
+        lvo: -876,
+        args: &[ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "FreeIntuiMessage",
+        lvo: -882,
+        args: &[ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "SendIntuiMessage",
+        lvo: -894,
+        args: &[ArgReg::A(AddressRegister(0)), ArgReg::A(AddressRegister(1))],
+        private: false,
+    },
+    LvoEntry {
+        name: "ChangeDecoration",
+        lvo: -900,
+        args: &[ArgReg::D(DataRegister(0)), ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "StartScreenNotifyTagList",
+        lvo: -912,
+        args: &[ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "EndScreenNotify",
+        lvo: -918,
+        args: &[ArgReg::A(AddressRegister(0))],
+        private: false,
+    },
+    LvoEntry {
+        name: "GetDrawInfoAttr",
+        lvo: -924,
+        args: &[
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::D(DataRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "WindowAction",
+        lvo: -930,
+        args: &[
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::D(DataRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "ScrollWindowRasterNoFill",
+        lvo: -942,
+        args: &[
+            ArgReg::A(AddressRegister(1)),
+            ArgReg::D(DataRegister(0)),
+            ArgReg::D(DataRegister(1)),
+            ArgReg::D(DataRegister(2)),
+            ArgReg::D(DataRegister(3)),
+            ArgReg::D(DataRegister(4)),
+            ArgReg::D(DataRegister(5)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "SetPointerBounds",
+        lvo: -948,
+        args: &[
+            ArgReg::A(AddressRegister(0)),
+            ArgReg::A(AddressRegister(1)),
+            ArgReg::D(DataRegister(0)),
+            ArgReg::A(AddressRegister(2)),
+        ],
+        private: false,
+    },
+    LvoEntry {
+        name: "GetMonitorList",
+        lvo: -954,
+        args: &[ArgReg::A(AddressRegister(1))],
+        private: false,
+    },
+    LvoEntry {
+        name: "FreeMonitorList",
+        lvo: -960,
+        args: &[ArgReg::A(AddressRegister(1))],
+        private: false,
+    },
 ];
 
 #[cfg(test)]
@@ -777,6 +1165,8 @@ mod tests {
             ("DisplayAlert", -90),
             ("AutoRequest", -348),
             ("EasyRequestArgs", -588),
+            ("OpenWindowTagList", -606),
+            ("GetScreenDrawInfo", -690),
         ];
         for (name, lvo) in cases {
             let entry = find_by_name(INTUITION_LVOS, name)

@@ -247,6 +247,20 @@ pub(crate) fn read_piped_stdin(buf: &mut [u8]) -> std::io::Result<usize> {
     }
 }
 
+/// Reads from host stdin as the guest's console reads do: a terminal without
+/// `std`'s buffer, so that `WaitForChar` and `SetMode`'s raw mode see the same
+/// bytes the guest will (see the module docs), anything else through it.
+pub(crate) fn read_input(buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read;
+    if stdin_is_tty() {
+        read_stdin(buf)
+    } else if input_translates() {
+        read_piped_stdin(buf)
+    } else {
+        std::io::stdin().read(buf)
+    }
+}
+
 /// Whether `SetMode` has the console in raw mode right now.
 static RAW: AtomicBool = AtomicBool::new(false);
 
