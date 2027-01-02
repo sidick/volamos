@@ -3,6 +3,42 @@
 This page tracks major milestones during development, following the
 version scheme in `Cargo.toml`.
 
+## [0.30.0](https://github.com/sidick/volamos/compare/v0.29.0...v0.30.0) (2027-01-02)
+
+
+### Features
+
+* **dos:** add AssignAdd, AssignPath, AssignLate and RemAssignList ([#782](https://github.com/sidick/volamos/issues/782)) ([133edf5](https://github.com/sidick/volamos/commit/133edf54ada809c89b922e179e44cc0ce4048f6c))
+* **dos:** add record locks, notification and OpenDevice on a handler's volume ([#788](https://github.com/sidick/volamos/issues/788)) ([1a8dac9](https://github.com/sidick/volamos/commit/1a8dac98a10d5cbc4824f60148264a76473c9f10))
+* **dos:** one device list for the whole run, that programs can change ([#773](https://github.com/sidick/volamos/issues/773)) ([37ea662](https://github.com/sidick/volamos/commit/37ea66208afaa3861060f991339042f59465fec7))
+* **dos:** run FastFileSystem, PFS3 and SFS, also from the disk's own RDB ([#780](https://github.com/sidick/volamos/issues/780)) ([7185c17](https://github.com/sidick/volamos/commit/7185c177f540565121322ff33d96489fa388e3b2))
+* **dos:** run programs from a handler's volume, and open libraries there ([#779](https://github.com/sidick/volamos/issues/779)) ([f429fd1](https://github.com/sidick/volamos/commit/f429fd19861e3492390ab8e4091e8321946e87e0))
+* **dos:** send the directory calls on a handler's volume to it, and follow its links ([#777](https://github.com/sidick/volamos/issues/777)) ([980b06e](https://github.com/sidick/volamos/commit/980b06e213c49b6464c2302e616e8c198ae44939))
+* **dos:** send the file calls on a handler's volume to it as packets ([#776](https://github.com/sidick/volamos/issues/776)) ([8f0fa25](https://github.com/sidick/volamos/commit/8f0fa25de9f75031e4ae5c47608b3deb8131edcd))
+* **dos:** start the handler of a device, and send it packets ([#774](https://github.com/sidick/volamos/issues/774)) ([728d867](https://github.com/sidick/volamos/commit/728d867b45df6d73fe456b7ac240f11b7ca88745))
+* **dos:** tell programs of changes on volamos's own volumes ([#790](https://github.com/sidick/volamos/issues/790)) ([de437f0](https://github.com/sidick/volamos/commit/de437f002e9685c51cad403a8de06f530f080694))
+* **exec:** choose which commands a scsi.device disk has ([#784](https://github.com/sidick/volamos/issues/784)) ([c6cf2df](https://github.com/sidick/volamos/commit/c6cf2dfc75dfe21581ec8bd64b794afcdba74722))
+* **intuition:** ask requesters in the terminal, and answer GetScreenDrawInfo ([#809](https://github.com/sidick/volamos/issues/809)) ([4ed5337](https://github.com/sidick/volamos/commit/4ed5337658b50bf6c6d3d9c640b59dd66bd16039))
+
+
+### Bug Fixes
+
+* **deps:** update rust crate m68k to v0.20.1 ([#798](https://github.com/sidick/volamos/issues/798)) ([2e6ed2e](https://github.com/sidick/volamos/commit/2e6ed2e456c06bd99cb453e6b571592fc5058559))
+* **dos:** answer ACTION_FLUSH and the record lock packets ([#789](https://github.com/sidick/volamos/issues/789)) ([5933e89](https://github.com/sidick/volamos/commit/5933e895eb76c79189c0f4360d60ecf7f536632f))
+* **dos:** answer lock and examine packets, and date files on disk images ([#771](https://github.com/sidick/volamos/issues/771)) ([366eb5e](https://github.com/sidick/volamos/commit/366eb5ea07e9b8f9613a28a721782433726a1b29))
+* **dos:** drop the arguments in the input buffer on Flush and Seek ([#797](https://github.com/sidick/volamos/issues/797)) ([bf2fbf0](https://github.com/sidick/volamos/commit/bf2fbf0fe5d09244e97c3efd1eec8ffefc91c808))
+* **dos:** give a System() command its caller's input and output ([#801](https://github.com/sidick/volamos/issues/801)) ([f967d8d](https://github.com/sidick/volamos/commit/f967d8d43e6c9bc01fa49bbaab56e30c89607590))
+* **dos:** keep locks, protection and record locks as Kickstart does ([#787](https://github.com/sidick/volamos/issues/787)) ([161f370](https://github.com/sidick/volamos/commit/161f37096d35ada304f2477458019a8fa15ae4ab))
+* **dos:** read command lines as the Shell does ([#800](https://github.com/sidick/volamos/issues/800)) ([884b1e6](https://github.com/sidick/volamos/commit/884b1e6b58f538a2ea2ec73991f9c00ea44642ee))
+* **dos:** run background System() commands from a Shell process ([#805](https://github.com/sidick/volamos/issues/805)) ([6c8ce71](https://github.com/sidick/volamos/commit/6c8ce71e0c7689009a5d2e35a7b804780c903804))
+* **dos:** run Run, directories and redirections in System() as the Shell does ([#808](https://github.com/sidick/volamos/issues/808)) ([cd921c2](https://github.com/sidick/volamos/commit/cd921c2dd8e2d0b31379f260087b75e0a7a1b8f6))
+* **dos:** say what the Shell says when a System() command fails ([#803](https://github.com/sidick/volamos/issues/803)) ([66bfd9b](https://github.com/sidick/volamos/commit/66bfd9b4255b3e87df1e1a26df9dd2a90e9f807d))
+* **dos:** set IoErr() as Kickstart does on volamos's own volumes ([#785](https://github.com/sidick/volamos/issues/785)) ([8bb51d6](https://github.com/sidick/volamos/commit/8bb51d61dc5737080687468e0f8b96ae3a32f71c))
+* **dos:** set IoErr() in buffered reads as Kickstart does ([#795](https://github.com/sidick/volamos/issues/795)) ([5acee32](https://github.com/sidick/volamos/commit/5acee3218e2ac21562d61b9d02da973b3019aef1))
+* **dos:** split and join paths as Kickstart does ([#793](https://github.com/sidick/volamos/issues/793)) ([9c7d771](https://github.com/sidick/volamos/commit/9c7d771477179afdbddecff5b5b16492fd3add75))
+* **exec:** report PiStorm's powerpc.library as version 20.1 ([#806](https://github.com/sidick/volamos/issues/806)) ([d973f20](https://github.com/sidick/volamos/commit/d973f20ee1ebc7e9f95f7693056dd772c9288a4f))
+* **icon:** read and write icons on every volume ([#794](https://github.com/sidick/volamos/issues/794)) ([e8f4f45](https://github.com/sidick/volamos/commit/e8f4f459aa961940fe27ce93e5bb049a502bdfa2))
+
 ## [0.29.0](https://github.com/sidick/volamos/compare/v0.28.0...v0.29.0) (2026-12-28)
 
 
