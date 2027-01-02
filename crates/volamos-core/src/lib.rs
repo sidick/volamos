@@ -99,6 +99,7 @@ pub mod powerpc;
 pub mod ppcrun;
 pub mod profile;
 pub mod rdbdisk;
+pub mod requester;
 pub mod runclock;
 pub mod sanitize;
 pub mod sasc;

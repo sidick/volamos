@@ -1763,18 +1763,7 @@ impl DosState {
             // startup uses its one `CON:` handle for stdin too (#345).
             Some(HostHandle::Stdin) | Some(HostHandle::Stdout) => {
                 let mut buf = vec![0u8; len];
-                // A terminal is read without `std`'s buffer, so that
-                // `WaitForChar` and `SetMode`'s raw mode see the same
-                // bytes the guest will (see `crate::hostterm`).
-                let n = if crate::hostterm::stdin_is_tty() {
-                    crate::hostterm::read_stdin(&mut buf).map_err(|e| map_io_error(&e))?
-                } else if crate::hostterm::input_translates() {
-                    crate::hostterm::read_piped_stdin(&mut buf).map_err(|e| map_io_error(&e))?
-                } else {
-                    std::io::stdin()
-                        .read(&mut buf)
-                        .map_err(|e| map_io_error(&e))?
-                };
+                let n = crate::hostterm::read_input(&mut buf).map_err(|e| map_io_error(&e))?;
                 buf.truncate(n);
                 Ok(buf)
             }

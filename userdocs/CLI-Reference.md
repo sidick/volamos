@@ -3,7 +3,7 @@
 ```
 volamos [-v|--verbose] [-s|--snoop] [-V NAME:hostdir]... [-a NAME:target[+target...]]...
         [--read-only NAME]... [--no-sidecars NAME]... [--path DIR]... [--var NAME=VALUE]... [--term-escapes auto|on|off] [--term-charset auto|on|off]
-        [--key HOSTKEY=AMIGAKEY]...
+        [--key HOSTKEY=AMIGAKEY]... [--ask-requesters]
         [--cwd AMIGAPATH] [--auto-assign HOSTDIR] [--defaults|--no-defaults]
         [--volumes-dir HOSTDIR] [--stack SIZE] [--ram SIZE] [--chip SIZE] [--fast SIZE]
         [--slow SIZE] [--accel SIZE] [--z3 SIZE] [--cpu MODEL]
@@ -434,6 +434,39 @@ repeatable, either side can have a `Shift+` prefix, and it needs
 key names and the default map.
 
 The `.volamos` key is `KEY`, one line per mapping.
+
+## `--ask-requesters`
+
+Asks the requesters a program opens (`EasyRequest`, `AutoRequest` and
+`BuildEasyRequest`) in the terminal. Each is printed on stderr with its
+buttons, and the one to press is read from stdin, which the program's own
+console prompts read too:
+
+```
+volamos: requester "NewInstall":
+  Go on?
+  [1 = Yes, 2 = No, 0 = Abort]
+>
+```
+
+Type the number (the one the program gets) or the button's text. An empty line
+presses the leftmost button, and the end of the input the rightmost. Answers
+can be piped in, a line each, in the order they are asked for; one that is no
+button then presses the rightmost.
+
+A `BuildEasyRequest` requester with a single button, such as "Please wait", is
+only printed: the program goes on while it shows.
+
+Without the option nothing waits for an answer: `EasyRequest` and
+`BuildEasyRequest` get their rightmost button, by convention Cancel, and
+`AutoRequest` its left one. An installer, for one, may stop at its first
+question then:
+
+```sh
+volamos --ask-requesters -V SYS:/home/me/amiga NewInstall SYS:App/Install
+```
+
+The `.volamos` key is `ASK_REQUESTERS` (`true`/`false`).
 
 ## `--cwd AMIGAPATH`
 

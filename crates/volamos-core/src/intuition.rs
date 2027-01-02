@@ -1,8 +1,10 @@
 //! Headless `intuition.library` support provides inspectable screen and
 //! window structures, but no rendering or user input. A default public
 //! screen is created lazily; windows attach to it, and custom screens
-//! are unsupported. Requesters return documented defaults
-//! (`AutoRequest`: `TRUE`; `EasyRequestArgs`: `0`). `DisplayAlert`
+//! are unsupported. `OpenWindowTagList` fails, so that a program with
+//! another way to talk to its user takes it. Requesters return documented defaults
+//! (`AutoRequest`: `TRUE`; `EasyRequestArgs`: `0`) unless the user is to be
+//! asked in the terminal ([`crate::requester`]). `DisplayAlert`
 //! follows `exec.library` alert semantics, and `CurrentTime` reads the
 //! host clock.
 //!
@@ -15,6 +17,7 @@ use crate::dispatch::{DispatchError, HandlerContext, LibraryTable};
 use crate::execlist::{MSGPORT_SIZE, init_msg_port_fields};
 use crate::execmem::{MEMF_CLEAR, MEMF_PUBLIC, alloc_mem_block, free_mem_block};
 use crate::exectask::host_time_secs_micro;
+use crate::graphics::{DEFAULT_FONT, DEFAULT_FONT_NAME, DEFAULT_FONT_YSIZE};
 use crate::guestmem::{GuestHeap, read_c_string, write_c_string};
 use crate::lvos::intuition::INTUITION_LVOS;
 use crate::memory::AddressSpace;
@@ -63,6 +66,42 @@ const SCR_USERDATA: u32 = 342;
 /// `WBENCHSCREEN` (`0x0001`), per `intuition/screens.h` -- this
 /// runtime's one default screen is always this type.
 const WBENCHSCREEN: u16 = 0x0001;
+
+// ---- struct TextAttr (graphics/text.h), what Screen.Font points at ----
+
+const TEXTATTR_SIZE: u32 = 8;
+const TA_NAME: u32 = 0;
+const TA_YSIZE: u32 = 4;
+/// `ta_Style`, with `ta_Flags` in the byte after it.
+const TA_STYLE: u32 = 6;
+
+// ---- struct DrawInfo (intuition/screens.h) ----------------------------
+
+const DRAWINFO_SIZE: u32 = 50;
+const DRI_VERSION: u32 = 0;
+const DRI_NUMPENS: u32 = 2;
+const DRI_PENS: u32 = 4;
+const DRI_FONT: u32 = 8;
+const DRI_DEPTH: u32 = 12;
+const DRI_RESOLUTION_X: u32 = 14;
+const DRI_RESOLUTION_Y: u32 = 16;
+const DRI_FLAGS: u32 = 18;
+const DRI_CHECKMARK: u32 = 22;
+const DRI_AMIGAKEY: u32 = 26;
+const DRIF_NEWLOOK: u32 = 1;
+
+/// `dri_Pens` of a one-plane screen like the Workbench's, and the `~0` after
+/// them: what a Kickstart 3.1 (40.68) gave in Copperline. 3.2 has the same
+/// twelve and a thirteenth, for its `DRI_VERSION` 3.
+const DRAWINFO_PENS: [u16; 13] = [0, 1, 1, 1, 1, 1, 0, 0, 1, 0, 1, 1, 0xFFFF];
+
+/// `struct Image` (`intuition/intuition.h`): the fields that aren't 0.
+const IMAGE_SIZE: u32 = 20;
+const IM_WIDTH: u32 = 4;
+const IM_HEIGHT: u32 = 6;
+const IM_DEPTH: u32 = 8;
+/// `CUSTOMIMAGEDEPTH`: an `Image` that is a BOOPSI object.
+const CUSTOMIMAGEDEPTH: u16 = 0xFFFF;
 
 // ---- struct ViewPort (graphics/view.h), embedded in Screen -----------
 
@@ -163,6 +202,11 @@ const DTRUE: u32 = 1;
 /// Workbench is open, and how many windows are open on the screen.
 pub struct IntuitionState {
     default_screen: Option<u32>,
+    /// That screen's `struct DrawInfo`, once `GetScreenDrawInfo` has made it.
+    draw_info: Option<u32>,
+    /// The button the user picked in the last `BuildEasyRequestArgs` requester
+    /// that gave 1, which `SysReqHandler` returns for it.
+    picked_button: Option<u32>,
     /// What `OpenWorkBench`/`CloseWorkBench` toggle. A booted system has its
     /// Workbench open, so this starts `true`.
     workbench_open: bool,
@@ -175,6 +219,8 @@ impl IntuitionState {
     pub fn new() -> Self {
         Self {
             default_screen: None,
+            draw_info: None,
+            picked_button: None,
             workbench_open: true,
             open_windows: std::collections::HashSet::new(),
         }
@@ -222,7 +268,16 @@ fn ensure_default_screen<M: AddressSpace>(
     mem.write_u8(screen + SCR_WBORLEFT, 0);
     mem.write_u8(screen + SCR_WBORRIGHT, 0);
     mem.write_u8(screen + SCR_WBORBOTTOM, 0);
-    mem.write_u32(screen + SCR_FONT, 0);
+    // `Font`: a real screen always has a `TextAttr` naming its font, which
+    // programs copy without a check. Style and flags are 0, as measured on
+    // Kickstart 3.1 and 3.2.
+    let text_attr = heap
+        .alloc(&mut *mem, TEXTATTR_SIZE)
+        .expect("guest heap has room for the screen's TextAttr");
+    mem.write_u32(text_attr + TA_NAME, DEFAULT_FONT_NAME);
+    mem.write_u16(text_attr + TA_YSIZE, DEFAULT_FONT_YSIZE);
+    mem.write_u16(text_attr + TA_STYLE, 0);
+    mem.write_u32(screen + SCR_FONT, text_attr);
 
     // ViewPort: a ColorMap with the Workbench's colours but no copper
     // lists, and honest dimensions.
@@ -306,49 +361,93 @@ fn display_alert_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), 
     Ok(())
 }
 
+/// `struct IntuiText`'s `IText` and `NextText` (`intuition/intuition.h`).
+const IT_TEXT: u32 = 12;
+const IT_NEXT: u32 = 16;
+/// As many `IntuiText`s as a requester can have: a list that runs on is a loop.
+const MAX_INTUITEXTS: usize = 64;
+
+/// The texts of a list of `IntuiText`s, a line for each.
+fn intui_text(mem: &dyn AddressSpace, mut it: u32) -> String {
+    let mut lines = Vec::new();
+    while it != 0 && lines.len() < MAX_INTUITEXTS {
+        lines.push(match mem.read_u32(it.wrapping_add(IT_TEXT)) {
+            0 => String::new(),
+            text => crate::dosdev::latin1_string(&read_c_string(mem, text)),
+        });
+        it = mem.read_u32(it.wrapping_add(IT_NEXT));
+    }
+    lines.join("\n")
+}
+
 /// `AutoRequest` (`A0` = window, `A1`/`A2`/`A3` = body/positive/negative
-/// `IntuiText*`, `D0`-`D3` = flags/width/height, all ignored. `D0` is
-/// always `TRUE` because this runtime has no display or user input.
+/// `IntuiText*`, `D0`-`D3` = flags/width/height, ignored. `D0` is
+/// `TRUE`, or with `--ask-requesters` whether the user picks the positive
+/// text, which a program may leave out.
 fn auto_request_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    ctx.cpu.set_data_register(DataRegister(0), 1);
+    let text = |n| intui_text(ctx.mem, ctx.cpu.address_register(AddressRegister(n)));
+    let body = text(1);
+    let mut buttons = vec![text(2), text(3)];
+    if ctx.cpu.address_register(AddressRegister(2)) == 0 {
+        buttons.remove(0);
+    }
+    let answer = crate::requester::ask(ctx.out, "System Request", &body, &buttons);
+    ctx.cpu
+        .set_data_register(DataRegister(0), answer.unwrap_or(DTRUE));
     Ok(())
 }
 
-/// `struct EasyStruct`'s `es_Title` and `es_TextFormat`.
+/// `struct EasyStruct`'s `es_Title`, `es_TextFormat` and `es_GadgetFormat`.
 const ES_TITLE: u32 = 8;
 const ES_TEXT_FORMAT: u32 = 12;
+const ES_GADGET_FORMAT: u32 = 16;
 
-/// The title and text of the requester that the `struct EasyStruct` at `easy`
-/// describes, with `args` for the format.
-fn requester_text(mem: &dyn AddressSpace, easy: u32, args: u32) -> (String, String) {
+/// The title, text and buttons of the requester that the `struct EasyStruct`
+/// at `easy` describes. `args` are for the text's format and then, in the same
+/// list, the buttons' (`intuition.doc`, `EasyRequestArgs`), which `|` divides.
+fn requester_text(mem: &dyn AddressSpace, easy: u32, args: u32) -> (String, String, Vec<String>) {
     let string = |offset: u32| match mem.read_u32(easy.wrapping_add(offset)) {
         0 => Vec::new(),
         text => read_c_string(mem, text),
     };
-    let (text, _) = crate::execfmt::render_format(mem, &string(ES_TEXT_FORMAT), args);
+    let (text, args) = crate::execfmt::render_format(mem, &string(ES_TEXT_FORMAT), args);
+    let (buttons, _) = crate::execfmt::render_format(mem, &string(ES_GADGET_FORMAT), args);
     (
         crate::dosdev::latin1_string(&string(ES_TITLE)),
         crate::dosdev::latin1_string(&text),
+        buttons
+            .split(|&c| c == b'|')
+            .map(crate::dosdev::latin1_string)
+            .collect(),
     )
 }
 
-/// Tells the user what a requester (`A1` = `struct EasyStruct*`, `A3` = the
-/// arguments) says, as [`display_alert_handler`] does for
-/// an alert: a filesystem that finds its disk damaged says so in no other way
-/// (SFS, issue #115).
-fn report_requester<C: Cpu>(ctx: &HandlerContext<'_, C>) {
+/// Asks the user a requester (`A1` = `struct EasyStruct*`, `A3` = the
+/// arguments) with `--ask-requesters` and returns the number of the button.
+/// Without, only tells them what it says, as [`display_alert_handler`] does for
+/// an alert (a filesystem that finds its disk damaged says so in no other way:
+/// SFS, issue #115), and returns 0, the rightmost button, "Cancel".
+///
+/// A requester with fewer buttons than `least` is never asked: there is
+/// nothing to choose.
+fn answer_requester<C: Cpu>(ctx: &mut HandlerContext<'_, C>, least: usize) -> u32 {
     let easy = ctx.cpu.address_register(AddressRegister(1));
     let args = ctx.cpu.address_register(AddressRegister(3));
-    let (title, text) = requester_text(ctx.mem, easy, args);
-    eprintln!("volamos: requester {title:?}: {text:?}");
+    let (title, text, buttons) = requester_text(ctx.mem, easy, args);
+    let asked = (buttons.len() >= least)
+        .then(|| crate::requester::ask(ctx.out, &title, &text, &buttons))
+        .flatten();
+    asked.unwrap_or_else(|| {
+        eprintln!("volamos: requester {title:?}: {text:?}");
+        0
+    })
 }
 
 /// `EasyRequestArgs` (`A0` = window, `A1` = `struct EasyStruct*`, `A2` =
-/// `IDCMP` pointer, `A3` = args). `D0` = `0`, the rightmost gadget,
-/// "Cancel", unconditionally; the text goes to stderr.
+/// `IDCMP` pointer, `A3` = args). `D0` = what [`answer_requester`] says.
 fn easy_request_args_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    report_requester(ctx);
-    ctx.cpu.set_data_register(DataRegister(0), 0);
+    let answer = answer_requester(ctx, 1);
+    ctx.cpu.set_data_register(DataRegister(0), answer);
     Ok(())
 }
 
@@ -357,22 +456,33 @@ fn easy_request_args_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<
 /// requester: "to be interpreted as the 'FALSE, Cancel' choice" (`intuition.doc`).
 /// "A recoverable alert may be substituted" then, so the text goes to stderr,
 /// as [`display_alert_handler`]'s does. PFS3 shows its title this way when it
-/// formats a disk (issue #115).
+/// formats a disk (issue #115). With `--ask-requesters` it is asked here, and
+/// any button but the rightmost is 1, the other result without a window ("the
+/// 'TRUE, Retry' choice"); `SysReqHandler` then says which. One with a single
+/// button is only there to be read while the program goes on, so that isn't
+/// asked.
 fn build_easy_request_args_handler<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
-    report_requester(ctx);
-    ctx.cpu.set_data_register(DataRegister(0), 0);
+    let answer = answer_requester(ctx, 2);
+    let retry = answer != 0;
+    if retry {
+        ctx.intuition.picked_button = Some(answer);
+    }
+    ctx.cpu.set_data_register(DataRegister(0), u32::from(retry));
     Ok(())
 }
 
 /// `SysReqHandler` (`A0` = what `BuildEasyRequestArgs` returned, `A1` = where
 /// the IDCMP class goes, `D0` = whether to wait). There are no requesters, so
 /// only 0 and 1 can come, which it "will immediately return" (`intuition.doc`).
+/// For 1 that is the button the user picked, where a requester was asked: one
+/// of three buttons or more is more than "TRUE".
 fn sys_req_handler_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let window = ctx.cpu.address_register(AddressRegister(0));
+    let picked = ctx.intuition.picked_button.unwrap_or(1);
     ctx.cpu
-        .set_data_register(DataRegister(0), u32::from(window == 1));
+        .set_data_register(DataRegister(0), if window == 1 { picked } else { 0 });
     Ok(())
 }
 
@@ -432,6 +542,90 @@ fn lock_pub_screen_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<()
 fn unlock_pub_screen_handler<C: Cpu>(
     _ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
+    Ok(())
+}
+
+/// `GetScreenDrawInfo` (`A0` = screen): the screen's `struct DrawInfo`, the
+/// same one on every call, as on Kickstart 3.1 and 3.2 (measured). `D0` = 0,
+/// the documented failure, for anything but the default screen, the only
+/// screen there is, or if there is no memory for it.
+///
+/// It is version 2, as 3.1's is, so `dri_Screen` (version 3) stays 0. Pens,
+/// flags, resolution and the sizes of the check mark and Amiga key are what
+/// 3.1 gave for a one-plane screen like the Workbench's; those two images are
+/// BOOPSI objects there too, but have nothing to draw here. `dri_Font` is
+/// `GfxBase->DefaultFont`, as it was there. `NewInstall` V0.4 asks
+/// for all of this before it opens its window.
+fn get_screen_draw_info_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    let screen = ctx.cpu.address_register(AddressRegister(0));
+    let info = if screen == 0 || ctx.intuition.default_screen != Some(screen) {
+        0
+    } else if let Some(info) = ctx.intuition.draw_info {
+        info
+    } else {
+        let info = alloc_draw_info(ctx.heap, ctx.mem, screen).unwrap_or(0);
+        ctx.intuition.draw_info = (info != 0).then_some(info);
+        info
+    };
+    ctx.cpu.set_data_register(DataRegister(0), info);
+    Ok(())
+}
+
+/// Makes the `DrawInfo` of `screen`, its pens and its two images, in one block.
+fn alloc_draw_info<M: AddressSpace>(heap: &mut GuestHeap, mem: &mut M, screen: u32) -> Option<u32> {
+    let pens_size = 2 * DRAWINFO_PENS.len() as u32;
+    let size = DRAWINFO_SIZE + pens_size + 2 * IMAGE_SIZE;
+    let info = heap.alloc(&mut *mem, size).ok()?;
+    for off in (0..size).step_by(2) {
+        mem.write_u16(info + off, 0);
+    }
+    let pens = info + DRAWINFO_SIZE;
+    for (i, pen) in DRAWINFO_PENS.iter().enumerate() {
+        mem.write_u16(pens + 2 * i as u32, *pen);
+    }
+    let check_mark = pens + pens_size;
+    let amiga_key = check_mark + IMAGE_SIZE;
+    for (image, width) in [(check_mark, 17), (amiga_key, 27)] {
+        mem.write_u16(image + IM_WIDTH, width);
+        mem.write_u16(image + IM_HEIGHT, 8);
+        mem.write_u16(image + IM_DEPTH, CUSTOMIMAGEDEPTH);
+    }
+    let depth = mem.read_u8(screen + SCR_BITMAP + BM_DEPTH);
+    mem.write_u16(info + DRI_VERSION, 2);
+    mem.write_u16(info + DRI_NUMPENS, DRAWINFO_PENS.len() as u16 - 1);
+    mem.write_u32(info + DRI_PENS, pens);
+    mem.write_u32(info + DRI_FONT, DEFAULT_FONT);
+    mem.write_u16(info + DRI_DEPTH, u16::from(depth));
+    mem.write_u16(info + DRI_RESOLUTION_X, 22);
+    mem.write_u16(info + DRI_RESOLUTION_Y, 44);
+    mem.write_u32(info + DRI_FLAGS, DRIF_NEWLOOK);
+    mem.write_u32(info + DRI_CHECKMARK, check_mark);
+    mem.write_u32(info + DRI_AMIGAKEY, amiga_key);
+    Some(info)
+}
+
+/// `FreeScreenDrawInfo` (`A0` = screen, `A1` = its `DrawInfo`): nothing to do,
+/// as the screen keeps the one it has.
+fn free_screen_draw_info_handler<C: Cpu>(
+    _ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    Ok(())
+}
+
+/// `OpenWindowTagList` (`A0` = `struct NewWindow*` or 0, `A1` = tags). `D0` =
+/// 0, the documented result when the window can't be opened.
+///
+/// That is a choice, and not the one [`open_window_handler`] makes. Nothing
+/// draws in a window here and no input ever comes from one, so a program that
+/// opens one to ask something would wait for good; told there is no window,
+/// it can use the Shell instead, as `NewInstall` does. `OpenWindow` stays
+/// as it is for the older programs that run with one.
+fn open_window_tag_list_handler<C: Cpu>(
+    ctx: &mut HandlerContext<'_, C>,
+) -> Result<(), DispatchError> {
+    ctx.cpu.set_data_register(DataRegister(0), 0);
     Ok(())
 }
 
@@ -800,6 +994,9 @@ pub fn register_intuition_handlers<C: Cpu + 'static>(
     reg!("CurrentTime", current_time_handler::<C>);
     reg!("LockPubScreen", lock_pub_screen_handler::<C>);
     reg!("UnlockPubScreen", unlock_pub_screen_handler::<C>);
+    reg!("GetScreenDrawInfo", get_screen_draw_info_handler::<C>);
+    reg!("FreeScreenDrawInfo", free_screen_draw_info_handler::<C>);
+    reg!("OpenWindowTagList", open_window_tag_list_handler::<C>);
     reg!("OpenWindow", open_window_handler::<C>);
     reg!("CloseWindow", close_window_handler::<C>);
 }
@@ -1078,7 +1275,7 @@ mod tests {
         mem.write_u32(easy + ES_TEXT_FORMAT, 0x240);
         mem.write_u32(args, 7624);
         mem.write_u32(args + 4, 0x280);
-        let (title, text) = requester_text(&mem, easy, args);
+        let (title, text, _) = requester_text(&mem, easy, args);
         assert_eq!((&*title, &*text), ("Smart Filesystem", "key 7624 of DH0!"));
         mem.write_u32(easy + ES_TITLE, 0);
         assert_eq!(requester_text(&mem, easy, args).0, "");

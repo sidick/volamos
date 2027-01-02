@@ -529,17 +529,19 @@ pub const LOCALE_LIBRARY_BASE: u32 = 0x21B0;
 
 /// Real `intuition.library` base address -- same chunked layout idea as
 /// [`MATHTRANS_LIBRARY_BASE`], but a *double*-size chunk
-/// (`0x2200`..`0x2600`, 1024 bytes instead of the usual 512): deepest
-/// real (implemented) LVO here is `EasyRequestArgs` at `-588`, deeper
-/// than the standard 512-byte chunk's usual `0x1B0` (432 byte)
-/// headroom can cover (the full `intuition.library` interface goes
-/// much deeper still -- `crate::intuition`'s LVO table only names
-/// entries up through `SysReqHandler`, see that module's own
-/// provenance doc, since nothing past `EasyRequestArgs` is in this
-/// runtime's implemented scope). Base sits at offset `0x260` (608)
-/// into the chunk: comfortably past `-588`'s magnitude, with `0x1A0`
-/// (416) bytes of positive-offset room left after it for
-/// [`write_library_node`]'s `struct Library` header.
+/// (`0x2200`..`0x2600`, 1024 bytes instead of the usual 512), since the
+/// vectors up to `SysReqHandler` (`-600`) don't fit the usual `0x1B0`
+/// (432 byte) headroom. Base sits at offset `0x260` (608) into the
+/// chunk, with `0x1A0` (416) bytes after it for [`write_library_node`]'s
+/// `struct Library` header and `crate::graphics::DEFAULT_FONT`.
+///
+/// Deeper vectors reach into [`LOCALE_LIBRARY_BASE`]'s chunk. The
+/// implemented ones are clear of what is there: `OpenWindowTagList`
+/// (`-606`, `0x2202`) is past its `struct Library` header, and
+/// `GetScreenDrawInfo` (`-690`, `0x21AE`) and `FreeScreenDrawInfo`
+/// (`-696`, `0x21A8`) fall between its own vectors, whose trap words are
+/// at multiples of 6 below `0x21B0`. `-660`..`-684` are inside that
+/// header, so none of those can have a handler while the base is here.
 pub const INTUITION_LIBRARY_BASE: u32 = 0x2460;
 
 /// `bsdsocket.library` base address -- a double `0x3E04`..`0x4204` chunk
@@ -4265,6 +4267,7 @@ impl<C: Cpu + 'static> Runtime<C> {
         write_library_node(&mut mem, LOCALE_LIBRARY_BASE);
         write_library_node(&mut mem, INTUITION_LIBRARY_BASE);
         write_library_node(&mut mem, GRAPHICS_LIBRARY_BASE);
+        crate::graphics::install_default_font(&mut mem);
         write_library_node(&mut mem, ICON_LIBRARY_BASE);
         write_library_node(&mut mem, KEYMAP_LIBRARY_BASE);
         // An AHI driver is version 4 ([`crate::audio`]).

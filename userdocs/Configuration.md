@@ -63,6 +63,7 @@ Each key mirrors a [CLI Reference](CLI-Reference.md) flag directly:
 | `SNOOP` | `-s`/`--snoop` | `true`/`false` |
 | `TERM_ESCAPES` | `--term-escapes` | `auto`/`on`/`off` |
 | `TERM_CHARSET` | `--term-charset` | `auto`/`on`/`off` |
+| `ASK_REQUESTERS` | `--ask-requesters` | `true`/`false`; see [`--ask-requesters`](CLI-Reference.md#-ask-requesters) |
 | `KEY` | `--key` | `HOSTKEY=AMIGAKEY` (so `KEY=F12=HELP`), repeatable; see [Keyboard and Terminal Input](Keyboard.md) |
 | `DEFAULTS` | `--defaults`/`--no-defaults` | `true`/`false`; see [Volumes and Assigns](Volumes-and-Assigns.md#standard-defaults) |
 | `VOLUMES_DIR` | `--volumes-dir` | where the default `SYS:` volume lives |

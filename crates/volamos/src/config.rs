@@ -118,6 +118,8 @@ pub(crate) struct Overrides {
     /// for the host terminal. See [`TermSetting`].
     pub(crate) term_escapes: Option<TermSetting>,
     pub(crate) term_charset: Option<TermSetting>,
+    /// `ASK_REQUESTERS`/`--ask-requesters`: see `volamos_core::requester`.
+    pub(crate) ask_requesters: Option<bool>,
     /// `KEY`/`--key`: repeatable `HOSTKEY=AMIGAKEY` key mappings, applied
     /// in order, so merged like [`Self::vars`] (a higher source's come
     /// later and win).
@@ -317,6 +319,10 @@ pub(crate) fn parse(source: &str) -> Result<Overrides, String> {
                 overrides.term_escapes =
                     Some(parse_term_setting("TERM_ESCAPES", value).map_err(with_line)?);
             }
+            "ASK_REQUESTERS" => {
+                overrides.ask_requesters =
+                    Some(parse_bool("ASK_REQUESTERS", value).map_err(with_line)?);
+            }
             "KEY" => {
                 volamos_core::termin::KeyMap::default()
                     .set(value)
@@ -433,6 +439,7 @@ pub(crate) fn merge(higher: Overrides, lower: Overrides) -> Overrides {
         jit: higher.jit.or(lower.jit),
         term_escapes: higher.term_escapes.or(lower.term_escapes),
         term_charset: higher.term_charset.or(lower.term_charset),
+        ask_requesters: higher.ask_requesters.or(lower.ask_requesters),
         keys: lower.keys.into_iter().chain(higher.keys).collect(),
         // net is deliberately CLI-only (see Overrides::net's doc) -- a
         // config file layer's `net` is always None, so this is really
