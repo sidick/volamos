@@ -454,6 +454,9 @@ presses the leftmost button, and the end of the input the rightmost. Answers
 can be piped in, a line each, in the order they are asked for; one that is no
 button then presses the rightmost.
 
+A `BuildEasyRequest` requester with a single button, such as "Please wait", is
+only printed: the program goes on while it shows.
+
 Without the option nothing waits for an answer: `EasyRequest` and
 `BuildEasyRequest` get their rightmost button, by convention Cancel, and
 `AutoRequest` its left one. An installer, for one, may stop at its first

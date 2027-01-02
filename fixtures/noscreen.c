@@ -49,7 +49,9 @@ int main(void)
 	static struct IntuiText yes = { 0, 1, 0, 0, 0, NULL, (UBYTE *)"Yes", NULL };
 	static struct IntuiText no = { 0, 1, 0, 0, 0, NULL, (UBYTE *)"No", NULL };
 	static struct EasyStruct retry = { sizeof(retry), 0, (UBYTE *)"System", (UBYTE *)"Insert it",
-		                           (UBYTE *)"Retry|Cancel" };
+		                           (UBYTE *)"Retry|Skip|Cancel" };
+	static struct EasyStruct wait = { sizeof(wait), 0, (UBYTE *)"System", (UBYTE *)"Please wait",
+		                          (UBYTE *)"Stop" };
 	char line[80];
 	struct Window *window;
 
@@ -66,6 +68,7 @@ int main(void)
 	window = BuildEasyRequestArgs(NULL, &retry, 0, NULL);
 	Printf("build %ld %ld\n", (LONG)window, SysReqHandler(window, NULL, TRUE));
 	FreeSysRequest(window);
+	Printf("wait %ld\n", (LONG)BuildEasyRequestArgs(NULL, &wait, 0, NULL));
 	Printf("last %ld\n", easy("Last", "Yes|No", NULL));
 	CloseLibrary((struct Library *)GfxBase);
 	CloseLibrary((struct Library *)IntuitionBase);

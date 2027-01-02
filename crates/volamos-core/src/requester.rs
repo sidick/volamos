@@ -36,6 +36,21 @@ pub(crate) fn ask(out: &mut dyn Write, title: &str, text: &str, buttons: &[Strin
     }
     let _ = out.flush();
     eprint!("{}", shown(title, text, buttons));
+    // A program that has the console raw (`SetMode`) gets it back so: the
+    // user has to see and correct what they type.
+    let raw = crate::hostterm::stdin_is_raw();
+    if raw {
+        let _ = crate::hostterm::set_stdin_raw(false);
+    }
+    let button = answer(buttons);
+    if raw {
+        let _ = crate::hostterm::set_stdin_raw(true);
+    }
+    Some(button)
+}
+
+/// Prompts until there is an answer, and returns the button's number.
+fn answer(buttons: &[String]) -> u32 {
     loop {
         eprint!("> ");
         let (line, more) = read_line();
@@ -46,12 +61,12 @@ pub(crate) fn ask(out: &mut dyn Write, title: &str, text: &str, buttons: &[Strin
             if !crate::hostterm::stdin_is_tty() {
                 eprintln!("{button}");
             }
-            return Some(button);
+            return button;
         }
         // Only a person can be asked again.
         if !more || !crate::hostterm::stdin_is_tty() {
             eprintln!("\nvolamos: no answer to the requester, taking 0");
-            return Some(0);
+            return 0;
         }
         eprintln!("volamos: not one of the buttons");
     }
@@ -101,14 +116,16 @@ fn picked(line: &str, buttons: &[String]) -> Option<u32> {
 
 /// A line of host stdin, or `None` at its end, and whether there may be more.
 /// Taken a byte at a time, as the guest's own buffered reads are
-/// (`crate::dosbuf`), so that what follows is left for the program.
+/// (`crate::dosbuf`), so that what follows is left for the program. Only a
+/// newline ends it: a carriage return before one is part of the same end, and
+/// [`picked`] drops it.
 fn read_line() -> (Option<String>, bool) {
     let mut line = Vec::new();
     let mut byte = [0u8];
     loop {
         match crate::hostterm::read_input(&mut byte) {
             Ok(n) if n > 0 => match byte[0] {
-                b'\n' | b'\r' => return (Some(crate::dosdev::latin1_string(&line)), true),
+                b'\n' => return (Some(crate::dosdev::latin1_string(&line)), true),
                 other => line.push(other),
             },
             _ if line.is_empty() => return (None, false),

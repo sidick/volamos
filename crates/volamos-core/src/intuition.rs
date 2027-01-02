@@ -204,6 +204,9 @@ pub struct IntuitionState {
     default_screen: Option<u32>,
     /// That screen's `struct DrawInfo`, once `GetScreenDrawInfo` has made it.
     draw_info: Option<u32>,
+    /// The button the user picked in the last `BuildEasyRequestArgs` requester
+    /// that gave 1, which `SysReqHandler` returns for it.
+    picked_button: Option<u32>,
     /// What `OpenWorkBench`/`CloseWorkBench` toggle. A booted system has its
     /// Workbench open, so this starts `true`.
     workbench_open: bool,
@@ -217,6 +220,7 @@ impl IntuitionState {
         Self {
             default_screen: None,
             draw_info: None,
+            picked_button: None,
             workbench_open: true,
             open_windows: std::collections::HashSet::new(),
         }
@@ -423,11 +427,17 @@ fn requester_text(mem: &dyn AddressSpace, easy: u32, args: u32) -> (String, Stri
 /// Without, only tells them what it says, as [`display_alert_handler`] does for
 /// an alert (a filesystem that finds its disk damaged says so in no other way:
 /// SFS, issue #115), and returns 0, the rightmost button, "Cancel".
-fn answer_requester<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> u32 {
+///
+/// A requester with fewer buttons than `least` is never asked: there is
+/// nothing to choose.
+fn answer_requester<C: Cpu>(ctx: &mut HandlerContext<'_, C>, least: usize) -> u32 {
     let easy = ctx.cpu.address_register(AddressRegister(1));
     let args = ctx.cpu.address_register(AddressRegister(3));
     let (title, text, buttons) = requester_text(ctx.mem, easy, args);
-    crate::requester::ask(ctx.out, &title, &text, &buttons).unwrap_or_else(|| {
+    let asked = (buttons.len() >= least)
+        .then(|| crate::requester::ask(ctx.out, &title, &text, &buttons))
+        .flatten();
+    asked.unwrap_or_else(|| {
         eprintln!("volamos: requester {title:?}: {text:?}");
         0
     })
@@ -436,7 +446,7 @@ fn answer_requester<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> u32 {
 /// `EasyRequestArgs` (`A0` = window, `A1` = `struct EasyStruct*`, `A2` =
 /// `IDCMP` pointer, `A3` = args). `D0` = what [`answer_requester`] says.
 fn easy_request_args_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
-    let answer = answer_requester(ctx);
+    let answer = answer_requester(ctx, 1);
     ctx.cpu.set_data_register(DataRegister(0), answer);
     Ok(())
 }
@@ -448,11 +458,17 @@ fn easy_request_args_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<
 /// as [`display_alert_handler`]'s does. PFS3 shows its title this way when it
 /// formats a disk (issue #115). With `--ask-requesters` it is asked here, and
 /// any button but the rightmost is 1, the other result without a window ("the
-/// 'TRUE, Retry' choice").
+/// 'TRUE, Retry' choice"); `SysReqHandler` then says which. One with a single
+/// button is only there to be read while the program goes on, so that isn't
+/// asked.
 fn build_easy_request_args_handler<C: Cpu>(
     ctx: &mut HandlerContext<'_, C>,
 ) -> Result<(), DispatchError> {
-    let retry = answer_requester(ctx) != 0;
+    let answer = answer_requester(ctx, 2);
+    let retry = answer != 0;
+    if retry {
+        ctx.intuition.picked_button = Some(answer);
+    }
     ctx.cpu.set_data_register(DataRegister(0), u32::from(retry));
     Ok(())
 }
@@ -460,10 +476,13 @@ fn build_easy_request_args_handler<C: Cpu>(
 /// `SysReqHandler` (`A0` = what `BuildEasyRequestArgs` returned, `A1` = where
 /// the IDCMP class goes, `D0` = whether to wait). There are no requesters, so
 /// only 0 and 1 can come, which it "will immediately return" (`intuition.doc`).
+/// For 1 that is the button the user picked, where a requester was asked: one
+/// of three buttons or more is more than "TRUE".
 fn sys_req_handler_handler<C: Cpu>(ctx: &mut HandlerContext<'_, C>) -> Result<(), DispatchError> {
     let window = ctx.cpu.address_register(AddressRegister(0));
+    let picked = ctx.intuition.picked_button.unwrap_or(1);
     ctx.cpu
-        .set_data_register(DataRegister(0), u32::from(window == 1));
+        .set_data_register(DataRegister(0), if window == 1 { picked } else { 0 });
     Ok(())
 }
 
